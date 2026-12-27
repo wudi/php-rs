@@ -111,6 +111,7 @@ thread_local! {
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_FIRST_FETCHES: Cell<usize> = const { Cell::new(0) };
+    static TEST_ARRAY_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_ARRAY_PREFIXES: Cell<usize> = const { Cell::new(0) };
     static TEST_RESERVED_CTORS: Cell<usize> = const { Cell::new(0) };
     static TEST_PREPARED_METHODS: Cell<usize> = const { Cell::new(0) };
@@ -3339,6 +3340,75 @@ mod tests {
             assert_eq!(f.meta.pending_outer.len(), 1, "{name}");
             assert_eq!(f.meta.pending_outer[0].literals.len(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn pending_predicates_resume_after_a_committed_child() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Reader {
+                    public int $count = 0;
+                    function read($v) {
+                        ++$this->count;
+                        if ($v === 'slow') echo '!';
+                        return $v;
+                    }
+                }
+                function checked($r, $v) { return assert(false !== $r->read($v), 'bad'); }
+                function tested($r, $v) { return is_numeric($r->read($v) === 'x'); }
+                $r = new Reader;
+                for ($i = 0; $i < 180; ++$i) {
+                    checked($r, 'x');
+                    tested($r, 'x');
+                }
+                echo checked($r, 'slow');
+                try { checked($r, false); } catch (AssertionError $e) { echo $e->getMessage(); }
+                echo (int)tested($r, 'slow'), ':', $r->count;
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"!1bad!0:363");
+        for name in ["checked", "tested"] {
+            let jit = vm.functions[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing compiled {name}");
+            };
+            assert!(
+                f.meta
+                    .pending_outer
+                    .iter()
+                    .any(|site| site.resume.start() < site.resume.end()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn framed_array_arguments_resume_at_the_first_unconsumed_send() {
+        let before = super::TEST_ARRAY_SENDS.get();
+        let out = eval_php(
+            r#"<?php
+            function consume_list($a, $v) { return $a[1] + $v; }
+            function consume_map($a, &$v) { $v += $a['x']; return $v; }
+            function arrays($x, $v) {
+                static $count = 0;
+                $n = ++$count;
+                $one = consume_list([$x, $n], $v);
+                return $one + consume_map(['x' => $x, 'n' => $n], $v) + $v;
+            }
+            for ($i = 0; $i < 160; ++$i) $result = arrays($i, 1);
+            echo $result;
+            "#,
+        );
+        assert_eq!(out, "481");
+        assert!(super::TEST_ARRAY_SENDS.get() - before > 100);
     }
 
     #[test]

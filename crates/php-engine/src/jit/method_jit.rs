@@ -1133,6 +1133,8 @@ fn emit_method_code(
     let ops = &oa.ops;
     let literals = &oa.literals;
     let mut ip = 0usize;
+    let mut deferred_assert = None;
+    let mut deferred_test = None;
     // A frameless caller provides only a Zval, with no trailing metadata.
     let return_tail = |ip: usize| (!mode.is_frameless() && ops[ip].jmp != 0).then_some(ops[ip].jmp);
 
@@ -1140,6 +1142,22 @@ fn emit_method_code(
         a.bind(op_labels[ip]);
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
+
+        // A temporary containing an aggregate could release the last
+        // owner during the test. Resume with the outer target in place
+        // so any destructor observes the committed child exactly once.
+        if let Some((at, slot)) = deferred_test
+            && ip == at
+        {
+            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+            a.branch_tag(
+                MJ_SCR0,
+                abi.slot_scalar_tag_mask | 0xffff,
+                MJ_SCR1,
+                OutsideMask(slow),
+            );
+        }
 
         // Leave the ordinary lowering and every resume label intact on a miss.
         if matches!(
@@ -1266,6 +1284,50 @@ fn emit_method_code(
             continue;
         }
 
+        if let Some(pending) = pending_outer.as_deref_mut()
+            && matches!(
+                ops[ip].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            )
+            && !virtual_user_calls.contains_key(&ip)
+            && let Some((site, dispatch)) =
+                deferred_argument(vm, oa, ip, &virtual_user_calls, &jump_targets)
+            && !pending.iter().any(|other| {
+                other.resume.start() <= site.resume.end()
+                    && site.resume.start() <= other.resume.end()
+            })
+        {
+            let send = *site.resume.end();
+            if let Some(inner) = virtual_user_calls.get(&(ip + 1))
+                && inner.do_ip + 1 < send
+                && let Operand::Tmp(slot) = ops[inner.do_ip].result
+            {
+                deferred_test = Some((inner.do_ip + 1, slot));
+            }
+            match dispatch {
+                DeferredDispatch::Assertion => deferred_assert = Some(send),
+                DeferredDispatch::Fast(builtin) => {
+                    virtual_builtins.insert(
+                        send,
+                        VirtualBuiltinCall {
+                            init_ip: send,
+                            do_ip: send + 1,
+                            dispatch: BuiltinDispatch::Fast(builtin),
+                            args: vec![VirtualArg::Op(ops[send].op1)],
+                            preg_matches_cv: None,
+                            byte_table: None,
+                            produced_tmps: vec![],
+                            inter_ops: vec![],
+                            nested_user_call: None,
+                        },
+                    );
+                }
+            }
+            pending.push(site);
+            ip += 1;
+            continue;
+        }
+
         // 1a. Fast `\end($this->prop)` & `\array_pop($this->prop)`!
         if ip + 4 < ops.len()
             && matches!(
@@ -1370,55 +1432,30 @@ fn emit_method_code(
         // 1b. Fast `\assert($cond [, Const(desc)])` when `$cond === true` (returns `true` with
         // zero side effects regardless of `zend.assertions`!). `compile_assert` always appends
         // a synthetic `SendVal(Const(description))` for 1-arg calls.
-        if ip + 3 < ops.len()
-            && matches!(
-                ops[ip].code,
-                Opcode::InitFcallByName | Opcode::InitNsFcallByName
-            )
-            && matches!(
-                ops[ip + 1].code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            )
-            && ops[ip + 1].op2.is_unused()
-            && matches!(ops[ip + 1].op1, Operand::Cv(_) | Operand::Tmp(_))
-            && ops[ip + 2].code == Opcode::SendVal
-            && matches!(ops[ip + 2].op1, Operand::Const(_))
-            && ops[ip + 2].op2.is_unused()
-            && ops[ip + 3].code == Opcode::DoFcall
-            && matches!(ops[ip + 3].result, Operand::Tmp(_) | Operand::Unused)
-            && !jump_targets[ip + 1]
-            && !jump_targets[ip + 2]
-            && !jump_targets[ip + 3]
-            && let Some(func) = oa.cached_function(ip).or_else(|| {
-                if ops[ip].code == Opcode::InitFcallByName
-                    && let Operand::Const(ci) = ops[ip].op2
-                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
-                {
-                    let b = name.as_bytes();
-                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                    if trimmed.eq_ignore_ascii_case(b"assert") {
-                        vm.functions.get(b"assert".as_slice()).cloned()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            && func.name.as_bytes().eq_ignore_ascii_case(b"assert")
-            && vm.bundled_function_semantics(&func)
+        let send = if deferred_assert == Some(ip) {
+            ip
+        } else {
+            ip + 1
+        };
+        if send + 2 < ops.len()
+            && assertion_sends(ops, send, &jump_targets)
+            && (send == ip
+                || (matches!(
+                    ops[ip].code,
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                ) && assertion_target(vm, oa, ip).is_some()))
         {
-            let do_op = &ops[ip + 3];
+            let do_op = &ops[send + 2];
             let result_unused =
                 do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 4);
-            let cond_slot = match ops[ip + 1].op1 {
+            let slow = make_slow(&mut a, &mut slow_sites, ip, send + 3);
+            let cond_slot = match ops[send].op1 {
                 Operand::Cv(s) | Operand::Tmp(s) => s,
                 _ => unreachable!(),
             };
             if !result_unused
                 && let Operand::Tmp(dst) = do_op.result
-                && ops[ip + 1].op1 != do_op.result
+                && ops[send].op1 != do_op.result
             {
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
             }
@@ -1428,13 +1465,13 @@ fn emit_method_code(
             a.slot_addr(MJ_SCR1, MJ_SLOTS, cond_slot);
             a.ldrb(MJ_SCR2, MJ_SCR1, abi.bool_byte_offset);
             a.cbz_w(MJ_SCR2, slow);
-            if matches!(ops[ip + 1].op1, Operand::Tmp(_)) {
+            if matches!(ops[send].op1, Operand::Tmp(_)) {
                 emit_store_undef(&mut a, abi, MJ_SLOTS, cond_slot);
             }
             if !result_unused && let Operand::Tmp(dst) = do_op.result {
                 emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
             }
-            let next_ip = ip + 4;
+            let next_ip = send + 3;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
             ip = next_ip;
             continue;
@@ -1464,24 +1501,7 @@ fn emit_method_code(
             && !jump_targets[ip + 2]
             && !jump_targets[ip + 3]
             && !jump_targets[ip + 4]
-            && let Some(func) = oa.cached_function(ip).or_else(|| {
-                if ops[ip].code == Opcode::InitFcallByName
-                    && let Operand::Const(ci) = ops[ip].op2
-                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
-                {
-                    let b = name.as_bytes();
-                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                    if trimmed.eq_ignore_ascii_case(b"assert") {
-                        vm.functions.get(b"assert".as_slice()).cloned()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            && func.name.as_bytes().eq_ignore_ascii_case(b"assert")
-            && vm.bundled_function_semantics(&func)
+            && assertion_target(vm, oa, ip).is_some()
             && let Some(target_ce) = oa.cached_class(ip + 1).map(|ce| ce.id).or_else(|| {
                 if let Operand::Const(ci) = ops[ip + 1].op2
                     && let Some(Zval::Str(cname)) = literals.get(ci as usize)
@@ -3744,6 +3764,38 @@ fn emit_method_code(
             {
                 let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                if !mode.is_frameless()
+                    && let Some(send) = ops.get(end)
+                    && send.code == Opcode::SendVal
+                    && send.op1 == op.result
+                    && !jump_targets[end]
+                    && let Some((_, next)) = positional_run(ops, end, &jump_targets)
+                    && ops[next - 1].code == Opcode::DoFcall
+                {
+                    a.mov(ARG0, MJ_VM);
+                    load_fi_or_depth(&mut a, ARG1);
+                    a.mov_imm64(ARG2, ip as u64);
+                    a.mov_imm64(ARG3, end as u64);
+                    a.mov_imm64(ARG4, next as u64);
+                    a.mov_imm64(ARG5, std::ptr::from_ref(&ops[next - 1]) as u64);
+                    let helper = if keyed {
+                        super::abi::jit_send_array::<true> as *const ()
+                    } else {
+                        super::abi::jit_send_array::<false> as *const ()
+                    };
+                    a.call_abs(CALL_TMP, helper as usize);
+                    emit_framed_result(
+                        &mut a,
+                        next,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                    );
+                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
+                    ip = next;
+                    continue;
+                }
                 a.mov(ARG0, MJ_SLOTS);
                 a.mov_imm64(ARG1, std::ptr::from_ref(oa) as u64);
                 a.mov_imm64(ARG2, ip as u64);
@@ -8688,6 +8740,143 @@ fn analyze_virtual_user_calls(
     out
 }
 
+/// AssertCheck identifies the compiler's assertion call. A namespace
+/// fallback can still resolve to a user function, so require the bundled
+/// target named by the fallback operand before using the success path.
+fn assertion_target(vm: &Vm<'_>, oa: &OpArray, ip: usize) -> Option<FuncRef> {
+    if oa.ops.get(ip.checked_sub(1)?)?.code != Opcode::AssertCheck {
+        return None;
+    }
+    let op = &oa.ops[ip];
+    let Operand::Const(ci) = (if op.code == Opcode::InitNsFcallByName {
+        op.op1
+    } else {
+        op.op2
+    }) else {
+        return None;
+    };
+    let Zval::Str(name) = oa.literals.get(ci as usize)? else {
+        return None;
+    };
+    let name = name.strip_prefix(b"\\").unwrap_or(name);
+    let func = oa.cached_function(ip).or_else(|| {
+        if op.code != Opcode::InitFcallByName {
+            return None;
+        }
+        vm.functions
+            .get(name.to_ascii_lowercase().as_slice())
+            .cloned()
+    })?;
+    (matches!(func.body, FuncBody::Builtin(_))
+        && func.name.eq_ignore_ascii_case(name)
+        && vm.bundled_function_semantics(&func))
+    .then_some(func)
+}
+
+enum DeferredDispatch {
+    Assertion,
+    Fast(FastBuiltin),
+}
+
+/// Keep an outer call pending while the usual native lowering evaluates
+/// its first argument. Until SEND, the target is the only state to restore.
+/// Do not cross another pending continuation or an incoming branch.
+fn deferred_argument(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    init: usize,
+    calls: &HashMap<usize, VirtualUserCall>,
+    targets: &[bool],
+) -> Option<(super::abi::PendingOuter, DeferredDispatch)> {
+    let ops = &oa.ops;
+    let input = init + 1;
+    let (at, value) = if let Some(inner) = calls.get(&input) {
+        let result = &ops[inner.do_ip];
+        if inner.nested_user_call.is_some()
+            || !matches!(result.result, Operand::Tmp(_))
+            || result.ext & crate::compile::stmt::RESULT_UNUSED != 0
+        {
+            return None;
+        }
+        (inner.do_ip + 1, Some(result.result))
+    } else {
+        (input, None)
+    };
+    let op = ops.get(at)?;
+    let source = |operand| value.map_or(matches!(operand, Operand::Cv(_)), |v| v == operand);
+    let test = match op.code {
+        Opcode::IsIdentical | Opcode::IsNotIdentical => {
+            (source(op.op1) && matches!(op.op2, Operand::Const(_)))
+                || (source(op.op2) && matches!(op.op1, Operand::Const(_)))
+        }
+        Opcode::TypeCheck => source(op.op1),
+        _ => false,
+    };
+    let (send, arg) = if test && matches!(op.result, Operand::Tmp(_)) {
+        (at + 1, op.result)
+    } else {
+        (at, value?)
+    };
+    let first = ops.get(send)?;
+    if first.code != Opcode::SendVal
+        || !first.op2.is_unused()
+        || first.op1 != arg
+        || targets.get(input..=send)?.contains(&true)
+    {
+        return None;
+    }
+    let func = oa.cached_function(init)?;
+    if func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
+        || !vm.bundled_function_semantics(&func)
+    {
+        return None;
+    }
+    let dispatch =
+        if assertion_sends(ops, send, targets) && assertion_target(vm, oa, init).is_some() {
+            DeferredDispatch::Assertion
+        } else {
+            let builtin = func.fast_builtin()?;
+            let call = ops.get(send + 1)?;
+            if !test
+                || call.code != Opcode::DoFcall
+                || targets[send + 1]
+                || !matches!(call.result, Operand::Tmp(_))
+                || call.ext & crate::compile::stmt::RESULT_UNUSED != 0
+                || !func.plain_builtin_arity(1)
+                || !func.accepts_positional_values(1)
+            {
+                return None;
+            }
+            DeferredDispatch::Fast(builtin)
+        };
+    Some((
+        super::abi::PendingOuter {
+            resume: input..=send,
+            func,
+            receiver: PendingReceiver::None,
+            literals: Box::default(),
+        },
+        dispatch,
+    ))
+}
+
+fn assertion_sends(ops: &[Op], send: usize, targets: &[bool]) -> bool {
+    let [arg, description, call, ..] = &ops[send..] else {
+        return false;
+    };
+    matches!(
+        arg.code,
+        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+    ) && arg.op2.is_unused()
+        && matches!(arg.op1, Operand::Cv(_) | Operand::Tmp(_))
+        && description.code == Opcode::SendVal
+        && matches!(description.op1, Operand::Const(_))
+        && description.op2.is_unused()
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_) | Operand::Unused)
+        && !targets[send..=send + 2].contains(&true)
+}
+
 /// On a side exit the VM must see the original pending target and every
 /// argument already sent. Restrict the prefix to literals and the suffix
 /// to ordinary reads. A live TMP may have been consumed by the inner call.
@@ -8722,7 +8911,7 @@ fn pending_argument(
         })
         .collect::<Option<Box<[_]>>>()?;
     Some(super::abi::PendingOuter {
-        resume_ip,
+        resume: resume_ip..=resume_ip,
         func: func.clone(),
         receiver: match (ops[init].code, ops[init].result) {
             (Opcode::InitMethodCall, _) => match ops[init].op1 {
@@ -9311,7 +9500,7 @@ fn promote_nested_user_calls(
                 // The inner call can fail its guards after NEW, before any
                 // user code runs. Resume argument evaluation with no sends.
                 sites.push(super::abi::PendingOuter {
-                    resume_ip: i + 1,
+                    resume: i + 1..=i + 1,
                     func: site.func.clone(),
                     receiver: site.receiver,
                     literals: Box::default(),
@@ -12638,6 +12827,12 @@ fn closure_send(
         .map(|op| (call_ip, op.clone()));
     Some(super::abi::ClosureSend {
         init,
+        // A resolved global function is stable for the request. Keep
+        // user functions weak to avoid a cycle through their op array.
+        target: init
+            .then(|| oa.cached_function(ip))
+            .flatten()
+            .filter(|f| matches!(f.body, FuncBody::Builtin(_))),
         declaration,
         func: func.clone(),
         tmp: tmp as usize,

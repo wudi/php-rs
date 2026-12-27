@@ -1616,6 +1616,16 @@ pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
         return SlowOpResult { next_ip, status };
     };
+    begin_resolved(vm, fi, ip, init)
+}
+
+#[inline(always)]
+fn begin_resolved(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+    init: impl FnOnce() -> crate::vm::Call,
+) -> SlowOpResult {
     vm.frames[fi].ip = ip as u32 + 1;
     let state: &mut crate::vm::VmState = vm;
     let calls = &mut state.frames[fi].calls;
@@ -2180,8 +2190,14 @@ pub(super) extern "C" fn jit_do_fcall_framed(
     }
     debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
     vm.frames[fi].ip = ip as u32 + 1;
-    let prepared = enter_prepared_method(vm, fi, op);
-    let user = prepared || vm.try_fast_do_fcall_user(fi, op);
+    // A pending internal call already owns its arguments. Go directly
+    // to the VM's builtin dispatcher, including its callback and OOM checks.
+    let builtin = vm.frames[fi]
+        .calls
+        .last()
+        .is_some_and(|call| call.func.builtin_handler().is_some());
+    let prepared = !builtin && enter_prepared_method(vm, fi, op);
+    let user = prepared || (!builtin && vm.try_fast_do_fcall_user(fi, op));
     if !user {
         vm.op_do_fcall(fi, op);
     }
@@ -2306,6 +2322,7 @@ impl ClosureTail {
 /// actual target before any capture is read. No closure is shared by calls.
 pub(super) struct ClosureSend {
     pub(super) init: bool,
+    pub(super) target: Option<crate::func::FuncRef>,
     pub(super) declaration: usize,
     pub(super) func: crate::func::FuncRef,
     pub(super) tmp: usize,
@@ -2322,7 +2339,11 @@ pub(super) extern "C" fn jit_send_closure(
 ) -> SlowOpResult {
     let ip = site.declaration;
     if site.init {
-        let result = jit_begin_pending(vm, fi, ip - 1);
+        let result = if let Some(target) = &site.target {
+            begin_resolved(vm, fi, ip - 1, || crate::vm::Call::new(target.clone()))
+        } else {
+            jit_begin_pending(vm, fi, ip - 1)
+        };
         if result.status != 0 || result.next_ip != ip {
             return result;
         }
@@ -5821,8 +5842,18 @@ pub(super) unsafe extern "C" fn jit_array_prefix<const KEYED: bool>(
     start: usize,
     end: usize,
 ) -> usize {
-    let ops = &oa.ops[start..end];
     let slots = unsafe { std::slice::from_raw_parts_mut(slots, oa.num_slots as usize) };
+    build_array_prefix::<KEYED>(slots, oa, start, end)
+}
+
+#[inline(always)]
+fn build_array_prefix<const KEYED: bool>(
+    slots: &mut [Zval],
+    oa: &OpArray,
+    start: usize,
+    end: usize,
+) -> usize {
+    let ops = &oa.ops[start..end];
     if !crate::mem::has_reference_headroom()
         || crate::builtins::pcntl::asynchronous_interrupts_enabled()
         || ops.iter().any(|op| {
@@ -5862,6 +5893,36 @@ pub(super) unsafe extern "C" fn jit_array_prefix<const KEYED: bool>(
     #[cfg(test)]
     super::TEST_ARRAY_PREFIXES.set(super::TEST_ARRAY_PREFIXES.get() + 1);
     1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+/// Build a literal and send its entire positional tail in one bridge.
+/// On a miss the first array opcode still owns every input. After a
+/// successful build, even a by-reference fallback resumes at SEND.
+pub(super) extern "C" fn jit_send_array<const KEYED: bool>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    start: usize,
+    send: usize,
+    next: usize,
+    call: &Op,
+) -> SlowOpResult {
+    let frame = &mut vm.frames[fi];
+    let oa = frame.oa.as_ref().unwrap();
+    match build_array_prefix::<KEYED>(&mut frame.slots, oa, start, send) {
+        0 => {
+            let (next_ip, status) = vm.exec_single_op_for_jit(fi, start, Vm::try_jit_dispatch);
+            SlowOpResult { next_ip, status }
+        }
+        1 => {
+            #[cfg(test)]
+            super::TEST_ARRAY_SENDS.set(super::TEST_ARRAY_SENDS.get() + 1);
+            jit_positional_run::<false>(vm, fi, send, next, Some(call))
+        }
+        _ => SlowOpResult {
+            next_ip: send,
+            status: 1,
+        },
+    }
 }
 
 /// Build a packed positional argument. Validate every element before
@@ -6296,7 +6357,7 @@ pub(super) enum PendingReceiver {
 /// precede the inner call, so the prefix can be rebuilt without reading
 /// mutable locals or re-evaluating PHP expressions.
 pub(super) struct PendingOuter {
-    pub(super) resume_ip: usize,
+    pub(super) resume: std::ops::RangeInclusive<usize>,
     pub(super) func: crate::func::FuncRef,
     pub(super) receiver: PendingReceiver,
     pub(super) literals: Box<[u32]>,
@@ -6624,10 +6685,10 @@ unsafe fn push_materialized_frameless_frame(
     }
     let base = vm.frames.len();
     vm.frames.push(frame);
-    // Both child materialization and a guard after the child returned
-    // resume at its SEND. Restore the pending call before any callback
+    // An argument can resume at the nested call, a subsequent expression
+    // or its SEND. Restore the pending call before any callback
     // can inspect, suspend or unwind the reconstructed stack.
-    if let Some(outer) = meta.pending_outer.iter().find(|p| p.resume_ip == ip) {
+    if let Some(outer) = meta.pending_outer.iter().find(|p| p.resume.contains(&ip)) {
         let mut call = crate::vm::Call::new(outer.func.clone());
         match outer.receiver {
             PendingReceiver::This => {
