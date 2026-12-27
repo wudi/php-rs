@@ -6,41 +6,88 @@ use std::ops::Deref;
 
 use crate::owned_vec::OwnedVec;
 
+/// Only a shift, unshift or splice needs this history. Keep it off the
+/// common array header, alongside the optional cursor remapping buffer.
 #[derive(Default)]
-pub(super) struct CursorMap(Option<Box<OwnedVec<u32>>>);
+pub(super) struct CursorMap(Option<Box<Adjustments>>);
 
-impl From<OwnedVec<u32>> for CursorMap {
-    fn from(values: OwnedVec<u32>) -> Self {
-        if values.capacity() == 0 {
-            return Self::default();
-        }
-        // Only the Rust wrapper is metadata. Its owned buffer keeps the
-        // producer's original provenance, pointer and capacity.
+#[derive(Default)]
+struct Adjustments {
+    offset: i64,
+    epoch: u32,
+    splice_gen: u32,
+    positions: OwnedVec<u32>,
+}
+
+impl CursorMap {
+    fn new(state: Adjustments) -> Self {
+        // Only the wrapper is metadata. The positions buffer retains its
+        // own request, allocation kind and capacity.
         let _metadata = crate::mem::pause();
-        Self(Some(Box::new(values)))
+        Self(Some(Box::new(state)))
+    }
+
+    pub(super) fn offset(&self) -> i64 {
+        self.0.as_ref().map_or(0, |s| s.offset)
+    }
+
+    pub(super) fn epoch(&self) -> u32 {
+        self.0.as_ref().map_or(0, |s| s.epoch)
+    }
+
+    pub(super) fn splice_gen(&self) -> u32 {
+        self.0.as_ref().map_or(0, |s| s.splice_gen)
+    }
+
+    fn ensure(&mut self) -> &mut Adjustments {
+        self.0.get_or_insert_with(|| {
+            let _metadata = crate::mem::pause();
+            Box::default()
+        })
+    }
+
+    pub(super) fn shift(&mut self, delta: i64) {
+        let state = self.ensure();
+        state.offset += delta;
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    pub(super) fn after_splice(&self, positions: OwnedVec<u32>) -> Self {
+        Self::new(Adjustments {
+            offset: self.offset(),
+            epoch: self.epoch(),
+            splice_gen: self.splice_gen().wrapping_add(1),
+            positions,
+        })
     }
 }
 
 impl Clone for CursorMap {
+    #[inline]
     fn clone(&self) -> Self {
         match &self.0 {
-            Some(values) => Self::from((**values).copy()),
+            Some(state) => Self::new(Adjustments {
+                positions: state.positions.copy(),
+                ..**state
+            }),
             None => Self::default(),
         }
     }
 
     fn clone_from(&mut self, source: &Self) {
-        match (&mut self.0, &source.0) {
-            (Some(values), Some(source)) => (**values).copy_from(source),
-            (Some(values), None) => values.clear(),
-            (None, Some(source)) => {
-                // Vec::clone_from on an empty destination may reserve a
-                // different minimum capacity than Vec::clone. Preserve it.
-                let mut values = OwnedVec::new();
-                values.copy_from(source);
-                *self = Self::from(values);
-            }
-            (None, None) => {}
+        if let Some(src) = &source.0 {
+            let state = self.ensure();
+            state.offset = src.offset;
+            state.epoch = src.epoch;
+            state.splice_gen = src.splice_gen;
+            // Preserve the destination buffer and its growth policy, even
+            // when copying into a previously empty map.
+            state.positions.copy_from(&src.positions);
+        } else if let Some(state) = &mut self.0 {
+            state.offset = 0;
+            state.epoch = 0;
+            state.splice_gen = 0;
+            state.positions.clear();
         }
     }
 }
@@ -49,7 +96,7 @@ impl Deref for CursorMap {
     type Target = [u32];
 
     fn deref(&self) -> &[u32] {
-        self.0.as_deref().map_or(&[], |values| &**values)
+        self.0.as_deref().map_or(&[], |state| &*state.positions)
     }
 }
 
@@ -82,7 +129,33 @@ mod tests {
     }
 
     fn capacity(map: &CursorMap) -> usize {
-        map.0.as_ref().map_or(0, |values| values.capacity())
+        map.0.as_ref().map_or(0, |state| state.positions.capacity())
+    }
+
+    #[test]
+    fn adjustment_history_is_lazy_and_independent_after_copy() {
+        let mut original = CursorMap::default();
+        assert!(original.clone().0.is_none());
+        original.shift(-1);
+        let mut shifted = original.clone();
+        shifted.shift(3);
+        let spliced = shifted.after_splice(owned_values(0, 0));
+        assert_eq!((original.offset(), original.epoch()), (-1, 1));
+        assert_eq!((shifted.offset(), shifted.splice_gen()), (2, 0));
+        assert_eq!(
+            (spliced.offset(), spliced.epoch(), spliced.splice_gen()),
+            (2, 2, 1)
+        );
+        original.clone_from(&spliced);
+        assert_eq!(
+            (original.offset(), original.epoch(), original.splice_gen()),
+            (2, 2, 1)
+        );
+        original.clone_from(&CursorMap::default());
+        assert_eq!(
+            (original.offset(), original.epoch(), original.splice_gen()),
+            (0, 0, 0)
+        );
     }
 
     #[test]
@@ -91,7 +164,7 @@ mod tests {
         let values = owned_values(32, 5);
         let address = values.as_ptr();
         let charged = crate::mem::usage_now();
-        let map = CursorMap::from(values);
+        let map = CursorMap::default().after_splice(values);
         assert_eq!(map.as_ptr(), address);
         assert_eq!(capacity(&map), 32);
         assert_eq!(crate::mem::usage_now(), charged);
@@ -103,9 +176,10 @@ mod tests {
         for destination_capacity in [0, 1, 8, 64, 4096] {
             for source_len in [0, 1, 3, 70, 8193] {
                 let source = values(96, source_len);
-                let source_map = CursorMap::from(owned_values(96, source_len));
+                let source_map = CursorMap::default().after_splice(owned_values(96, source_len));
                 let mut destination = values(destination_capacity, 0);
-                let mut destination_map = CursorMap::from(owned_values(destination_capacity, 0));
+                let mut destination_map =
+                    CursorMap::default().after_splice(owned_values(destination_capacity, 0));
                 let before = crate::mem::usage_now() as isize;
                 destination.clone_from(&source);
                 let expected = crate::mem::usage_now() as isize - before;
@@ -134,7 +208,7 @@ mod tests {
         for raw in [false, true] {
             for len in [1, 3, 70, 8193, 0] {
                 let source = values(len + 96, len);
-                let source_map = CursorMap::from(owned_values(len + 96, len));
+                let source_map = CursorMap::default().after_splice(owned_values(len + 96, len));
                 if raw {
                     crate::mem::raw_next();
                 }
@@ -149,7 +223,7 @@ mod tests {
                 assert_eq!(crate::mem::usage_now() - before, charge);
                 assert_eq!(&*copy, expected.as_slice());
                 assert_eq!(capacity(&copy), expected.capacity());
-                assert_eq!(copy.0.is_none(), len == 0);
+                assert_eq!(copy.splice_gen(), 1);
                 if len != 0 {
                     assert_ne!(copy.as_ptr(), source_map.as_ptr());
                 }

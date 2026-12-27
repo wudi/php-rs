@@ -9,6 +9,8 @@ use crate::heap_allocation::FixedHeader;
 use crate::kernel::boxed::KernelBox;
 use crate::kernel::rc::{KernelRc, KernelWeak};
 
+// Preserve the PHP heap model's header charges independently of the
+// physical slab sizes, including when cursor history is allocated lazily.
 const SHARED_REQUEST: usize = 176;
 const BOX_REQUEST: usize = 160;
 
@@ -192,10 +194,10 @@ impl AsMut<ZArray> for BoxArray {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<ZArray>() == 152);
+    assert!(size_of::<ZArray>() == 136);
     assert!(size_of::<FixedHeader<SHARED_REQUEST>>() == 8);
-    assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 160);
-    assert!(size_of::<ArrayData<BOX_REQUEST>>() == 160);
+    assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 144);
+    assert!(size_of::<ArrayData<BOX_REQUEST>>() == 144);
     assert!(size_of::<ArrayHandle>() == 8);
     assert!(size_of::<WeakArray>() == 8);
     assert!(size_of::<BoxArray>() == 8);

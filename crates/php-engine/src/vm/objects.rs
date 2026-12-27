@@ -3681,12 +3681,7 @@ impl Vm<'_> {
     /// to typed properties (variables.c, zval_add_ref).
     #[inline(always)]
     pub(crate) fn separate_clone_prop(v: &Zval) -> Zval {
-        if let Zval::Ref(r) = v
-            && r.refcount() == 1
-        {
-            return r.get();
-        }
-        crate::kernel::vec::clone_slot(v)
+        crate::kernel::vec::clone_separated_slot(v)
     }
 
     /// `objects_clone_obj` + __clone.

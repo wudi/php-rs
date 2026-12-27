@@ -117,7 +117,7 @@ impl ArrayStorage {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<ArrayStorage>() == 152);
+const _: () = assert!(size_of::<ArrayStorage>() == 136);
 
 /// An immutable payload version, borrowing its existing containing owner.
 /// Sharing this metadata does not copy a PHP value or key. No storage guard
@@ -448,9 +448,9 @@ impl ZArray {
         let body = self.body.borrow();
         if body.ip != 0
             || body.generation != 0
-            || body.foreach_epoch != 0
+            || body.foreach_epoch() != 0
             || body.shrink_gen != 0
-            || body.splice_gen != 0
+            || body.splice_gen() != 0
             || body.copy_src.is_some()
         {
             return false;

@@ -423,10 +423,6 @@ struct ArrayBody {
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
     generation: u32,
-    /// Cursor adjustment for foreach-by-reference rebuilds.
-    foreach_offset: i64,
-    /// Bumped when `foreach_offset` gains a new adjustment.
-    foreach_epoch: u32,
     /// Identity of this table (`0` until lazily requested via `iter_id()`).
     /// A COW copy keeps it; a table built by a function (`php_splice`'s output,
     /// a fresh assignment) gets a new one. A foreach cursor re-seeds from `ip`
@@ -437,10 +433,8 @@ struct ArrayBody {
     /// the next insert lands (`hash_iterators_clamp_max`).
     shrink_gen: u32,
     shrink_to: u32,
-    /// Bumped by `array_splice`. `splice_map[old_pos]` is the cursor's bucket
-    /// index in the rebuilt table (`php_splice`'s `hash_iterators_update`).
-    splice_gen: u32,
-    splice_map: CursorMap,
+    /// Adjustments for active by-reference cursors after a shift or splice.
+    cursors: CursorMap,
     /// Allocation this table was duplicated from, if any. A foreach cursor
     /// follows a copy of its table to the same position
     /// (`array_dup_ht_iterators`); a different table re-seeds from `ip`.
@@ -625,13 +619,10 @@ impl ArrayBody {
             }),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
-            foreach_offset: self.foreach_offset,
-            foreach_epoch: self.foreach_epoch,
             iter_id: Cell::new(self.iter_id()),
             shrink_gen: self.shrink_gen,
             shrink_to: self.shrink_to,
-            splice_gen: self.splice_gen,
-            splice_map: self.splice_map.clone(),
+            cursors: self.cursors.clone(),
             copy_src: NonZeroUsize::new(source as usize),
             bucket_storage: None,
             storage_flags: Cell::new(if empty {
@@ -891,13 +882,10 @@ impl ArrayBody {
             flags: Cell::new(0),
             ip: 0,
             generation: 0,
-            foreach_offset: 0,
-            foreach_epoch: 0,
             iter_id: Cell::new(identity),
             shrink_gen: 0,
             shrink_to: 0,
-            splice_gen: 0,
-            splice_map: CursorMap::default(),
+            cursors: CursorMap::default(),
             copy_src: None,
             bucket_storage: None,
             storage_flags: Cell::new(3 << 1),
@@ -981,13 +969,10 @@ impl ArrayBody {
                 flags: Cell::new(0),
                 ip: 0,
                 generation: 0,
-                foreach_offset: 0,
-                foreach_epoch: 0,
                 iter_id: Cell::new(0),
                 shrink_gen: 0,
                 shrink_to: 0,
-                splice_gen: 0,
-                splice_map: CursorMap::default(),
+                cursors: CursorMap::default(),
                 copy_src: None,
                 bucket_storage: None,
                 storage_flags: Cell::new((capacity_shift << 1) | if count > 0 { 0x80 } else { 0 }),
@@ -1026,13 +1011,10 @@ impl ArrayBody {
             flags: Cell::new(init_flags),
             ip: 0,
             generation: 0,
-            foreach_offset: 0,
-            foreach_epoch: 0,
             iter_id: Cell::new(0),
             shrink_gen: 0,
             shrink_to: 0,
-            splice_gen: 0,
-            splice_map: CursorMap::default(),
+            cursors: CursorMap::default(),
             copy_src: None,
             bucket_storage: None,
             storage_flags: Cell::new((capacity_shift << 1) | if n > 0 { 0x80 } else { 0 }),
@@ -1165,10 +1147,10 @@ impl ArrayBody {
         self.generation
     }
     pub fn foreach_epoch(&self) -> u32 {
-        self.foreach_epoch
+        self.cursors.epoch()
     }
     pub fn foreach_offset(&self) -> i64 {
-        self.foreach_offset
+        self.cursors.offset()
     }
     #[inline]
     pub fn iter_id(&self) -> u64 {
@@ -1190,10 +1172,10 @@ impl ArrayBody {
         self.shrink_to
     }
     pub fn splice_gen(&self) -> u32 {
-        self.splice_gen
+        self.cursors.splice_gen()
     }
     pub fn splice_map(&self) -> &[u32] {
-        &self.splice_map
+        &self.cursors
     }
     /// Keep the table's identity across an in-place rebuild (a sort): the
     /// HashTable stays the same object, only bucket positions move, so a
@@ -1211,12 +1193,9 @@ impl ArrayBody {
         };
         self.iter_id.set(old.iter_id.get());
         self.generation = old.generation.wrapping_add(1);
-        self.foreach_offset = old.foreach_offset;
-        self.foreach_epoch = old.foreach_epoch;
         self.shrink_gen = old.shrink_gen;
         self.shrink_to = old.shrink_to;
-        self.splice_gen = old.splice_gen;
-        self.splice_map.clone_from(&old.splice_map);
+        self.cursors.clone_from(&old.cursors);
     }
     /// A function replaced the whole table in place: hand out a new identity
     /// and reset the internal pointer, as php_splice does.
@@ -1227,13 +1206,15 @@ impl ArrayBody {
     }
     pub fn rebuilt_with_foreach_offset(&self, mut out: ArrayBody, offset: i64) -> ArrayBody {
         out.generation = self.generation.wrapping_add(1);
-        out.foreach_offset = self.foreach_offset + offset;
-        out.foreach_epoch = self.foreach_epoch.wrapping_add(1);
+        // A prepend can separate a shared array just before rebuilding it.
+        // Its active iterator must still recognize the copy and apply the
+        // offset instead of restarting at the newly prepended elements.
+        out.copy_src = self.copy_src;
         out.iter_id.set(self.iter_id());
         out.shrink_gen = self.shrink_gen;
         out.shrink_to = self.shrink_to;
-        out.splice_gen = self.splice_gen;
-        out.splice_map.clone_from(&self.splice_map);
+        out.cursors.clone_from(&self.cursors);
+        out.cursors.shift(offset);
         out
     }
     #[inline(always)]
@@ -1247,12 +1228,9 @@ impl ArrayBody {
     pub fn note_splice(&mut self, old: &ArrayBody, map: CursorPositions) {
         self.iter_id.set(old.iter_id.get());
         self.generation = old.generation.wrapping_add(1);
-        self.foreach_offset = old.foreach_offset;
-        self.foreach_epoch = old.foreach_epoch;
         self.shrink_gen = old.shrink_gen;
         self.shrink_to = old.shrink_to;
-        self.splice_gen = old.splice_gen.wrapping_add(1);
-        self.splice_map = map.into();
+        self.cursors = old.cursors.after_splice(map);
         self.ip = 0;
     }
 
@@ -1774,8 +1752,7 @@ impl ArrayBody {
         self.reset_ip();
         self.generation = generation.wrapping_add(1);
         if packed || rehash {
-            self.foreach_offset -= 1;
-            self.foreach_epoch = self.foreach_epoch.wrapping_add(1);
+            self.cursors.shift(-1);
         }
         first
     }
@@ -2156,34 +2133,18 @@ impl ArrayBody {
     /// Take all live entries out, leaving the array empty.
     pub fn take_entries(&mut self) -> ArrayEntries {
         let data = std::mem::take(&mut self.data);
-        let (
-            generation,
-            foreach_offset,
-            foreach_epoch,
-            iter_id,
-            shrink_gen,
-            shrink_to,
-            splice_gen,
-            splice_map,
-        ) = (
-            self.generation,
-            self.foreach_offset,
-            self.foreach_epoch,
-            self.iter_id(),
-            self.shrink_gen,
-            self.shrink_to,
-            self.splice_gen,
-            std::mem::take(&mut self.splice_map),
-        );
-        *self = ArrayBody::new();
+        let generation = self.generation;
+        let iter_id = self.iter_id();
+        let copy_src = self.copy_src;
+        let shrink_gen = self.shrink_gen;
+        let shrink_to = self.shrink_to;
+        let cursors = std::mem::take(&mut self.cursors);
+        *self = ArrayBody::with_identity(iter_id);
+        self.copy_src = copy_src;
         self.generation = generation;
-        self.foreach_offset = foreach_offset;
-        self.foreach_epoch = foreach_epoch;
-        self.iter_id.set(iter_id);
         self.shrink_gen = shrink_gen;
         self.shrink_to = shrink_to;
-        self.splice_gen = splice_gen;
-        self.splice_map = splice_map;
+        self.cursors = cursors;
         match data {
             ArrayData::Packed(slots) => {
                 let mut out = OwnedVec::with_capacity(slots.len());
@@ -2228,8 +2189,8 @@ impl std::iter::FromIterator<(Key, Zval)> for ZArray {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<ZArray>() <= 160);
-    assert!(size_of::<ArrayBody>() <= 144);
+    assert!(size_of::<ZArray>() <= 136);
+    assert!(size_of::<ArrayBody>() <= 120);
     assert!(size_of::<Bucket>() == 32);
     assert!(size_of::<std::vec::IntoIter<Bucket>>() == 32);
     assert!(size_of::<ArraySlot<Key>>() == 16);

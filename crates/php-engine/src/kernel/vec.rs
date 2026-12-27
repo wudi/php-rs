@@ -769,14 +769,31 @@ impl KernelVec<crate::array::Bucket> {
 /// This keeps scalar tags and payloads together when filling a property table.
 #[inline(always)]
 pub(crate) fn clone_slot(value: &Zval) -> Zval {
-    copy_slot::<false>(value)
+    copy_slot(value, SlotCopy::Value)
 }
 
 /// Scalar defaults require only a slot copy. Keep the full owner dispatch
 /// out of each of the unrolled inline property initializers.
 #[inline(always)]
 pub(crate) fn clone_default_slot(value: &Zval) -> Zval {
-    copy_slot::<true>(value)
+    copy_slot(value, SlotCopy::Default)
+}
+
+/// Keep reference separation and uncommon owners out of the mapped
+/// property copy loop. Non-reference slots use the same copy as defaults.
+#[inline(always)]
+pub(crate) fn clone_separated_slot(value: &Zval) -> Zval {
+    copy_slot(value, SlotCopy::Separate)
+}
+
+#[inline(never)]
+fn clone_other_property(value: &Zval) -> Zval {
+    if let Zval::Ref(reference) = value
+        && reference.refcount() == 1
+    {
+        return reference.get();
+    }
+    clone_slot(value)
 }
 
 #[inline(never)]
@@ -785,8 +802,14 @@ fn retain_default(value: &Zval) {
     bump_zval_refcount(value);
 }
 
+enum SlotCopy {
+    Value,
+    Default,
+    Separate,
+}
+
 #[inline(always)]
-fn copy_slot<const DEFAULT: bool>(value: &Zval) -> Zval {
+fn copy_slot(value: &Zval, mode: SlotCopy) -> Zval {
     // String flags occupy a range of tags. Peel that range off first so
     // the adjacent scalar tags can be tested without decoding the flags.
     if let Zval::Str(text) = value {
@@ -795,10 +818,12 @@ fn copy_slot<const DEFAULT: bool>(value: &Zval) -> Zval {
         if let Zval::Arr(array) = value {
             // Array defaults share their table even with nested references.
             std::mem::forget(array.clone());
-        } else if DEFAULT {
-            retain_default(value);
         } else {
-            bump_zval_refcount(value);
+            match mode {
+                SlotCopy::Separate => return clone_other_property(value),
+                SlotCopy::Default => retain_default(value),
+                SlotCopy::Value => bump_zval_refcount(value),
+            }
         }
     }
     // SAFETY: every owning variant has just acquired one additional handle.
@@ -868,9 +893,9 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Clear each live slot under the same unwind guard. An owning slot can
-/// go straight to its normal release without first checking whether this
-/// is the last handle or whether the object is already buffered.
+/// A short call often owns only scalars and handles also held by its
+/// caller. Retire that prefix without carrying destructor unwind state.
+/// Recheck every count in order, including consecutive aliases.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = if slots.len() <= 8 {
@@ -878,39 +903,55 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     } else {
         skip_undef_groups(slots)
     };
+    let rest = reset_prefix::<true>(live);
+    if !rest.is_empty() {
+        reset_stack_suffix(rest);
+    }
+}
+
+// The first final release, root notification or reference needs the full
+// ordered cleanup guard. Keep it for the rest of this frame.
+#[inline(never)]
+fn reset_stack_suffix(live: &mut [Zval]) {
     reset_slot_owners::<true>(live, |_, _| {});
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
-/// release can register a GC root or destroy a nested value. Strings,
-/// including their final owners, only release byte storage. A final scalar
-/// table likewise owns at most string keys, string values and bucket storage.
-/// Return the first unprocessed slot so reentrant cleanup can resume there.
+/// release can register a GC root or destroy a nested value. Strings and
+/// scalar tables can be released in full under the store borrow.
 #[inline(always)]
-pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> usize {
-    let len = live.len();
+pub(crate) fn reset_property_prefix(live: &mut [Zval]) -> usize {
+    live.len() - reset_prefix::<false>(live).len()
+}
+
+#[inline(always)]
+fn reset_prefix<const ON_STACK: bool>(mut live: &mut [Zval]) -> &mut [Zval] {
     while let Some(slot) = live.first_mut() {
         if let Zval::Str(text) = slot {
-            drop(take_slot_owner!(slot, text));
-        } else if !scalar_slot(slot) {
-            // No property slot is reused. A partial walk may leave scalars
-            // intact for the general destructor, but must clear moved owners.
-            match slot {
-                Zval::Arr(array)
-                    if crate::array::ArrayHandle::strong_count(array) > 1
-                        || array.has_only_scalars() =>
-                {
-                    drop(take_slot_owner!(slot, array));
-                }
-                Zval::Obj(object) if object.is_buffered_and_shared() => {
-                    take_slot_owner!(slot, object).drop_borrow();
-                }
-                _ => break,
+            if ON_STACK && text.counted().is_some() && text.rc_count() == 1 {
+                break;
             }
+            drop(take_slot_owner!(slot, text));
+        } else if scalar_slot(slot) {
+            if ON_STACK {
+                // SAFETY: no owner. Only stack slots are reused as Undef.
+                unsafe { ptr::write(slot, Zval::Undef) };
+            }
+        } else if let Zval::Arr(array) = slot
+            && (crate::array::ArrayHandle::strong_count(array) > 1
+                || (!ON_STACK && array.has_only_scalars()))
+        {
+            drop(take_slot_owner!(slot, array));
+        } else if let Zval::Obj(object) = slot
+            && object.is_buffered_and_shared()
+        {
+            take_slot_owner!(slot, object).drop_borrow();
+        } else {
+            break;
         }
         live = &mut live[1..];
     }
-    len - live.len()
+    live
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
