@@ -29,28 +29,29 @@ use std::rc::Rc;
 
 use super::abi::{
     ClosurePic, FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN,
-    MethodExit, ObjDimPic, ZvalAbi, is_direct_jit_safe_builtin, jit_add_array_elem,
-    jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty, jit_array_count,
-    jit_array_key_exists, jit_array_pop_this_prop, jit_assertions_enabled, jit_assign_dim,
-    jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop,
-    jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
-    jit_byte_table, jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope,
-    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim,
-    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
-    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
-    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
-    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
-    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
-    jit_func_num_args, jit_identical_longs, jit_init_array, jit_instanceof_ce,
-    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
-    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
-    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
-    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
-    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
-    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    MethodExit, ObjDimPic, PendingReceiver, ZvalAbi, is_direct_jit_safe_builtin,
+    jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty,
+    jit_array_count, jit_array_key_exists, jit_array_pop_this_prop, jit_assertions_enabled,
+    jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot,
+    jit_assign_static_prop, jit_binary_arith, jit_bind_lexical, jit_bind_static_closure,
+    jit_bind_static_frameless, jit_byte_table, jit_call_builtin_direct,
+    jit_call_user_framed_direct, jit_called_scope, jit_case_dispatch, jit_cast_plain,
+    jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
+    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
+    jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
+    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
+    jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
+    jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
+    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_func_num_args,
+    jit_identical_longs, jit_init_array, jit_instanceof_ce, jit_instanceof_dynamic,
+    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
+    jit_note_obj_possible_root, jit_note_overflow_at, jit_prepare_closure_call_pic,
+    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
+    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_send_positional_framed,
+    jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw, jit_str_len1_truthy,
+    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
+    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
+    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
     jit_zval_drop_raw_frameless,
 };
 use super::arch::{
@@ -305,6 +306,17 @@ enum VirtualArg {
     },
     /// Borrowed pointer directly into `$this->props[prop_slot]` (from `PathBegin($this)+PathObj+SendVarEx(Path)`).
     ThisProp(usize),
+    /// One array element borrowed only for a by-value fast builtin.
+    ThisDim {
+        slot: usize,
+        key: Operand,
+    },
+}
+
+impl VirtualArg {
+    fn uses_this(self) -> bool {
+        matches!(self, Self::ThisProp(_) | Self::ThisDim { .. })
+    }
 }
 
 enum VirtualInterOp {
@@ -2595,7 +2607,7 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::FetchStaticPropR => {
+            Opcode::FetchStaticPropR | Opcode::FetchStaticPropIs => {
                 if let Operand::Tmp(dst) = op.result
                     && let Some(cell_ptr) = resolve_static_prop_cell(vm, scope_id, op, literals)
                 {
@@ -5804,6 +5816,98 @@ fn positional_cast(
     .then_some((cv, dst))
 }
 
+/// Recognize a by-value property path without constructing a writable
+/// location. A missing offset, reference or non-array must replay INIT.
+fn builtin_property_send(
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    expected: Option<ClassId>,
+    targets: &[bool],
+    start: usize,
+    end: usize,
+) -> Option<(VirtualArg, usize)> {
+    let [base, prop, rest @ ..] = &oa.ops[start..end] else {
+        return None;
+    };
+    if base.code != Opcode::PathBegin
+        || base.ext != path_base::THIS
+        || !base.op1.is_unused()
+        || prop.code != Opcode::PathObj
+        || prop.op1 != Operand::Path
+        || prop.jmp == 0
+    {
+        return None;
+    }
+    let slot = resolve_this_prop_slot(oa, scope, expected, prop.jmp, prop.op2, &oa.literals)?;
+    let (arg, send_ip) = match rest {
+        [dim, ..]
+            if dim.code == Opcode::PathDim
+                && dim.op1 == Operand::Path
+                && matches!(dim.op2, Operand::Cv(_) | Operand::Const(_)) =>
+        {
+            (VirtualArg::ThisDim { slot, key: dim.op2 }, start + 3)
+        }
+        _ => (VirtualArg::ThisProp(slot), start + 2),
+    };
+    let send = oa.ops.get(send_ip)?;
+    (send_ip < end
+        && !targets[start + 1..=send_ip].contains(&true)
+        && send.code == Opcode::SendVarEx
+        && send.op1 == Operand::Path
+        && send.op2.is_unused())
+    .then_some((arg, send_ip + 1))
+}
+
+/// A nested builtin must be replayable if the enclosing call misses.
+fn nested_builtin(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    expected: Option<ClassId>,
+    targets: &[bool],
+    init: usize,
+    end: usize,
+) -> Option<(usize, FastBuiltin, Vec<VirtualArg>)> {
+    let func = oa.cached_function(init)?;
+    let builtin = func.fast_builtin()?;
+    if builtin == FastBuiltin::PregMatch
+        || func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
+        || !vm.bundled_function_semantics(&func)
+    {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut ip = init + 1;
+    while ip < end && !targets[ip] {
+        let op = &oa.ops[ip];
+        match op.code {
+            Opcode::DoFcall => {
+                return ((1..=5).contains(&args.len())
+                    && func.accepts_positional_values(args.len())
+                    && args
+                        .iter()
+                        .filter(|a| matches!(a, VirtualArg::ThisDim { .. }))
+                        .count()
+                        <= 1)
+                    .then_some((ip, builtin, args));
+            }
+            Opcode::PathBegin => {
+                let (arg, next) = builtin_property_send(oa, scope, expected, targets, ip, end)?;
+                args.push(arg);
+                ip = next;
+            }
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                if op.op2.is_unused() && matches!(op.op1, Operand::Cv(_) | Operand::Const(_)) =>
+            {
+                args.push(VirtualArg::Op(op.op1));
+                ip += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "All call analyses share the same jump targets, cached leaves and request-local tables."
@@ -5972,34 +6076,19 @@ fn analyze_virtual_builtin_calls(
                     p += 2;
                     continue;
                 }
-                // Recognize `PathBegin($this) + PathObj("prop", jmp=site) + SendVarEx(Path)`!
                 Opcode::PathBegin
-                    if cur.ext == path_base::THIS
-                        && cur.op1.is_unused()
-                        && p + 2 < max_end
-                        && !jump_targets[p + 1]
-                        && !jump_targets[p + 2]
-                        && ops[p + 1].code == Opcode::PathObj
-                        && ops[p + 1].jmp != 0
-                        && ops[p + 2].code == Opcode::SendVarEx
-                        && ops[p + 2].op1 == Operand::Path
-                        && ops[p + 2].op2.is_unused() =>
-                {
-                    if let Some(prop_slot) = resolve_this_prop_slot(
+                    if let Some((arg, next)) = builtin_property_send(
                         oa,
                         scope_id,
                         expected_this_ce,
-                        ops[p + 1].jmp,
-                        ops[p + 1].op2,
-                        literals,
-                    ) {
-                        sends.push((Opcode::SendVarEx, VirtualArg::ThisProp(prop_slot)));
-                        p += 3;
-                        continue;
-                    } else {
-                        ok = false;
-                        break;
-                    }
+                        jump_targets,
+                        p,
+                        max_end,
+                    ) =>
+                {
+                    sends.push((Opcode::SendVarEx, arg));
+                    p = next;
+                    continue;
                 }
                 Opcode::InitMethodCall
                     if let Some(leaf) = inlined_leaf_calls.get(&p)
@@ -6039,75 +6128,19 @@ fn analyze_virtual_builtin_calls(
                 }
                 // 1-level nested `FastBuiltin` call (e.g. `str_replace("\0", "\u{FFFD}", substr($this->html, ...))`)!
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
-                    if let Some(inner_func) = oa.cached_function(p)
-                        && let Some(inner_builtin) = inner_func.fast_builtin()
-                        && inner_builtin != FastBuiltin::PregMatch
-                        && inner_func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT)
-                            == 0
-                        && vm.bundled_function_semantics(&inner_func)
+                    if let Some((end, builtin, args)) =
+                        nested_builtin(vm, oa, scope_id, expected_this_ce, jump_targets, p, max_end)
+                        && let Operand::Tmp(dst) = ops[end].result
+                        && !produced_tmps.contains(&dst)
                     {
-                        let mut inner_args: Vec<VirtualArg> = Vec::new();
-                        let mut q = p + 1;
-                        let mut inner_do = None;
-                        while q < max_end {
-                            if jump_targets[q] {
-                                break;
-                            }
-                            let ic = &ops[q];
-                            if ic.code == Opcode::DoFcall {
-                                inner_do = Some(q);
-                                break;
-                            } else if ic.code == Opcode::PathBegin
-                                && ic.ext == path_base::THIS
-                                && ic.op1.is_unused()
-                                && q + 2 < max_end
-                                && !jump_targets[q + 1]
-                                && !jump_targets[q + 2]
-                                && ops[q + 1].code == Opcode::PathObj
-                                && ops[q + 1].jmp != 0
-                                && ops[q + 2].code == Opcode::SendVarEx
-                                && ops[q + 2].op1 == Operand::Path
-                                && ops[q + 2].op2.is_unused()
-                                && let Some(prop_slot) = resolve_this_prop_slot(
-                                    oa,
-                                    scope_id,
-                                    expected_this_ce,
-                                    ops[q + 1].jmp,
-                                    ops[q + 1].op2,
-                                    literals,
-                                )
-                            {
-                                inner_args.push(VirtualArg::ThisProp(prop_slot));
-                                q += 3;
-                                continue;
-                            } else if matches!(
-                                ic.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) && ic.op2.is_unused()
-                                && is_readable_op(ic.op1)
-                                && !matches!(ic.op1, Operand::Tmp(_))
-                            {
-                                inner_args.push(VirtualArg::Op(ic.op1));
-                                q += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(id_ip) = inner_do
-                            && (1..=5).contains(&inner_args.len())
-                            && inner_func.accepts_positional_values(inner_args.len())
-                            && let Operand::Tmp(dst) = ops[id_ip].result
-                            && !produced_tmps.contains(&dst)
-                        {
-                            produced_tmps.push(dst);
-                            inter_ops.push(VirtualInterOp::NestedBuiltin {
-                                builtin: inner_builtin,
-                                args: inner_args,
-                                dst_tmp: dst,
-                            });
-                            p = id_ip + 1;
-                            continue;
-                        }
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::NestedBuiltin {
+                            builtin,
+                            args,
+                            dst_tmp: dst,
+                        });
+                        p = end + 1;
+                        continue;
                     }
                     ok = false;
                     break;
@@ -6296,6 +6329,21 @@ fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         }
+        // A projected value is borrowed only inside the fast evaluator.
+        // Keep all other arguments replayable, including on a failed lookup.
+        let dimensions = sends
+            .iter()
+            .filter(|(_, arg)| matches!(arg, VirtualArg::ThisDim { .. }))
+            .count();
+        if dimensions != 0
+            && (dimensions != 1
+                || !matches!(dispatch, BuiltinDispatch::Fast(_))
+                || !inter_ops.is_empty()
+                || !func.accepts_positional_values(sends.len()))
+        {
+            i += 1;
+            continue;
+        }
         // On a miss the enclosing call restarts at INIT. Only plain
         // positional reads may accompany the projected temporary.
         if let Some(VirtualInterOp::SplitFirst(plan)) = inter_ops.first()
@@ -6321,9 +6369,7 @@ fn analyze_virtual_builtin_calls(
             && (inter_ops
                 .iter()
                 .any(|op| !matches!(op, VirtualInterOp::ScalarCast { .. }))
-                || sends
-                    .iter()
-                    .any(|(_, arg)| matches!(arg, VirtualArg::ThisProp(_))))
+                || sends.iter().any(|(_, arg)| arg.uses_this()))
         {
             i += 1;
             continue;
@@ -7149,6 +7195,20 @@ fn forwarded_instance_method(
     Some((None, method.clone(), body.clone()))
 }
 
+/// A lexical NEW has no class cache. The declaring class is fixed even
+/// in an inherited method. Keep late static binding on the VM path.
+fn lexical_constructor(op: &Op, scope: Option<ClassId>) -> Option<Rc<ClassEntry>> {
+    if !op.op1.is_unused() || op.ext & 0xff != fetch_class::SELF {
+        return None;
+    }
+    let ce = crate::class::class_by_id(scope?);
+    (ce.statics_ready.get()
+        && ce.flags & cflags::DEPRECATED == 0
+        && ce.magic.dtor.is_none()
+        && ce.magic.ctor.as_ref()?.scope == Some(ce.id))
+    .then_some(ce)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_virtual_user_calls(
     vm: &Vm<'_>,
@@ -7404,21 +7464,8 @@ fn analyze_virtual_user_calls(
             Opcode::New
                 if let Operand::Tmp(dst_tmp) = op.result
                     && let Some(ce) = oa.cached_class(i).or_else(|| {
-                        // Unlike a named NEW, self uses the lexical scope and
-                        // never populates the class cache. Only fold adjacent
-                        // sends, so allocation cannot cross an argument call.
-                        if !op.op1.is_unused()
-                            || op.ext & 0xff != fetch_class::SELF
-                            || crate::opcode::adjacent_call_end(ops, i).is_none()
-                        {
-                            return None;
-                        }
-                        let ce = crate::class::class_by_id(scope_id?);
-                        (ce.statics_ready.get()
-                            && ce.flags & cflags::DEPRECATED == 0
-                            && ce.magic.dtor.is_none()
-                            && ce.magic.ctor.as_ref()?.scope == Some(ce.id))
-                        .then_some(ce)
+                        crate::opcode::adjacent_call_end(ops, i)?;
+                        lexical_constructor(op, scope_id)
                     })
                     && (!mode.is_frameless() || ce.magic.dtor.is_none())
                     && ce.plain_instantiation
@@ -7857,75 +7904,19 @@ fn analyze_virtual_user_calls(
                     continue;
                 }
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
-                    if let Some(inner_func) = oa.cached_function(p)
-                        && let Some(inner_builtin) = inner_func.fast_builtin()
-                        && inner_builtin != FastBuiltin::PregMatch
-                        && inner_func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT)
-                            == 0
-                        && vm.bundled_function_semantics(&inner_func)
+                    if let Some((end, builtin, args)) =
+                        nested_builtin(vm, oa, scope_id, expected_this_ce, jump_targets, p, max_end)
+                        && let Operand::Tmp(dst) = ops[end].result
+                        && !produced_tmps.contains(&dst)
                     {
-                        let mut inner_args: Vec<VirtualArg> = Vec::new();
-                        let mut q = p + 1;
-                        let mut inner_do = None;
-                        while q < max_end {
-                            if jump_targets[q] {
-                                break;
-                            }
-                            let ic = &ops[q];
-                            if ic.code == Opcode::DoFcall {
-                                inner_do = Some(q);
-                                break;
-                            } else if ic.code == Opcode::PathBegin
-                                && ic.ext == path_base::THIS
-                                && ic.op1.is_unused()
-                                && q + 2 < max_end
-                                && !jump_targets[q + 1]
-                                && !jump_targets[q + 2]
-                                && ops[q + 1].code == Opcode::PathObj
-                                && ops[q + 1].jmp != 0
-                                && ops[q + 2].code == Opcode::SendVarEx
-                                && ops[q + 2].op1 == Operand::Path
-                                && ops[q + 2].op2.is_unused()
-                                && let Some(prop_slot) = resolve_this_prop_slot(
-                                    oa,
-                                    scope_id,
-                                    expected_this_ce,
-                                    ops[q + 1].jmp,
-                                    ops[q + 1].op2,
-                                    literals,
-                                )
-                            {
-                                inner_args.push(VirtualArg::ThisProp(prop_slot));
-                                q += 3;
-                                continue;
-                            } else if matches!(
-                                ic.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) && ic.op2.is_unused()
-                                && is_readable_op(ic.op1)
-                                && !matches!(ic.op1, Operand::Tmp(_))
-                            {
-                                inner_args.push(VirtualArg::Op(ic.op1));
-                                q += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(id_ip) = inner_do
-                            && (1..=5).contains(&inner_args.len())
-                            && inner_func.accepts_positional_values(inner_args.len())
-                            && let Operand::Tmp(dst) = ops[id_ip].result
-                            && !produced_tmps.contains(&dst)
-                        {
-                            produced_tmps.push(dst);
-                            inter_ops.push(VirtualInterOp::NestedBuiltin {
-                                builtin: inner_builtin,
-                                args: inner_args,
-                                dst_tmp: dst,
-                            });
-                            p = id_ip + 1;
-                            continue;
-                        }
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::NestedBuiltin {
+                            builtin,
+                            args,
+                            dst_tmp: dst,
+                        });
+                        p = end + 1;
+                        continue;
                     }
                     ok = false;
                     break;
@@ -8230,7 +8221,11 @@ fn pending_argument(
     Some(super::abi::PendingOuter {
         resume_ip,
         func: func.clone(),
-        implicit_this: ops[init].code == Opcode::InitMethodCall,
+        receiver: match (ops[init].code, ops[init].result) {
+            (Opcode::InitMethodCall, _) => PendingReceiver::This,
+            (Opcode::New, Operand::Tmp(slot)) => PendingReceiver::Constructor(slot),
+            _ => PendingReceiver::None,
+        },
         literals,
     })
 }
@@ -8404,7 +8399,7 @@ fn promote_nested_builtin_calls(
 }
 
 /// Fuse a single user call into a positional argument. Only a framed
-/// caller can commit a constructor or a polymorphic outer target.
+/// caller can commit a polymorphic outer target.
 #[allow(clippy::too_many_arguments)]
 fn promote_nested_user_calls(
     vm: &Vm<'_>,
@@ -8537,9 +8532,11 @@ fn promote_nested_user_calls(
                 (UserCallReceiver::None, vec![item])
             }
             Opcode::New
-                if pending.is_none()
-                    && let Operand::Tmp(dst_tmp) = op.result
-                    && let Some(ce) = oa.cached_class(i)
+                if let Operand::Tmp(dst_tmp) = op.result
+                    && let Some(ce) = oa
+                        .cached_class(i)
+                        .or_else(|| lexical_constructor(op, scope_id))
+                    && (pending.is_none() || ce.magic.dtor.is_none())
                     && ce.plain_instantiation
                     && ce.defaults_ready.get()
                     && let Some(ctor) = &ce.magic.ctor
@@ -8757,6 +8754,20 @@ fn promote_nested_user_calls(
             continue;
         }
         if let (Some(sites), Some(site)) = (pending.as_deref_mut(), continuation) {
+            if let PendingReceiver::Constructor(slot) = site.receiver {
+                if produced_tmps.contains(&slot) || args.contains(&Operand::Tmp(slot)) {
+                    i += 1;
+                    continue;
+                }
+                // The inner call can fail its guards after NEW, before any
+                // user code runs. Resume argument evaluation with no sends.
+                sites.push(super::abi::PendingOuter {
+                    resume_ip: i + 1,
+                    func: site.func.clone(),
+                    receiver: site.receiver,
+                    literals: Box::default(),
+                });
+            }
             sites.push(site);
         }
         let inner = virtual_user_calls.remove(&nip).unwrap();
@@ -8814,7 +8825,9 @@ fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
             emit_operand_ptr(a, Operand::Const(literal), dst);
             a.bind(done);
         }
-        VirtualArg::ThisProp(slot) => a.slot_addr(dst, MJ_THIS_PROPS, slot as u32),
+        VirtualArg::ThisProp(slot) | VirtualArg::ThisDim { slot, .. } => {
+            a.slot_addr(dst, MJ_THIS_PROPS, slot as u32)
+        }
     }
 }
 
@@ -8829,13 +8842,26 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
         emit_varg_ptr(a, arg, MJ_SCR0);
         a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + (idx as u32) * 8);
     }
+    let projected = args.iter().enumerate().find_map(|(index, arg)| match arg {
+        VirtualArg::ThisDim { key, .. } => Some((index, *key)),
+        _ => None,
+    });
+    let (helper, layout) = if let Some((index, key)) = projected {
+        emit_operand_ptr(a, key, ARG5);
+        (
+            super::abi::jit_builtin_with_offset as *const (),
+            args.len() | (index << 8),
+        )
+    } else {
+        (jit_eval_fast_builtin as *const (), args.len())
+    };
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, (builtin as u8) as u64);
-    a.mov_imm64(ARG2, args.len() as u64);
+    a.mov_imm64(ARG2, layout as u64);
     a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
     // The helper writes the result only on success. Abort never reads it.
     a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-    a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
+    a.call_abs(CALL_TMP, helper as usize);
     a.cbz(RET0, abort);
 }
 
@@ -9139,7 +9165,7 @@ fn emit_virtual_inter_ops(
                 args,
                 dst_tmp,
             } => {
-                let uses_prop = args.iter().any(|x| matches!(x, VirtualArg::ThisProp(_)));
+                let uses_prop = args.iter().any(|x| x.uses_this());
                 if uses_prop {
                     a.cbz(MJ_THIS_PROPS, lbl_abort);
                     a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
@@ -9566,10 +9592,7 @@ fn emit_virtual_builtin_call(
     }
 
     // If any argument borrows `$this->props[slot]` directly, guard `MJ_THIS_PROPS` + flags once!
-    let uses_this_prop_arg = vcall
-        .args
-        .iter()
-        .any(|arg| matches!(arg, VirtualArg::ThisProp(_)));
+    let uses_this_prop_arg = vcall.args.iter().any(|arg| arg.uses_this());
     if uses_this_prop_arg {
         a.cbz(MJ_THIS_PROPS, slow_init);
         a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
@@ -9688,7 +9711,13 @@ fn emit_virtual_builtin_call(
         }
         BuiltinDispatch::Fast(builtin) => {
             let builtin = *builtin;
-            if let Some(table) = vcall.byte_table {
+            if vcall
+                .args
+                .iter()
+                .any(|arg| matches!(arg, VirtualArg::ThisDim { .. }))
+            {
+                emit_fast_builtin(a, builtin, &vcall.args, lbl_abort);
+            } else if let Some(table) = vcall.byte_table {
                 emit_varg_ptr(a, vcall.args[0], ARG0);
                 a.mov_imm64(ARG1, table as u64);
                 a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
@@ -9968,7 +9997,7 @@ fn emit_guard_user_arg(
             a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
             a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
         }
-        VirtualArg::Defaulted { .. } => unreachable!(),
+        VirtualArg::Defaulted { .. } | VirtualArg::ThisDim { .. } => unreachable!(),
     }
 }
 
@@ -10285,11 +10314,17 @@ fn emit_virtual_user_call(
             pinned_tables,
             lbl_stub_clone,
         );
+        // Once NEW succeeds, even a receiver guard miss must preserve the
+        // allocated object and the pending call instead of replaying NEW.
+        let mut inner_miss = lbl_abort;
         if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
             a.mov_imm64(ARG0, ce_ptr as u64);
             a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
             a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
             a.cbz(RET0, lbl_abort);
+            if mode.is_frameless() {
+                inner_miss = make_slow(a, slow_sites, ucall.init_ip + 1, ucall.do_ip + 1);
+            }
         }
         emit_virtual_user_call(
             a,
@@ -10309,7 +10344,7 @@ fn emit_virtual_user_call(
             lbl_exit_frame_done,
             lbl_exit_return_no_cleanup,
             lbl_exit_frame_done_no_cleanup,
-            Some(lbl_abort),
+            Some(inner_miss),
         );
         if mode.is_frameless() {
             let resume = make_slow(a, slow_sites, inner.do_ip + 1, ucall.do_ip + 1);
@@ -10801,7 +10836,7 @@ fn emit_virtual_user_call(
             VirtualArg::ThisProp(slot) => {
                 emit_clone_slot(a, abi, MJ_THIS_PROPS, slot as u32, lbl_stub_clone)
             }
-            VirtualArg::Defaulted { .. } => unreachable!(),
+            VirtualArg::Defaulted { .. } | VirtualArg::ThisDim { .. } => unreachable!(),
         }
         a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
         if may_have_extra {
@@ -13218,9 +13253,24 @@ fn emit_strict_identity(
 
     a.bind(lbl_not_bool);
     a.cmp_w_imm(MJ_SCR4, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, slow);
+    let not_object = a.label();
+    a.b_cond(Cond::Ne, not_object);
     a.cmp(MJ_SCR1, MJ_SCR3);
     a.b_cond(Cond::Eq, lbl_eq);
+    a.b(lbl_ne);
+
+    a.bind(not_object);
+    a.cmp_w_imm(MJ_SCR4, abi.tag_arr as u16);
+    a.b_cond(Cond::Ne, slow);
+    emit_operand_ptr(a, op1, ARG0);
+    emit_operand_ptr(a, op2, ARG1);
+    a.call_abs(
+        CALL_TMP,
+        super::abi::jit_array_identity as *const () as usize,
+    );
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Eq, slow);
+    a.cbnz(RET0, lbl_eq);
     a.b(lbl_ne);
 
     if let Some(label) = ref_pair {

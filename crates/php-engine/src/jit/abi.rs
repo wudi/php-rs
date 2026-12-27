@@ -1540,6 +1540,33 @@ pub(crate) unsafe extern "C" fn jit_arr_is_nonempty(arr_ptr: usize) -> usize {
     usize::from(!borrowed.is_empty())
 }
 
+/// Compare flat arrays in insertion order. Even after a mismatch, check
+/// every bucket before native cleanup can release the last temporary owner.
+/// References, nested arrays and possible destructors need the VM.
+pub(super) extern "C" fn jit_array_identity(left: &Zval, right: &Zval) -> usize {
+    let (Zval::Arr(a), Zval::Arr(b)) = (left, right) else {
+        return 2;
+    };
+    // Bound speculative work on sparse arrays and early mismatches.
+    if a.len() != b.len() || a.used() > 16 || b.used() > 16 {
+        return 2;
+    }
+    let mut equal = true;
+    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+        equal &= *ka == *kb;
+        equal &= match (&*va, &*vb) {
+            (Zval::Null, Zval::Null) => true,
+            (Zval::Long(x), Zval::Long(y)) => x == y,
+            (Zval::Double(x), Zval::Double(y)) => x == y,
+            (Zval::Bool(x), Zval::Bool(y)) => x == y,
+            (Zval::Str(x), Zval::Str(y)) => x == y,
+            _ => return 2,
+        };
+    }
+    // An array is identical to itself even if a bucket contains NaN.
+    usize::from(equal || ArrayHandle::ptr_eq(a, b))
+}
+
 /// A non-array or a final temporary needs the ordinary comparison path.
 pub(super) extern "C" fn jit_empty_array_identity(value: &Zval, temporary: usize) -> usize {
     if temporary != 0 && !matches!(value, Zval::Arr(array) if ArrayHandle::strong_count(array) > 1)
@@ -3704,6 +3731,40 @@ pub(crate) unsafe extern "C" fn jit_dimension_builtin(
     1
 }
 
+/// Resolve one property offset while all arguments are still borrowed.
+/// The array query limits the element borrow to this callback.
+///
+/// # Safety
+/// As for jit_eval_fast_builtin, with a live key and the zero-based
+/// argument index in the high bits of layout.
+pub(super) unsafe extern "C" fn jit_builtin_with_offset(
+    vm: *const Vm<'_>,
+    builtin: usize,
+    layout: usize,
+    args: *const &Zval,
+    out: *mut Zval,
+    key: &Zval,
+) -> usize {
+    let argc = layout & 0xff;
+    let index = layout >> 8;
+    debug_assert!(index < argc && argc <= 5);
+    let inputs = unsafe { std::slice::from_raw_parts(args, argc) };
+    let Zval::Arr(array) = inputs[index] else {
+        return 0;
+    };
+    crate::vm::execute::query_plain_dimension(array, key, |value| {
+        if matches!(value, Zval::Indirect(_) | Zval::Ref(_) | Zval::Undef) {
+            return 0;
+        }
+        let mut projected = [value; 5];
+        projected[..argc].copy_from_slice(inputs);
+        projected[index] = value;
+        unsafe { jit_eval_fast_builtin(vm, builtin, argc, projected.as_ptr(), out) }
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
 /// Evaluate a positional builtin without taking ownership of its arguments.
 /// Returns 1 after initializing `out`, or 0 without touching it.
 ///
@@ -5185,13 +5246,20 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call_pic(
     1
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PendingReceiver {
+    None,
+    This,
+    Constructor(u32),
+}
+
 /// An outer call suspended while its argument runs. Only literal sends
 /// precede the inner call, so the prefix can be rebuilt without reading
 /// mutable locals or re-evaluating PHP expressions.
 pub(super) struct PendingOuter {
     pub(super) resume_ip: usize,
     pub(super) func: crate::func::FuncRef,
-    pub(super) implicit_this: bool,
+    pub(super) receiver: PendingReceiver,
     pub(super) literals: Box<[u32]>,
 }
 
@@ -5486,15 +5554,26 @@ unsafe fn push_materialized_frameless_frame(
     // can inspect, suspend or unwind the reconstructed stack.
     if let Some(outer) = meta.pending_outer.iter().find(|p| p.resume_ip == ip) {
         let mut call = crate::vm::Call::new(outer.func.clone());
-        if outer.implicit_this {
-            let receiver = vm.frames[base].this.as_ref().expect("guarded receiver");
-            call.called_scope = Some(receiver.ce().clone());
-            call.this = Some(receiver.clone());
-            call.implicit_this = true;
-        } else {
-            // Static sites guard the called class against the declaration
-            // before the inner call. Free functions have neither scope.
-            call.called_scope = outer.func.scope.map(crate::class::class_by_id);
+        match outer.receiver {
+            PendingReceiver::This => {
+                let receiver = vm.frames[base].this.as_ref().expect("guarded receiver");
+                call.called_scope = Some(receiver.ce().clone());
+                call.this = Some(receiver.clone());
+                call.implicit_this = true;
+            }
+            PendingReceiver::Constructor(slot) => {
+                // NEW has already published its result. As in op_new, the
+                // pending constructor owns a second handle to that object.
+                let Zval::Obj(receiver) = &vm.frames[base].slots[slot as usize] else {
+                    unreachable!("live constructor result")
+                };
+                call.called_scope = Some(receiver.ce().clone());
+                call.this = Some(receiver.clone());
+                call.is_ctor = true;
+            }
+            PendingReceiver::None => {
+                call.called_scope = outer.func.scope.map(crate::class::class_by_id);
+            }
         }
         for &index in &outer.literals {
             call.push_positional(&mut vm.slot_pool, meta.oa.literals[index as usize].clone());

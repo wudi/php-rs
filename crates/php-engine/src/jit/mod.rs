@@ -2966,6 +2966,58 @@ mod tests {
     }
 
     #[test]
+    fn nested_constructor_and_offset_sends_keep_native_entries() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Sequence {
+                    public int $n = 0;
+                    function read() { return ++$this->n; }
+                }
+                class Sample {
+                    private static array $tags = ['x' => 'tag'];
+                    public array $groups = ['x' => ['a', 'b']];
+                    private function __construct(public int $n, public int $scale) {}
+                    static function make($seq) { return new self($seq->read(), 2); }
+                    function wrap($s) { return $s . '!'; }
+                    function joinGroup($k) { return $this->wrap(implode('-', $this->groups[$k])); }
+                    function copyGroup($k, $tail) { return array_merge($this->groups[$k], $tail); }
+                    function check($k, $group) { return $this->groups[$k] === $group; }
+                    function tag($k) { return self::$tags[$k] ?? '-'; }
+                }
+                $seq = new Sequence;
+                for ($i = 0; $i < 180; ++$i) {
+                    $v = Sample::make($seq);
+                    $s = $v->joinGroup('x');
+                    $a = $v->copyGroup('x', ['c']);
+                    $b = $v->check('x', ['a', 'b']);
+                    $t = $v->tag('x');
+                }
+                echo $v->n, $s, $a[2], $b, $t;
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"180a-b!c1tag");
+        let ce = &vm.classes[b"sample".as_slice()];
+        for name in ["make", "joingroup", "copygroup", "check", "tag"] {
+            let jit = ce.methods[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing compiled {name}");
+            };
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
+            if name == "make" {
+                assert_eq!(f.meta.pending_outer.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn native_variadic_tail_survives_a_type_miss() {
         let _request = crate::RequestGuard::begin();
         let mut vm = crate::Vm::new();
