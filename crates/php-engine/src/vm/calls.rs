@@ -70,7 +70,7 @@ impl Call {
     /// Inspect the contiguous arguments before installing the internal frame.
     /// Stop at the first coercion: a callback may change later references.
     #[inline]
-    fn checked_builtin_prefix(&self) -> Option<usize> {
+    fn checked_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
         if self.has_named
             || self.named.is_some()
             || !self.func.plain_builtin_arity(self.args.len())
@@ -86,8 +86,14 @@ impl Call {
                     p.ty.as_ref().is_none_or(|t| {
                         t.accepts_scalar(v.ty())
                             || (t.mask & crate::types::mask::CALLABLE != 0
-                                && matches!(v, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure"
-                                    || o.ce().magic.invoke.is_some()))
+                                && match v {
+                                    Zval::Obj(o) => {
+                                        o.ce().lcname.as_bytes() == b"closure"
+                                            || o.ce().magic.invoke.is_some()
+                                    }
+                                    Zval::Arr(a) => vm.plain_method_callable(a),
+                                    _ => false,
+                                })
                     })
                 })
                 .count(),
@@ -795,7 +801,7 @@ impl Vm<'_> {
 
     /// INIT_METHOD_CALL semantics for an object and method name.
     pub(crate) fn method_call_for(&mut self, fi: usize, o: &ZObj, name: &[u8]) -> Option<Call> {
-        if self.invalid_method_receiver(o) {
+        if o.ce().has_internal_handlers && self.invalid_method_receiver(o) {
             return None;
         }
         self.resolve_instance_call(fi, o, name, 0)
@@ -2897,12 +2903,13 @@ impl Vm<'_> {
                     .is_some_and(|o| o.strict_types);
                 let bundled = self.bundled_function_semantics(&func);
                 let checked = if bundled {
-                    call.checked_builtin_prefix()
+                    call.checked_builtin_prefix(self)
                 } else {
                     None
                 };
                 let args = std::mem::take(&mut call.args);
-                let mut f = Frame::new(func.clone(), None);
+                let mut f =
+                    Frame::with_slots(func.clone(), None, crate::value_buffer::ValueBuffer::new());
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
@@ -4651,6 +4658,45 @@ impl Vm<'_> {
             CallableCheck::Warn
         };
         self.check_callable_at(v, name_out, fi, check)
+    }
+
+    /// Recognize only definite successes of the internal callable type check.
+    /// The handler still resolves the callback from its live arguments after
+    /// any later coercions. A normal check drops a receiver copy, which can
+    /// register a new GC root, so leave unbuffered receivers to that path.
+    fn plain_method_callable(&self, array: &ZArray) -> bool {
+        if array.len() != 2 {
+            return false;
+        }
+        let Some(Some(name)) = array.query_int(1, |v| match v {
+            Zval::Str(s) if find_double_colon(s).is_none() => Some(s.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        array.query_int(0, |v| {
+            let Zval::Obj(receiver) = v else { return false };
+            let ce = receiver.ce();
+            if receiver.gc_idx.get() == 0 || ce.has_internal_handlers || name.len() > 64 {
+                return false;
+            }
+            let mut buffer = [0; 64];
+            let lc = super::lowercase_lookup_name(&name, &mut buffer);
+            let Some(method) = ce.methods.get(lc.as_ref()) else {
+                return false;
+            };
+            // CHANGED can select a different private method in the caller.
+            // The pending builtin's caller is still the top frame here.
+            method.flags & (acc::ABSTRACT | acc::CHANGED) == 0
+                && (method.flags & acc::PUBLIC != 0
+                    || (!self.main_finished
+                        && method.scope.is_some()
+                        && method.scope
+                            == self
+                                .frames
+                                .last()
+                                .and_then(|f| f.scope.as_ref().map(|s| s.id))))
+        }) == Some(true)
     }
 
     fn check_callable_at(

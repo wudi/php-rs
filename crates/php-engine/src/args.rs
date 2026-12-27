@@ -143,9 +143,14 @@ impl Arguments {
             && KernelRc::strong_count(storage) == 1
             && KernelRc::weak_count(storage) == 0
         {
-            let _metadata = crate::mem::pause();
             let mut slots = storage.values.borrow_mut();
-            slots.clear();
+            // clear_for_pool retired the previous owners and backing. Only
+            // growing the Rust slot metadata needs an accounting pause.
+            debug_assert!(slots.is_empty());
+            if slots.capacity() < values.len() {
+                let _metadata = crate::mem::pause();
+                slots.reserve(values.len());
+            }
             for value in values.iter_mut() {
                 slots.push(ValueSlot::new(std::mem::take(value)));
             }
@@ -479,13 +484,18 @@ impl Arguments {
         storage.values.borrow_mut().reserve_exact(additional);
     }
 
+    #[inline]
     pub fn push(&mut self, value: Zval) {
         self.assert_full_view();
         let storage = self.ensure_storage();
         storage.backing.borrow_mut().push(Zval::Undef);
+        let mut slots = storage.values.borrow_mut();
         let value = ValueSlot::new(value);
-        let _metadata = crate::mem::pause();
-        storage.values.borrow_mut().push(value);
+        if slots.len() == slots.capacity() {
+            let _metadata = crate::mem::pause();
+            slots.reserve(1);
+        }
+        slots.push(value);
     }
 
     pub fn pop(&mut self) -> Option<Zval> {

@@ -1636,18 +1636,30 @@ fn preg_replace_func_impl(
 }
 
 fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // ZPP appends literal defaults to args. Only supplied slots (including
+    // named argument gaps) can contain a count reference. Avoid promoting a
+    // default null to an escaping read on every replacement.
+    let supplied = vm.frame().num_args;
     let regex = arg(args, 0);
     let cb = arg(args, 1);
     let subject = arg(args, 2);
-    let limit = long_arg(args, 3, -1);
-    let flags = long_arg(args, 5, 0);
+    let limit = if supplied > 3 {
+        long_arg(args, 3, -1)
+    } else {
+        -1
+    };
+    let flags = if supplied > 5 {
+        long_arg(args, 5, 0)
+    } else {
+        0
+    };
     let fi = vm.caller_frame_idx();
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
     let mut rc = 0usize;
     let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
-    if args.len() > 4 {
+    if supplied > 4 {
         set_ref(&args.at(4), Zval::Long(rc as i64));
     }
     r
