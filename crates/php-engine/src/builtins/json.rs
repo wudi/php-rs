@@ -720,6 +720,84 @@ pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
     if enc.error_code != 0 { None } else { Some(buf) }
 }
 
+/// Stage a flat array in the space covered by the first smart_str allocation.
+/// A failed attempt has neither written to the real buffer nor visited PHP.
+/// Keep the last byte free because reaching capacity grows the buffer.
+struct SmallJson {
+    bytes: [u8; 256 - STRING_OVERHEAD - 1],
+    len: usize,
+}
+
+impl SmallJson {
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        let end = self.len + bytes.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(())?
+            .copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+
+    #[inline]
+    fn quoted(&mut self, text: &[u8], options: i64) -> Result<(), ()> {
+        let end = self.len + text.len() + 2;
+        let dest = self.bytes.get_mut(self.len..end).ok_or(())?;
+        dest[0] = b'"';
+        for (&byte, slot) in text.iter().zip(&mut dest[1..]) {
+            if !(0x20..0x80).contains(&byte)
+                || matches!(byte, b'"' | b'\\')
+                || (byte == b'/' && options & UNESCAPED_SLASHES == 0)
+                || (matches!(byte, b'<' | b'>' | b'&' | b'\'')
+                    && options & (HEX_TAG | HEX_AMP | HEX_APOS) != 0)
+            {
+                return Err(());
+            }
+            *slot = byte;
+        }
+        dest[text.len() + 1] = b'"';
+        self.len = end;
+        Ok(())
+    }
+
+    fn encode(array: &ZArray, options: i64, output: &mut JsonOutput) -> bool {
+        let object = options & FORCE_OBJECT != 0 || !array.is_list();
+        let mut buf = Self {
+            bytes: [0; 256 - STRING_OVERHEAD - 1],
+            len: 1,
+        };
+        buf.bytes[0] = if object { b'{' } else { b'[' };
+        let result = array.try_for_each_entry(|key, value| {
+            if buf.len > 1 {
+                buf.put(b",")?;
+            }
+            if object {
+                match key {
+                    Key::Str(s) => buf.quoted(s, options)?,
+                    Key::Int(i) => {
+                        buf.quoted(itoa::Buffer::new().format(*i).as_bytes(), options)?
+                    }
+                }
+                buf.put(b":")?;
+            }
+            match value {
+                Zval::Null => buf.put(b"null"),
+                Zval::Bool(true) => buf.put(b"true"),
+                Zval::Bool(false) => buf.put(b"false"),
+                Zval::Long(n) => buf.put(itoa::Buffer::new().format(*n).as_bytes()),
+                Zval::Str(s) => buf.quoted(s, options),
+                _ => Err(()),
+            }
+        });
+        if result.is_err() || buf.put(if object { b"}" } else { b"]" }).is_err() {
+            return false;
+        }
+        output.extend_from_slice(&buf.bytes[..buf.len]);
+        true
+    }
+}
+
 fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let val = args.copy_value(0).unwrap_or(Zval::Null);
     let options = if has_arg(args, 1) {
@@ -742,7 +820,19 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         error_code: 0,
     };
     let mut buf = JsonOutput::default();
-    encode_zval(vm, &mut buf, &val, options, &mut enc);
+    // No references or nested containers are followed under the table
+    // borrow. On any unsupported value, restart with the reentrant encoder.
+    let encoded = matches!(&val, Zval::Arr(a)
+        if max_depth > 0
+            && options & (PRETTY_PRINT | NUMERIC_CHECK) == 0
+            && a.len() <= (256 - STRING_OVERHEAD) / 2
+            && !vm.stack_overflowed()
+            && !is_protected(vm, ArrayHandle::as_ptr(a) as usize)
+            && !crate::mem::overflow_pending()
+            && SmallJson::encode(a, options, &mut buf));
+    if !encoded {
+        encode_zval(vm, &mut buf, &val, options, &mut enc);
+    }
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }

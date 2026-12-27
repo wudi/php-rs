@@ -181,7 +181,9 @@ impl Call {
         if argno == 0 || self.magic_name.is_some() {
             return false;
         }
-        let by_ref = self.func.arg_by_ref(argno - 1);
+        // Most sends fall inside the declaration's by-value prefix. Only
+        // positions at or after its first reference need the parameter table.
+        let by_ref = !self.func.accepts_positional_values(argno) && self.func.arg_by_ref(argno - 1);
         let value = match op.op1 {
             Operand::Cv(i) => match &mut slots[i as usize] {
                 Zval::Ref(r) if op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
@@ -2907,11 +2909,18 @@ impl Vm<'_> {
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
                     && can_omit() =>
             {
-                // A method array passed plain_method_target. Resolving an
-                // unrooted closure or bound receiver can add a GC root.
-                let target = match callback {
-                    Zval::Arr(_) => method?,
-                    Zval::Obj(o) if o.gc_idx.get() != 0 => {
+                // Only a transform needs the function. A plain miss still
+                // validates the callback, including visibility and binding.
+                let transform = |target: &FuncRef| {
+                    if tail.is_empty() && subject.len() <= pcre::SHORT_SUBJECT {
+                        self.capture_transform(target)
+                    } else {
+                        None
+                    }
+                };
+                let builtin = match callback {
+                    Zval::Arr(_) => transform(&method?),
+                    Zval::Obj(o) => {
                         let extra = o.extra.borrow();
                         let crate::object::Extra::Closure(c) = &*extra else {
                             return None;
@@ -2922,34 +2931,40 @@ impl Vm<'_> {
                         {
                             return None;
                         }
-                        c.func.clone()
+                        transform(&c.func)
                     }
                     _ => return None,
                 };
-                if tail.is_empty()
-                    && subject.len() <= pcre::SHORT_SUBJECT
-                    && let Some(builtin) = self.capture_transform(&target)
+                let result = if let Some(builtin) = builtin {
+                    pcre::cached_callback_replace(self, pattern, subject, builtin)?
+                } else {
+                    let count = match tail {
+                        [] | [Zval::Long(_)] => None,
+                        [Zval::Long(_), Zval::Ref(r)]
+                        | [Zval::Long(_), Zval::Ref(r), Zval::Long(_)]
+                            if !r.has_sources()
+                                && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
+                        {
+                            Some(r)
+                        }
+                        _ => return None,
+                    };
+                    if !pcre::replacement_misses(self, pattern, subject) {
+                        return None;
+                    }
+                    if let Some(r) = count {
+                        r.set(Zval::Long(0));
+                    }
+                    Zval::Str(subject.clone())
+                };
+                // The framed handler releases its resolved closure before
+                // argument teardown suppresses insertion of new GC roots.
+                if let Zval::Obj(o) = callback
+                    && o.gc_idx.get() == 0
                 {
-                    return pcre::cached_callback_replace(self, pattern, subject, builtin);
+                    o.note_possible_root();
                 }
-                let count = match tail {
-                    [] | [Zval::Long(_)] => None,
-                    [Zval::Long(_), Zval::Ref(r)]
-                    | [Zval::Long(_), Zval::Ref(r), Zval::Long(_)]
-                        if !r.has_sources()
-                            && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
-                    {
-                        Some(r)
-                    }
-                    _ => return None,
-                };
-                if !pcre::replacement_misses(self, pattern, subject) {
-                    return None;
-                }
-                if let Some(r) = count {
-                    r.set(Zval::Long(0));
-                }
-                Some(Zval::Str(subject.clone()))
+                Some(result)
             }
             _ => None,
         }
