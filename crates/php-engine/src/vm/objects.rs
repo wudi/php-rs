@@ -3762,11 +3762,7 @@ impl Vm<'_> {
         } else {
             crate::builtins::classes::clone_extra(self, o)?
         };
-        let props = {
-            let src = o.props.borrow();
-            crate::object::ObjectProps::from_exact_iter(src.iter().map(Self::separate_clone_prop))
-        };
-        let n = ZObj::new_owned(ce.clone(), props, extra);
+        let n = o.clone_with_extra(extra);
         let native_dtor = ce.builtin.is_some_and(|handlers| {
             self.extension_registry()
                 .class_definition(handlers.name.as_bytes())

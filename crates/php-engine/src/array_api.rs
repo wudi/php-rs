@@ -11,6 +11,15 @@ use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, Curs
 use crate::array_storage::SlotRead;
 use crate::zval::{ZStr, Zval};
 
+impl ArrayBody {
+    #[inline(always)]
+    fn note_read<T>(&self, read: &SlotRead<T>) {
+        if read.is_shared() {
+            self.set_flag(Self::MAY_HAVE_OWNED_VAL | Self::HAS_PROMOTED_SLOT);
+        }
+    }
+}
+
 pub struct ZArray {
     pub(super) body: ArrayStorage,
 }
@@ -156,8 +165,8 @@ impl EntryCursor<'_> {
         let value = match &mut body.data {
             ArrayData::Packed(_) => SlotRead::inline(Key::Int(position as i64)),
             ArrayData::Hash(buckets, _) => {
-                let k = buckets[position].key.read();
-                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                let k = buckets[position].key.snapshot();
+                body.note_read(&k);
                 k
             }
         };
@@ -580,9 +589,10 @@ impl ZArray {
     pub fn get(&self, key: &Key) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;
-        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+        let value = body.val_slot_mut_known(position).snapshot();
+        body.note_read(&value);
         Some(ArrayRead {
-            value: body.val_slot_mut_known(position).read(),
+            value,
             owner: PhantomData,
         })
     }
@@ -594,9 +604,10 @@ impl ZArray {
     pub fn get_str(&self, key: &[u8]) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
         let position = body.find_str_pos(key)?;
-        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+        let value = body.val_slot_mut_known(position).snapshot();
+        body.note_read(&value);
         Some(ArrayRead {
-            value: body.val_slot_mut_known(position).read(),
+            value,
             owner: PhantomData,
         })
     }
@@ -610,13 +621,9 @@ impl ZArray {
     /// let escaped = array.query(&Key::Int(0), |value| value);
     /// ```
     pub fn query<R>(&self, key: &Key, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        let mut query = Some(query);
-        let result = self
-            .body
-            .borrow()
-            .query(key, |value| query.take().unwrap()(value));
-        drop(query);
-        result
+        let body = self.body.borrow();
+        let value = body.get(key)?;
+        Some(query(value))
     }
 
     #[inline]
@@ -638,7 +645,6 @@ impl ZArray {
     ) -> Option<R> {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;
-        body.set_flag(ArrayBody::MAY_HAVE_NESTED_ARR | ArrayBody::MAY_HAVE_OWNED_VAL);
         update(body.val_slot_mut(position).unshared_mut()?)
     }
 
@@ -1060,20 +1066,20 @@ impl ZArray {
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        let mut query = Some(query);
-        let result = self
-            .body
-            .borrow()
-            .query_str(key, |value| query.take().unwrap()(value));
-        drop(query);
-        result
+        let body = self.body.borrow();
+        let value = body.get_str(key)?;
+        Some(query(value))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
         let body = self.body.borrow();
-        let (_, _, bucket) = body.find_zstr_entry(key)?;
-        Some(query(&bucket.val))
+        // Keep empty-table misses in the caller, outside the hash probe.
+        if body.n_live == 0 {
+            return None;
+        }
+        let value = body.find_zstr_value(key)?;
+        Some(query(value))
     }
 
     /// Collect explicit PHP copies/scalar projections without exporting
@@ -1166,12 +1172,14 @@ impl ZArray {
             return;
         }
         let mut found = false;
-        body.for_each_entry(|_, value| {
-            if let Zval::Ref(r) = value {
-                found = true;
-                visit(r);
-            }
-        });
+        if body.has_flag(ArrayBody::MAY_HAVE_DIRECT_REFS) {
+            body.for_each_entry(|_, value| {
+                if let Zval::Ref(r) = value {
+                    found = true;
+                    visit(r);
+                }
+            });
+        }
         if !found && self.body.shared.get().is_none() {
             body.set_flag(ArrayBody::NO_DIRECT_REFS);
         }
@@ -1233,8 +1241,8 @@ impl ZArray {
         match &mut body.data {
             ArrayData::Packed(slots) => {
                 let slot = slots.get_mut(position).filter(|s| !s.is_undef())?;
-                let value = slot.read();
-                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                let value = slot.snapshot();
+                body.note_read(&value);
                 Some(EntryRead {
                     key: ArrayRead {
                         value: SlotRead::inline(Key::Int(position as i64)),
@@ -1248,9 +1256,10 @@ impl ZArray {
             }
             ArrayData::Hash(buckets, _) => {
                 let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
-                let key = bucket.key.read();
-                let value = bucket.val.read();
-                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                let key = bucket.key.snapshot();
+                let value = bucket.val.snapshot();
+                body.note_read(&key);
+                body.note_read(&value);
                 Some(EntryRead {
                     key: ArrayRead {
                         value: key,
@@ -1339,13 +1348,13 @@ impl ZArray {
             }
             ArrayData::Hash(buckets, _) => {
                 let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
-                let key = bucket.key.read();
+                let key = bucket.key.snapshot();
                 let val = if with_value {
                     Zval::deref(&bucket.val)
                 } else {
                     Zval::Undef
                 };
-                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                body.note_read(&key);
                 return Some((
                     ArrayRead {
                         value: key,
@@ -1453,8 +1462,8 @@ impl ZArray {
                 }
                 ArrayData::Hash(buckets, _) => {
                     let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
-                    let key = bucket.key.read();
-                    body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                    let key = bucket.key.snapshot();
+                    body.note_read(&key);
                     Some(ArrayRead {
                         value: key,
                         owner: PhantomData,
@@ -1474,8 +1483,8 @@ impl ZArray {
             .data
             .val_at_mut(position)
             .filter(|s| !s.is_undef())?
-            .read();
-        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+            .snapshot();
+        body.note_read(&value);
         Some(ArrayRead {
             value,
             owner: PhantomData,
@@ -1793,8 +1802,7 @@ impl ZArray {
             }
         }
         debug_assert_eq!(output.len(), end);
-        let propagate =
-            source.flags.get() & (ArrayBody::MAY_HAVE_NESTED_ARR | ArrayBody::MAY_HAVE_OWNED_VAL);
+        let propagate = source.flags.get() & ArrayBody::VALUE_FLAGS;
         if propagate != 0 {
             dest.set_flag(propagate);
         }

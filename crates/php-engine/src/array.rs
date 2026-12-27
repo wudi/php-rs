@@ -447,16 +447,28 @@ impl ArrayBody {
     /// When clear, every slot is guaranteed `Repr::Inline` or `Repr::Hole`, enabling bulk `memcpy` copy.
     const HAS_PROMOTED_SLOT: u8 = 32;
 
+    /// Nested arrays need ordered destruction, but only direct references
+    /// require per-bucket separation during COW. An escaped mutable slot
+    /// can acquire any of these value kinds.
+    const MAY_HAVE_DIRECT_REFS: u8 = 64;
+    const VALUE_FLAGS: u8 =
+        Self::MAY_HAVE_DIRECT_REFS | Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL;
+
+    #[inline(always)]
+    fn value_flags(v: &Zval) -> u8 {
+        match v {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => 0,
+            Zval::Ref(_) => Self::VALUE_FLAGS,
+            Zval::Arr(_) => Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL,
+            _ => Self::MAY_HAVE_OWNED_VAL,
+        }
+    }
+
     #[inline(always)]
     fn note_val(&self, v: &Zval) {
-        match v {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
-            Zval::Arr(_) | Zval::Ref(_) => {
-                self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
-            }
-            _ => {
-                self.set_flag(Self::MAY_HAVE_OWNED_VAL);
-            }
+        let flags = Self::value_flags(v);
+        if flags != 0 {
+            self.set_flag(flags);
         }
     }
 
@@ -481,13 +493,13 @@ impl ArrayBody {
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         let empty = self.n_live == 0;
+        let no_refs =
+            self.has_flag(Self::NO_DIRECT_REFS) || !self.has_flag(Self::MAY_HAVE_DIRECT_REFS);
         let data = if empty {
             ArrayData::Packed(OwnedVec::new())
         } else {
             match &self.data {
                 ArrayData::Packed(slots) => {
-                    let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
-                        || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
                     if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
                         ArrayData::Packed(slots.clone_packed_scalars_memcpy(self.bucket_capacity()))
                     } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
@@ -514,8 +526,6 @@ impl ArrayBody {
                         .clamp(usize::from(inserting), 8)
                         .min(self.bucket_capacity().saturating_sub(used));
                     let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
-                    let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
-                        || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
                     let copy = if scalar_vals {
                         buckets.clone_hash_scalars(used + spare)
                     } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
@@ -573,7 +583,7 @@ impl ArrayBody {
             flags: Cell::new(if empty {
                 0
             } else {
-                self.flags.get() & (Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL)
+                self.flags.get() & Self::VALUE_FLAGS
             }),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
@@ -954,19 +964,7 @@ impl ArrayBody {
                     ArraySlot::hole()
                 } else {
                     let v = vals.next().expect("packed value");
-                    match &v {
-                        Zval::Undef
-                        | Zval::Null
-                        | Zval::Bool(_)
-                        | Zval::Long(_)
-                        | Zval::Double(_) => {}
-                        Zval::Arr(_) | Zval::Ref(_) => {
-                            init_flags |= Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL;
-                        }
-                        _ => {
-                            init_flags |= Self::MAY_HAVE_OWNED_VAL;
-                        }
-                    }
+                    init_flags |= Self::value_flags(&v);
                     ArraySlot::new(v)
                 }
             }),
@@ -1037,7 +1035,7 @@ impl ArrayBody {
 
     #[inline(always)]
     fn val_slot_mut(&mut self, position: usize) -> &mut ArraySlot<Zval> {
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
+        self.set_flag(Self::VALUE_FLAGS);
         self.val_slot_mut_known(position)
     }
 
@@ -1088,7 +1086,6 @@ impl ArrayBody {
 
     pub(crate) fn bucket_value_mut(&mut self, token: &BucketToken) -> Option<&mut Zval> {
         let position = self.token_position(token)?;
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(position).exclusive_mut())
     }
 
@@ -1302,13 +1299,28 @@ impl ArrayBody {
         self.find_zstr_entry(key).map(|(pos, _, _)| pos)
     }
 
+    // Share the probe across projections without returning index metadata.
+    #[inline(never)]
+    fn find_zstr_value(&self, key: &ZStr) -> Option<&Zval> {
+        let (_, _, bucket) = self.find_nonempty_zstr_entry(key)?;
+        Some(&bucket.val)
+    }
+
     /// The index slot can be reused by an immediate unset. Duplicate
     /// property names still resolve by reverse bucket order.
     #[inline(always)]
     fn find_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>, &Bucket)> {
         // Removing the last element can leave a fully allocated hash
         // table. Such misses need neither a key hash nor a probe.
-        if self.n_live == 0 || self.storage_flags.get() & 1 != 0 {
+        if self.n_live == 0 {
+            return None;
+        }
+        self.find_nonempty_zstr_entry(key)
+    }
+
+    #[inline(always)]
+    fn find_nonempty_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>, &Bucket)> {
+        if self.storage_flags.get() & 1 != 0 {
             return None;
         }
         let ArrayData::Hash(buckets, ix) = &self.data else {
@@ -1394,39 +1406,16 @@ impl ArrayBody {
         self.find_str_pos(k).map(|p| &**self.val_slot(p))
     }
 
-    /// Inspect a value without exporting a borrow of the bucket. Only return
-    /// copied queries or explicitly owned values. The closure must not invoke
-    /// PHP or run displaced-value cleanup; cleanup belongs after the query returns.
-    ///
-    /// A bucket reference cannot escape, even while this array is immutable:
-    /// ```compile_fail
-    /// use php_engine::array::{Key, ZArray};
-    /// let array = ZArray::new();
-    /// let escaped = array.query(&Key::Int(0), |value| value);
-    /// ```
-    #[inline]
-    pub fn query<R>(&self, key: &Key, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        self.get(key).map(query)
-    }
-
-    /// Exact string-key query (no numeric normalization); see `Self::query`.
-    #[inline]
-    pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        self.get_str(key).map(query)
-    }
-
     pub fn contains_key(&self, k: &Key) -> bool {
         self.find_pos(k).is_some()
     }
     #[inline]
     pub fn get_mut(&mut self, k: &Key) -> Option<&mut Zval> {
         let p = self.find_pos(k)?;
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(p).exclusive_mut())
     }
     pub fn get_str_mut(&mut self, k: &[u8]) -> Option<&mut Zval> {
         let p = self.find_str_pos(k)?;
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(p).exclusive_mut())
     }
 
@@ -1544,13 +1533,12 @@ impl ArrayBody {
         p
     }
 
-    /// Insert or overwrite; returns the slot.
-    pub fn set(&mut self, k: Key, v: Zval) -> &mut Zval {
+    /// Insert or overwrite without exposing a writable slot.
+    pub fn set(&mut self, k: Key, v: Zval) {
         self.note_val(&v);
         let p = self.lookup_or_insert(k, Zval::Null).0;
         let slot = self.val_slot_mut_known(p).exclusive_mut();
         *slot = v;
-        slot
     }
 
     /// Find `k`, inserting `default` at the end when missing. Returns the
@@ -1578,11 +1566,7 @@ impl ArrayBody {
             return None;
         }
         let v = value();
-        let add_flags = match &v {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => 0,
-            Zval::Arr(_) | Zval::Ref(_) => Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL,
-            _ => Self::MAY_HAVE_OWNED_VAL,
-        };
+        let add_flags = Self::value_flags(&v);
         slots.push(ArraySlot::new(v));
         if add_flags != 0 {
             self.set_flag(add_flags);
@@ -1636,7 +1620,6 @@ impl ArrayBody {
     }
 
     pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         self.val_slot_mut(p).exclusive_mut()
     }
 
@@ -1999,7 +1982,7 @@ impl ArrayBody {
         p: usize,
         update: impl FnOnce(&Key, &mut Zval) -> R,
     ) -> Option<R> {
-        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
+        self.set_flag(Self::VALUE_FLAGS);
         match &mut self.data {
             ArrayData::Packed(slots) => {
                 let slot = slots.get_mut(p).filter(|s| !s.is_undef())?;
@@ -2304,6 +2287,62 @@ mod entry_read_tests {
     }
 
     #[test]
+    fn scalar_reads_keep_inline_slots_and_snapshot_the_old_value() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::from_list(vec![Zval::Long(7), Zval::Bool(false)]);
+        for hash in [false, true] {
+            if hash {
+                table.make_hash();
+            }
+            let (entry, bytes) = crate::mem::measure_untracked(|| table.read_entry_at(0).unwrap());
+            assert_eq!(bytes, 0);
+            assert!(matches!(entry.key(), Key::Int(0)));
+            assert!(matches!(entry.value(), Zval::Long(7)));
+            drop(table.native_replace(Key::Int(0), Zval::Long(8)));
+            assert!(matches!(entry.value(), Zval::Long(7)));
+            assert!(table.has_only_scalars());
+            let copy = table.clone();
+            assert!(matches!(copy.get_int(0).as_deref(), Some(Zval::Long(8))));
+            assert!(copy.has_only_scalars());
+            drop(table.native_replace(Key::Int(0), Zval::Long(7)));
+        }
+        table.set(Key::from("field"), Zval::Double(1.5));
+        let read = table.get_str(b"field").unwrap();
+        assert!(matches!(&*read, Zval::Double(v) if *v == 1.5));
+        assert!(table.has_only_scalars());
+    }
+
+    #[test]
+    fn nested_copies_retain_children_and_separate_later_direct_references() {
+        let _request = crate::RequestGuard::begin();
+        let child = ArrayHandle::new(ZArray::new());
+        for hash in [false, true] {
+            let mut table = ZArray::from_list(vec![Zval::Arr(child.clone()), Zval::Null]);
+            if hash {
+                table.set(Key::from("field"), Zval::Long(3));
+            }
+            assert!(
+                !table
+                    .body
+                    .borrow()
+                    .has_flag(ArrayBody::MAY_HAVE_DIRECT_REFS)
+            );
+            let copy = table.clone();
+            assert_eq!(ArrayHandle::strong_count(&child), 3);
+            drop(copy);
+            assert_eq!(ArrayHandle::strong_count(&child), 2);
+            let token = table.escaping_bucket_token(1);
+            token
+                .update(|slot| *slot = Zval::Ref(ZRef::new(Zval::Long(23))))
+                .unwrap();
+            let copy = table.clone();
+            assert!(matches!(copy.get_int(1).as_deref(), Some(Zval::Long(23))));
+            assert!(matches!(table.get_int(1).as_deref(), Some(Zval::Ref(_))));
+        }
+        assert_eq!(ArrayHandle::strong_count(&child), 1);
+    }
+
+    #[test]
     fn promotion_does_not_charge_php_heap_or_copy_nested_array_owner() {
         crate::mem::calibrate();
         let base = crate::mem::usage_now();
@@ -2355,7 +2394,7 @@ mod entry_read_tests {
 
     #[test]
     fn promoted_entries_remain_mutable_after_read_ends() {
-        let mut array = ZArray::from_list(vec![Zval::Long(1)]);
+        let mut array = ZArray::from_list(vec![Zval::str("owned")]);
         drop(array.read_entry_at(0).unwrap());
         drop(array.replace_at(0, Zval::Long(2)));
         assert!(matches!(array.get_int(0).as_deref(), Some(Zval::Long(2))));

@@ -32,6 +32,8 @@ use std::sync::OnceLock;
 // Using per-field `Cell` storage removes RefCell borrow checks and enables a
 // single-TLS, zero-borrow fast path for small allocations and frees.
 pub(crate) struct HeapAccounting {
+    // The slab cache survives request resets, independently of the model.
+    pub(crate) slabs: crate::kernel::heap::SlabCache,
     values: [Cell<usize>; N],
     tail: Cell<AllocationIdentity>,
     /// Maximum `SMALL_BYTES_I` value for which `usage() <= PEAK_I` is guaranteed
@@ -53,6 +55,7 @@ const fn init_heap_accounting() -> HeapAccounting {
         i += 1;
     }
     HeapAccounting {
+        slabs: crate::kernel::heap::SlabCache::new(),
         values,
         tail: Cell::new(AllocationIdentity::None),
         fast_peak_small: Cell::new(0),
@@ -202,24 +205,34 @@ impl HeapAccounting {
     }
 
     #[inline(always)]
+    fn request_epoch(&self) -> u64 {
+        let current = self.epoch.get();
+        if current != 0 {
+            return current;
+        }
+        let next = crate::heap_allocation::next_epoch();
+        self.epoch.set(next);
+        next
+    }
+
+    #[inline(always)]
+    fn active_epoch(&self) -> u64 {
+        if self.paused.get() == 0 {
+            self.request_epoch()
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn epoch_and_note_buffer_alloc_on(
         &self,
         new: usize,
         new_size: usize,
         raw: bool,
     ) -> u64 {
-        if self.paused.get() != 0 {
-            return 0;
-        }
-        let current = self.epoch.get();
-        let ep = if current != 0 {
-            current
-        } else {
-            let next = crate::heap_allocation::next_epoch();
-            self.epoch.set(next);
-            next
-        };
-        if new_size != 0 {
+        let ep = self.active_epoch();
+        if ep != 0 && new_size != 0 {
             self.note_alloc_fast(new_size, raw, new);
         }
         ep
@@ -274,48 +287,20 @@ thread_local! {
 }
 
 #[inline(always)]
-fn with_heap<R>(f: impl FnOnce(&HeapAccounting) -> R) -> R {
+pub(crate) fn with_heap<R>(f: impl FnOnce(&HeapAccounting) -> R) -> R {
     HEAP.with(f)
-}
-
-/// Return a pointer to the current thread's `HeapAccounting` TLS slot.
-/// Safe to cache on `RequestHeap` because `HeapAccounting` has no TLS destructor.
-#[inline(always)]
-pub(crate) fn heap_accounting_ptr() -> *const HeapAccounting {
-    HEAP.with(|heap| heap as *const HeapAccounting)
 }
 
 #[inline(always)]
 pub(crate) fn request_epoch() -> u64 {
-    with_heap(|heap| {
-        let current = heap.epoch.get();
-        if current != 0 {
-            current
-        } else {
-            let current = crate::heap_allocation::next_epoch();
-            heap.epoch.set(current);
-            current
-        }
-    })
+    with_heap(HeapAccounting::request_epoch)
 }
 
 /// Return the current request epoch if accounting is active, or `0` if paused.
 /// Combines the pause check and epoch load into one TLS lookup.
 #[inline(always)]
 pub(crate) fn epoch_if_active() -> u64 {
-    with_heap(|heap| {
-        if heap.paused.get() != 0 {
-            return 0;
-        }
-        let current = heap.epoch.get();
-        if current != 0 {
-            current
-        } else {
-            let current = crate::heap_allocation::next_epoch();
-            heap.epoch.set(current);
-            current
-        }
-    })
+    with_heap(HeapAccounting::active_epoch)
 }
 
 fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
@@ -450,23 +435,7 @@ pub(crate) fn note_reallocation(
 /// Combined pause check, epoch fetch, and initial buffer allocation charge in one TLS lookup.
 #[inline(always)]
 pub(crate) fn epoch_and_note_buffer_alloc(new: usize, new_size: usize, raw: bool) -> u64 {
-    with_heap(|heap| {
-        if heap.paused.get() != 0 {
-            return 0;
-        }
-        let current = heap.epoch.get();
-        let ep = if current != 0 {
-            current
-        } else {
-            let next = crate::heap_allocation::next_epoch();
-            heap.epoch.set(next);
-            next
-        };
-        if new_size != 0 {
-            heap.note_alloc_fast(new_size, raw, new);
-        }
-        ep
-    })
+    with_heap(|heap| heap.epoch_and_note_buffer_alloc_on(new, new_size, raw))
 }
 
 /// Combined epoch check + alloc/free/realloc update in one lookup.
@@ -624,19 +593,11 @@ pub fn take_overflow() -> Option<usize> {
 pub(crate) fn epoch_and_charge_header(size: usize, raw: bool) -> u64 {
     debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
     with_heap(|heap| {
-        if heap.paused.get() != 0 {
-            return 0;
+        let epoch = heap.active_epoch();
+        if epoch != 0 {
+            heap.note_alloc_fast(size, raw, 0);
         }
-        let current = heap.epoch.get();
-        let ep = if current != 0 {
-            current
-        } else {
-            let next = crate::heap_allocation::next_epoch();
-            heap.epoch.set(next);
-            next
-        };
-        heap.note_alloc_fast(size, raw, 0);
-        ep
+        epoch
     })
 }
 
@@ -644,12 +605,7 @@ pub(crate) fn epoch_and_charge_header(size: usize, raw: bool) -> u64 {
 #[inline(always)]
 pub(crate) fn release_header_if_epoch(state_epoch: u64, size: usize, raw: bool) {
     debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
-    with_heap(|heap| {
-        let current = heap.epoch.get();
-        if current != 0 && state_epoch == current {
-            heap.note_free_fast(size, raw, 0);
-        }
-    });
+    with_heap(|heap| heap.note_buffer_free_on(state_epoch, 0, size, raw));
 }
 
 /// Both migrated Rc header kinds fit in a small bin. They cannot be a large

@@ -21,9 +21,13 @@ const CHUNK_ALIGN: usize = CHUNK_SIZE;
 const CHUNK_HEADER_BYTES: usize = 16;
 const SLAB_REFILL_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct ChunkHeader {
     heap: *mut RequestHeap,
+    // This TLS key has no destructor. It remains valid for late releases
+    // even after the owning heap has retired and cleared its pointer.
+    accounting: *const crate::mem::HeapAccounting,
 }
 
 const _: () = {
@@ -104,8 +108,6 @@ struct RequestHeap {
     chunks: Vec<Chunk>,
     /// Bytes still checked out of small bins, including values held by TLS owners.
     small_live_bytes: usize,
-    /// Cached pointer to this thread's destructor-less `HeapAccounting` TLS slot.
-    accounting: *const crate::mem::HeapAccounting,
 }
 
 impl RequestHeap {
@@ -116,7 +118,6 @@ impl RequestHeap {
             bump_end: [ptr::null_mut(); NUM_BINS],
             chunks: Vec::new(),
             small_live_bytes: 0,
-            accounting: ptr::null(),
         }
     }
 
@@ -178,6 +179,7 @@ impl RequestHeap {
         unsafe {
             (raw as *mut ChunkHeader).write(ChunkHeader {
                 heap: self as *mut RequestHeap,
+                accounting: crate::mem::with_heap(|local| local as *const _),
             });
         }
         // The first 2 MiB chunk corresponds to the initial PHP heap allocation;
@@ -208,7 +210,7 @@ impl RequestHeap {
 
 impl Drop for RequestHeap {
     fn drop(&mut self) {
-        HEAP_PTR.set(ptr::null_mut());
+        crate::mem::with_heap(|local| local.slabs.0.set(ptr::null_mut()));
         // A TLS cache can be initialized before the heap and then acquire
         // slab-backed values. Its destructor still needs their headers and
         // payloads after the heap's destructor runs.
@@ -231,27 +233,43 @@ struct RetiredChunks {
     live_bytes: usize,
 }
 
+/// Keep the slab pointer beside the counters in destructor-free TLS. The
+/// owning heap remains a separate key so its destructor can retire chunks.
+pub(crate) struct SlabCache(Cell<*mut RequestHeap>);
+
+impl SlabCache {
+    pub(crate) const fn new() -> Self {
+        Self(Cell::new(ptr::null_mut()))
+    }
+
+    #[inline(always)]
+    fn get(&self) -> *mut RequestHeap {
+        let heap = self.0.get();
+        if heap.is_null() {
+            self.init_heap_ptr()
+        } else {
+            heap
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_heap_ptr(&self) -> *mut RequestHeap {
+        HEAP.with(|cell| {
+            let ptr = cell.get();
+            self.0.set(ptr);
+            ptr
+        })
+    }
+}
+
 thread_local! {
-    static HEAP_PTR: Cell<*mut RequestHeap> = const { Cell::new(ptr::null_mut()) };
     static HEAP: UnsafeCell<RequestHeap> = const { UnsafeCell::new(RequestHeap::new()) };
     // This key has no TLS destructor. The last late free releases the chunks.
     static RETIRED_CHUNKS: Cell<Option<RetiredChunks>> = const { Cell::new(None) };
 }
 
-#[cold]
-#[inline(never)]
-fn init_heap_ptr() -> *mut RequestHeap {
-    HEAP.with(|cell| {
-        let ptr = cell.get();
-        unsafe {
-            (*ptr).accounting = crate::mem::heap_accounting_ptr();
-        }
-        HEAP_PTR.set(ptr);
-        ptr
-    })
-}
-
-/// Allocate `size` bytes AND charge a `SlabAllocation` in a SINGLE TLS lookup!
+/// Allocate and charge a slab in one TLS lookup.
 /// Returns `(ptr, bin, actual_cap, epoch)`.
 #[inline(always)]
 pub(crate) unsafe fn alloc_bytes_and_charge_slab(
@@ -263,28 +281,22 @@ pub(crate) unsafe fn alloc_bytes_and_charge_slab(
     let is_raw = packed || raw;
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
-        let mut heap = HEAP_PTR.get();
-        if heap.is_null() {
-            heap = init_heap_ptr();
-        }
-        let (raw_ptr, _new_chunk) = unsafe { (*heap).alloc_bin(b) };
-        let ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
-        let ep = unsafe {
-            (*(*heap).accounting).epoch_and_note_buffer_alloc_on(
-                raw_ptr as usize,
-                charged_size,
-                is_raw,
-            )
-        };
-        return (ptr, bin, BIN_SIZES[b], ep);
+        return crate::mem::with_heap(|local| {
+            let heap = local.slabs.get();
+            // SAFETY: the heap is local to this thread. End the mutable
+            // borrow before accounting can update a safepoint.
+            let (raw_ptr, _) = unsafe { (*heap).alloc_bin(b) };
+            let ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
+            let ep = local.epoch_and_note_buffer_alloc_on(raw_ptr as usize, charged_size, is_raw);
+            (ptr, bin, BIN_SIZES[b], ep)
+        });
     }
     let (ptr, bin, cap, _charge) = unsafe { alloc_large_deferred(size) };
     let ep = crate::mem::epoch_and_note_buffer_alloc(ptr.as_ptr() as usize, charged_size, is_raw);
     (ptr, bin, cap, ep)
 }
 
-/// Release slab backing storage AND credit `HeapAccounting` with ZERO TLS lookups
-/// by reading `RequestHeap::accounting` from the 2 MiB `ChunkHeader`!
+/// A slab's chunk header locates the free list and accounting independently.
 #[inline(always)]
 pub(crate) unsafe fn free_storage_and_unaccount_slab(
     ptr: NonNull<u8>,
@@ -295,28 +307,22 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
     if bin != LARGE_BIN {
         let b = bin as usize;
         let chunk_base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
-        let heap = unsafe { (*(chunk_base as *const ChunkHeader)).heap };
-        if !heap.is_null() {
-            unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
-            if let Some((state_epoch, old_size, raw)) = free_info {
-                unsafe {
-                    (*(*heap).accounting).note_buffer_free_on(
-                        state_epoch,
-                        ptr.as_ptr() as usize,
-                        old_size,
-                        raw,
-                    );
-                }
-            }
-        } else {
+        // SAFETY: copy both pointers while the slab is live. The final
+        // retired free may deallocate the chunk containing the header.
+        let header = unsafe { *chunk_base.cast::<ChunkHeader>() };
+        if header.heap.is_null() {
             free_retired_bin(b);
-            if let Some((state_epoch, old_size, raw)) = free_info {
-                crate::mem::note_buffer_change(
+        } else {
+            unsafe { (*header.heap).free_bin(ptr.as_ptr(), b) };
+        }
+        if let Some((state_epoch, old_size, raw)) = free_info {
+            // SAFETY: slab owners are thread-local. The accounting key
+            // outlives the chunks and checks the ticket's request epoch.
+            unsafe {
+                (*header.accounting).note_buffer_free_on(
                     state_epoch,
                     ptr.as_ptr() as usize,
                     old_size,
-                    0,
-                    0,
                     raw,
                 );
             }
@@ -337,10 +343,7 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
 pub(crate) unsafe fn alloc_bytes_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
-        let mut heap = HEAP_PTR.get();
-        if heap.is_null() {
-            heap = init_heap_ptr();
-        }
+        let heap = crate::mem::with_heap(|local| local.slabs.get());
         let (raw, new_chunk) = unsafe { (*heap).alloc_bin(b) };
         // SAFETY: `alloc_bin` always returns a non-null pointer from a live chunk.
         let ptr = unsafe { NonNull::new_unchecked(raw) };

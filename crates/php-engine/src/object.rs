@@ -1081,7 +1081,9 @@ impl ZObject {
         // the remaining slots in order on unwind and keeps the allocation
         // charged through the last element. Inline tables drop in place.
         if let ObjectProps::Heap(values) = std::mem::take(self.props.get_mut()) {
-            values.into_iter().for_each(drop_slot);
+            for value in values {
+                drop_slot(value);
+            }
         }
     }
 }
@@ -1143,6 +1145,18 @@ impl ZObj {
         if let Zval::Ref(r) = value {
             r.0.allocation.mark_shared_source();
         }
+    }
+
+    /// Separate sole references and mark the sources of retained references
+    /// while filling the destination. No property borrow crosses allocation
+    /// of the object handle.
+    pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
+        let props = ObjectProps::map_slice(&self.props.borrow(), |value| {
+            let copy = Vm::separate_clone_prop(value);
+            Self::mark_shared_source(&copy);
+            copy
+        });
+        Self::allocate(self.ce.clone(), props, extra)
     }
 
     /// Copy initialized defaults for a class with no native create handler.
@@ -1611,6 +1625,33 @@ mod tests {
             assert_eq!(ArrayHandle::strong_count(&array), 2);
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
+        }
+    }
+
+    #[test]
+    fn cloned_slots_separate_sole_references_and_mark_retained_sources() {
+        let _request = crate::RequestGuard::begin();
+        for count in [2, 4, 5, 10] {
+            let mut props = vec![Zval::Null; count];
+            let shared = ZRef::new(Zval::Long(8));
+            props[0] = Zval::Ref(ZRef::new(Zval::Long(7)));
+            props[count - 1] = Zval::Ref(shared.clone());
+            let object = ZObj::allocate(
+                bare_object().ce.clone(),
+                ObjectProps::from_slice(&props),
+                Extra::None,
+            );
+            drop(props);
+            assert!(!shared.0.allocation.may_share_source());
+            let copy = object.clone_with_extra(Extra::None);
+            assert!(matches!(copy.props.borrow()[0], Zval::Long(7)));
+            assert!(
+                matches!(&copy.props.borrow()[count - 1], Zval::Ref(r) if ZRef::ptr_eq(r, &shared))
+            );
+            assert!(shared.0.allocation.may_share_source());
+            assert_eq!(shared.refcount(), 3);
+            drop(copy);
+            assert_eq!(shared.refcount(), 2);
         }
     }
 

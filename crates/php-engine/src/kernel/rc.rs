@@ -216,20 +216,32 @@ impl<T> KernelRc<T> {
     }
 }
 
-/// Release the single strong count owned by a temporary object read.
-/// Consume the whole handle here so no caller can decrement a borrowed Rc.
-/// A final owner still runs ZObj::drop, including destructor queue handling.
+// Each read handle owns exactly one strong count. Keep this helper private
+// so only the consuming wrappers below can skip a root notification.
+#[inline(always)]
+fn release_nonfinal_read<T>(owner: &KernelRc<T>) -> bool {
+    let strong = &owner.inner().strong;
+    let count = strong.get();
+    if count == 1 {
+        return false;
+    }
+    #[cfg(feature = "vm-profile")]
+    crate::vm_profile::count(|c| &c.rc_drops);
+    strong.set(count - 1);
+    true
+}
+
 #[inline]
 pub(crate) fn release_object_read(object: crate::object::ZObj) {
-    let strong = &object.rc().inner().strong;
-    let count = strong.get();
-    if count > 1 {
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.rc_drops);
-        // ZObj contains exactly one KernelRc. Its non-final drop would
-        // notify the collector about a PHP owner that never existed.
-        strong.set(count - 1);
+    if release_nonfinal_read(object.rc()) {
         std::mem::forget(object);
+    }
+}
+
+#[inline]
+pub(crate) fn release_reference_read(reference: crate::zval::ZRef) {
+    if release_nonfinal_read(&reference.0) {
+        std::mem::forget(reference);
     }
 }
 

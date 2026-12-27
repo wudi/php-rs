@@ -7,17 +7,37 @@ use std::rc::Rc;
 
 pub(crate) trait ArrayPayload: Clone + 'static {
     fn hole_value() -> &'static Self;
+    /// A snapshot that carries no PHP owner can live in the read handle.
+    fn inline_snapshot(&self) -> Option<Self>;
 }
 
 impl ArrayPayload for crate::zval::Zval {
     fn hole_value() -> &'static Self {
         &crate::zval::Zval::Undef
     }
+
+    #[inline(always)]
+    fn inline_snapshot(&self) -> Option<Self> {
+        match self {
+            Self::Undef | Self::Null | Self::Bool(_) | Self::Long(_) | Self::Double(_) => {
+                Some(self.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ArrayPayload for crate::array::Key {
     fn hole_value() -> &'static Self {
         unreachable!("array keys are never tombstones")
+    }
+
+    #[inline(always)]
+    fn inline_snapshot(&self) -> Option<Self> {
+        match self {
+            Self::Int(i) => Some(Self::Int(*i)),
+            Self::Str(_) => None,
+        }
     }
 }
 
@@ -47,6 +67,11 @@ impl<T> SlotRead<T> {
     pub(crate) fn inline(value: T) -> Self {
         Self(SlotReadRepr::Inline(value))
     }
+
+    #[inline(always)]
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self.0, SlotReadRepr::Shared(_))
+    }
 }
 
 impl<T: ArrayPayload> ArraySlot<T> {
@@ -55,6 +80,19 @@ impl<T: ArrayPayload> ArraySlot<T> {
         Self(Repr::Inline(value))
     }
 
+    #[inline]
+    pub(crate) fn snapshot(&mut self) -> SlotRead<T> {
+        if let Repr::Inline(value) = &self.0
+            && let Some(copy) = value.inline_snapshot()
+        {
+            return SlotRead::inline(copy);
+        }
+        self.read()
+    }
+
+    /// Always promote the slot, including scalars. The layout probe uses
+    /// this operation to inspect the shared representation directly.
+    #[inline(never)]
     pub(crate) fn read(&mut self) -> SlotRead<T> {
         if let Repr::Read(value) = &self.0 {
             return SlotRead(SlotReadRepr::Shared(value.clone()));

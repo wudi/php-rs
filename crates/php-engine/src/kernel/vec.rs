@@ -692,9 +692,9 @@ impl KernelVec<crate::array::Bucket> {
                                 | Zval::Double(_)
                         )
                 );
-                if !b.key.inline_key().is_int() {
-                    ptr::drop_in_place(&mut b.key);
-                }
+                // Move just the inline key out of the detached bucket.
+                // Key drop handles integers and immortal strings directly.
+                drop(ptr::read(b.key.inline_key()));
             }
         };
         // As in clone_hash_scalars, expose several independent string
@@ -876,7 +876,11 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     for slot in remaining.0.by_ref() {
         // Leave untouched slots clean. Heap storage is initialized on
         // reuse, so only stack scalars need to be replaced with Undef.
-        if slot.is_undef() || (!ON_STACK && scalar_slot(slot)) {
+        if scalar_slot(slot) {
+            if ON_STACK && !slot.is_undef() {
+                // SAFETY: the scalar carries no owner.
+                unsafe { ptr::write(slot, Zval::Undef) };
+            }
             continue;
         }
         drop_slot(std::mem::take(slot));
@@ -893,9 +897,15 @@ pub(crate) fn drop_slot(slot: Zval) {
         Zval::Arr(array) => drop(array),
         Zval::Obj(object) => drop(object),
         Zval::Ref(reference) => drop(reference),
-        Zval::Resource(resource) => drop(resource),
-        Zval::Indirect(property) => drop(property),
+        other => drop_rare_slot(other),
     }
+}
+
+// Keep resource and indirect-property destruction out of each cleanup loop.
+#[cold]
+#[inline(never)]
+fn drop_rare_slot(slot: Zval) {
+    drop(slot);
 }
 
 struct StackFreeGuard {

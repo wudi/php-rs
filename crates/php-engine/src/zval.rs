@@ -379,14 +379,9 @@ impl ZRef {
 
     /// Release a handle that exists only because a read cloned the reference.
     /// PHP does not incref it, so this must not mark a possible GC root.
+    #[inline]
     pub fn drop_borrow(self) {
-        if KernelRc::strong_count(&self.0) > 1 {
-            // No payload is destroyed on this branch: only the temporary
-            // handle's root notification is suppressed.
-            crate::vm::gc::suppress_roots(|| drop(self));
-        } else {
-            drop(self);
-        }
+        crate::kernel::rc::release_reference_read(self);
     }
 
     pub(crate) fn into_read_pin(self) -> ReadPin<Self> {
@@ -461,13 +456,15 @@ impl ZRef {
 /// typed properties, exactly like `IS_UNDEF`.
 #[derive(Default)]
 pub enum Zval {
+    // The string flags supply the tag niche. Keep this variant first so
+    // decoding a tag for drop doesn't need a gap in the scalar range.
+    Str(ZStr),
     #[default]
     Undef,
     Null,
     Bool(bool),
     Long(i64),
     Double(f64),
-    Str(ZStr),
     Arr(ArrayHandle),
     Obj(ZObj),
     Ref(ZRef),
@@ -479,30 +476,7 @@ pub enum Zval {
 impl Clone for Zval {
     #[inline(always)]
     fn clone(&self) -> Self {
-        match self {
-            Zval::Undef => Zval::Undef,
-            Zval::Null => Zval::Null,
-            Zval::Bool(b) => Zval::Bool(*b),
-            Zval::Long(l) => Zval::Long(*l),
-            Zval::Double(d) => Zval::Double(*d),
-            Zval::Str(s) => Zval::Str(s.clone()),
-            Zval::Arr(a) => Zval::Arr(a.clone()),
-            Zval::Obj(o) => Zval::Obj(o.clone()),
-            Zval::Ref(r) => Zval::Ref(r.clone()),
-            other => other.clone_rare(),
-        }
-    }
-}
-
-impl Zval {
-    #[cold]
-    #[inline(never)]
-    fn clone_rare(&self) -> Self {
-        match self {
-            Zval::Resource(r) => Zval::Resource(r.clone()),
-            Zval::Indirect(i) => Zval::Indirect(i.clone()),
-            _ => unreachable!(),
-        }
+        crate::kernel::vec::clone_slot(self)
     }
 }
 

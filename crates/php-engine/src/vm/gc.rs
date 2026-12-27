@@ -328,13 +328,7 @@ pub(crate) fn possible_ref_root(r: &KernelRc<Reference>) {
     if r.gc_idx.get() != 0 {
         return;
     }
-    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
-        return;
-    };
-    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
-        return;
-    }
-    // only references holding collectable values can be in a cycle. A failed
+    // Rule out scalar payloads before consulting collector TLS. A failed
     // borrow means the value is being replaced right now (`*a = out` in a
     // sort); the reference outlives that write, so skip the root check here
     // instead of panicking on the active borrow.
@@ -343,6 +337,12 @@ pub(crate) fn possible_ref_root(r: &KernelRc<Reference>) {
         return;
     }
     drop(v);
+    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
+        return;
+    };
+    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
+        return;
+    }
     buffer_possible_root(
         flags,
         &r.gc_idx,
