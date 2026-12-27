@@ -2838,18 +2838,8 @@ fn emit_method_code(
                     ip = next_ip;
                     continue;
                 }
-                emit_op_slow(
-                    &mut a,
-                    mode,
-                    ip,
-                    ip + 1,
-                    &op_labels,
-                    lbl_dispatch_ip,
-                    lbl_exit_interp,
-                    lbl_exit_frame_done,
-                    lbl_exit_return_no_cleanup,
-                    lbl_exit_frame_done_no_cleanup,
-                );
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                a.b(slow);
                 ip += 1;
             }
 
@@ -3401,18 +3391,8 @@ fn emit_method_code(
                     ip = next_ip;
                     continue;
                 } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.b(slow);
                     ip += 1;
                     continue;
                 }
@@ -8859,14 +8839,31 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
     // layout. Its shadow link is not published until after argument evaluation.
     const _: () = assert!(OFF_PARENT_MAT_PKT + 5 * 8 <= OFF_FL_LINK);
     debug_assert!((1..=5).contains(&args.len()));
-    for (idx, &arg) in args.iter().enumerate() {
-        emit_varg_ptr(a, arg, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + (idx as u32) * 8);
-    }
     let projected = args.iter().enumerate().find_map(|(index, arg)| match arg {
         VirtualArg::ThisDim { key, .. } => Some((index, *key)),
         _ => None,
     });
+    if projected.is_none() && args.len() <= 3 {
+        let helper = match args.len() {
+            1 => super::abi::jit_builtin_one as *const (),
+            2 => super::abi::jit_builtin_two as *const (),
+            3 => super::abi::jit_builtin_three as *const (),
+            _ => unreachable!(),
+        };
+        for (&arg, reg) in args.iter().zip([ARG3, ARG4, ARG5]) {
+            emit_varg_ptr(a, arg, reg);
+        }
+        a.mov(ARG0, MJ_VM);
+        a.mov_imm64(ARG1, (builtin as u8) as u64);
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, helper as usize);
+        a.cbz(RET0, abort);
+        return;
+    }
+    for (idx, &arg) in args.iter().enumerate() {
+        emit_varg_ptr(a, arg, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + (idx as u32) * 8);
+    }
     let (helper, layout) = if let Some((index, key)) = projected {
         emit_operand_ptr(a, key, ARG5);
         (
@@ -11838,6 +11835,22 @@ fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
         return Some((abi::jit_begin_pending as *const () as usize, ip + 1));
     }
     let handler = match op.code {
+        Opcode::PathBegin
+            if matches!(
+                (op.ext, op.op1),
+                (path_base::THIS, Operand::Unused) | (path_base::VAR, Operand::Cv(_))
+            ) && let Some(prop) = ops.get(ip + 1)
+                && prop.code == Opcode::PathObj
+                && matches!(prop.op2, Operand::Const(_))
+                && let Some(dim) = ops.get(ip + 2)
+                && dim.op1 == Operand::Path
+                && matches!(
+                    dim.code,
+                    Opcode::AssignDim | Opcode::AssignDimOp | Opcode::UnsetDim
+                ) =>
+        {
+            return Some((abi::jit_property_dimension as *const () as usize, ip + 3));
+        }
         Opcode::FeResetR => abi::jit_reset_iterator as *const (),
         // Keep the VM's fused fetch/echo path when available.
         Opcode::FeFetchR

@@ -510,10 +510,11 @@ impl OpArrayJit {
         let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope.cloned(), this_obj);
     }
 
-    // Each materialization adds one and each native return subtracts one
-    // (down to zero). Pause methods that spend most calls rebuilding frames
-    // even when they occasionally take a fast branch.
-    const EXIT_THRESHOLD: u32 = 16;
+    // Rebuilding a frame and resuming the interpreter costs more than a
+    // framed entry. Match the framed retry policy: two native returns pay
+    // for one exit. Alternating hits and misses must eventually pause too.
+    const EXIT_COST: u32 = 2;
+    const EXIT_THRESHOLD: u32 = 16 * Self::EXIT_COST;
 
     /// Recompile cold sites first. When the same code keeps materializing
     /// frames, keep it alive but route new calls through the framed tier.
@@ -526,9 +527,9 @@ impl OpArrayJit {
             if self.frameless_pause.get() != 0 || !std::ptr::eq(f.meta.as_ref(), meta) {
                 return;
             }
-            let exits = meta.exit_score.get() + 1;
+            let exits = meta.exit_score.get() + Self::EXIT_COST;
             meta.exit_score.set(exits);
-            if exits == 1 {
+            if exits == Self::EXIT_COST {
                 // Native returns cleared the previous exits, including a
                 // successful probe. Start the next pause at the minimum.
                 meta.retry_delay.set(0);
@@ -652,7 +653,9 @@ impl OpArrayJit {
         if let FramelessState::Compiled(f) = &*state {
             // Allow one isolated exit so a periodic slow call cannot defeat
             // every probe. Native returns pay down the score in generated code.
-            f.meta.exit_score.set(Self::EXIT_THRESHOLD - 2);
+            f.meta
+                .exit_score
+                .set(Self::EXIT_THRESHOLD - 2 * Self::EXIT_COST);
             self.frameless_entry.set(f.entry as usize);
         }
     }
@@ -3128,12 +3131,13 @@ mod tests {
                 function fetch(ParentValue $v): string { return $v->read(); }
                 $v = new ChildValue;
                 for ($i = 0; $i < 128; ++$i) $s = fetch($v);
-                echo $s, fetch(new OverrideValue), fetch($v);
+                // The hook exits once. Both following reads should stay native.
+                echo $s, fetch(new OverrideValue), fetch($v), fetch($v);
                 "#
             ),
             0
         );
-        assert_eq!(vm.take_output(), b"a!hook!a!");
+        assert_eq!(vm.take_output(), b"a!hook!a!a!");
         let ce = &vm.classes[b"parentvalue".as_slice()];
         let method = &ce.methods[b"read".as_slice()];
         let jit = method.op_array().unwrap().jit();
@@ -3475,17 +3479,24 @@ mod tests {
                     if ($slow) echo '.';
                     return $slow;
                 }
+                function alternating($slow) {
+                    if ($slow) echo '!';
+                    return $slow;
+                }
                 for ($i = 0; $i < 180; ++$i) {
                     mixed_exits($i % 3 !== 0);
+                    alternating($i % 2 === 0);
                 }
                 "#
             ),
             0
         );
-        assert_eq!(vm.take_output(), vec![b'.'; 120]);
-        let oa = vm.functions[b"mixed_exits".as_slice()].op_array().unwrap();
-        assert_ne!(oa.jit().frameless_pause.get(), 0);
-        assert_eq!(oa.jit().frameless_entry.get(), 0);
+        assert_eq!(vm.take_output(), b"!..!.!.".repeat(30));
+        for name in ["mixed_exits", "alternating"] {
+            let oa = vm.functions[name.as_bytes()].op_array().unwrap();
+            assert_ne!(oa.jit().frameless_pause.get(), 0, "{name}");
+            assert_eq!(oa.jit().frameless_entry.get(), 0, "{name}");
+        }
     }
 
     #[test]

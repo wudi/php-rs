@@ -1464,6 +1464,57 @@ framed_op!(jit_receive, op_recv);
 framed_op!(jit_unpack, op_send_unpack);
 framed_op!(jit_concat_assign, op_assign_op);
 
+/// A local or implicit receiver and a literal property need no operand
+/// evaluation. Build the path once, then let the normal dimension handler
+/// resolve visibility, hooks, references and object offset callbacks.
+pub(super) extern "C" fn jit_property_dimension(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> SlowOpResult {
+    use crate::opcode::Opcode;
+    use crate::vm::{PathBase, Seg};
+
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        if vm.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            || vm.const_expr_loc.is_some()
+            || vm.main_finished
+            || vm.frames.len() != fi + 1
+            || vm.jit_has_pending_events()
+        {
+            return false;
+        }
+        let base = match cursor.op.op1 {
+            Operand::Unused => PathBase::This,
+            Operand::Cv(i) => PathBase::Slot(i),
+            _ => unreachable!(),
+        };
+        let path = &mut vm.frame_cold_mut(fi).path;
+        path.base = base;
+        path.segs.clear();
+        // Allocating cold storage or releasing an old path can request a
+        // safepoint. In that case only PATH_BEGIN has committed.
+        if vm.jit_has_pending_events() {
+            return true;
+        }
+        // One segment fits inline. Reading a literal cannot enter PHP.
+        let name = vm.rd(fi, cursor.ops[ip + 1].op2);
+        vm.frames[fi].cold_mut().path.segs.push(Seg::Obj(name));
+        cursor.ip = ip + 2;
+        cursor.op = &cursor.ops[cursor.ip];
+        cursor.timeout_countdown -= 2;
+        vm.frames[fi].ip = cursor.ip as u32 + 1;
+        if cursor.op.code == Opcode::UnsetDim {
+            vm.op_unset_dim(fi, cursor.op);
+        } else {
+            vm.op_assign_dim(fi, cursor.op, cursor.ip);
+        }
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
+
 /// Non-adjacent calls can start with an argument expression instead of
 /// a SEND. Resolve the target before moving a temporary receiver.
 #[inline]
@@ -3864,11 +3915,11 @@ pub(crate) unsafe extern "C" fn jit_dimension_builtin(
 /// As for jit_eval_fast_builtin, with a live key and the zero-based
 /// argument index in the high bits of layout.
 pub(super) unsafe extern "C" fn jit_builtin_with_offset(
-    vm: *const Vm<'_>,
+    vm: &Vm<'_>,
     builtin: usize,
     layout: usize,
     args: *const &Zval,
-    out: *mut Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
     key: &Zval,
 ) -> usize {
     let argc = layout & 0xff;
@@ -3885,7 +3936,7 @@ pub(super) unsafe extern "C" fn jit_builtin_with_offset(
         let mut projected = [value; 5];
         projected[..argc].copy_from_slice(inputs);
         projected[index] = value;
-        unsafe { jit_eval_fast_builtin(vm, builtin, argc, projected.as_ptr(), out) }
+        eval_borrowed_builtin(vm, builtin, &projected[..argc], out)
     })
     .flatten()
     .unwrap_or(0)
@@ -3899,24 +3950,51 @@ pub(super) unsafe extern "C" fn jit_builtin_with_offset(
 /// borrows of live values. The slots and their referents must remain valid
 /// until return. The output scratch space must be disjoint from both.
 pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
-    vm: *const Vm<'_>,
+    vm: &Vm<'_>,
     builtin_u8: usize,
     argc: usize,
     arg_ptrs: *const &Zval,
-    out: *mut Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> usize {
+    if argc == 0 || argc > 5 {
+        return 0;
+    }
+    let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+    eval_borrowed_builtin(vm, builtin_u8, args, out)
+}
+
+// The VM, builtin ID and output occupy three argument registers. The
+// remaining registers carry borrowed inputs with no outgoing pointer array.
+macro_rules! register_builtin {
+    ($bridge:ident, $($arg:ident),+) => {
+        pub(super) extern "C" fn $bridge(
+            vm: &Vm<'_>,
+            builtin: usize,
+            out: &mut std::mem::MaybeUninit<Zval>,
+            $($arg: &Zval),+
+        ) -> usize {
+            eval_borrowed_builtin(vm, builtin, &[$($arg),+], out)
+        }
+    };
+}
+
+register_builtin!(jit_builtin_one, first);
+register_builtin!(jit_builtin_two, first, second);
+register_builtin!(jit_builtin_three, first, second, third);
+
+#[inline(always)]
+fn eval_borrowed_builtin(
+    vm: &Vm<'_>,
+    builtin_u8: usize,
+    args: &[&Zval],
+    out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
     let Some(builtin) = crate::func::FastBuiltin::from_u8(builtin_u8 as u8) else {
         return 0;
     };
-    if argc == 0 || argc > 5 {
-        return 0;
-    }
-    let vm = unsafe { &*vm };
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
-    // The caller supplies a contiguous slice of borrowed arguments.
-    let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
     if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
         return 0;
     }
@@ -3931,7 +4009,7 @@ pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
         drop(val);
         return 0;
     }
-    unsafe { out.write(val) };
+    out.write(val);
     1
 }
 
