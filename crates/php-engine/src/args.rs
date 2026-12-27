@@ -18,6 +18,16 @@ pub type ArgumentValues = OwnedVec<Zval>;
 pub use crate::slot::{DisplacedValue, ValueRead as Argument};
 use crate::slot::{SlotHandle, ValueSlot};
 
+/// Only called after the plain builtin signature check has excluded
+/// expressions and defaults that could invoke PHP.
+#[inline]
+pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
+    let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
+        unreachable!("plain builtin defaults are literals");
+    };
+    value.clone()
+}
+
 #[derive(Default)]
 struct Storage {
     // Empty until a read or write needs a stable location. Once promoted,
@@ -617,12 +627,7 @@ impl Arguments {
             return;
         }
         self.assert_full_view();
-        let defaults = params.iter().map(|param| {
-            let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
-                unreachable!("plain builtin defaults are literals");
-            };
-            value.clone()
-        });
+        let defaults = params.iter().map(literal_default);
         // Before the handler takes its shared view the frame usually owns
         // the original SEND buffer exclusively, with space for the defaults.
         if let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut) {

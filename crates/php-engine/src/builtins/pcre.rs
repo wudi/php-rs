@@ -252,14 +252,13 @@ impl ShortCaptures {
     }
 }
 
-// Keep both ways' headers together. A short binary key fits in the header,
-// so a predicate hit need not fetch a 128-byte subject or copy capture data.
+// The two words used for set selection also identify up to sixteen bytes
+// exactly. Longer subjects only need their intervening bytes in cold storage.
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
     prefix: u64,
-    start: u8,
-    len: u8,
-    check_utf: bool,
+    suffix: u64,
+    search: u32,
     result: ShortResult,
 }
 
@@ -309,7 +308,7 @@ impl ShortMatch {
     }
 
     #[inline]
-    fn index(pce: &Pce, input: MatchSubject<'_>, prefix: u64, start: usize) -> usize {
+    fn index(pce: &Pce, input: MatchSubject<'_>, prefix: u64, suffix: u64, start: usize) -> usize {
         let subject = input.bytes();
         let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
         if subject.len() > 24 {
@@ -317,10 +316,10 @@ impl ShortMatch {
         } else if subject.len() > 8 {
             // Three overlapping words cover up to 24 bytes.
             if subject.len() > 16 {
-                let middle = &subject[subject.len() / 2 - 4..];
+                let middle = Self::middle(subject);
                 word ^= u64::from_le_bytes(*middle.first_chunk().unwrap()).rotate_left(23);
             }
-            word ^= u64::from_le_bytes(*subject.last_chunk().unwrap()).rotate_left(29);
+            word ^= suffix.rotate_left(29);
         }
         // Mix aligned pattern addresses and subject bytes before selecting
         // the set. The index alone never establishes equality.
@@ -329,24 +328,33 @@ impl ShortMatch {
         (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
     }
 
-    // The first eight bytes are in the header. Overlap them when needed
-    // to store and compare one or two whole words for short tails.
     #[inline]
-    fn tail(subject: &[u8]) -> &[u8] {
-        match subject.len() {
-            9..=16 => subject.last_chunk::<8>().unwrap(),
-            17..=24 => subject.last_chunk::<16>().unwrap(),
-            _ => &subject[8..],
+    fn suffix(subject: &[u8]) -> u64 {
+        if subject.len() > 8 {
+            u64::from_le_bytes(*subject.last_chunk().unwrap())
+        } else {
+            0
         }
     }
 
     #[inline]
-    fn tail_matches(saved: &[u8; CACHED_SUBJECT - 8], subject: &[u8]) -> bool {
-        let tail = Self::tail(subject);
-        match tail.len() {
-            8 => saved[..8] == tail[..8],
-            16 => saved[..16] == tail[..16],
-            n => saved[..n] == *tail,
+    fn middle(subject: &[u8]) -> &[u8] {
+        // For 17–24 bytes the same overlapping word used by index()
+        // covers the gap and can be compared in a single load.
+        if subject.len() <= 24 {
+            &subject[subject.len() / 2 - 4..][..8]
+        } else {
+            &subject[8..subject.len() - 8]
+        }
+    }
+
+    #[inline]
+    fn middle_matches(saved: &[u8; CACHED_SUBJECT - 16], subject: &[u8]) -> bool {
+        let middle = Self::middle(subject);
+        if middle.len() == 8 {
+            saved[..8] == middle[..8]
+        } else {
+            saved[..middle.len()] == *middle
         }
     }
 }
@@ -361,7 +369,7 @@ struct PatternCache {
 
 struct MatchState {
     short_matches: Box<[Option<ShortMatch>]>,
-    subject_tails: Box<[[u8; CACHED_SUBJECT - 8]]>,
+    subject_middles: Box<[[u8; CACHED_SUBJECT - 16]]>,
     // Each pair shares one most-recently-used bit. No PHP owners are held.
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     mctx: *mut pcre2_match_context_8,
@@ -416,9 +424,9 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                             .take(SHORT_MATCH_SLOTS)
                             .collect()
                     },
-                    subject_tails: {
+                    subject_middles: {
                         let _metadata = crate::mem::pause();
-                        vec![[0; CACHED_SUBJECT - 8]; SHORT_MATCH_SLOTS].into_boxed_slice()
+                        vec![[0; CACHED_SUBJECT - 16]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
                     applied_limits: None,
@@ -987,8 +995,7 @@ struct Matcher<'a> {
 #[derive(Clone, Copy)]
 struct MatchSlot {
     index: u16,
-    start: u8,
-    check_utf: bool,
+    search: u32,
 }
 
 impl MatchState {
@@ -1008,28 +1015,30 @@ impl MatchState {
             return (None, None);
         }
         debug_assert!(matches!(options, 0 | PCRE2_NO_UTF_CHECK));
-        let check_utf = options == 0;
+        // The bounds above leave a full byte for each offset. Compare the
+        // length, start and validation mode together, including on empty keys.
+        let search =
+            u32::from_ne_bytes([subject.len() as u8, start as u8, u8::from(options == 0), 0]);
         let slot = |index| {
             Some(MatchSlot {
                 index: index as u16,
-                start: start as u8,
-                check_utf,
+                search,
             })
         };
         let prefix = ShortMatch::prefix(subject);
-        let set = ShortMatch::index(pce, input, prefix, start);
+        let suffix = ShortMatch::suffix(subject);
+        let set = ShortMatch::index(pce, input, prefix, suffix, start);
         let way = &mut self.recent_way[set];
         let first = 2 * set + usize::from(*way);
         let lookup = |i: usize| {
             let entry = self.short_matches[i].as_ref()?;
             // Weak reserves the address even after cache eviction.
             (std::ptr::eq(entry.pattern.as_ptr(), pce)
-                && entry.check_utf == check_utf
-                && usize::from(entry.start) == start
-                && usize::from(entry.len) == subject.len()
+                && entry.search == search
                 && entry.prefix == prefix
-                && (subject.len() <= 8
-                    || ShortMatch::tail_matches(&self.subject_tails[i], subject)))
+                && entry.suffix == suffix
+                && (subject.len() <= 16
+                    || ShortMatch::middle_matches(&self.subject_middles[i], subject)))
             .then(|| project(&entry.result))
         };
         if let Some(result) = lookup(first) {
@@ -1041,27 +1050,28 @@ impl MatchState {
 
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
         let i = usize::from(slot.index);
+        if subject.len() > 16 {
+            let middle = ShortMatch::middle(subject);
+            self.subject_middles[i][..middle.len()].copy_from_slice(middle);
+        }
         let prefix = ShortMatch::prefix(subject);
-        let entry = self.short_matches[i].get_or_insert_with(|| ShortMatch {
-            pattern: pce.identity.clone(),
-            prefix,
-            start: slot.start,
-            len: subject.len() as u8,
-            check_utf: slot.check_utf,
-            result,
-        });
-        if !std::ptr::eq(entry.pattern.as_ptr(), pce) {
-            entry.pattern = pce.identity.clone();
+        let suffix = ShortMatch::suffix(subject);
+        if let Some(entry) = &mut self.short_matches[i]
+            && std::ptr::eq(entry.pattern.as_ptr(), pce)
+        {
+            entry.prefix = prefix;
+            entry.suffix = suffix;
+            entry.search = slot.search;
+            entry.result = result;
+        } else {
+            self.short_matches[i] = Some(ShortMatch {
+                pattern: pce.identity.clone(),
+                prefix,
+                suffix,
+                search: slot.search,
+                result,
+            });
         }
-        if subject.len() > 8 {
-            let tail = ShortMatch::tail(subject);
-            self.subject_tails[i][..tail.len()].copy_from_slice(tail);
-        }
-        entry.prefix = prefix;
-        entry.len = subject.len() as u8;
-        entry.start = slot.start;
-        entry.check_utf = slot.check_utf;
-        entry.result = result;
     }
 }
 

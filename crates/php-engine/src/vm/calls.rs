@@ -252,6 +252,25 @@ impl Call {
         self.args.push(value);
     }
 
+    /// A checked signature has only non-reentrant literal defaults. Finish
+    /// the contiguous SEND buffer before sharing it with the handler. When
+    /// growth could allocate, defer it until the frame is visible to errors.
+    #[inline]
+    fn fill_reserved_defaults(&mut self) -> bool {
+        let n = self.args.len();
+        let fixed = self.func.num_params();
+        if n >= fixed {
+            return true;
+        }
+        if fixed > self.args.capacity() {
+            return false;
+        }
+        for param in &self.func.params[n..fixed] {
+            self.args.push(crate::args::literal_default(param));
+        }
+        true
+    }
+
     /// Reserve short argument lists, including literal defaults, on the same
     /// VM stack as user frames. Arguments takes ownership across reentry.
     /// Wider lists grow onto the heap and a full stack uses normal growth.
@@ -2859,12 +2878,14 @@ impl Vm<'_> {
                     return;
                 }
                 drop(method);
-                let call = self.frames[fi].calls.pop().unwrap();
+                let mut call = self.frames[fi].calls.pop().unwrap();
                 let n = call.args.len();
-                let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
+                let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+                let init =
+                    self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
                 let idx = self.frames.len();
                 self.frames.push_with(init);
-                if checked.is_some() {
+                if deferred_defaults {
                     Self::fill_builtin_defaults(&mut self.frames[idx]);
                 }
                 if checked != Some(n) {
@@ -3319,7 +3340,8 @@ impl Vm<'_> {
                     None
                 };
                 let args = std::mem::take(&mut call.args);
-                let init = self.builtin_frame_init(fi, func.clone(), args, call.dynamic, unused);
+                let n = args.len();
+                let init = self.builtin_frame_init(fi, func.clone(), args, call.dynamic, unused, n);
                 let mut f = init();
                 let strict = f.flags & fflags::STRICT_CALLER != 0;
                 if self.exc_handler_call {
@@ -3409,6 +3431,7 @@ impl Vm<'_> {
         args: crate::value_buffer::ValueBuffer,
         dynamic: bool,
         unused: bool,
+        supplied: usize,
     ) -> impl FnOnce() -> Frame + use<> {
         // Only the immediate caller's declare(strict_types) applies.
         let caller = self.frames.get(fi);
@@ -3427,7 +3450,9 @@ impl Vm<'_> {
         if unused {
             flags |= fflags::RESULT_UNUSED;
         }
-        let num_args = args.len() as u32;
+        // Backtraces and handlers must distinguish omitted arguments from
+        // explicitly supplied values equal to their defaults.
+        let num_args = supplied as u32;
         let args = if let Some(mut pooled) = self.args_pool.pop() {
             pooled.refill_from_buffer(args);
             pooled
