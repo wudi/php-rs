@@ -298,6 +298,24 @@ pub(super) fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
     mask & super::typecheck::plain_type_mask(value) != 0
 }
 
+/// A backing store may skip coercion only on a direct type match.
+/// Aliases, inheritance and relative names go through verify_type.
+fn accepts_backing_value(info: &PropInfo, value: &Zval) -> bool {
+    if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return false;
+    }
+    if accepts_cached_write(property_write_mask(info), value) {
+        return true;
+    }
+    let (Some(ty), Zval::Obj(object)) = (&info.ty, value) else {
+        return false;
+    };
+    matches!(ty.classes.as_slice(), [crate::types::TypeClass::Name(name)]
+        if !name.eq_ignore_ascii_case(b"self")
+            && !name.eq_ignore_ascii_case(b"parent")
+            && object.ce().lcname.eq_ignore_ascii_case(name))
+}
+
 impl PropertyWrite {
     #[inline]
     pub(super) fn accepts(self, value: &Zval) -> bool {
@@ -1240,16 +1258,34 @@ impl Vm<'_> {
         if rhs.is_ref() {
             return Err(rhs);
         }
-        // An offset-only ASSIGN_OBJ cache entry authorizes dispatch to
-        // the setter, never a direct store. Recursion depends on the live
-        // receiver and stack, even at a previously resolved site.
+        // An offset-only ASSIGN_OBJ entry identifies the declaration.
+        // Whether this is a backing write depends on the live receiver
+        // and stack, even at a previously resolved site.
         if accepted.mask == 0 && accepted.classes.is_none() {
             let info = &o.ce().slots[slot];
             let Some(setter) = &info.hooks[1] else {
                 return Err(rhs);
             };
             if self.in_property_hook(o, &info.name, true) {
-                return Err(rhs);
+                // Only the setter's own $this write can take this path.
+                // Check the actual RHS, since the hook can change its
+                // parameter or accept a wider type than the property.
+                if op.op1 != Operand::Unused
+                    || op.result != Operand::Unused
+                    || op.ext != 0
+                    || !FuncRef::ptr_eq(&frame.func, setter)
+                    || info.is_readonly()
+                    || info.is_virtual()
+                    || !accepts_backing_value(info, &rhs)
+                {
+                    return Err(rhs);
+                }
+                let mut props = o.props.borrow_mut();
+                if !super::execute::slot_is_safe_overwrite(&props[slot]) {
+                    return Err(rhs);
+                }
+                props[slot] = rhs;
+                return Ok(());
             }
             let o = o.clone();
             let setter = setter.clone();
@@ -1273,15 +1309,7 @@ impl Vm<'_> {
         {
             return Err(rhs);
         }
-        if matches!(
-            current,
-            Zval::Undef
-                | Zval::Null
-                | Zval::Bool(_)
-                | Zval::Long(_)
-                | Zval::Double(_)
-                | Zval::Str(_)
-        ) {
+        if super::execute::slot_is_safe_overwrite(current) {
             // Dropping these values cannot call back into the VM. Move the
             // RHS straight into the slot because the expression result is unused.
             *current = rhs;
@@ -3074,28 +3102,30 @@ impl Vm<'_> {
             self.asymmetric_visibility_error(info, "modify", scope);
             return None;
         }
+        // Cache only the resolved declaration. The empty write
+        // mask makes all plain-store consumers reject this entry.
+        if let Some((fi, site)) = site
+            && site != 0
+            && let Some(setter) = &info.hooks[1]
+            && (!in_hook || FuncRef::ptr_eq(&self.frames[fi].func, setter))
+            && !info.is_virtual()
+            && cacheable_property_object(o)
+            && o.ce()
+                .slots
+                .get(info.slot as usize)
+                .is_some_and(|p| PropInfoRef::ptr_eq(p, info))
+        {
+            self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
+                site,
+                o.ce().id,
+                scope.map(|s| s.id),
+                info.slot,
+            );
+        }
         // a set hook runs on the lazy proxy shell without initializing it; the
         // hook's own backing-store write is what initializes the object
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
-                // Cache only the resolved declaration. The empty write
-                // mask makes all plain-store consumers reject this entry.
-                if let Some((fi, site)) = site
-                    && site != 0
-                    && !info.is_virtual()
-                    && cacheable_property_object(o)
-                    && o.ce()
-                        .slots
-                        .get(info.slot as usize)
-                        .is_some_and(|p| PropInfoRef::ptr_eq(p, info))
-                {
-                    self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
-                        site,
-                        o.ce().id,
-                        scope.map(|s| s.id),
-                        info.slot,
-                    );
-                }
                 self.call_set_hook(o, s, v.clone())?;
                 Some(v)
             }
@@ -3649,13 +3679,14 @@ impl Vm<'_> {
     /// value, so a later write does not alias the original (bug #68262). A
     /// reference something else still aliases is shared. This also applies
     /// to typed properties (variables.c, zval_add_ref).
+    #[inline]
     pub(crate) fn separate_clone_prop(v: &Zval) -> Zval {
         if let Zval::Ref(r) = v
             && r.refcount() == 1
         {
             return r.get();
         }
-        v.clone()
+        crate::kernel::vec::clone_slot(v)
     }
 
     /// `objects_clone_obj` + __clone.

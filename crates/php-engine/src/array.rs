@@ -148,11 +148,17 @@ fn equal_key_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    if (4..=8).contains(&a.len()) {
-        return a.first_chunk::<4>() == b.first_chunk::<4>()
-            && a.last_chunk::<4>() == b.last_chunk::<4>();
+    match a.len() {
+        4..=8 => {
+            a.first_chunk::<4>() == b.first_chunk::<4>()
+                && a.last_chunk::<4>() == b.last_chunk::<4>()
+        }
+        9..=16 => {
+            a.first_chunk::<8>() == b.first_chunk::<8>()
+                && a.last_chunk::<8>() == b.last_chunk::<8>()
+        }
+        _ => a == b,
     }
-    a == b
 }
 
 /// Fast non-cryptographic hasher for internal VM/class/PCRE tables (replaces SipHash-1-3).
@@ -1265,13 +1271,13 @@ impl ArrayBody {
 
     #[inline]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
-        self.find_zstr_entry(key).map(|(pos, _)| pos)
+        self.find_zstr_entry(key).map(|(pos, _, _)| pos)
     }
 
     /// The index slot can be reused by an immediate unset. Duplicate
     /// property names still resolve by reverse bucket order.
     #[inline(always)]
-    fn find_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>)> {
+    fn find_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>, &Bucket)> {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
@@ -1279,13 +1285,20 @@ impl ArrayBody {
             return None;
         };
         if self.has_duplicate_keys {
-            return Self::last_string_position(buckets, key).map(|pos| (pos, None));
+            let pos = Self::last_string_position(buckets, key)?;
+            return Some((pos, None, &buckets[pos]));
         }
-        ix.find_entry(
-            key.array_hash(),
-            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || equal_key_bytes(s, key)),
-        )
-        .map(|(slot, p)| (p as usize, Some(slot)))
+        ix.find_map(key.array_hash(), |slot, p| {
+            let bucket = &buckets[p as usize];
+            let Key::Str(stored) = &*bucket.key else {
+                return None;
+            };
+            (ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key)).then_some((
+                p as usize,
+                Some(slot),
+                bucket,
+            ))
+        })
     }
 
     #[inline]
@@ -1541,7 +1554,6 @@ impl ArrayBody {
     /// The caller has checked that the key is absent under this same borrow.
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
-        self.note_val(&value);
         if let Key::Int(i) = k {
             self.bump_next_free(i);
             if let ArrayData::Packed(slots) = &self.data
@@ -1550,6 +1562,7 @@ impl ArrayBody {
                 if i >= slots.len() as i64
                     && Self::fits_packed(i as u64, self.bucket_capacity(), self.len())
                 {
+                    self.note_val(&value);
                     self.grow_bucket_capacity((i as usize).saturating_add(1));
                     let ArrayData::Packed(slots) = &mut self.data else {
                         unreachable!();
@@ -1664,7 +1677,7 @@ impl ArrayBody {
                 let old = buckets[p].val.remove();
                 // PHP releases a deleted string key even when its bucket remains a
                 // hole. Retaining that owner until compaction changes refcounts/usage.
-                drop(buckets[p].key.replace(Key::Int(0)));
+                buckets[p].key = ArraySlot::new(Key::Int(0));
                 old
             }
         };
@@ -2087,7 +2100,7 @@ mod entry_read_tests {
 
     #[test]
     fn short_key_equality_checks_every_byte_and_the_length() {
-        let data = b"\0a\xffbc\0d\x80efg";
+        let data = b"\0a\xffbc\0d\x80efghijklmno";
         for len in 0..=data.len() {
             let key = &data[..len];
             let mut other = key.to_vec();
@@ -2938,6 +2951,30 @@ mod escaping_bucket_tests {
         }
         drop(table);
         assert_eq!(key.rc_count(), 1);
+    }
+
+    #[test]
+    fn scalar_hash_copy_keeps_key_owners_in_complete_groups_and_tails() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::new();
+        let keys: Vec<_> = (0..19)
+            .map(|i| ZStr::from_slice(format!("entry-{i}").as_bytes()))
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            table.set(Key::Str(key.clone()), Zval::Long(i as i64));
+            if i % 3 == 2 {
+                table.remove(&Key::Str(keys[i - 1].clone()));
+            }
+            let copy = table.clone();
+            assert_eq!(copy.used(), table.used());
+            for (p, k) in keys[..=i].iter().enumerate() {
+                let deleted = p % 3 == 1 && p < i;
+                assert_eq!(k.rc_count(), if deleted { 1 } else { 3 });
+                assert_eq!(copy.find_zstr_pos(k), table.find_zstr_pos(k));
+            }
+        }
+        drop(table);
+        assert!(keys.iter().all(|k| k.rc_count() == 1));
     }
 
     #[test]

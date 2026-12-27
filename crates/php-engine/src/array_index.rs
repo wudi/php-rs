@@ -75,6 +75,18 @@ impl HashIndex {
         hash: u64,
         mut eq: impl FnMut(&u32) -> bool,
     ) -> Option<(usize, u32)> {
+        self.find_map(hash, |slot, pos| eq(&pos).then_some((slot, pos)))
+    }
+
+    /// Keep the matching bucket available to reads without a second
+    /// checked access after the key comparison. A tag collision must
+    /// continue probing, even when the tag matches that of a tombstone.
+    #[inline(always)]
+    pub(super) fn find_map<T>(
+        &self,
+        hash: u64,
+        mut candidate: impl FnMut(usize, u32) -> Option<T>,
+    ) -> Option<T> {
         let slice = self.slots.as_slice();
         let mask = slice.len() - 1;
         let tag = hash as u32;
@@ -85,8 +97,11 @@ impl HashIndex {
             if pos == EMPTY {
                 return None;
             }
-            if pos != TOMBSTONE && (e >> 32) as u32 == tag && eq(&pos) {
-                return Some((i, pos));
+            if (e >> 32) as u32 == tag
+                && pos != TOMBSTONE
+                && let Some(result) = candidate(i, pos)
+            {
+                return Some(result);
             }
             i = (i + 1) & mask;
         }
@@ -195,6 +210,23 @@ impl HashIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_lookup_skips_deleted_slots_and_rejected_candidates() {
+        let mut index = HashIndex::with_capacity(4);
+        let hash = u64::from(u32::MAX);
+        for pos in 0..4 {
+            index.insert_unique(hash, pos, |_| hash);
+        }
+        index.remove(hash, |&pos| pos == 1);
+        let mut tested = Vec::new();
+        let hit = index.find_map(hash, |slot, pos| {
+            tested.push(pos);
+            (pos == 3).then_some(slot)
+        });
+        assert_eq!(hit, Some(2));
+        assert_eq!(tested, [0, 2, 3]);
+    }
 
     #[test]
     fn removing_wrapped_cluster_tail_reclaims_only_trailing_tombstones() {

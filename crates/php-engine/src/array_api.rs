@@ -269,13 +269,13 @@ impl super::ArrayHandle {
     ) -> bool {
         let (pos, slot) = {
             let body = self.body.borrow();
-            let Some(entry) = body.find_zstr_entry(key) else {
+            let Some((pos, slot, bucket)) = body.find_zstr_entry(key) else {
                 return true;
             };
-            if !can_release(body.val_slot(entry.0)) {
+            if !can_release(&bucket.val) {
                 return false;
             }
-            entry
+            (pos, slot)
         };
         let displaced = Self::make_mut(self)
             .body
@@ -491,7 +491,7 @@ impl ZArray {
         let entry = body.query_entry_at(position, |key, value| {
             (
                 if need_key { key.to_zval() } else { Zval::Undef },
-                value.clone(),
+                crate::kernel::vec::clone_slot(value),
             )
         });
         (position, entry)
@@ -852,7 +852,7 @@ impl ZArray {
         {
             return None;
         }
-        let (pos, Some(slot)) = body.find_zstr_entry(key)? else {
+        let (pos, Some(slot), _) = body.find_zstr_entry(key)? else {
             return None;
         };
         let limit = body.bucket_capacity();
@@ -1064,8 +1064,8 @@ impl ZArray {
     #[inline]
     pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
         let body = self.body.borrow();
-        let position = body.find_zstr_pos(key)?;
-        Some(query(body.val_slot(position)))
+        let (_, _, bucket) = body.find_zstr_entry(key)?;
+        Some(query(&bucket.val))
     }
 
     /// Collect explicit PHP copies/scalar projections without exporting

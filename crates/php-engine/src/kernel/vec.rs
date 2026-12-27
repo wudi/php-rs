@@ -702,14 +702,23 @@ impl KernelVec<crate::array::Bucket> {
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        for (i, bucket) in self.as_slice().iter().enumerate() {
-            if let Some(key) = bucket.key.inline_string_key() {
-                std::mem::forget(key.clone());
-            }
-            // SAFETY: the fresh allocation has room for every source bucket.
-            // The retained string is the only possible owner in this copy.
-            unsafe { ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(i), 1) };
-            out.len = i + 1;
+        // Retain independent keys together, then transfer a whole run of
+        // consecutive buckets. Holes keep their offsets and have no owner.
+        let (groups, tail) = self.as_slice().as_chunks::<4>();
+        for group in groups {
+            let keys = group.each_ref().map(|b| b.key.inline_string_key().cloned());
+            // SAFETY: the destination has room for all source buckets.
+            // Each retained key becomes the owner in its copied bucket.
+            unsafe { ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4) };
+            std::mem::forget(keys);
+            out.len += 4;
+        }
+        for bucket in tail {
+            let key = bucket.key.inline_string_key().cloned();
+            // SAFETY: same as above for the final partial group.
+            unsafe { ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1) };
+            std::mem::forget(key);
+            out.len += 1;
         }
         out
     }
@@ -814,7 +823,13 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
 /// without an unwind guard and transfer the remaining slice at the first owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    let live = trim_undef_tail(slots);
+    // A short frame fits in two groups of four tags. Walk it once in
+    // release order instead of scanning backwards before that walk.
+    let live = if slots.len() <= 8 {
+        slots
+    } else {
+        trim_undef_tail(slots)
+    };
     for (i, slot) in live.iter_mut().enumerate() {
         match slot {
             Zval::Undef => continue,
@@ -841,32 +856,22 @@ fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
         }
     }
 
-    // Both callers already removed the undefined tail and leading scalars.
+    // Both callers already handled leading scalars.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
-        // Avoid dirtying untouched Undef slots and skip drop dispatch for scalars.
-        match slot {
-            Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                if on_stack {
-                    // SAFETY: scalars have no destructor; writing Undef directly
-                    // avoids generating drop_glue<Zval>.
-                    unsafe { ptr::write(slot, Zval::Undef) };
-                }
-                continue;
-            }
-            _ => {}
+        // Leave untouched slots clean. Heap storage is initialized on
+        // reuse, so only stack scalars need to be replaced with Undef.
+        if slot.is_undef() || (!on_stack && scalar_slot(slot)) {
+            continue;
         }
-        // Match all owners so the compiler can release each handle without
-        // sending a partially moved Zval through another drop dispatch.
         match std::mem::take(slot) {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
             Zval::Str(text) => drop(text),
             Zval::Arr(array) => drop(array),
             Zval::Obj(object) => drop(object),
             Zval::Ref(reference) => drop(reference),
             Zval::Resource(resource) => drop(resource),
             Zval::Indirect(property) => drop(property),
-            _ => unreachable!(),
         }
     }
 }

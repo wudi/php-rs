@@ -146,3 +146,49 @@ foreach ([-1, [], '24'] as $input) {
     }
     var_dump($bags[0]->value, $bags[0]->writes);
 }
+
+class Payload {
+    public function __construct(public int $id) {}
+}
+class DerivedPayload extends Payload {}
+class PayloadSlot {
+    public int $writes = 0;
+    public Payload $data {
+        set (mixed $value) {
+            ++$this->writes;
+            $this->data = $value;
+        }
+    }
+}
+function fillPayload(PayloadSlot $slot, $value) {
+    $slot->data = $value;
+}
+for ($i = 0; $i < 150; ++$i) {
+    $slot = new PayloadSlot;
+    fillPayload($slot, new Payload($i));
+}
+var_dump($slot->writes, $slot->data->id);
+fillPayload($slot, new DerivedPayload(17));
+try {
+    fillPayload($slot, new stdClass);
+} catch (TypeError $e) {
+    echo $e->getMessage(), "\n";
+}
+var_dump($slot->writes, $slot->data->id);
+$fresh = new PayloadSlot;
+try {
+    fillPayload($fresh, false);
+} catch (TypeError $e) {
+    echo $e->getMessage(), "\n";
+}
+var_dump($fresh->writes, isset($fresh->data));
+
+class ObservedPayload extends Payload {
+    public function __construct(private PayloadSlot $slot) {}
+    public function __destruct() {
+        echo "replacement ", $this->slot->data->id, "\n";
+    }
+}
+fillPayload($fresh, new ObservedPayload($fresh));
+fillPayload($fresh, new Payload(42));
+var_dump($fresh->writes);

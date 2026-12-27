@@ -1029,12 +1029,10 @@ impl ZObject {
                 }
             }
         }
-        // Detach before releasing nested objects. Only a heap table needs
-        // the vector cleanup pass. Inline slots drop in declaration order.
-        match std::mem::take(self.props.get_mut()) {
-            ObjectProps::Heap(mut slots) => slots.retire_slots(),
-            inline => drop(inline),
-        }
+        // Detach before releasing nested objects. This table is never
+        // reused, so let slice drop release the slots in declaration order
+        // without scanning for a frame's unused suffix or resetting slots.
+        drop(std::mem::take(self.props.get_mut()));
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
         // A value with a destructor is only queued here; PHP's `free_obj`
@@ -1116,17 +1114,10 @@ impl ZObj {
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
         let props = {
             let defaults = ce.defaults.borrow();
-            if defaults.len() <= 4 {
-                for value in defaults.iter() {
-                    Self::mark_shared_source(value);
-                }
-                ObjectProps::from_slice(&defaults)
-            } else {
-                ObjectProps::Heap(OwnedVec::from_exact_iter(defaults.iter().map(|value| {
-                    Self::mark_shared_source(value);
-                    clone_slot(value)
-                })))
-            }
+            ObjectProps::from_exact_iter(defaults.iter().map(|value| {
+                Self::mark_shared_source(value);
+                clone_slot(value)
+            }))
         };
         Self::allocate(ce, props, Extra::None)
     }
