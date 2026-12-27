@@ -4587,6 +4587,87 @@ impl Vm<'_> {
         .then_some(builtin)
     }
 
+    /// The argument source must be positional, with no magic trampoline.
+    /// Each caller handles its own arity, receiver and extra-argument rules.
+    #[inline(always)]
+    fn direct_user_body<'f>(
+        &self,
+        func: &'f FuncRef,
+        n: usize,
+    ) -> Option<&'f crate::opcode::OpArrayRef> {
+        let oa = func.op_array()?;
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
+        (func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC) == 0
+            && !oa.is_generator
+            && oa.auto_globals.is_empty()
+            && (n == 0 || func.accepts_positional_values(n))
+            && self.can_enter_direct_call()
+            && !self.exiting
+            && !self.bailout
+            && !self.abandoning
+            && !crate::mem::overflow_pending()
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit))
+            .then_some(oa)
+    }
+
+    /// A fresh one-element array can be omitted when the callback only
+    /// sends its string at index zero to a resolved unary transform. Check
+    /// both signatures and the live function cache before eliding the read.
+    pub(crate) fn transform_single_capture(&self, call: &Call, bytes: &[u8]) -> Option<Zval> {
+        use crate::opcode::LeafPlan;
+        use crate::zval::Ty;
+
+        let func = &call.func;
+        let oa = func.op_array()?;
+        let LeafPlan::StringUnaryTransform {
+            key: Some(key),
+            builtin,
+        } = oa.leaf_plan()
+        else {
+            return None;
+        };
+        let [param] = func.params.as_slice() else {
+            return None;
+        };
+        if !matches!(oa.literals.get(key as usize), Some(Zval::Long(0)))
+            || call.magic_name.is_some()
+            || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
+            || !oa.statics.is_empty()
+            || func.flags & (acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) != 0
+            || func.hook.is_some()
+            || param.default.is_some()
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(Ty::Array))
+            || func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(Ty::String))
+            || self.frames.len() == self.frames.capacity()
+            || !crate::kernel::stack::frame_slots_available(oa.num_slots as usize)
+        {
+            return None;
+        }
+        self.direct_user_body(func, 1)?;
+        let inner = oa.cached_function(1)?;
+        if inner.fast_builtin() != Some(builtin)
+            || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || !inner.accepts_positional_values(1)
+            || !self.bundled_function_semantics(&inner)
+            || !self.can_omit_prefix_frame()
+            || !crate::mem::has_string_result_headroom(bytes.len())
+        {
+            return None;
+        }
+        // Check the result allocation against the budget left after creating
+        // the same owned string that would occupy the capture bucket.
+        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice(bytes)))
+    }
+
     /// The builtin keeps the resolved callback across rows. A positional
     /// user frame can take the row directly when no send can issue a
     /// reference diagnostic. Each invocation still owns its frame and
@@ -4597,25 +4678,9 @@ impl Vm<'_> {
         args: [Zval; N],
     ) -> Option<Zval> {
         let func = &call.func;
-        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-        let direct = self.can_skip_dispatch_for_coverage();
-        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
-        let direct = true;
-        if direct
-            && let FuncBody::User(oa) = &func.body
-            && call.magic_name.is_none()
-            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
-            && !func.is_variadic()
-            && !oa.is_generator
-            && oa.auto_globals.is_empty()
-            && func.accepts_positional_values(N)
+        if call.magic_name.is_none()
+            && let Some(oa) = self.direct_user_body(func, N)
             && N <= func.num_params() + 1
-            && self.can_enter_direct_call()
-            && !self.exiting
-            && !self.bailout
-            && !self.abandoning
-            && !crate::mem::overflow_pending()
-            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
             let fi = self.frames.len() - 1;
             if let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
@@ -4798,51 +4863,57 @@ impl Vm<'_> {
         a
     }
 
-    /// A setter receives one already evaluated value. Keep a real nested
-    /// frame for backing-property recursion, RECV checks and backtraces,
-    /// but populate its argument slot without building a pending Call.
+    /// A resolved instance method can receive exact positional values in its
+    /// final slots. Keep a real nested frame for hooks, RECV and backtraces.
+    #[inline]
+    fn direct_instance_body(&self, func: &FuncRef, n: usize) -> Option<crate::opcode::OpArrayRef> {
+        if func.is_static() || func.params.len() != n {
+            return None;
+        }
+        self.direct_user_body(func, n).cloned()
+    }
+
+    #[inline]
+    fn enter_instance_method(
+        &mut self,
+        o: ZObj,
+        func: FuncRef,
+        oa: crate::opcode::OpArrayRef,
+        args: impl ExactSizeIterator<Item = Zval>,
+    ) -> Option<Zval> {
+        let fi = self.frames.len() - 1;
+        let scope = func
+            .scope
+            .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
+        let n = args.len() as u32;
+        let slots = if n == 0 {
+            drop(args);
+            crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize)
+        } else {
+            self.slot_pool
+                .frame_with_args(oa.num_slots as usize, args.map(Zval::unref))
+        };
+        let entry = if n == 0 {
+            0
+        } else {
+            func.prepared_entry(n, &slots)
+        };
+        let line = self.frames[fi].line();
+        self.execute_nested_frame(|| {
+            let mut frame = Frame::with_slots_and_scope(func, Some(oa), slots, scope);
+            frame.ip = entry;
+            frame.num_args = n;
+            frame.called_scope = Some(o.ce().clone());
+            frame.this = Some(o);
+            frame.call_line = line;
+            frame
+        })
+    }
+
     pub(super) fn call_set_hook(&mut self, o: &ZObj, setter: &FuncRef, value: Zval) -> Option<()> {
-        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-        let direct = self.can_skip_dispatch_for_coverage();
-        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
-        let direct = true;
-        if direct
-            && let FuncBody::User(oa) = &setter.body
-            && setter.flags
-                & (acc::STATIC | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC)
-                == 0
-            && setter.num_params() == 1
-            && setter.accepts_positional_values(1)
-            && !oa.is_generator
-            && oa.auto_globals.is_empty()
-            && self.can_enter_direct_call()
-            && !self.exiting
-            && !self.bailout
-            && !self.abandoning
-            && !crate::mem::overflow_pending()
-            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
-        {
-            let fi = self.frames.len() - 1;
-            let scope = setter
-                .scope
-                .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
-            let slots = self.slot_pool.frame_with_args(
-                oa.num_slots as usize,
-                std::iter::once(value).map(Zval::unref),
-            );
-            let entry = setter.prepared_entry(1, &slots);
-            let line = self.frames[fi].line();
+        if let Some(oa) = self.direct_instance_body(setter, 1) {
             return self
-                .execute_nested_frame(|| {
-                    let mut frame =
-                        Frame::with_slots_and_scope(setter.clone(), Some(oa.clone()), slots, scope);
-                    frame.ip = entry;
-                    frame.num_args = 1;
-                    frame.this = Some(o.clone());
-                    frame.called_scope = Some(o.ce().clone());
-                    frame.call_line = line;
-                    frame
-                })
+                .enter_instance_method(o.clone(), setter.clone(), oa, std::iter::once(value))
                 .map(drop);
         }
         self.call_method_func_args(o.clone(), setter.clone(), [value])
@@ -4851,6 +4922,9 @@ impl Vm<'_> {
 
     /// Call a method function on an object (destructors, magic methods).
     pub fn call_method_func(&mut self, o: ZObj, f: FuncRef, args: Vec<Zval>) -> Option<Zval> {
+        if let Some(oa) = self.direct_instance_body(&f, args.len()) {
+            return self.enter_instance_method(o, f, oa, args.into_iter());
+        }
         self.call_method_func_args(o, f, args)
     }
 

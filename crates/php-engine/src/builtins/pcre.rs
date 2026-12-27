@@ -1412,34 +1412,85 @@ enum Repl<'a> {
     Func(&'a crate::vm::Call, i64),
 }
 
-fn append_replacement(
-    out: &mut ByteBuffer,
-    piece: &[u8],
-    replacement: &[u8],
-    tail_len: usize,
-) -> Option<()> {
-    let required = out.len() + piece.len() + replacement.len();
-    if out.capacity() == 0 || required > out.capacity() {
-        // Include a short unchanged tail in the initial allocation. When
-        // no later match changes the length this also avoids a final resize.
-        // Don't reserve a large subject that might shrink substantially.
-        let projected = required.saturating_add(tail_len);
-        let capacity = if out.capacity() == 0 && projected <= 256 {
-            projected
-        } else {
-            required.saturating_mul(2)
-        };
-        if out.capacity() == 0 && crate::mem::demand_string_bytes(capacity) {
-            return None;
+/// Literal and callback replacements know the length of each piece. Build
+/// short results directly in a PHP string. Backreferences need truncation,
+/// and larger results use a growable buffer to avoid copying large prefixes.
+enum ReplacementOutput {
+    Unchanged,
+    Short(ZStr),
+    Buffer(ByteBuffer),
+}
+
+impl ReplacementOutput {
+    fn buffer(&mut self) -> &mut ByteBuffer {
+        match self {
+            Self::Buffer(out) => return out,
+            Self::Unchanged => *self = Self::Buffer(ByteBuffer::new()),
+            Self::Short(s) => *self = Self::Buffer(ByteBuffer::from_slice(s)),
         }
-        out.reserve_exact(capacity - out.len());
-        if crate::mem::overflow_pending() {
-            return None;
+        let Self::Buffer(out) = self else {
+            unreachable!()
+        };
+        out
+    }
+
+    fn append(&mut self, piece: &[u8], replacement: &[u8], tail_len: usize) -> Option<()> {
+        const SHORT: usize = 256;
+        let added = piece.len().checked_add(replacement.len())?;
+        let projected = added.saturating_add(tail_len);
+        if matches!(self, Self::Unchanged) && projected <= SHORT {
+            *self = Self::Short(ZStr::with_capacity(projected));
+        }
+        if let Self::Short(out) = self
+            && projected <= SHORT - out.len()
+        {
+            out.extend_from_slice(piece);
+            out.extend_from_slice(replacement);
+            return Some(());
+        }
+        let out = self.buffer();
+        let required = out.len().checked_add(added)?;
+        if out.capacity() == 0 || required > out.capacity() {
+            let capacity = required.saturating_mul(2);
+            if out.capacity() == 0 && crate::mem::demand_string_bytes(capacity) {
+                return None;
+            }
+            out.reserve_exact(capacity - out.len());
+            if crate::mem::overflow_pending() {
+                return None;
+            }
+        }
+        out.extend_from_slice(piece);
+        out.extend_from_slice(replacement);
+        Some(())
+    }
+
+    fn finish(self, subject: &ZStr, last_end: usize) -> Option<ZStr> {
+        let tail = &subject[last_end..];
+        match self {
+            Self::Unchanged => Some(subject.clone()),
+            Self::Short(mut out) => {
+                out.extend_exact(tail);
+                if out.is_empty() {
+                    return Some(ZStr::from_slice(&[]));
+                }
+                (!crate::mem::overflow_pending()).then_some(out)
+            }
+            Self::Buffer(mut out) => {
+                if tail.len() > out.capacity() - out.len() {
+                    out.reserve_exact(tail.len());
+                }
+                out.extend_from_slice(tail);
+                if crate::mem::overflow_pending() {
+                    return None;
+                }
+                if out.len() != out.capacity() {
+                    out.shrink_to_fit();
+                }
+                Some(ZStr::from_buffer(out))
+            }
         }
     }
-    out.extend_from_slice(piece);
-    out.extend_from_slice(replacement);
-    Some(())
 }
 
 /// `php_pcre_replace_impl` / `php_pcre_replace_func_impl`. None on error.
@@ -1461,7 +1512,7 @@ fn replace_impl(
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut m = Matcher::new(vm, pce, s);
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    let mut result: Option<ByteBuffer> = None;
+    let mut result = ReplacementOutput::Unchanged;
     let mut start_offset: usize = 0;
     let mut last_end: usize = 0;
     let mut count = m.first(0, options);
@@ -1491,11 +1542,10 @@ fn replace_impl(
                 let piece_bytes = &s[piece..ov[0].max(piece)];
                 match repl {
                     Repl::Str(r) if literal_replacement => {
-                        let out = result.get_or_insert_with(ByteBuffer::new);
-                        append_replacement(out, piece_bytes, r, slen - ov[1])?;
+                        result.append(piece_bytes, r, slen - ov[1])?;
                     }
                     Repl::Str(r) => {
-                        let out = result.get_or_insert_with(ByteBuffer::new);
+                        let out = result.buffer();
                         out.extend_from_slice(piece_bytes);
                         let mut w = 0;
                         let mut walk_last = 0u8;
@@ -1523,16 +1573,25 @@ fn replace_impl(
                         }
                     }
                     Repl::Func(call, flags) => {
-                        let a = subpat_array(
-                            s,
-                            ov,
-                            names.as_deref().map(|v| v.as_slice()),
-                            num_subpats,
-                            cnt,
-                            m.md.mark(),
-                            *flags,
-                        );
-                        let r = vm.invoke_call_fixed(call, [Zval::arr(a)]);
+                        let mark = m.md.mark();
+                        let r = if num_subpats == 1
+                            && mark.is_none()
+                            && flags & PREG_OFFSET_CAPTURE == 0
+                            && let Some(value) = vm.transform_single_capture(call, &s[ov[0]..ov[1]])
+                        {
+                            Some(value)
+                        } else {
+                            let a = subpat_array(
+                                s,
+                                ov,
+                                names.as_deref().map(|v| v.as_slice()),
+                                num_subpats,
+                                cnt,
+                                mark,
+                                *flags,
+                            );
+                            vm.invoke_call_fixed(call, [Zval::arr(a)])
+                        };
                         let r = match r {
                             Some(Zval::Str(st)) => Some(st),
                             Some(v) => {
@@ -1547,8 +1606,7 @@ fn replace_impl(
                         };
                         match r {
                             Some(st) if vm.exception.is_none() => {
-                                let out = result.get_or_insert_with(ByteBuffer::new);
-                                append_replacement(out, piece_bytes, &st, slen - ov[1])?;
+                                result.append(piece_bytes, &st, slen - ov[1])?;
                             }
                             _ => {
                                 handle_exec_error(vm, count);
@@ -1588,23 +1646,7 @@ fn replace_impl(
             return None;
         }
         if goto_not_matched {
-            return match result {
-                None => Some(subject.clone()),
-                Some(mut r) => {
-                    let tail = &s[last_end..];
-                    if tail.len() > r.capacity() - r.len() {
-                        r.reserve_exact(tail.len());
-                    }
-                    r.extend_from_slice(tail);
-                    if crate::mem::overflow_pending() {
-                        return None;
-                    }
-                    if r.len() != r.capacity() {
-                        r.shrink_to_fit();
-                    }
-                    Some(ZStr::from_buffer(r))
-                }
-            };
+            return result.finish(subject, last_end);
         }
         count = m.next(start_offset);
     }
