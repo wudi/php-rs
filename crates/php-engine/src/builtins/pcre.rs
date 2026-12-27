@@ -1002,11 +1002,7 @@ fn do_match(vm: &mut Vm, args: &mut CallArgs, global: bool) -> Zval {
         vm.arg_value_error(5, &format!("must be greater than {}", i64::MIN));
         return Zval::Null;
     }
-    let subpats = if args.len() > 2 && (*args.at(2)).is_ref() {
-        Some((*args.at(2)).clone())
-    } else {
-        None
-    };
+    let subpats = args.reference_at(2).map(Zval::Ref);
     match_impl(
         vm,
         &pce,
@@ -1308,8 +1304,6 @@ fn replace_impl(
     };
     let s: &[u8] = subject;
     let slen = s.len();
-    let literal_replacement =
-        matches!(repl, Repl::Str(r) if !r.iter().any(|&byte| byte == b'\\' || byte == b'$'));
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut m = Matcher::new(vm, pce, s);
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
@@ -1317,6 +1311,9 @@ fn replace_impl(
     let mut start_offset: usize = 0;
     let mut last_end: usize = 0;
     let mut count = m.first(0, options);
+    let literal_replacement = count >= 0
+        && limit != 0
+        && matches!(repl, Repl::Str(r) if memchr::memchr2(b'\\', b'$', r).is_none());
     loop {
         let mut piece = last_end;
         let mut goto_not_matched = false;
@@ -1516,6 +1513,9 @@ fn replace_in_subject(
             Some(subject)
         }
         _ => {
+            if let (Zval::Str(pattern), Zval::Str(text)) = (regex, replace) {
+                return pcre_replace(vm, pattern, &subject, &Repl::Str(text), limit, rc);
+            }
             let re_s = vm.to_zstr(regex).unwrap_or_default();
             let rs = vm.to_zstr(replace).unwrap_or_default();
             pcre_replace(vm, &re_s, &subject, &Repl::Str(&rs), limit, rc)
@@ -1563,9 +1563,7 @@ fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zva
             }
         }
     };
-    if args.len() > 4 {
-        set_ref(&args.at(4), Zval::Long(rc as i64));
-    }
+    args.write_reference(4, Zval::Long(rc as i64));
     ret
 }
 
@@ -1670,7 +1668,7 @@ fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut rc = 0usize;
     let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
     if supplied > 4 {
-        set_ref(&args.at(4), Zval::Long(rc as i64));
+        args.write_reference(4, Zval::Long(rc as i64));
     }
     r
 }
@@ -1718,9 +1716,7 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     }
-    if args.len() > 3 {
-        set_ref(&args.at(3), Zval::Long(rc as i64));
-    }
+    args.write_reference(3, Zval::Long(rc as i64));
     subject
 }
 

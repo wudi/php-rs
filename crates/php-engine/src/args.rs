@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::owned_vec::OwnedVec;
-use crate::zval::{Ty, ZStr, Zval};
+use crate::zval::{Ty, ZRef, ZStr, Zval};
 
 /// Argument values retain buffer provenance through storage and iteration.
 pub type ArgumentValues = OwnedVec<Zval>;
@@ -255,6 +255,26 @@ impl Arguments {
     #[inline]
     pub fn deref_value(&self, index: usize) -> Option<Zval> {
         self.inspect(index, Zval::deref)
+    }
+
+    /// Keep only the reference needed across reentry, without promoting
+    /// the other arguments to individually addressable slots.
+    #[inline]
+    pub(crate) fn reference_at(&self, index: usize) -> Option<ZRef> {
+        self.inspect(index, |value| match value {
+            Zval::Ref(r) => Some(r.clone()),
+            _ => None,
+        })?
+    }
+
+    /// An optional output may be absent or a literal default. Release the
+    /// displaced value only after the argument storage borrow has ended.
+    #[inline]
+    pub(crate) fn write_reference(&self, index: usize, value: Zval) {
+        drop(self.inspect(index, |slot| match slot {
+            Zval::Ref(r) => r.set(value),
+            _ => value,
+        }));
     }
 
     /// Avoid registering a GC root through a temporary object owner.
@@ -810,6 +830,42 @@ mod tests {
         assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
         drop(read);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn builtin_outputs_survive_stack_growth_and_pool_reuse() {
+        let output = ZRef::new(Zval::Null);
+        let mut values = ArgumentValues::try_stack_capacity(2).unwrap();
+        values.push(Zval::str("input"));
+        values.push(Zval::Ref(output.clone()));
+        let mut args = Arguments::from(values);
+        let view = args.slice(1..);
+        view.write_reference(0, Zval::Long(1));
+        assert!(args.storage.as_ref().unwrap().borrow().slots.is_empty());
+        assert!(matches!(output.get(), Zval::Long(1)));
+        args.push(Zval::Null);
+        assert!(
+            !args
+                .storage
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .backing
+                .is_on_stack()
+        );
+        let read = args.at(0);
+        view.write_reference(0, Zval::Long(2));
+        assert!(matches!(output.get(), Zval::Long(2)));
+        drop(view);
+        assert!(args.clear_for_pool());
+        assert_eq!(output.refcount(), 1);
+        let mut next = ArgumentValues::try_stack_capacity(2).unwrap();
+        next.push(Zval::Null);
+        args.refill_from_buffer(crate::value_buffer::ValueBuffer::from_values(next));
+        args.write_reference(1, Zval::Long(3));
+        assert!(matches!(output.get(), Zval::Long(2)));
+        assert!(matches!(&*read, Zval::Str(s) if s.as_bytes() == b"input"));
+        assert!(args.clear_for_pool());
     }
 
     #[test]

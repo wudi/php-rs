@@ -1083,11 +1083,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
             Zval::Str(do_subject(vm, sb, &mut count))
         }
     };
-    if args.len() > 3
-        && let Zval::Ref(rf) = &(*args.at(3))
-    {
-        rf.set(Zval::Long(count));
-    }
+    args.write_reference(3, Zval::Long(count));
     r
 }
 
@@ -1292,17 +1288,20 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
 
 fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
-    let fname = vm.current_function_name();
-    let both = format!(
-        "{fname}(): If argument #1 ($separator) is of type string, \
-         argument #2 ($array) must be of type array, null given"
-    );
+    let missing_array = |vm: &mut Vm| {
+        vm.type_error(format!(
+            "{}(): If argument #1 ($separator) is of type string, \
+             argument #2 ($array) must be of type array, null given",
+            vm.current_function_name()
+        ));
+    };
     let (sep, arr) = if has_arg(args, 1) {
         match (&a0, arg(args, 1)) {
             (Zval::Arr(a), sep) => {
                 if let Zval::Arr(_) = sep {
                     vm.type_error(format!(
-                        "{fname}(): Argument #1 ($separator) must be of type string, array given"
+                        "{}(): Argument #1 ($separator) must be of type string, array given",
+                        vm.current_function_name()
                     ));
                     return Zval::Null;
                 }
@@ -1310,7 +1309,7 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             (sep, Zval::Arr(a)) => (vm.to_zstr(sep).unwrap_or_default(), a),
             _ => {
-                vm.type_error(both);
+                missing_array(vm);
                 return Zval::Null;
             }
         }
@@ -1318,7 +1317,7 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         match &a0 {
             Zval::Arr(a) => (ZStr::empty(), a.clone()),
             _ => {
-                vm.type_error(both);
+                missing_array(vm);
                 return Zval::Null;
             }
         }
@@ -3472,7 +3471,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &CallArgs, extra: i64) -> Opti
                     max_missing = max_missing.max(wn as i64);
                     continue;
                 }
-                match (*args.at(wn)).deref() {
+                match args.deref_value(wn).unwrap() {
                     Zval::Long(w) if (0..=i32::MAX as i64).contains(&w) => width = w as usize,
                     Zval::Long(_) => {
                         vm.value_error("Width must be between 0 and 2147483647");
@@ -3514,7 +3513,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &CallArgs, extra: i64) -> Opti
                         max_missing = max_missing.max(pn as i64);
                         continue;
                     }
-                    match (*args.at(pn)).deref() {
+                    match args.deref_value(pn).unwrap() {
                         Zval::Long(p) if (-1..=i32::MAX as i64).contains(&p) => precision = p,
                         Zval::Long(_) => {
                             vm.value_error("Precision must be between -1 and 2147483647");
@@ -3589,7 +3588,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &CallArgs, extra: i64) -> Opti
             vm.value_error("Precision -1 is only supported for %g, %G, %h and %H");
             return None;
         }
-        let v = (*args.at(an)).deref();
+        let v = args.deref_value(an).unwrap();
         match spec {
             b's' => {
                 let st = vm.to_zstr(&v)?;

@@ -195,19 +195,33 @@ impl Call {
         pool: &mut crate::value_buffer::SlotPool,
         value: Zval,
     ) {
-        if self.args.capacity() == 0
-            && let FuncBody::User(oa) = &self.func.body
-            && oa.auto_globals.is_empty()
-            && !self.func.is_variadic()
-        {
-            let count = oa.num_slots as usize;
-            self.args = if self.magic_name.is_none() && !oa.is_generator {
-                pool.pending(count)
-            } else {
-                pool.acquire(count)
-            };
+        if self.args.capacity() == 0 {
+            match &self.func.body {
+                FuncBody::User(oa) if oa.auto_globals.is_empty() && !self.func.is_variadic() => {
+                    let count = oa.num_slots as usize;
+                    self.args = if self.magic_name.is_none() && !oa.is_generator {
+                        pool.pending(count)
+                    } else {
+                        pool.acquire(count)
+                    };
+                }
+                FuncBody::Builtin(_) if self.magic_name.is_none() => self.reserve_builtin_args(),
+                _ => {}
+            }
         }
         self.args.push(value);
+    }
+
+    /// Reserve short argument lists, including literal defaults, on the same
+    /// VM stack as user frames. Arguments takes ownership across reentry.
+    /// Wider lists grow onto the heap and a full stack uses normal growth.
+    #[inline]
+    fn reserve_builtin_args(&mut self) {
+        debug_assert_eq!(self.args.capacity(), 0);
+        let count = self.func.num_params().clamp(4, 8);
+        if let Some(values) = ArgumentValues::try_stack_capacity(count) {
+            self.args = crate::value_buffer::ValueBuffer::from_values(values);
+        }
     }
 }
 
@@ -1150,7 +1164,6 @@ impl Vm<'_> {
         let FuncBody::User(oa) = &call.func.body else {
             unreachable!()
         };
-        let oa = oa.clone();
         // Zero-frame execution for simple property-initializing constructors
         // (e.g., `new Node($l, $r)`, `new Add($l, $r)`, `new Lit($v)`).
         if call.is_ctor
@@ -1251,7 +1264,7 @@ impl Vm<'_> {
             && call.closure.is_none()
             && let Some(ret) =
                 oa.jit()
-                    .try_call_func(self, &call.func, &oa, call.this.as_ref(), &mut call.args)
+                    .try_call_func(self, &call.func, oa, call.this.as_ref(), &mut call.args)
         {
             if call.implicit_this
                 && let Some(receiver) = call.this.take()
@@ -1263,6 +1276,7 @@ impl Vm<'_> {
             }
             return true;
         }
+        let oa = oa.clone();
         let num_slots = oa.num_slots as usize;
         let nparams = call.func.num_params();
         let n = call.args.len();
@@ -2647,9 +2661,9 @@ impl Vm<'_> {
                 }
                 return;
             }
-            // A bundled global with exact positional arguments can enter its
-            // handler straight from the pending call. Keep the internal frame:
-            // even a fully checked signature can call PHP or raise an error.
+            // Plain positional signatures can install the internal frame
+            // directly. Resume type checks at the first coercion, with the
+            // frame visible to diagnostics and any PHP callbacks.
             if call.func.scope.is_none()
                 && call.this.is_none()
                 && call.called_scope.is_none()
@@ -2661,13 +2675,23 @@ impl Vm<'_> {
                 && !self.bailout
                 && self.sandbox.is_none()
                 && self.bundled_function_semantics(&call.func)
-                && call.checked_builtin_prefix(self) == Some(call.args.len())
+                && let Some(start) = call.checked_builtin_prefix(self)
             {
                 let call = self.frames[fi].calls.pop().unwrap();
+                let n = call.args.len();
                 let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
                 let idx = self.frames.len();
                 self.frames.push_with(init);
                 Self::fill_builtin_defaults(&mut self.frames[idx]);
+                if start != n {
+                    let frame = &self.frames[idx];
+                    let strict = frame.flags & fflags::STRICT_CALLER != 0;
+                    let func = frame.func.clone();
+                    if !self.coerce_builtin_args(&func, idx, start..n, strict, true) {
+                        self.frames.pop();
+                        return;
+                    }
+                }
                 self.run_builtin_frame(fi, idx, op.result, unused, false, None);
                 return;
             }
@@ -4359,6 +4383,44 @@ impl Vm<'_> {
         Some(std::mem::take(&mut self.nested_ret))
     }
 
+    /// A wide map row can flow straight into positional slots if sending
+    /// cannot invoke a warning handler. Otherwise snapshot the complete row
+    /// before the first send, including aliases in later arrays.
+    pub(crate) fn invoke_call_row(
+        &mut self,
+        call: &Call,
+        row: impl ExactSizeIterator<Item = Zval>,
+    ) -> Option<Zval> {
+        if call.magic_name.is_none()
+            && call.func.accepts_positional_values(row.len())
+            && self.can_enter_direct_call()
+        {
+            self.invoke_call_args(crate::builtins::array::clone_call(call), row)
+        } else {
+            let args = ArgumentValues::from_exact_iter(row);
+            self.invoke_call_values(crate::builtins::array::clone_call(call), args)
+        }
+    }
+
+    /// Check the resolved target once for a run of scalar array elements.
+    /// The evaluator checks the live VM state and value on every iteration.
+    #[inline]
+    pub(crate) fn unary_callback_builtin(&self, call: &Call) -> Option<crate::func::FastBuiltin> {
+        let func = &call.func;
+        let builtin = func.fast_builtin()?;
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
+        (call.magic_name.is_none()
+            && call.closure.is_none()
+            && call.this.is_none()
+            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
+            && func.accepts_positional_values(1)
+            && self.bundled_function_semantics(func))
+        .then_some(builtin)
+    }
+
     /// The builtin keeps the resolved callback across rows. A positional
     /// user frame can take the row directly when no send can issue a
     /// reference diagnostic. Each invocation still owns its frame and
@@ -4462,15 +4524,8 @@ impl Vm<'_> {
         }
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.
-        if direct
-            && let [value] = args.as_slice()
-            && let Some(builtin) = func.fast_builtin()
-            && call.magic_name.is_none()
-            && call.closure.is_none()
-            && call.this.is_none()
-            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
-            && func.accepts_positional_values(1)
-            && self.bundled_function_semantics(func)
+        if let [value] = args.as_slice()
+            && let Some(builtin) = self.unary_callback_builtin(call)
             && let Some(result) = self.eval_unary_scalar(builtin, value)
         {
             return Some(result);
@@ -4511,6 +4566,12 @@ impl Vm<'_> {
         {
             let extra = usize::from(n > call.func.num_params());
             call.args = self.slot_pool.pending(oa.num_slots as usize + extra);
+        } else if matches!(call.func.body, FuncBody::Builtin(_))
+            && call.args.capacity() == 0
+            && call.magic_name.is_none()
+            && args.size_hint().0 != 0
+        {
+            call.reserve_builtin_args();
         }
         for (i, v) in args.enumerate() {
             let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);

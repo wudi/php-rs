@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::args::{ArgumentValues, Arguments as CallArgs};
+use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -23,10 +23,7 @@ fn arr(args: &CallArgs, i: usize) -> ArrayHandle {
 
 /// The array behind a by-reference parameter.
 fn ref_arr(args: &CallArgs, i: usize) -> Option<ZRef> {
-    match args.get(i).as_deref() {
-        Some(Zval::Ref(r)) => Some(r.clone()),
-        _ => None,
-    }
+    args.reference_at(i)
 }
 
 fn with_ref_array<R>(r: &ZRef, f: impl FnOnce(&mut ZArray) -> R) -> Option<R> {
@@ -683,7 +680,17 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
             }
             let mut out = ZArray::with_capacity(n);
-            let start = vm.map_string_prefix(&call, &a, &mut out);
+            let start = if let Some(builtin) = vm.unary_callback_builtin(&call) {
+                // No PHP callbacks under the table borrow. A coercion or
+                // interrupt resumes at the first element still unprocessed.
+                let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
+                    out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
+                    Ok(())
+                });
+                out.len()
+            } else {
+                vm.map_string_prefix(&call, &a, &mut out)
+            };
             for position in start..n {
                 let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                     continue;
@@ -707,10 +714,8 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
-    let arrays: Vec<ArrayHandle> = args
-        .slice(1..)
-        .iter()
-        .map(|v| match v.deref() {
+    let arrays: Vec<ArrayHandle> = (1..args.len())
+        .map(|i| match arg(args, i) {
             Zval::Arr(a) => a,
             _ => ArrayHandle::new(ZArray::new()),
         })
@@ -751,10 +756,10 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let value = match &call {
             None => Zval::arr(ZArray::from_exact_values(row)),
             Some(c) => {
-                let result = if row.len() == 2 {
-                    vm.invoke_call_fixed(c, [row.next().unwrap(), row.next().unwrap()])
-                } else {
-                    vm.invoke_call_values(clone_call(c), OwnedVec::from_exact_iter(row))
+                let result = match row.len() {
+                    2 => vm.invoke_call_fixed::<2>(c, std::array::from_fn(|_| row.next().unwrap())),
+                    3 => vm.invoke_call_fixed::<3>(c, std::array::from_fn(|_| row.next().unwrap())),
+                    _ => vm.invoke_call_row(c, row),
                 };
                 let Some(value) = result else {
                     return Zval::Null;
@@ -859,7 +864,21 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         && a.try_for_each_entry(|_, v| (!v.is_ref()).then_some(()).ok_or(()))
             .is_ok()
     {
-        let mut pos = vm.filter_row_prefix(&call, &a, mode, &mut out);
+        let mut pos = if mode != 1
+            && mode != 2
+            && a.len() == a.used()
+            && let Some(builtin) = vm.unary_callback_builtin(&call)
+        {
+            let Some(processed) = a.filter_prefix(&mut out, |value| {
+                let result = vm.eval_unary_scalar(builtin, value)?;
+                filter_truth(&result)
+            }) else {
+                return Zval::arr(out);
+            };
+            processed
+        } else {
+            vm.filter_row_prefix(&call, &a, mode, &mut out)
+        };
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;
             let result = match mode {
@@ -1126,11 +1145,14 @@ fn walk(
             }
             continue;
         }
-        let mut cargs = ArgumentValues::from([Zval::Ref(er), k.to_zval()]);
-        if let Some(e) = extra {
-            cargs.push(e.clone());
+        let value = Zval::Ref(er);
+        let key = k.to_zval();
+        let failed = match extra {
+            Some(e) => vm.invoke_call_fixed(call, [value, key, e.clone()]),
+            None => vm.invoke_call_fixed(call, [value, key]),
         }
-        if vm.invoke_call_values(clone_call(call), cargs).is_none() && vm.exception.is_some() {
+        .is_none();
+        if failed && vm.exception.is_some() {
             #[cfg(all(unix, feature = "ext-ev"))]
             refresh_ev_walk_properties(r, vm);
             break;
