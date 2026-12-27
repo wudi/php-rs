@@ -3,7 +3,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pcre2_sys::*;
@@ -46,8 +46,9 @@ pub struct Pce {
     compile_options: u32,
     capture_count: u32,
     name_count: u32,
+    byte_class: Option<Box<ByteClass>>,
     subpats_table: RefCell<Option<Rc<Vec<Option<ZStr>>>>>,
-    cached_md: std::cell::Cell<(*mut pcre2_match_data_8, usize)>,
+    cached_md: Cell<(*mut pcre2_match_data_8, usize)>,
 }
 
 impl Drop for Pce {
@@ -113,6 +114,75 @@ impl Pce {
     }
 }
 
+type MatchLimits = (u32, u32, bool);
+
+/// For a single repeated byte class between absolute anchors, every
+/// successful subject proves membership of each of its bytes. A permutation
+/// or combination of those bytes follows the same successful path at a
+/// previously matched length. Leave all other searches to PCRE2.
+#[derive(Default)]
+struct ByteClass {
+    members: [Cell<u64>; 4],
+    lengths: Cell<u64>,
+    limits: Cell<Option<MatchLimits>>,
+}
+
+impl ByteClass {
+    fn recognize(pattern: &[u8], options: u32) -> Option<Box<Self>> {
+        if options & !PCRE2_DOLLAR_ENDONLY != 0 {
+            return None;
+        }
+        let body = pattern
+            .strip_prefix(b"^[")
+            .or_else(|| pattern.strip_prefix(br"\A["))?;
+        let body = match body {
+            [body @ .., b'$'] if options & PCRE2_DOLLAR_ENDONLY != 0 => body,
+            _ => body.strip_suffix(br"\z")?,
+        };
+        let [class @ .., b']', b'+' | b'*'] = body else {
+            return None;
+        };
+        // Exclude nested classes, quoted sections and any early closing
+        // bracket. PCRE2 alone interprets ranges, negation and byte values.
+        let mut class = class;
+        loop {
+            class = match class {
+                [b'\\', b'x', a, b, rest @ ..]
+                    if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() =>
+                {
+                    rest
+                }
+                [b'\\' | b'[' | b']', ..] => return None,
+                [_, rest @ ..] => rest,
+                [] => break,
+            };
+        }
+        let _metadata = crate::mem::pause();
+        Some(Box::default())
+    }
+
+    #[inline]
+    fn accepts(&self, subject: &[u8], limits: Option<MatchLimits>) -> bool {
+        self.limits.get() == limits
+            && self.lengths.get() & (1 << subject.len()) != 0
+            && subject
+                .iter()
+                .all(|&b| self.members[usize::from(b >> 6)].get() & (1 << (b & 63)) != 0)
+    }
+
+    fn remember(&self, subject: &[u8], limits: Option<MatchLimits>) {
+        // Limits affect execution, but never change class membership.
+        if self.limits.replace(limits) != limits {
+            self.lengths.set(0);
+        }
+        for &b in subject {
+            let word = &self.members[usize::from(b >> 6)];
+            word.set(word.get() | (1 << (b & 63)));
+        }
+        self.lengths.set(self.lengths.get() | (1 << subject.len()));
+    }
+}
+
 // Store bytes and native offsets only. Even a cache hit builds fresh PHP
 // captures with the current flags, without retaining strings or arrays.
 pub(crate) const SHORT_SUBJECT: usize = 64;
@@ -127,6 +197,7 @@ const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 #[derive(Clone, Copy)]
 enum ShortResult {
     Miss,
+    // A predicate success includes any required anchored nonempty retry.
     Matched,
     // Complete, nonempty, unmarked whole-match runs. These offsets
     // describe successive matches, never subgroups of a single match.
@@ -208,9 +279,12 @@ impl ShortMatch {
     fn index(pce: &Pce, subject: &[u8], prefix: u64, start: usize) -> usize {
         let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
         if subject.len() > 8 {
-            // Avoid hashing the entire tail before comparing it again.
-            // Sample a middle word too when the ends do not cover the key.
-            if subject.len() > 16 {
+            // Three words cover up to 24 bytes. Include the entire interior
+            // of longer keys so varying fields between words also select a
+            // different set. The full key comparison still decides each hit.
+            if subject.len() > 24 {
+                word ^= crate::array::hash_bytes(&subject[8..subject.len() - 8]);
+            } else if subject.len() > 16 {
                 let middle = &subject[subject.len() / 2 - 4..];
                 word ^= u64::from_le_bytes(*middle.first_chunk().unwrap()).rotate_left(23);
             }
@@ -234,7 +308,7 @@ struct Globals {
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
-    applied_limits: Option<(u32, u32, bool)>,
+    applied_limits: Option<MatchLimits>,
     jit_stack: *mut pcre2_jit_stack_8,
     /// `char_tables`: locale name -> `pcre2_maketables()`. Never freed: a
     /// compiled code keeps the pointer (`re->tables`) for its whole life.
@@ -679,8 +753,9 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         compile_options: coptions,
         capture_count,
         name_count,
+        byte_class: ByteClass::recognize(pattern, coptions),
         subpats_table: RefCell::new(None),
-        cached_md: std::cell::Cell::default(),
+        cached_md: Cell::default(),
     });
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
@@ -1136,31 +1211,61 @@ impl Globals {
         subject: &[u8],
         options: u32,
     ) -> Option<bool> {
-        let (index, cached) = self.probe_match(pce, subject, options, 0, |r| {
-            !matches!(r, ShortResult::Miss)
+        let class = if !KEEP_CAPTURES && subject.len() < u64::BITS as usize {
+            pce.byte_class.as_deref()
+        } else {
+            None
+        };
+        if class.is_some_and(|c| c.accepts(subject, self.applied_limits)) {
+            return Some(true);
+        }
+        let (index, cached) = self.probe_match(pce, subject, options, 0, |r| match r {
+            ShortResult::Miss => Some(false),
+            // A call requesting captures stops before the empty-match
+            // retry. Let the framed predicate reuse its offsets and retry.
+            ShortResult::Captures(hit) if !KEEP_CAPTURES && hit.offsets[0] == hit.offsets[1] => {
+                None
+            }
+            _ => Some(true),
         });
         if let Some(result) = cached {
-            return Some(result);
+            return result;
         }
         let mut matcher = Matcher::with_context(pce, subject, self.mctx);
         let rc = matcher.first(0, options);
-        if rc < 0 && rc != PCRE2_ERROR_NOMATCH {
+        if rc <= 0 && rc != PCRE2_ERROR_NOMATCH {
             return None;
         }
-        let matched = rc >= 0;
+        if !KEEP_CAPTURES && rc > 0 {
+            // php_pcre.c:1438 retries even a single match without a
+            // captures argument. This search can hit a live PCRE limit.
+            let ov = matcher.md.ov(rc);
+            if ov[0] == ov[1] {
+                let retry = matcher.retry_nonempty(ov[1]);
+                if retry < 0 && retry != PCRE2_ERROR_NOMATCH {
+                    return None;
+                }
+            }
+            if let Some(class) = class {
+                class.remember(subject, self.applied_limits);
+                return Some(true);
+            }
+        }
         if let Some(i) = index {
             // A positive miss probe falls through to a framed call. Keep
             // its offsets so the handler need not run the same search again.
-            let result = if !matched {
-                ShortResult::Miss
-            } else if KEEP_CAPTURES {
-                matcher.md.short_result(rc).unwrap_or(ShortResult::Matched)
+            let result = if KEEP_CAPTURES {
+                matcher.md.short_result(rc)
+            } else if rc == PCRE2_ERROR_NOMATCH {
+                Some(ShortResult::Miss)
             } else {
-                ShortResult::Matched
+                Some(ShortResult::Matched)
             };
-            self.store_match(i, pce, subject, result);
+            if let Some(result) = result {
+                self.store_match(i, pce, subject, result);
+            }
         }
-        Some(matched)
+        Some(rc >= 0)
     }
 }
 

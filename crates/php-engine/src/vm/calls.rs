@@ -111,13 +111,12 @@ impl Call {
                 return None;
             }
             let Some(ty) = &param.ty else { continue };
-            // Test the value tag directly, without converting it to Ty and
-            // dispatching on that tag a second time. References still need
-            // the type of their current target.
-            if ty.classes.is_empty()
-                && (ty.is_mixed()
-                    || ty.mask & super::typecheck::plain_type_mask(value) != 0
-                    || (value.is_ref() && ty.accepts_scalar(value.ty())))
+            // An exact builtin arm also satisfies a union with named classes.
+            // Only unmatched objects need class resolution. References still
+            // need the type of their current target.
+            if ty.is_mixed()
+                || ty.mask & super::typecheck::plain_type_mask(value) != 0
+                || (value.is_ref() && ty.accepts_scalar(value.ty()))
             {
                 continue;
             }
