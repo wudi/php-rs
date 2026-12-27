@@ -263,6 +263,32 @@ struct ShortMatch {
     result: ShortResult,
 }
 
+/// Byte-only JIT callers and PHP string owners must select the same set.
+/// A string scanned by multiple patterns can reuse its full content hash.
+#[derive(Clone, Copy)]
+enum MatchSubject<'a> {
+    Bytes(&'a [u8]),
+    String(&'a ZStr),
+}
+
+impl<'a> MatchSubject<'a> {
+    #[inline]
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::String(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn hash(self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => crate::array::hash_bytes(bytes),
+            Self::String(s) => s.array_hash(),
+        }
+    }
+}
+
 impl ShortMatch {
     #[inline]
     fn prefix(subject: &[u8]) -> u64 {
@@ -283,15 +309,14 @@ impl ShortMatch {
     }
 
     #[inline]
-    fn index(pce: &Pce, subject: &[u8], prefix: u64, start: usize) -> usize {
+    fn index(pce: &Pce, input: MatchSubject<'_>, prefix: u64, start: usize) -> usize {
+        let subject = input.bytes();
         let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
-        if subject.len() > 8 {
-            // Three words cover up to 24 bytes. Include the entire interior
-            // of longer keys so varying fields between words also select a
-            // different set. The full key comparison still decides each hit.
-            if subject.len() > 24 {
-                word ^= crate::array::hash_bytes(&subject[8..subject.len() - 8]);
-            } else if subject.len() > 16 {
+        if subject.len() > 24 {
+            word = input.hash();
+        } else if subject.len() > 8 {
+            // Three overlapping words cover up to 24 bytes.
+            if subject.len() > 16 {
                 let middle = &subject[subject.len() / 2 - 4..];
                 word ^= u64::from_le_bytes(*middle.first_chunk().unwrap()).rotate_left(23);
             }
@@ -952,11 +977,12 @@ impl MatchState {
     fn probe_match<T>(
         &mut self,
         pce: &Pce,
-        subject: &[u8],
+        input: MatchSubject<'_>,
         options: u32,
         start: usize,
         project: impl Fn(&ShortResult) -> T,
     ) -> (Option<MatchSlot>, Option<T>) {
+        let subject = input.bytes();
         if subject.len() > CACHED_SUBJECT || start > subject.len() {
             return (None, None);
         }
@@ -970,7 +996,7 @@ impl MatchState {
             })
         };
         let prefix = ShortMatch::prefix(subject);
-        let set = ShortMatch::index(pce, subject, prefix, start);
+        let set = ShortMatch::index(pce, input, prefix, start);
         let way = &mut self.recent_way[set];
         let first = 2 * set + usize::from(*way);
         let lookup = |i: usize| {
@@ -1060,15 +1086,19 @@ fn with_cached_pattern<R>(
     })
 }
 
+// Short callback transforms can keep the cache's byte offsets through
+// result construction. Literal replacements also support large subjects.
 #[derive(Default)]
-struct ReplacementSpans {
-    pairs: [(usize, usize); 8],
+struct ReplacementSpans<T> {
+    pairs: [[T; 2]; 8],
     len: usize,
 }
 
-impl ReplacementSpans {
-    fn pairs(&self) -> &[(usize, usize)] {
-        &self.pairs[..self.len]
+impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpans<T> {
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.pairs[..self.len]
+            .iter()
+            .map(|&[a, b]| (a.into(), b.into()))
     }
 
     // Only whole matches are needed for literal replacements and callbacks
@@ -1080,7 +1110,8 @@ impl ReplacementSpans {
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let (index, cached) = g.probe_match(pce, subject, options, 0, |r| *r);
+            let (index, cached) =
+                g.probe_match(pce, MatchSubject::String(subject), options, 0, |r| *r);
             let mut run = Self::default();
             match cached {
                 Some(ShortResult::Miss) => return Some(run),
@@ -1090,7 +1121,7 @@ impl ReplacementSpans {
                     }
                     run.len = usize::from(len);
                     for (pair, span) in run.pairs.iter_mut().zip(offsets) {
-                        *pair = (usize::from(span[0]), usize::from(span[1]));
+                        *pair = span.map(T::from);
                     }
                     return Some(run);
                 }
@@ -1111,7 +1142,7 @@ impl ReplacementSpans {
                 if callback && (marked || pce.capture_count != 0) {
                     return None;
                 }
-                *run.pairs.get_mut(run.len)? = (ov[0], ov[1]);
+                *run.pairs.get_mut(run.len)? = [T::try_from(ov[0]).ok()?, T::try_from(ov[1]).ok()?];
                 run.len += 1;
                 end = ov[1];
                 rc = matcher.next(end);
@@ -1127,7 +1158,7 @@ impl ReplacementSpans {
                     ShortResult::Miss
                 } else {
                     let mut offsets = [[0; 2]; SHORT_OFFSETS / 2];
-                    for (dst, &(start, end)) in offsets.iter_mut().zip(run.pairs()) {
+                    for (dst, (start, end)) in offsets.iter_mut().zip(run.pairs()) {
                         *dst = [start as u8, end as u8];
                     }
                     ShortResult::Spans {
@@ -1151,12 +1182,12 @@ pub(crate) fn cached_literal_replace(
     if memchr::memchr2(b'\\', b'$', replacement).is_some() {
         return replacement_misses(vm, regex, subject).then(|| (subject.clone(), 0));
     }
-    let run = ReplacementSpans::collect(vm, regex, subject, false)?;
+    let run = ReplacementSpans::<usize>::collect(vm, regex, subject, false)?;
     if run.len == 0 {
         return Some((subject.clone(), 0));
     }
     let mut len = subject.len();
-    for &(start, end) in run.pairs() {
+    for (start, end) in run.pairs() {
         len = (len - (end - start)).checked_add(replacement.len())?;
     }
     if !crate::mem::has_string_result_headroom(len) {
@@ -1164,7 +1195,7 @@ pub(crate) fn cached_literal_replace(
     }
     let mut out = ZStr::with_capacity(len);
     let mut copied = 0;
-    for &(start, end) in run.pairs() {
+    for (start, end) in run.pairs() {
         out.extend_from_slice(&subject[copied..start]);
         out.extend_from_slice(replacement);
         copied = end;
@@ -1181,7 +1212,7 @@ pub(crate) fn cached_callback_replace(
     subject: &ZStr,
     builtin: crate::func::FastBuiltin,
 ) -> Option<Zval> {
-    let run = ReplacementSpans::collect(vm, regex, subject, true)?;
+    let run = ReplacementSpans::<u8>::collect(vm, regex, subject, true)?;
     if run.len == 0 {
         return Some(Zval::Str(subject.clone()));
     }
@@ -1193,7 +1224,7 @@ pub(crate) fn cached_callback_replace(
     }
     let mut len = 0;
     let mut copied = 0;
-    for &(start, end) in run.pairs() {
+    for (start, end) in run.pairs() {
         let next = len + (start - copied);
         out[len..next].copy_from_slice(&subject[copied..start]);
         len = next;
@@ -1237,7 +1268,7 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
             return None;
         }
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-        let matched = g.test_pattern::<true>(pce, subject, options)?;
+        let matched = g.test_pattern::<true>(pce, MatchSubject::String(subject), options)?;
         (!matched).then_some(pce.utf())
     })
 }
@@ -1247,9 +1278,10 @@ impl MatchState {
     fn test_pattern<const KEEP_CAPTURES: bool>(
         &mut self,
         pce: &Pce,
-        subject: &[u8],
+        input: MatchSubject<'_>,
         options: u32,
     ) -> Option<bool> {
+        let subject = input.bytes();
         let class = if !KEEP_CAPTURES && subject.len() < u64::BITS as usize {
             pce.byte_class.as_deref()
         } else {
@@ -1258,7 +1290,7 @@ impl MatchState {
         if class.is_some_and(|c| c.accepts(subject, self.applied_limits)) {
             return Some(true);
         }
-        let (index, cached) = self.probe_match(pce, subject, options, 0, |r| match r {
+        let (index, cached) = self.probe_match(pce, input, options, 0, |r| match r {
             ShortResult::Miss => Some(false),
             // A call requesting captures stops before the empty-match
             // retry. Let the framed predicate reuse its offsets and retry.
@@ -1317,7 +1349,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        g.test_pattern::<false>(pce, subject, options)
+        g.test_pattern::<false>(pce, MatchSubject::Bytes(subject), options)
             .map(|matched| Zval::Long(matched.into()))
     })
 }
@@ -1342,7 +1374,13 @@ pub(crate) fn fast_preg_match_matches(
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize, |r| *r);
+        let (index, cached) = g.probe_match(
+            pce,
+            MatchSubject::Bytes(subject),
+            options,
+            start_offset as usize,
+            |r| *r,
+        );
         Some((pce.clone(), g.mctx, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
@@ -1405,14 +1443,15 @@ impl<'a> Matcher<'a> {
     fn start(
         vm: &Vm,
         pce: &'a Pce,
-        subject: &'a [u8],
+        subject: &'a ZStr,
         start: usize,
         options: u32,
     ) -> (Self, i32, Option<ShortCaptures>) {
         with_g(|g| {
             let g = &mut g.matches;
             let context = apply_match_limits(vm, g);
-            let (index, first) = g.probe_match(pce, subject, options, start, |r| *r);
+            let (index, first) =
+                g.probe_match(pce, MatchSubject::String(subject), options, start, |r| *r);
             let mut matcher = Self::with_context(pce, subject, context);
             match first {
                 Some(ShortResult::Miss) => return (matcher, PCRE2_ERROR_NOMATCH, None),
@@ -1766,7 +1805,7 @@ fn match_impl(
     } else {
         PCRE2_NO_UTF_CHECK
     };
-    let (mut m, mut count, mut cached) = Matcher::start(vm, pce, subject, start2, options);
+    let (mut m, mut count, mut cached) = Matcher::start(vm, pce, subject_str, start2, options);
     'outer: loop {
         if count >= 0 {
             if count == 0 {
@@ -1930,7 +1969,7 @@ fn get_backref(r: &[u8], w: usize) -> Option<(usize, usize)> {
 
 enum Repl<'a> {
     Str(&'a [u8]),
-    Func(&'a crate::vm::Call, i64),
+    Func(crate::vm::calls::FixedCallback<'a, 1>, i64),
 }
 
 /// Literal and callback replacements know the length of each piece. Build
@@ -2032,7 +2071,7 @@ fn replace_impl(
     let slen = s.len();
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    let (mut m, mut count, mut cached) = Matcher::start(vm, pce, s, 0, options);
+    let (mut m, mut count, mut cached) = Matcher::start(vm, pce, subject, 0, options);
     let mut result = ReplacementOutput::Unchanged;
     let mut start_offset: usize = 0;
     let mut last_end: usize = 0;
@@ -2094,11 +2133,12 @@ fn replace_impl(
                             walk_last = c;
                         }
                     }
-                    Repl::Func(call, flags) => {
+                    Repl::Func(callback, flags) => {
                         let r = if num_subpats == 1
                             && mark.is_none()
                             && flags & PREG_OFFSET_CAPTURE == 0
-                            && let Some(value) = vm.transform_single_capture(call, &s[ov[0]..ov[1]])
+                            && let Some(value) =
+                                vm.transform_single_capture(callback, &s[ov[0]..ov[1]])
                         {
                             Some(value)
                         } else {
@@ -2111,7 +2151,7 @@ fn replace_impl(
                                 mark,
                                 *flags,
                             );
-                            vm.invoke_call_fixed(call, [Zval::arr(a)])
+                            vm.invoke_fixed_callback(callback, [Zval::arr(a)])
                         };
                         let r = match r {
                             Some(Zval::Str(st)) => Some(st),
@@ -2321,7 +2361,7 @@ fn replace_in_subject_func(
     rc: &mut usize,
     flags: i64,
 ) -> Option<ZStr> {
-    let repl = Repl::Func(call, flags);
+    let repl = Repl::Func(vm.fixed_callback(call), flags);
     match regex {
         Zval::Arr(rx) => {
             let mut subject = subject;

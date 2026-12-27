@@ -265,6 +265,16 @@ impl Call {
     }
 }
 
+/// A builtin can reuse the signature and lexical scope of a resolved
+/// callback across rows. The call owns the receiver and closure throughout.
+/// Only declaration facts live here. Interrupts, coverage and stack space
+/// must be checked again after every invocation.
+pub(crate) struct FixedCallback<'a, const N: usize> {
+    call: &'a Call,
+    body: Option<&'a crate::opcode::OpArrayRef>,
+    scope: Option<Rc<ClassEntry>>,
+}
+
 /// Maximum frame depth before "Maximum call stack size" (approximation of
 /// the configured stack limit).
 pub(super) const MAX_FRAMES: usize = 50_000;
@@ -4789,34 +4799,48 @@ impl Vm<'_> {
 
     /// The argument source must be positional, with no magic trampoline.
     /// Each caller handles its own arity, receiver and extra-argument rules.
-    #[inline(always)]
+    #[inline]
+    fn positional_user_body(func: &FuncRef, n: usize) -> Option<&crate::opcode::OpArrayRef> {
+        let oa = func.op_array()?;
+        (func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC) == 0
+            && !oa.is_generator
+            && oa.auto_globals.is_empty()
+            && (n == 0 || func.accepts_positional_values(n)))
+        .then_some(oa)
+    }
+
+    #[inline]
+    fn can_invoke_direct_user(&self) -> bool {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return false;
+        }
+        self.can_enter_direct_call()
+            && !self.exiting
+            && !self.bailout
+            && !self.abandoning
+            && !crate::mem::overflow_pending()
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+    }
+
+    #[inline]
     fn direct_user_body<'f>(
         &self,
         func: &'f FuncRef,
         n: usize,
     ) -> Option<&'f crate::opcode::OpArrayRef> {
-        let oa = func.op_array()?;
-        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-        if !self.can_skip_dispatch_for_coverage() {
-            return None;
-        }
-        (func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC) == 0
-            && !oa.is_generator
-            && oa.auto_globals.is_empty()
-            && (n == 0 || func.accepts_positional_values(n))
-            && self.can_enter_direct_call()
-            && !self.exiting
-            && !self.bailout
-            && !self.abandoning
-            && !crate::mem::overflow_pending()
-            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit))
-            .then_some(oa)
+        Self::positional_user_body(func, n).filter(|_| self.can_invoke_direct_user())
     }
 
     /// A fresh one-element array can be omitted when the callback only
     /// sends its string at index zero to a resolved unary transform. Check
     /// both signatures and the live function cache before eliding the read.
-    pub(crate) fn transform_single_capture(&self, call: &Call, bytes: &[u8]) -> Option<Zval> {
+    pub(crate) fn transform_single_capture(
+        &self,
+        callback: &FixedCallback<'_, 1>,
+        bytes: &[u8],
+    ) -> Option<Zval> {
+        let call = callback.call;
         if call.magic_name.is_some() || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0) {
             return None;
         }
@@ -4876,19 +4900,40 @@ impl Vm<'_> {
         Some(builtin)
     }
 
-    /// The builtin keeps the resolved callback across rows. A positional
-    /// user frame can take the row directly when no send can issue a
-    /// reference diagnostic. Each invocation still owns its frame and
-    /// receiver, including while suspended in a fiber.
+    #[inline]
+    pub(crate) fn fixed_callback<'a, const N: usize>(
+        &self,
+        call: &'a Call,
+    ) -> FixedCallback<'a, N> {
+        let func = &call.func;
+        let body = Self::positional_user_body(func, N)
+            .filter(|_| call.magic_name.is_none() && N <= func.num_params() + 1);
+        let scope = body.and(func.scope).map(|sid| {
+            self.resolve_scope_ce(self.frames.len() - 1, sid, call.called_scope.as_ref())
+        });
+        FixedCallback { call, body, scope }
+    }
+
+    #[inline]
     pub(crate) fn invoke_call_fixed<const N: usize>(
         &mut self,
         call: &Call,
         args: [Zval; N],
     ) -> Option<Zval> {
+        self.invoke_fixed_callback(&self.fixed_callback(call), args)
+    }
+
+    /// Each invocation still owns its frame and receiver, including while
+    /// suspended in a fiber. An ineligible row follows ordinary SEND rules.
+    pub(crate) fn invoke_fixed_callback<const N: usize>(
+        &mut self,
+        callback: &FixedCallback<'_, N>,
+        args: [Zval; N],
+    ) -> Option<Zval> {
+        let call = callback.call;
         let func = &call.func;
-        if call.magic_name.is_none()
-            && let Some(oa) = self.direct_user_body(func, N)
-            && N <= func.num_params() + 1
+        if let Some(oa) = callback.body
+            && self.can_invoke_direct_user()
         {
             let fi = self.frames.len() - 1;
             if let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
@@ -4902,9 +4947,7 @@ impl Vm<'_> {
             {
                 return Some(result);
             }
-            let scope = func
-                .scope
-                .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+            let scope = &callback.scope;
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
@@ -4930,7 +4973,7 @@ impl Vm<'_> {
             } else {
                 args
             };
-            return self.invoke_fixed_frame(call, oa, scope, args);
+            return self.invoke_fixed_frame(call, oa, scope.clone(), args);
         }
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.

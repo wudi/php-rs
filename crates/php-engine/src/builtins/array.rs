@@ -11,6 +11,7 @@ use super::{arg, has_arg};
 use crate::array::{ArrayEntries, ArraySnapshot, CursorPositions, Key, ZArray};
 use crate::owned_vec::{OwnedRows, OwnedVec};
 use crate::vm::Vm;
+use crate::vm::calls::FixedCallback;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -720,11 +721,15 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             } else {
                 vm.map_string_prefix(&call, &a, &mut out)
             };
+            if start == n {
+                return Zval::arr(out);
+            }
+            let callback = vm.fixed_callback(&call);
             for position in start..n {
                 let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                     continue;
                 };
-                let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
+                let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                     return Zval::Null;
                 };
                 out.push(r);
@@ -732,11 +737,12 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::arr(out);
         }
         let mut out = ZArray::with_capacity(n);
+        let callback = vm.fixed_callback(&call);
         for position in 0..a.used() {
             let Some((key, value)) = a.map_input_at(position) else {
                 continue;
             };
-            let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
+            let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                 return Zval::Null;
             };
             out.set(key.clone(), r);
@@ -868,6 +874,12 @@ fn has_direct_references(a: &ZArray) -> bool {
     found
 }
 
+enum FilterCallback<'a> {
+    Value(FixedCallback<'a, 1>),
+    Key(FixedCallback<'a, 1>),
+    Both(FixedCallback<'a, 2>),
+}
+
 fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let [input, cb, mode] = args.deref_prefix();
     let Zval::Arr(a) = input else {
@@ -900,6 +912,11 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = prepare_cb(vm, &cb) else {
         return Zval::Null;
     };
+    let prepare = |vm: &Vm| match mode {
+        1 => FilterCallback::Both(vm.fixed_callback(&call)),
+        2 => FilterCallback::Key(vm.fixed_callback(&call)),
+        _ => FilterCallback::Value(vm.fixed_callback(&call)),
+    };
     #[cfg(not(target_os = "wasi"))]
     if vm.fiber_yielder().is_none() && !has_direct_references(&a) {
         let mut pos = if mode != 1
@@ -917,12 +934,18 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         } else {
             vm.filter_row_prefix(&call, &a, mode, &mut out)
         };
+        if pos == a.used() {
+            return Zval::arr(out);
+        }
+        let callback = prepare(vm);
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;
-            let result = match mode {
-                2 => vm.invoke_call_fixed(&call, [key_zv.clone()]),
-                1 => vm.invoke_call_fixed(&call, [value.clone(), key_zv.clone()]),
-                _ => vm.invoke_call_fixed(&call, [value.clone()]),
+            let result = match &callback {
+                FilterCallback::Value(cb) => vm.invoke_fixed_callback(cb, [value.clone()]),
+                FilterCallback::Key(cb) => vm.invoke_fixed_callback(cb, [key_zv.clone()]),
+                FilterCallback::Both(cb) => {
+                    vm.invoke_fixed_callback(cb, [value.clone(), key_zv.clone()])
+                }
             };
             let Some(r) = result else { return Zval::Null };
             let Some(keep) = filter_result(vm, &r) else {
@@ -939,11 +962,12 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
+    let callback = prepare(vm);
     for (entry, key, value) in a.filter_inputs(mode != 2) {
-        let result = match mode {
-            2 => vm.invoke_call_fixed(&call, [key_zval(&key)]),
-            1 => vm.invoke_call_fixed(&call, [value, key_zval(&key)]),
-            _ => vm.invoke_call_fixed(&call, [value]),
+        let result = match &callback {
+            FilterCallback::Key(cb) => vm.invoke_fixed_callback(cb, [key_zval(&key)]),
+            FilterCallback::Both(cb) => vm.invoke_fixed_callback(cb, [value, key_zval(&key)]),
+            FilterCallback::Value(cb) => vm.invoke_fixed_callback(cb, [value]),
         };
         let Some(r) = result else { return Zval::Null };
         let Some(keep) = filter_result(vm, &r) else {
@@ -971,11 +995,12 @@ fn array_reduce(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
+    let callback = vm.fixed_callback(&call);
     for position in 0..a.used() {
         let Some(value) = a.query_entry_at(position, |_, value| value.deref()) else {
             continue;
         };
-        let Some(r) = vm.invoke_call_fixed(&call, [acc, value]) else {
+        let Some(r) = vm.invoke_fixed_callback(&callback, [acc, value]) else {
             return Zval::Null;
         };
         acc = r;
