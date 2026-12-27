@@ -1136,31 +1136,39 @@ impl ZObj {
         Self::allocate(ce, props, Extra::None)
     }
 
+    // Keep the store lookup behind a small call boundary. The cyclic
+    // initializer can then build the object directly in its allocation
+    // without passing the property table and the whole object by value.
+    #[inline(never)]
+    fn register_handle(weak: &KernelWeak<ZObject>) -> u32 {
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            let handle = match s.pop_free() {
+                Some(h) => {
+                    s.objects[h as usize] = Some(weak.clone());
+                    h
+                }
+                None => {
+                    if s.objects.is_empty() {
+                        s.objects.push_retained(None); // handle 0 is never used
+                    }
+                    s.objects.push_retained(Some(weak.clone()));
+                    (s.objects.len() - 1) as u32
+                }
+            };
+            if !s.serials.is_empty()
+                && let Some(serial) = s.serials.get_mut(handle as usize)
+            {
+                *serial = 0;
+            }
+            handle
+        })
+    }
+
     #[inline]
     fn allocate(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
         let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
-            let handle = STORE.with(|s| {
-                let mut s = s.borrow_mut();
-                let handle = match s.pop_free() {
-                    Some(h) => {
-                        s.objects[h as usize] = Some(weak.clone());
-                        h
-                    }
-                    None => {
-                        if s.objects.is_empty() {
-                            s.objects.push_retained(None); // handle 0 is never used
-                        }
-                        s.objects.push_retained(Some(weak.clone()));
-                        (s.objects.len() - 1) as u32
-                    }
-                };
-                if !s.serials.is_empty()
-                    && let Some(serial) = s.serials.get_mut(handle as usize)
-                {
-                    *serial = 0;
-                }
-                handle
-            });
+            let handle = Self::register_handle(weak);
             ZObject {
                 handle,
                 ce,

@@ -114,29 +114,51 @@ fn hash_int(i: i64) -> u64 {
     fold_mul(i as u64 ^ 0x243f_6a88_85a3_08d3, 0x9e37_79b9_7f4a_7c15)
 }
 
-// Most array reads hit the string's cached hash. Keep the full byte loop
-// out of those callers and the monomorphized internal map operations.
+// A short key fits in the cached word together with its length. Reserve
+// the top bit to distinguish these exact encodings from longer keys.
+const EXACT_KEY: u64 = 1 << 63;
+
 #[inline(never)]
-pub(crate) const fn hash_bytes(mut bytes: &[u8]) -> u64 {
+pub(crate) const fn hash_bytes(bytes: &[u8]) -> u64 {
+    if bytes.len() >= 8 {
+        return hash_words(bytes) & !EXACT_KEY;
+    }
+    // The length occupies bits 56..58, so trailing NULs are significant.
+    // Odd multiplication modulo 2^63 and xor with a right shift are both
+    // permutations. Mix the high bytes into the low index bits without
+    // losing any information, then mark the result (also never zero).
+    let word = tail_word(bytes) | ((bytes.len() as u64) << 56);
+    let mixed = word.wrapping_mul(0x9e37_79b9_7f4a_7c15) & !EXACT_KEY;
+    let mixed = (mixed ^ (mixed >> 31)).wrapping_mul(0xa076_1d64_78bd_642f) & !EXACT_KEY;
+    EXACT_KEY | (mixed ^ (mixed >> 32))
+}
+
+#[inline]
+const fn tail_word(bytes: &[u8]) -> u64 {
+    // The two loads for 4..=7 bytes overlap with identical bits.
+    match bytes {
+        [] => 0,
+        [a] => *a as u64,
+        [a, b] => u16::from_le_bytes([*a, *b]) as u64,
+        [a, b, c] => u32::from_le_bytes([*a, *b, *c, 0]) as u64,
+        _ => {
+            let low = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+            let high = u32::from_le_bytes(*bytes.last_chunk().unwrap());
+            low as u64 | ((high as u64) << ((bytes.len() - 4) * 8))
+        }
+    }
+}
+
+// Keep the full byte loop out of the monomorphized internal map operations.
+#[inline(never)]
+const fn hash_words(mut bytes: &[u8]) -> u64 {
     let mut h = 0x1319_8a2e_0370_7344 ^ bytes.len() as u64;
     while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
         h = fold_mul(h ^ u64::from_le_bytes(*chunk), 0x9e37_79b9_7f4a_7c15);
         bytes = rest;
     }
     if !bytes.is_empty() {
-        // Pack the tail as a zero-extended little-endian word. For 4..=7
-        // bytes the two loads overlap, with identical bits at the overlap.
-        let tail = match bytes {
-            [a] => *a as u64,
-            [a, b] => u16::from_le_bytes([*a, *b]) as u64,
-            [a, b, c] => u32::from_le_bytes([*a, *b, *c, 0]) as u64,
-            _ => {
-                let low = u32::from_le_bytes(*bytes.first_chunk().unwrap());
-                let high = u32::from_le_bytes(*bytes.last_chunk().unwrap());
-                low as u64 | ((high as u64) << ((bytes.len() - 4) * 8))
-            }
-        };
-        h = fold_mul(h ^ tail, 0xa076_1d64_78bd_642f);
+        h = fold_mul(h ^ tail_word(bytes), 0xa076_1d64_78bd_642f);
     }
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
 }
@@ -190,7 +212,7 @@ impl std::hash::Hasher for FastHasher {
 
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        self.0 = fold_mul(self.0 ^ hash_bytes(bytes), 0x9e37_79b9_7f4a_7c15);
+        self.0 = fold_mul(self.0 ^ hash_words(bytes), 0x9e37_79b9_7f4a_7c15);
     }
 
     #[inline(always)]
@@ -1296,35 +1318,42 @@ impl ArrayBody {
             let pos = Self::last_string_position(buckets, key)?;
             return Some((pos, None, &buckets[pos]));
         }
-        let mut candidates = ix.candidates(key.array_hash());
-        let (slot, p) = candidates.next()?;
+        let hash = key.array_hash();
+        let (slot, p) = ix.candidates(hash).next()?;
         let bucket = &buckets[p as usize];
-        if Self::matches_string_key(bucket, key) {
+        if Self::matches_string_key(bucket, key, hash) {
             return Some((p as usize, Some(slot), bucket));
         }
-        Self::resolve_tag_collision(buckets, key, candidates)
+        let (slot, p) = Self::resolve_tag_collision(buckets, ix, key, hash)?;
+        Some((p as usize, Some(slot), &buckets[p as usize]))
     }
 
     #[inline(always)]
-    fn matches_string_key(bucket: &Bucket, key: &ZStr) -> bool {
-        bucket
-            .key
-            .string_key()
-            .is_some_and(|stored| ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key))
+    fn matches_string_key(bucket: &Bucket, key: &ZStr, hash: u64) -> bool {
+        let Some(stored) = bucket.key.string_key() else {
+            return false;
+        };
+        if ZStr::ptr_eq(stored, key) {
+            return true;
+        }
+        if hash & EXACT_KEY != 0 {
+            return stored.array_hash() == hash;
+        }
+        equal_key_bytes(stored, key)
     }
 
     /// Only a full 32-bit tag collision needs another key comparison.
-    /// Keep probing from the next slot, including past deleted entries.
+    /// Recreate the iterator here to keep its state off the common path.
     #[cold]
-    fn resolve_tag_collision<'a>(
-        buckets: &'a [Bucket],
+    fn resolve_tag_collision(
+        buckets: &[Bucket],
+        ix: &HashIndex,
         key: &ZStr,
-        mut candidates: impl Iterator<Item = (usize, u32)>,
-    ) -> Option<(usize, Option<usize>, &'a Bucket)> {
-        candidates.find_map(|(slot, p)| {
-            let bucket = &buckets[p as usize];
-            Self::matches_string_key(bucket, key).then_some((p as usize, Some(slot), bucket))
-        })
+        hash: u64,
+    ) -> Option<(usize, u32)> {
+        ix.candidates(hash)
+            .skip(1)
+            .find(|&(_, p)| Self::matches_string_key(&buckets[p as usize], key, hash))
     }
 
     #[inline]
@@ -2120,27 +2149,50 @@ mod entry_read_tests {
     use crate::zval::ZRef;
 
     #[test]
+    fn exact_key_words_preserve_length_and_every_byte_across_storage_kinds() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::new();
+        for len in 0..=8 {
+            for bit in 0..=len * 8 {
+                let mut bytes = vec![0; len];
+                if bit < len * 8 {
+                    bytes[bit / 8] = 1 << (bit % 8);
+                }
+                let key = ZStr::from_slice_fast(&bytes);
+                assert_eq!(key.array_hash() & EXACT_KEY != 0, len < 8);
+                let pos = table.len();
+                table.set(Key::Str(key), Zval::Long(pos as i64));
+                assert_eq!(table.len(), pos + 1);
+                assert_eq!(table.find_str_pos(&bytes), Some(pos));
+                let buffered = ZStr::new(bytes);
+                assert_eq!(table.find_zstr_pos(&buffered), Some(pos));
+            }
+        }
+    }
+
+    #[test]
     fn string_probe_checks_promoted_keys_and_keeps_searching_after_tag_collisions() {
         let mut table = ZArray::new();
         let key = ZStr::from_slice(b"find\0me");
         table.set(Key::Int(-1), Zval::Long(1));
-        table.set(Key::from("different"), Zval::Long(2));
+        table.set(Key::from("find\0mE"), Zval::Long(2));
+        table.set(Key::from("find\0me\0"), Zval::Long(4));
         table.set(Key::Str(key.clone()), Zval::Long(3));
         let query = ZStr::from_slice(key.as_bytes());
-        // Force the same tag for an integer, a different string and the hit.
+        // Force the same tag for an integer, a short key, a long key and the hit.
         {
             let mut body = table.body.borrow_mut();
             let ArrayData::Hash(_, index) = &mut body.data else {
                 unreachable!()
             };
             index.clear();
-            for pos in 0..3 {
+            for pos in 0..4 {
                 index.insert_unique(query.array_hash(), pos, |_| unreachable!());
             }
         }
-        assert_eq!(table.find_zstr_pos(&query), Some(2));
-        let reads = [0, 1, 2].map(|p| table.read_entry_at(p).unwrap());
-        assert_eq!(table.find_zstr_pos(&query), Some(2));
+        assert_eq!(table.find_zstr_pos(&query), Some(3));
+        let reads = [0, 1, 2, 3].map(|p| table.read_entry_at(p).unwrap());
+        assert_eq!(table.find_zstr_pos(&query), Some(3));
         assert!(matches!(
             table.query_zstr(&key, Zval::clone),
             Some(Zval::Long(3))
@@ -2215,7 +2267,7 @@ mod entry_read_tests {
                     };
                     h = fold_mul(h ^ u64::from_le_bytes(padded), factor);
                 }
-                assert_eq!(hash_bytes(bytes), fold_mul(h, 0xe703_7ed1_a0b4_28db));
+                assert_eq!(hash_words(bytes), fold_mul(h, 0xe703_7ed1_a0b4_28db));
             }
         }
     }
