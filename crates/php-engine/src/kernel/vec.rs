@@ -7,6 +7,7 @@
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -711,7 +712,7 @@ impl KernelVec<crate::array::Bucket> {
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        let (groups, tail) = self.as_slice().as_chunks::<4>();
+        let (groups, tail) = self.as_slice().as_chunks::<8>();
         for group in groups {
             // SAFETY: the destination has room for every source bucket.
             // Keep the copied bytes outside its live prefix until each
@@ -724,17 +725,11 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            let keys = group.each_ref().map(|b| b.key.counted_string_key());
-            if let [Some(a), Some(b), Some(c), Some(d)] = keys {
-                for key in [a, b, c, d] {
-                    key.retain();
-                    out.len += 1;
-                }
-            } else {
-                for bucket in group {
-                    std::mem::forget(bucket.key.inline_key().clone());
-                    out.len += 1;
-                }
+            // Use the same walk for dense and sparse runs. Cloning the
+            // inline key skips holes, integer keys and permanent strings.
+            for bucket in group {
+                std::mem::forget(bucket.key.inline_key().clone());
+                out.len += 1;
             }
         }
         for bucket in tail {
@@ -970,13 +965,17 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
         }
     }
 
-    // Both callers already handled leading scalars.
+    // The first owner can be followed by sparse temporaries. Leave
+    // already undefined slots untouched and dispatch each other tag once.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
-        if reset_non_owning_slot::<ON_STACK>(slot) {
-            continue;
-        }
         match slot {
+            Zval::Undef => {}
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                if ON_STACK {
+                    *slot = Zval::Undef;
+                }
+            }
             Zval::Str(text) => release_slot_owner!(slot, text),
             Zval::Arr(array) => release_slot_owner!(slot, array),
             Zval::Obj(object) => release_slot_owner!(slot, object),
@@ -1200,7 +1199,9 @@ impl<T> Drop for KernelIntoIter<T> {
 /// Compact 16-byte slab-backed `u64` buffer for [`crate::array::index::HashIndex`].
 pub(crate) struct KernelU64Buf {
     ptr: NonNull<u64>,
-    len: u32,
+    // Even an empty hash table has probe slots. Keeping this fact in
+    // the type lets masked probes use len - 1 without a zero-length path.
+    len: NonZeroU32,
     bin: u8,
 }
 
@@ -1210,23 +1211,27 @@ const _: () = assert!(size_of::<KernelU64Buf>() == 16);
 impl KernelU64Buf {
     #[inline]
     pub(crate) fn new_filled(len: u32, fill: u64) -> Self {
-        debug_assert!(len > 0);
+        let count = NonZeroU32::new(len).expect("hash index requires probe slots");
         let bytes = (len as usize) * size_of::<u64>();
         let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
         let ptr = raw.cast::<u64>();
         unsafe {
             slice::from_raw_parts_mut(ptr.as_ptr(), len as usize).fill(fill);
         }
-        Self { ptr, len, bin }
+        Self {
+            ptr,
+            len: count,
+            bin,
+        }
     }
 
     #[inline]
     pub(crate) fn clone_buf(&self) -> Self {
-        let bytes = (self.len as usize) * size_of::<u64>();
+        let bytes = self.len() * size_of::<u64>();
         let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
         let ptr = raw.cast::<u64>();
         unsafe {
-            ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len as usize);
+            ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len());
         }
         Self {
             ptr,
@@ -1237,24 +1242,24 @@ impl KernelU64Buf {
 
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
-        self.len as usize
+        self.len.get() as usize
     }
 
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[u64] {
-        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
     }
 
     #[inline(always)]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u64] {
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
     }
 }
 
 impl Drop for KernelU64Buf {
     #[inline]
     fn drop(&mut self) {
-        let bytes = (self.len as usize) * size_of::<u64>();
+        let bytes = self.len() * size_of::<u64>();
         unsafe { free_bytes(self.ptr.cast(), self.bin, bytes) };
     }
 }

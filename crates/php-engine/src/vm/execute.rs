@@ -8723,9 +8723,9 @@ pub(crate) fn query_plain_dimension<T>(
 pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
     match subject {
         Zval::Arr(array) => match key {
-            Zval::Long(index) => Some(array.query_int(*index, |_| ()).is_some()),
+            Zval::Long(index) => Some(array.contains_int(*index)),
             Zval::Str(name) => Some(array.contains_string_offset(name)),
-            Zval::Bool(value) => Some(array.query_int(i64::from(*value), |_| ()).is_some()),
+            Zval::Bool(value) => Some(array.contains_int(i64::from(*value))),
             Zval::Ref(reference) => array_key_exists_fast(subject, &reference.borrow()),
             _ => None,
         },

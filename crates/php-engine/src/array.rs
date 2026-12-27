@@ -49,7 +49,7 @@ impl Key {
         }
     }
     pub fn from_zstr(s: &ZStr) -> Key {
-        match numeric_key(s) {
+        match numeric_offset(s) {
             Some(i) => Key::Int(i),
             None => Key::Str(s.clone()),
         }
@@ -116,23 +116,39 @@ fn hash_int(i: i64) -> u64 {
     fold_mul(i as u64 ^ 0x243f_6a88_85a3_08d3, 0x9e37_79b9_7f4a_7c15)
 }
 
-// A short key fits in the cached word together with its length. Reserve
-// the top bit to distinguish these exact encodings from longer keys.
+// A short key and its length need only 59 bits. Keep the offset
+// classification in the same cached word as the lookup hash.
 const EXACT_KEY: u64 = 1 << 63;
+const STRING_OFFSET: u64 = 1 << 62;
+const HASH_MASK: u64 = STRING_OFFSET - 1;
+
+#[inline(always)]
+fn numeric_offset(key: &ZStr) -> Option<i64> {
+    // Zero (uncached) and possible decimal prefixes still need the PHP
+    // conversion rules. A write invalidates both facts with the hash.
+    if key.cached_array_hash() & STRING_OFFSET != 0 {
+        return None;
+    }
+    numeric_key(key)
+}
 
 #[inline]
 pub(crate) const fn hash_bytes(bytes: &[u8]) -> u64 {
+    let kind = match bytes.first() {
+        Some(b'-' | b'0'..=b'9') => 0,
+        _ => STRING_OFFSET,
+    };
     if bytes.len() >= 8 {
-        return hash_words(bytes) & !EXACT_KEY;
+        return kind | (hash_words(bytes) & HASH_MASK);
     }
     // The length occupies bits 56..58, so trailing NULs are significant.
-    // Odd multiplication modulo 2^63 and xor with a right shift are both
+    // Odd multiplication modulo 2^62 and xor with a right shift are both
     // permutations. Mix the high bytes into the low index bits without
     // losing any information, then mark the result (also never zero).
     let word = tail_word(bytes) | ((bytes.len() as u64) << 56);
-    let mixed = word.wrapping_mul(0x9e37_79b9_7f4a_7c15) & !EXACT_KEY;
-    let mixed = (mixed ^ (mixed >> 31)).wrapping_mul(0xa076_1d64_78bd_642f) & !EXACT_KEY;
-    EXACT_KEY | (mixed ^ (mixed >> 32))
+    let mixed = word.wrapping_mul(0x9e37_79b9_7f4a_7c15) & HASH_MASK;
+    let mixed = (mixed ^ (mixed >> 31)).wrapping_mul(0xa076_1d64_78bd_642f) & HASH_MASK;
+    EXACT_KEY | kind | (mixed ^ (mixed >> 32))
 }
 
 #[inline]
@@ -1358,7 +1374,7 @@ impl ArrayBody {
         let bucket = &buckets[pos as usize];
         if let Some(stored) = bucket.key.inline_string_key() {
             let matched = if hash & EXACT_KEY != 0 {
-                stored.indexed_hash() == hash
+                stored.cached_array_hash() == hash
             } else {
                 ZStr::ptr_eq(stored, key)
             };
@@ -1421,7 +1437,7 @@ impl ArrayBody {
         // A short key is fully identified by its cached word, including
         // the length. Longer keys still require identity or byte equality.
         if hash & EXACT_KEY != 0 {
-            return stored.indexed_hash() == hash;
+            return stored.cached_array_hash() == hash;
         }
         ZStr::ptr_eq(stored, key) || Self::matches_long_key(stored, key)
     }
@@ -2303,6 +2319,54 @@ mod entry_read_tests {
                 let buffered = ZStr::new(bytes);
                 assert_eq!(table.find_zstr_pos(&buffered), Some(pos));
             }
+        }
+    }
+
+    #[test]
+    fn cached_offset_classification_follows_string_mutation_and_separation() {
+        let _request = crate::RequestGuard::begin();
+        for bytes in [
+            b"".as_slice(),
+            b"0",
+            b"01",
+            b"-0",
+            b"-1",
+            b"+1",
+            b"7\0",
+            b"\xff7",
+            b"1234567",
+            b"12345678",
+            b"-9223372036854775808",
+            b"9223372036854775808",
+        ] {
+            for key in [ZStr::from_slice_fast(bytes), ZStr::new(bytes.to_vec())] {
+                let expected = Key::from_bytes(bytes);
+                assert_eq!(Key::from_zstr(&key), expected);
+                let _ = key.array_hash();
+                assert_eq!(Key::from_zstr(&key), expected);
+            }
+        }
+        let mut table = ZArray::new();
+        table.set(Key::Int(123), Zval::Long(1));
+        table.set(Key::from("x23"), Zval::Long(2));
+        for mut key in [ZStr::from_slice(b"x23"), ZStr::new(b"x23".to_vec())] {
+            assert!(table.contains_string_offset(&key));
+            assert_ne!(key.cached_array_hash() & STRING_OFFSET, 0);
+            let saved = key.clone();
+            key.set_byte_padded(0, b'1', b' ');
+            assert!(matches!(
+                table.query_string_offset(&key, Zval::clone),
+                Some(Zval::Long(1))
+            ));
+            assert!(matches!(
+                table.query_string_offset(&saved, Zval::clone),
+                Some(Zval::Long(2))
+            ));
+            drop(saved);
+            key.set_byte_padded(0, b'x', b' ');
+            assert!(table.contains_string_offset(&key));
+            key.set_byte_padded(0, b'1', b' ');
+            assert_eq!(Key::from_zstr(&key), Key::Int(123));
         }
     }
 

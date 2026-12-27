@@ -1107,12 +1107,17 @@ impl ZArray {
     /// Existence tests need only the bucket position. In particular a
     /// promoted value can stay behind its read handle even on a hit.
     #[inline]
+    pub(crate) fn contains_int(&self, key: i64) -> bool {
+        self.body.borrow().find_int_pos(key).is_some()
+    }
+
+    #[inline]
     pub(crate) fn contains_string_offset(&self, key: &ZStr) -> bool {
         let body = self.body.borrow();
         if body.n_live == 0 {
             return false;
         }
-        match super::numeric_key(key) {
+        match super::numeric_offset(key) {
             Some(index) => body.find_int_pos(index).is_some(),
             None => body.find_nonempty_zstr_entry(key).is_some(),
         }
@@ -1130,7 +1135,7 @@ impl ZArray {
         if body.n_live == 0 {
             return None;
         }
-        let value = match super::numeric_key(key) {
+        let value = match super::numeric_offset(key) {
             Some(index) => body.get_int(index)?,
             None => body.find_zstr_value(key)?,
         };

@@ -166,10 +166,10 @@ impl ZStr {
         self.compute_array_hash()
     }
 
-    /// Index insertion has already hashed the stored key. Its contents
-    /// cannot change while it belongs to the table.
+    /// Zero until hashed. An indexed key keeps its cached word because
+    /// mutation must separate from the table's string owner.
     #[inline(always)]
-    pub(crate) fn indexed_hash(&self) -> u64 {
+    pub(crate) fn cached_array_hash(&self) -> u64 {
         self.0.cached_hash()
     }
 
