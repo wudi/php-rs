@@ -99,6 +99,7 @@ use crate::zval::Zval;
 thread_local! {
     static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
+    static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_METHODS: Cell<usize> = const { Cell::new(0) };
@@ -585,10 +586,52 @@ impl OpArrayJit {
             return;
         }
         if remaining == 1 {
-            self.retry_frameless();
+            // Eager compilation can precede the first concrete receiver.
+            // A native framed run may have succeeded precisely because its
+            // property guards were compiled with the subclass layout.
+            if !self.refresh_inherited_entry(vm, frame) {
+                self.retry_frameless();
+            }
         } else {
             self.frameless_pause.set(remaining - 1);
         }
+    }
+
+    #[cold]
+    fn refresh_inherited_entry(&self, vm: &Vm<'_>, frame: &crate::vm::Frame) -> bool {
+        let (Some(receiver), Some(scope), Some(oa)) = (&frame.this, &frame.scope, &frame.oa) else {
+            return false;
+        };
+        let ce = receiver.ce();
+        // Plain subclass layouts already pass the generic property guard.
+        // Spend at most the first refresh on a guarded subclass arm. The
+        // compiler still checks the inherited slots, hooks and handlers.
+        if ce.id == scope.id
+            || ce.flags & crate::class::cflags::NONPLAIN_PROPS == 0
+            || ce.has_internal_property_handlers
+            || self.frameless_recompiles.get() != 0
+            || !matches!(&*self.frameless_state.borrow(), FramelessState::Compiled(f)
+                if FuncRef::ptr_eq(&frame.func, &f.meta.func))
+        {
+            return false;
+        }
+        self.frameless_recompiles.set(1);
+        let Some(compiled) = method_jit::compile_frameless_method(
+            vm,
+            &frame.func,
+            oa,
+            frame.scope.clone(),
+            Some(receiver),
+        ) else {
+            return false;
+        };
+        // Resolving nested calls can invalidate a shared trait op array.
+        if self.compiled_scope.get() != Self::encode_scope(Some(scope.id)) {
+            return false;
+        }
+        self.frameless_hits.set(0);
+        self.replace_frameless_state(FramelessState::Compiled(compiled));
+        true
     }
 
     fn retry_frameless(&self) {
@@ -995,20 +1038,12 @@ impl OpArrayJit {
         oa: &crate::opcode::OpArrayRef,
         scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
     ) -> FramelessCallOutcome {
-        let nargs = call.args.len();
         if self.frameless_entry.get() == 0
             || !call.args.is_on_stack()
             || call.is_ctor
             || call.dynamic
             || call.closure.is_some()
-            || call.func.hook.is_some()
-            || !Self::can_enter_frameless(vm)
-            || vm.sandbox.is_some()
         {
-            return FramelessCallOutcome::Skipped(());
-        }
-        #[cfg(feature = "ext-parallel")]
-        if vm.parallel_interrupt.is_some() {
             return FramelessCallOutcome::Skipped(());
         }
         // Materialization derives called_scope from the receiver or the
@@ -1019,39 +1054,91 @@ impl OpArrayJit {
             (None, Some(ce)) if call.func.is_static() && scope.is_some_and(|s| s.id == ce.id) => {}
             _ => return FramelessCallOutcome::Skipped(()),
         }
-        let Some((entry, slots, value_params)) =
-            self.get_or_compile_frameless(vm, &call.func, oa, scope.cloned(), call.this.as_ref())
-        else {
-            return FramelessCallOutcome::Skipped(());
-        };
-        // Matching capacity also proves the live prefix fits the frame.
-        if nargs > value_params as usize
-            || call.args.capacity() != slots as usize
-            || call
-                .args
-                .iter()
-                .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+        let nargs = call.args.len();
+        if call
+            .args
+            .iter()
+            .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
         {
             return FramelessCallOutcome::Skipped(());
         }
-
-        call.args.resize_undef(slots as usize);
-        let slots = call.args.as_mut_ptr();
+        let outcome = self.try_call_reserved(
+            vm,
+            &call.func,
+            oa,
+            scope,
+            &mut call.this,
+            call.implicit_this,
+            &mut call.args,
+            nargs,
+        );
         #[cfg(test)]
-        TEST_PENDING_ENTRIES.set(TEST_PENDING_ENTRIES.get() + 1);
-        // SAFETY: the pending call owns the initialized stack range. The VM
-        // holds the receiver until native return or transfer to a real frame.
-        // DO_FCALL has already published its continuation in the caller.
-        unsafe {
+        if !matches!(outcome, FramelessCallOutcome::Skipped(())) {
+            TEST_PENDING_ENTRIES.set(TEST_PENDING_ENTRIES.get() + 1);
+        }
+        outcome
+    }
+
+    /// A pending SEND or a committed native call has already populated the
+    /// positional prefix with defined values and published the caller IP.
+    /// Leave both owners intact on a miss so the same slots can back a Frame.
+    #[inline]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Borrow the call fields separately so a native caller needs no temporary Call"
+    )]
+    fn try_call_reserved(
+        &self,
+        vm: &mut Vm<'_>,
+        func: &FuncRef,
+        oa: &crate::opcode::OpArrayRef,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        this: &mut Option<ZObj>,
+        implicit_this: bool,
+        args: &mut crate::value_buffer::ValueBuffer,
+        nargs: usize,
+    ) -> FramelessCallOutcome {
+        if !args.is_on_stack()
+            || func.hook.is_some()
+            || !Self::can_enter_frameless(vm)
+            || vm.sandbox.is_some()
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+        #[cfg(feature = "ext-parallel")]
+        if vm.parallel_interrupt.is_some() {
+            return FramelessCallOutcome::Skipped(());
+        }
+        let Some((entry, slots, value_params)) =
+            self.get_or_compile_frameless(vm, func, oa, scope.cloned(), this.as_ref())
+        else {
+            return FramelessCallOutcome::Skipped(());
+        };
+        // A shared op array can also be reached through a method alias.
+        // A side exit must reconstruct the function that was actually called.
+        if nargs > value_params as usize
+            || args.capacity() != slots as usize
+            || !matches!(&*self.frameless_state.borrow(), FramelessState::Compiled(f)
+                if FuncRef::ptr_eq(func, &f.meta.func))
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+        args.resize_undef(slots as usize);
+        // SAFETY: the caller owns this initialized stack reservation. Native
+        // cleanup resets every slot, or materialization moves the live values
+        // and receiver into a real frame before reentering the VM.
+        let outcome = unsafe {
             Self::run_frameless(
                 vm,
                 entry,
-                slots,
-                FramelessReceiver::Call(call.this.take()),
+                args.as_mut_ptr(),
+                FramelessReceiver::Call(this.take()),
                 0,
-                abi::pack_frameless_call(0, nargs, call.implicit_this, None),
+                abi::pack_frameless_call(0, nargs, implicit_this, None),
             )
-        }
+        };
+        args.clamp_frame_len(0);
+        outcome
     }
 
     /// Execute a hot user method/function directly on `VmStack` from adjacent
@@ -2710,6 +2797,74 @@ mod tests {
             after > before,
             "Method JIT did NOT compile Scanner::step (before={before}, after={after})"
         );
+    }
+
+    #[test]
+    fn committed_arguments_survive_a_frameless_side_exit() {
+        let before = super::TEST_COMMITTED_ENTRIES.get();
+        let out = eval_php(
+            r#"<?php
+            class Meter {
+                public int $hits = 0;
+                function next(): int { return ++$this->hits; }
+                function adjust(int $value, int $fee = 2): int {
+                    if ($value === 98) throw new Exception("stop");
+                    return $value + $fee;
+                }
+                function run(): int { return $this->adjust($this->next()); }
+            }
+            $m = new Meter;
+            $total = 0;
+            for ($i = 0; $i < 120; ++$i) {
+                try { $total += $m->run(); }
+                catch (Exception $e) {
+                    echo $e->getMessage(), ':', $e->getTrace()[1]['function'], ':';
+                }
+            }
+            echo $total, ':', $m->hits;
+            "#,
+        );
+        assert_eq!(out, "stop:run:7400:120");
+        assert!(super::TEST_COMMITTED_ENTRIES.get() > before);
+    }
+
+    #[test]
+    fn inherited_entry_recovers_without_bypassing_overridden_hooks() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class ParentValue {
+                    public string $text = 'a';
+                    function read(): string { return $this->text . '!'; }
+                }
+                class ChildValue extends ParentValue {
+                    public int $unrelated { get => 1; }
+                }
+                class OverrideValue extends ParentValue {
+                    public string $text { get => 'hook'; set => $value; }
+                }
+                function fetch(ParentValue $v): string { return $v->read(); }
+                $v = new ChildValue;
+                for ($i = 0; $i < 128; ++$i) $s = fetch($v);
+                echo $s, fetch(new OverrideValue), fetch($v);
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"a!hook!a!");
+        let ce = &vm.classes[b"parentvalue".as_slice()];
+        let method = &ce.methods[b"read".as_slice()];
+        let jit = method.op_array().unwrap().jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.frameless_pause.get(), 0);
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing inherited entry");
+        };
+        assert_eq!(f.meta.consecutive_exits.get(), 0);
     }
 
     #[test]

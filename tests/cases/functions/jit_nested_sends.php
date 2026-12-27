@@ -66,3 +66,22 @@ var_dump($fiber->start());
 $src->value = 1000;
 $fiber->resume(42);
 var_dump($fiber->getReturn(), $src->log);
+
+// A nested argument must run once, with the outer call's late-bound class intact.
+class NestedScope {
+    public static function label(int $n): string { return static::class . $n; }
+    public static function forwarded(NestedInput $src): string {
+        return self::label($src->read(''));
+    }
+}
+class NestedChild extends NestedScope {}
+function nestedNamed(NestedInput $src): string {
+    return NestedChild::label($src->read(''));
+}
+$src = new NestedInput;
+for ($i = 0; $i < 120; ++$i) {
+    $named = nestedNamed($src);
+    $base = NestedScope::forwarded($src);
+    $child = NestedChild::forwarded($src);
+}
+var_dump($named, $base, $child, $src->value);

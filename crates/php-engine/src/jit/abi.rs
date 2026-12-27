@@ -2440,7 +2440,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             return 0;
         }
     }
-    let this = if target.this_obj.is_null() {
+    let mut this = if target.this_obj.is_null() {
         None
     } else if move_this {
         let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
@@ -2471,11 +2471,6 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     // graduate to the frameless ABI so subsequent calls bypass this helper.
     oa.jit()
         .maybe_compile_frameless(vm, func, oa, scope.as_ref(), this.as_ref());
-    let called_scope = this
-        .as_ref()
-        .map(|o| o.ce().clone())
-        .or_else(|| scope.clone());
-
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
@@ -2487,10 +2482,49 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     if extra {
         slots.swap(num_params, count);
     }
+    vm.frames[fi].ip = caller_resume_ip;
+    // Nested argument evaluation has committed the call. The generated
+    // caller cannot replay INIT, but a published entry can now consume the
+    // same argument reservation and resume after DO_FCALL on a side exit.
+    if must_complete
+        && !is_ctor
+        && !extra
+        && oa.jit().frameless_entry.get() != 0
+        && vm.frames.len() < vm.frames.capacity()
+        && !func.is_closure()
+        && (this.is_some() || scope.is_none() || func.is_static())
+    {
+        match oa.jit().try_call_reserved(
+            vm,
+            func,
+            oa,
+            scope.as_ref(),
+            &mut this,
+            implicit_this,
+            &mut slots,
+            argc,
+        ) {
+            super::FramelessCallOutcome::Skipped(()) => {}
+            super::FramelessCallOutcome::Unwound => return 2,
+            super::FramelessCallOutcome::Returned(value) => {
+                #[cfg(test)]
+                super::TEST_COMMITTED_ENTRIES.set(super::TEST_COMMITTED_ENTRIES.get() + 1);
+                drop(slots);
+                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    vm.run_dtors_safe();
+                }
+                return unsafe { finish_direct_call(vm, fi, target, value) };
+            }
+        }
+    }
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
     let scope_id = scope.as_ref().map(|s| s.id);
-    vm.frames[fi].ip = caller_resume_ip;
+    let called_scope = this
+        .as_ref()
+        .map(|o| o.ce().clone())
+        .or_else(|| scope.clone());
+
     let call_line = vm.frames[fi].line();
     let child_fi = vm.frames.len();
     vm.frames.push_with(|| {
@@ -2520,8 +2554,6 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
 
     let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
     let mut timeout_countdown = crate::timer::POLL_INTERVAL;
-    let mut done_val: Option<Zval> = None;
-    let mut need_execute = true;
     let jit = oa.jit();
     let outcome = if vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
         && let Some(fast_fn) = jit.fast_method_entry(scope_id)
@@ -2543,33 +2575,39 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             &mut timeout_countdown,
         )
     };
-    if let Some(outcome) = outcome {
-        match outcome {
-            crate::jit::MethodRunOutcome::Returned(output) => {
-                let used = (oa.num_slots - output.untouched) as usize;
-                vm.pop_or_recycle_frame_used(child_fi, used);
-                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-                    vm.run_dtors_safe();
-                }
-                done_val = Some(output.value);
-                need_execute = false;
+    let value = match outcome {
+        Some(super::MethodRunOutcome::Returned(output)) => {
+            let used = (oa.num_slots - output.untouched) as usize;
+            vm.pop_or_recycle_frame_used(child_fi, used);
+            if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                vm.run_dtors_safe();
             }
-            crate::jit::MethodRunOutcome::FrameDone => {
-                done_val = Some(std::mem::take(&mut vm.nested_ret));
-                need_execute = false;
-            }
-            crate::jit::MethodRunOutcome::ResumeAt(next_ip) => {
-                if vm.frames.len() > child_fi {
-                    vm.frames[child_fi].ip = next_ip as u32;
-                }
-            }
+            output.value
         }
-    }
-    if need_execute {
-        vm.execute(child_fi);
-        done_val = Some(std::mem::take(&mut vm.nested_ret));
-    }
+        Some(super::MethodRunOutcome::FrameDone) => std::mem::take(&mut vm.nested_ret),
+        resume => {
+            if let Some(super::MethodRunOutcome::ResumeAt(next_ip)) = resume
+                && vm.frames.len() > child_fi
+            {
+                vm.frames[child_fi].ip = next_ip as u32;
+            }
+            vm.execute(child_fi);
+            std::mem::take(&mut vm.nested_ret)
+        }
+    };
     vm.nested_ret = saved_nested;
+    unsafe { finish_direct_call(vm, fi, target, value) }
+}
+
+/// Both entry paths must finish at the original caller. The caller owns
+/// the initialized output slot for the entire synchronous call.
+#[inline(always)]
+unsafe fn finish_direct_call(
+    vm: &Vm<'_>,
+    fi: usize,
+    target: &FramedCallTarget,
+    value: Zval,
+) -> usize {
     if vm.exception.is_some()
         || vm.exiting
         || vm.bailout
@@ -2577,10 +2615,9 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         || vm.delayed_oom.is_some()
         || vm.frames.len() != fi + 1
     {
-        drop(done_val);
         return 2;
     }
-    unsafe { *target.out_ret = done_val.unwrap_or(Zval::Null) };
+    unsafe { *target.out_ret = value };
     1
 }
 

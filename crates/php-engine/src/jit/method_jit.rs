@@ -505,6 +505,14 @@ struct VirtualUserCall {
 }
 
 impl VirtualUserCall {
+    fn needs_called_scope(&self) -> bool {
+        self.relative_scope.is_some()
+            || self
+                .nested_user_call
+                .as_deref()
+                .is_some_and(Self::needs_called_scope)
+    }
+
     fn can_promote_into_argument(&self) -> bool {
         // Keep the pending outer call intact when a scope or receiver
         // guard can fail after earlier arguments have been evaluated.
@@ -860,11 +868,11 @@ fn emit_method_code(
             }
             if virtual_user_calls
                 .values()
-                .any(|call| call.relative_scope.is_some())
+                .any(VirtualUserCall::needs_called_scope)
                 || virtual_builtins.values().any(|v| {
                     v.nested_user_call
-                        .as_ref()
-                        .is_some_and(|c| c.relative_scope.is_some())
+                        .as_deref()
+                        .is_some_and(VirtualUserCall::needs_called_scope)
                 })
                 || oa.ops.iter().any(|op| {
                     op.code == Opcode::InstanceOf
@@ -8052,6 +8060,7 @@ fn promote_nested_user_calls(
             continue;
         }
         let op = &ops[i];
+        let mut relative_scope = None;
         let (receiver, resolved): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 && op.op1.is_unused() => {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
@@ -8109,12 +8118,23 @@ fn promote_nested_user_calls(
                     i += 1;
                     continue;
                 };
-                if op.op1.is_unused()
-                    && !((op.ext & 0xff) == fetch_class::SELF && scope_id == Some(ce_id))
-                {
-                    // Skip `static::`/`parent::` relative calls here to keep guard logic simple.
+                // The committed call packet derives the called class from
+                // the declaration. Keep inherited targets in the VM, and
+                // guard self:: forwarding before the inner call can run.
+                if item.1.scope != Some(ce_id) {
                     i += 1;
                     continue;
+                }
+                if op.op1.is_unused() {
+                    if (op.ext & 0xff) != fetch_class::SELF
+                        || scope_id != Some(ce_id)
+                        || oa.static_method_cache.get_scoped(op.jmp, ce_id, scope_id)
+                            != Some(method_idx)
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    relative_scope = Some((ce_id, ce_id));
                 }
                 (UserCallReceiver::None, vec![item])
             }
@@ -8303,7 +8323,7 @@ fn promote_nested_user_calls(
                 init_ip: i,
                 do_ip: end,
                 receiver,
-                relative_scope: None,
+                relative_scope,
                 arms: final_arms,
                 array_predicate: None,
                 megamorphic_method: None,
