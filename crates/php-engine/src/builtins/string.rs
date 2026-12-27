@@ -1214,9 +1214,23 @@ fn explode_parts(st: &ZStr, width: usize, mut matches: impl Iterator<Item = usiz
         };
         return Zval::arr(ZArray::from_exact_values(std::iter::once(Zval::Str(value))));
     };
+    // A single split (including limit=2) has a known packed size. Fill
+    // both buckets without doing an append lookup for either piece.
+    let second = matches.next();
+    if second.is_none()
+        && !crate::mem::overflow_pending()
+        && crate::mem::has_string_result_headroom(st.len())
+    {
+        let pieces = [&st[..first], &st[first + width..]];
+        return Zval::arr(ZArray::from_exact_values(
+            pieces
+                .into_iter()
+                .map(|s| Zval::Str(ZStr::from_slice_fast(s))),
+        ));
+    }
     let mut start = 0;
     let mut out = ZArray::new();
-    for end in std::iter::once(first).chain(matches) {
+    for end in std::iter::once(first).chain(second).chain(matches) {
         if crate::mem::overflow_pending() {
             return Zval::arr(out);
         }
@@ -1225,6 +1239,55 @@ fn explode_parts(st: &ZStr, width: usize, mut matches: impl Iterator<Item = usiz
     }
     out.push(Zval::Str(ZStr::from_slice_fast(&st[start..])));
     Zval::arr(out)
+}
+
+/// php_implode returns a lone string directly. With several plain strings,
+/// measure the live buckets and copy into one allocation. Neither pass can
+/// invoke PHP, so no bucket needs to be promoted to an escaping read.
+pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
+    let n = pieces.len();
+    match n {
+        0 => return Some(ZStr::empty()),
+        1 => {
+            return pieces.query_nth_value(0, |v| match v {
+                Zval::Str(s) => Some(s.clone()),
+                Zval::Ref(r) => match &*r.borrow() {
+                    Zval::Str(s) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })?;
+        }
+        _ => {}
+    }
+    let mut len = glue.len().checked_mul(n - 1)?;
+    pieces
+        .try_for_each_entry(|_, value| {
+            let Zval::Str(s) = value else { return Err(()) };
+            len = len.checked_add(s.len()).ok_or(())?;
+            Ok(())
+        })
+        .ok()?;
+    if !crate::mem::has_string_result_headroom(len) {
+        // Repeated glue can dwarf the input. Preflight PHP's exact request
+        // before a growing buffer can trip the limit at a different size.
+        // The caller's OOM guard discards the placeholder on failure.
+        if crate::mem::demand_string_bytes(len) {
+            return Some(ZStr::interned_empty());
+        }
+        return None;
+    }
+    let mut out = ZStr::with_capacity(len);
+    let mut first = true;
+    pieces.for_each_entry(|_, value| {
+        let Zval::Str(s) = value else { unreachable!() };
+        if !first {
+            out.extend_from_slice(glue);
+        }
+        out.extend_from_slice(s);
+        first = false;
+    });
+    Some(out)
 }
 
 fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1260,6 +1323,9 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     };
+    if let Some(joined) = implode_strings(&sep, &arr) {
+        return Zval::Str(joined);
+    }
     // php_implode measures its strings before allocating the result. For
     // string-only input no conversions (or user callbacks) are necessary.
     // Avoid geometric buffer growth and its transient extra allocation.

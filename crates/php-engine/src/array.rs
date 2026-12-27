@@ -442,7 +442,7 @@ impl ArrayBody {
     /// unwrapped, unless it points at this table (`$a[] = &$a`). That
     /// self-reference is shared so a later write through it is visible in
     /// every copy (bug #69376).
-    fn copy(&self, source: *const ZArray) -> ArrayBody {
+    fn copy(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
         // array_dup resets an empty copy to uninitialized minimum-size
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
@@ -472,13 +472,12 @@ impl ArrayBody {
                     }
                 }
                 ArrayData::Hash(buckets, ix) => {
-                    // Repeated unset/append cycles leave holes and consume
-                    // successive tail slots. Keep a small amount of headroom
-                    // within the logical capacity to avoid moving the entire
-                    // copy again on the second insertion.
+                    // A separating write can add a key even to a dense map.
+                    // Leave room for that insertion and, after unsets, for
+                    // replacing holes at the tail. Keep PHP's capacity intact.
                     let used = buckets.len();
                     let spare = (used - self.n_live as usize)
-                        .min(8)
+                        .clamp(usize::from(inserting), 8)
                         .min(self.bucket_capacity().saturating_sub(used));
                     let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
                     let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
@@ -596,12 +595,37 @@ impl Default for ZArray {
 }
 
 impl Drop for ArrayBody {
-    /// Nested tables would otherwise be freed by recursive drop glue, whose
-    /// per-level frame overflows the 8 MB main stack around 50k-100k nest
-    /// levels (`for (...) $a = [$a];` at shutdown). Unwrap the chain
-    /// iteratively instead, in the glue's order: forward within a table, a
-    /// child's whole subtree before the next bucket (`hash_destroy`).
     fn drop(&mut self) {
+        self.bucket_storage = None;
+        if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+            match &mut self.data {
+                ArrayData::Packed(slots) => slots.clear_scalars_no_drop(),
+                ArrayData::Hash(buckets, _) => buckets.clear_keys_only_no_val_drop(),
+            }
+            return;
+        }
+        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            return;
+        }
+        // A map of flat lists needs at most one more array drop frame.
+        // Check the child itself, since several buckets can own the same
+        // table and the last release can still destroy it.
+        let needs_stack = |v: &Zval| matches!(v, Zval::Arr(a) if !a.body.is_leaf());
+        let deep = match &self.data {
+            ArrayData::Packed(slots) => slots.iter().any(|slot| needs_stack(slot)),
+            ArrayData::Hash(buckets, _) => buckets.iter().any(|b| needs_stack(&b.val)),
+        };
+        if deep {
+            self.drop_nested();
+        }
+    }
+}
+
+impl ArrayBody {
+    /// Unwrap deep arrays iteratively in hash_destroy order. Finish each
+    /// child's whole subtree before releasing the next bucket.
+    #[inline(never)]
+    fn drop_nested(&mut self) {
         use crate::zval::Zval as Z;
 
         enum DropIter {
@@ -629,29 +653,6 @@ impl Drop for ArrayBody {
             }
         }
 
-        self.bucket_storage = None;
-        // Fast drop when no owned value or promoted value-read was ever stored:
-        // O(1) for packed arrays, and key-only drop (skipping Zval drop glue) for hash arrays.
-        if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
-            match &mut self.data {
-                ArrayData::Packed(slots) => slots.clear_scalars_no_drop(),
-                ArrayData::Hash(buckets, _) => buckets.clear_keys_only_no_val_drop(),
-            }
-            return;
-        }
-        // Fast O(1) skip when no nested array or reference was ever stored.
-        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
-            return;
-        }
-        // no nested table: the default glue is one frame deep, so skip the
-        // stack allocation (the common case)
-        let has_nested = match &self.data {
-            ArrayData::Packed(slots) => slots.iter().any(|slot| matches!(&**slot, Z::Arr(_))),
-            ArrayData::Hash(buckets, _) => buckets.iter().any(|b| matches!(&*b.val, Z::Arr(_))),
-        };
-        if !has_nested {
-            return;
-        }
         // A worker's TLS cache can release literals after the PHP heap has
         // retired. Keep the traversal stack independent of that heap.
         let mut stack = vec![DropIter::from_data(std::mem::take(&mut self.data))];
@@ -2205,7 +2206,7 @@ mod entry_read_tests {
         array.set(Key::Str(key.clone()), Zval::Ref(reference.clone()));
         // Force the iterative destruction path, including the aliased first
         // value. Copying that Ref merely to destroy it would buffer a GC root.
-        array.push(Zval::new_arr());
+        array.push(Zval::arr(ZArray::from_list(vec![Zval::new_arr()])));
         let array = ArrayHandle::new(array);
         let entry = array.read_entry_at(0).unwrap();
         let value = array.get_str(b"held-reference").unwrap();
@@ -2825,6 +2826,51 @@ mod escaping_bucket_tests {
         drop(table);
         assert_eq!(during.query(|v| matches!(v, Zval::Long(2))), Some(true));
         assert!(before.query(|_| ()).is_none());
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_assignment_separates_once_and_preserves_failed_operands() {
+        let mut table = ZArray::new();
+        for i in 0..3 {
+            table.set(Key::from(format!("key{i}").as_str()), Zval::Long(i));
+        }
+        let mut owner = ArrayHandle::new(table);
+        let snapshot = owner.clone();
+        let key = Key::from("key1");
+        assert!(!owner.try_set_shared_releasable(key.clone(), || panic!(), |_| false));
+        owner.set_hash_reset(true);
+        assert!(!owner.try_set_shared_releasable(key.clone(), || panic!(), |_| true));
+        owner.set_hash_reset(false);
+        assert!(ArrayHandle::ptr_eq(&owner, &snapshot));
+        assert!(owner.try_set_shared_releasable(Key::from("new"), || Zval::Long(3), |_| panic!()));
+        assert_eq!(snapshot.find_str_pos(b"new"), None);
+        assert_eq!(owner.find_str_pos(b"new"), Some(3));
+        {
+            let body = owner.body.borrow();
+            let ArrayData::Hash(buckets, _) = &body.data else {
+                unreachable!()
+            };
+            assert_eq!(buckets.capacity(), 4);
+        }
+        let before_update = owner.clone();
+        assert!(owner.try_set_shared_releasable(key, || Zval::Long(10), |_| true));
+        assert_eq!(owner.find_str_pos(b"key1"), Some(1));
+        assert!(matches!(
+            owner.get_str(b"key1").as_deref(),
+            Some(Zval::Long(10))
+        ));
+        assert!(matches!(
+            before_update.get_str(b"key1").as_deref(),
+            Some(Zval::Long(1))
+        ));
+        let weak = ArrayHandle::downgrade(&owner);
+        assert!(owner.try_set_shared_releasable(Key::Int(9), || Zval::Null, |_| panic!()));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(owner.next_index(), 10);
     }
 
     #[cfg(all(

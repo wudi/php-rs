@@ -15,7 +15,7 @@ use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZRef, ZStr, Zval};
 
 fn arr(args: &CallArgs, i: usize) -> ArrayHandle {
-    match args.get(i).map(|v| v.deref()) {
+    match args.deref_value(i) {
         Some(Zval::Arr(a)) => a,
         _ => ArrayHandle::new(ZArray::new()),
     }

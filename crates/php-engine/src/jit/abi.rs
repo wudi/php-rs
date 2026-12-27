@@ -3569,49 +3569,32 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
         },
         _ => return 0,
     };
-    // Fast single-lookup path for uniquely-owned arrays (avoids double lookup & key clone on update).
-    if let Some(arr) = ArrayHandle::get_mut(owner) {
-        let produce = || {
-            if move_rhs != 0 {
-                unsafe { std::mem::take(&mut *rhs_slot) }
-            } else {
-                unsafe { (&*rhs_slot).clone() }
-            }
-        };
-        let ok = match kref {
+    let produce = || {
+        if move_rhs != 0 {
+            unsafe { std::mem::take(&mut *rhs_slot) }
+        } else {
+            unsafe { (&*rhs_slot).clone() }
+        }
+    };
+    let ok = if let Some(arr) = ArrayHandle::get_mut(owner) {
+        match kref {
             KeyRef::Int(i) => {
                 arr.try_set_int_releasable(i, produce, crate::vm::execute::can_release_slot)
             }
             KeyRef::Str(s) => {
                 arr.try_set_zstr_releasable(s, produce, crate::vm::execute::can_release_slot)
             }
-        };
-        if !ok {
-            return 0;
         }
-        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-            2
-        } else {
-            1
+    } else {
+        let key = match kref {
+            KeyRef::Int(i) => Key::Int(i),
+            KeyRef::Str(s) => Key::Str(s.clone()),
         };
-    }
-    let key = match kref {
-        KeyRef::Int(i) => Key::Int(i),
-        KeyRef::Str(s) => Key::Str(s.clone()),
+        owner.try_set_shared_releasable(key, produce, crate::vm::execute::can_release_slot)
     };
-    if owner
-        .query(&key, crate::vm::execute::can_release_slot)
-        .is_some_and(|ok| !ok)
-    {
+    if !ok {
         return 0;
     }
-    let val = if move_rhs != 0 {
-        unsafe { std::mem::take(&mut *rhs_slot) }
-    } else {
-        rhs_ref.clone()
-    };
-    let arr = ArrayHandle::make_mut(owner);
-    arr.set(key, val);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 2; // mutated + overflow pending: exit JIT at next IP
     }
@@ -4365,8 +4348,9 @@ pub(crate) unsafe extern "C" fn jit_init_array(
     move_val: usize,
     out: *mut Zval,
 ) -> usize {
-    let mut body = crate::array::ZArray::new();
-    if !val_or_null.is_null() {
+    let body = if val_or_null.is_null() {
+        crate::array::ZArray::new()
+    } else {
         let vref = unsafe { &*val_or_null };
         if matches!(vref, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
             return 0;
@@ -4386,14 +4370,14 @@ pub(crate) unsafe extern "C" fn jit_init_array(
             vref.clone()
         };
         match key {
-            None => {
-                body.push(val);
-            }
+            None => crate::array::ZArray::from_exact_values(std::iter::once(val)),
             Some(k) => {
+                let mut body = crate::array::ZArray::new();
                 body.set(k, val);
+                body
             }
         }
-    }
+    };
     let handle = ArrayHandle::new(body);
     unsafe { *out = Zval::Arr(handle) };
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {

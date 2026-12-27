@@ -3119,8 +3119,8 @@ impl Vm<'_> {
             }
             (FastBuiltin::Implode, [Zval::Str(glue), Zval::Arr(a)])
             | (FastBuiltin::Join, [Zval::Str(glue), Zval::Arr(a)]) => {
-                if a.is_empty() {
-                    return Some(Zval::Str(ZStr::empty()));
+                if let Some(joined) = crate::builtins::string::implode_strings(glue, a) {
+                    return Some(Zval::Str(joined));
                 }
                 let mut out = Vec::new();
                 let gb = glue.as_bytes();

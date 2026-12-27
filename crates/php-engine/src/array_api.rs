@@ -35,6 +35,17 @@ impl ArrayStorage {
         }
     }
 
+    /// Destruction may run while another owner is editing this table.
+    /// Treat a busy or externally writable body as potentially nested.
+    #[inline]
+    pub(super) fn is_leaf(&self) -> bool {
+        self.shared.get().is_none()
+            && self
+                .inline
+                .try_borrow()
+                .is_ok_and(|body| !body.has_flag(ArrayBody::MAY_HAVE_NESTED_ARR))
+    }
+
     pub(super) fn borrow_mut(&self) -> RefMut<'_, ArrayBody> {
         match self.shared.get() {
             Some(body) => body.borrow_mut(),
@@ -193,6 +204,56 @@ impl super::ArrayHandle {
         self.clone()
     }
 
+    /// A separating assignment preserves bucket offsets. Probe before
+    /// consuming the RHS, then use that position or reserve the new bucket
+    /// while copying. The producer can only copy or move a plain operand.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_set_shared_releasable(
+        &mut self,
+        key: Key,
+        produce: impl FnOnce() -> Zval,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let pos = {
+            let body = self.body.borrow();
+            // A copy restores lookup during a sort, invalidating a miss.
+            if body.storage_flags.get() & 1 != 0 {
+                return false;
+            }
+            let pos = body.find_pos(&key);
+            if pos.is_some_and(|p| !can_release(body.val_slot(p))) {
+                return false;
+            }
+            pos
+        };
+        let value = produce();
+        if let Some(pos) = pos {
+            let displaced = {
+                let mut body = Self::make_mut(self).body.borrow_mut();
+                body.note_val(&value);
+                body.val_slot_mut_known(pos).displace(value)
+            };
+            drop(displaced);
+        } else if Self::strong_count(self) > 1 {
+            *self = Self::new_with(|| {
+                let mut copy = self.body.borrow().copy(Self::as_ptr(self), true);
+                copy.insert_missing(key, value);
+                ZArray::from_body(copy)
+            });
+        } else {
+            // Detaching weak handles moves the table without duplicating it.
+            Self::make_mut(self)
+                .body
+                .borrow_mut()
+                .insert_missing(key, value);
+        }
+        true
+    }
+
     /// Validate before separating. A nonempty COW copy preserves both
     /// bucket offsets and the complete hash index. No PHP code runs between
     /// this probe and the removal, including when detaching weak handles.
@@ -286,7 +347,7 @@ impl super::ArrayHandle {
 
 impl Clone for ZArray {
     fn clone(&self) -> Self {
-        Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self)))
+        Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self), false))
     }
 }
 
