@@ -412,6 +412,11 @@ enum VirtualInterOp {
         fallback: Operand,
         dst_tmp: u32,
     },
+    CoalesceThisProp {
+        cv: u32,
+        slot: usize,
+        dst_tmp: u32,
+    },
     /// General `Coalesce(val, L_merge) + QmAssign(fallback)` producing `dst_tmp`.
     Coalesce {
         val: Operand,
@@ -3612,6 +3617,29 @@ fn emit_method_code(
                     );
                 }
                 ip += 1;
+            }
+
+            Opcode::InitArray
+                if let Some((dst, end, keyed)) = array_prefix(oa, ip, &jump_targets) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                a.mov(ARG0, MJ_SLOTS);
+                a.mov_imm64(ARG1, std::ptr::from_ref(oa) as u64);
+                a.mov_imm64(ARG2, ip as u64);
+                a.mov_imm64(ARG3, end as u64);
+                let build = if keyed {
+                    super::abi::jit_array_prefix::<true> as *const ()
+                } else {
+                    super::abi::jit_array_prefix::<false> as *const ()
+                };
+                a.call_abs(CALL_TMP, build as usize);
+                a.cbz(RET0, slow);
+                let exit = make_dtor_exit(&mut a, &mut slow_sites, end);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, exit);
+                bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..end);
+                ip = end;
             }
 
             Opcode::InitArray if op.ext == 0 => {
@@ -7728,6 +7756,38 @@ fn analyze_virtual_user_calls(
                 allow_jump_target_at = p;
                 continue;
             }
+            // Keep the property read on the null edge. The intermediate
+            // fetch and QM_ASSIGN collapse into a single owned argument.
+            if p + 3 < max_end
+                && cur.code == Opcode::Coalesce
+                && cur.jmp as usize == p + 3
+                && let Operand::Cv(cv) = cur.op1
+                && let Operand::Tmp(dst) = cur.result
+                && !jump_targets[p + 1..=p + 2].contains(&true)
+                && let fetch = &ops[p + 1]
+                && fetch.code == Opcode::FetchObjR
+                && fetch.op1.is_unused()
+                && let Operand::Tmp(scratch) = fetch.result
+                && ops[p + 2].code == Opcode::QmAssign
+                && ops[p + 2].op1 == fetch.result
+                && ops[p + 2].result == cur.result
+                && !produced_tmps.contains(&dst)
+                && !produced_tmps.contains(&scratch)
+                && let Some(slot) = declared_this_prop_slot(scope_id, fetch.op2, literals)
+            {
+                produced_tmps.push(dst);
+                if scratch != dst {
+                    produced_tmps.push(scratch);
+                }
+                inter_ops.push(VirtualInterOp::CoalesceThisProp {
+                    cv,
+                    slot,
+                    dst_tmp: dst,
+                });
+                p += 3;
+                allow_jump_target_at = p;
+                continue;
+            }
             // Recognize general `Coalesce(val, p+2) + QmAssign(fallback)` inside arg list.
             if p + 2 < max_end
                 && cur.code == Opcode::Coalesce
@@ -9282,6 +9342,34 @@ fn emit_virtual_inter_ops(
                 a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
                 a.call_abs(CALL_TMP, jit_coalesce_dim as *const () as usize);
                 a.cbz(RET0, lbl_abort);
+            }
+            VirtualInterOp::CoalesceThisProp { cv, slot, dst_tmp } => {
+                let fetch = a.label();
+                let selected = a.label();
+                a.ldp_slot(RET0, RET1, MJ_SLOTS, *cv, MJ_SCR3);
+                a.uxtb(MJ_SCR3, RET0);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+                a.b_cond(Cond::Eq, fetch);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_null as u16);
+                a.b_cond(Cond::Ne, selected);
+                a.bind(fetch);
+                a.cbz(MJ_THIS_PROPS, lbl_abort);
+                a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_abort);
+                a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, *slot as u32, MJ_SCR3);
+                a.uxtb(MJ_SCR3, RET0);
+                a.bind(selected);
+                // A later send can still abort. Dropping a speculative array
+                // or object could publish a possible GC root before replay.
+                let plain = (abi.scalar_tag_mask | 0xffff) & !(1 << abi.tag_undef);
+                a.branch_tag(MJ_SCR3, plain, MJ_SCR1, OutsideMask(lbl_abort));
+                let store = a.label();
+                a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR1, InMask(store));
+                a.bl(lbl_stub_clone);
+                a.bind(store);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
             }
             VirtualInterOp::Coalesce {
                 val,
@@ -11986,6 +12074,62 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
         action: SlowAction::Exit,
     });
     label
+}
+
+/// Select a straight-line prefix of a literal. Stop at the first computed
+/// key, duplicate, reference or expression with its own bytecode. A partial
+/// table remains an ordinary array for the rest of the expression.
+fn array_prefix(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<(u32, usize, bool)> {
+    let init = &oa.ops[ip];
+    let Operand::Tmp(dst) = init.result else {
+        return None;
+    };
+    let keyed = !init.op2.is_unused();
+    let capacity = (init.ext >> 1) as usize;
+    // Bound both the compile-time uniqueness scan and the allocation made
+    // without an intervening opcode event check.
+    if capacity > 64 || init.ext & 1 != 0 {
+        return None;
+    }
+    let mut end = ip;
+    for op in oa.ops[ip..].iter().take(64) {
+        if end != ip
+            && (op.code != Opcode::AddArrayElement
+                || op.ext != 0
+                || op.result != init.result
+                || targets[end])
+        {
+            break;
+        }
+        let prefix = &oa.ops[ip..end];
+        match op.op1 {
+            Operand::Const(i)
+                if !matches!(
+                    oa.literals[i as usize],
+                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+                ) => {}
+            Operand::Cv(_) => {}
+            Operand::Tmp(t) if t != dst && !prefix.iter().any(|prev| prev.op1 == op.op1) => {}
+            _ => break,
+        }
+        if keyed {
+            let Operand::Const(i) = op.op2 else { break };
+            let Zval::Str(key) = &oa.literals[i as usize] else {
+                break;
+            };
+            if crate::array::numeric_key(key).is_some() || prefix.iter().any(|prev| {
+                matches!(prev.op2, Operand::Const(j) if matches!(&oa.literals[j as usize], Zval::Str(k) if k == key))
+            }) {
+                break;
+            }
+        } else if !op.op2.is_unused() {
+            break;
+        }
+        end += 1;
+    }
+    let count = end - ip;
+    // The packed builder derives its capacity from the supplied values.
+    (count >= 2 && (keyed || count >= capacity)).then_some((dst, end, keyed))
 }
 
 /// Merge a closure declaration, its value captures and its positional

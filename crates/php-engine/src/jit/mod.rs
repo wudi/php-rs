@@ -103,6 +103,9 @@ thread_local! {
     static TEST_CLOSURE_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static TEST_ARRAY_PREFIXES: Cell<usize> = const { Cell::new(0) };
+    static TEST_RESERVED_CTORS: Cell<usize> = const { Cell::new(0) };
+    static TEST_PREPARED_METHODS: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_FRAMES: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
@@ -1098,7 +1101,6 @@ impl OpArrayJit {
     ) -> FramelessCallOutcome {
         if self.frameless_entry.get() == 0
             || !call.args.is_on_stack()
-            || call.is_ctor
             || call.dynamic
             || call.closure.is_some()
         {
@@ -1127,6 +1129,7 @@ impl OpArrayJit {
             scope,
             &mut call.this,
             call.implicit_this,
+            call.is_ctor,
             &mut call.args,
             nargs,
         );
@@ -1153,6 +1156,7 @@ impl OpArrayJit {
         scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
         this: &mut Option<ZObj>,
         implicit_this: bool,
+        is_ctor: bool,
         args: &mut crate::value_buffer::ValueBuffer,
         nargs: usize,
     ) -> FramelessCallOutcome {
@@ -1192,7 +1196,7 @@ impl OpArrayJit {
                 args.as_mut_ptr(),
                 FramelessReceiver::Call(this.take()),
                 0,
-                abi::pack_frameless_call(0, nargs, implicit_this, None),
+                abi::reserved_call_info(nargs, implicit_this, is_ctor),
             )
         };
         args.clamp_frame_len(0);
@@ -3252,6 +3256,40 @@ mod tests {
             panic!("missing inherited entry");
         };
         assert_eq!(f.meta.exit_score.get(), 0);
+    }
+
+    #[test]
+    fn compiled_calls_take_prepared_arrays_and_constructor_receivers() {
+        let ctors = super::TEST_RESERVED_CTORS.get();
+        let frames = super::TEST_PREPARED_METHODS.get();
+        let arrays = super::TEST_ARRAY_PREFIXES.get();
+        let out = eval_php(
+            r#"<?php
+            class Row {
+                public int $value;
+                function __construct(array $row, int $offset = 2) {
+                    if ($row[0] < 0) throw new Exception('negative');
+                    $this->value = $row[1] + $offset;
+                }
+                function record($fields) {
+                    static $calls = 0;
+                    return ++$calls + $fields['value'];
+                }
+            }
+            class Sample extends Row {}
+            function build($n) {
+                $obj = new Sample([$n, $n]);
+                return $obj->record(['value' => $obj->value, 'n' => $n]);
+            }
+            for ($i = 0; $i < 150; ++$i) $value = build($i);
+            try { build(-1); } catch (Exception $e) { echo $e->getMessage(), ':'; }
+            echo $value, ':', build(0);
+            "#,
+        );
+        assert_eq!(out, "negative:301:153");
+        assert!(super::TEST_RESERVED_CTORS.get() > ctors);
+        assert!(super::TEST_PREPARED_METHODS.get() > frames);
+        assert!(super::TEST_ARRAY_PREFIXES.get() - arrays > 200);
     }
 
     #[test]
