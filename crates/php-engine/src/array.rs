@@ -1313,7 +1313,7 @@ impl ArrayBody {
     #[inline(never)]
     fn find_zstr_value(&self, key: &ZStr) -> Option<&Zval> {
         let (_, _, bucket) = self.find_nonempty_zstr_entry(key)?;
-        Some(&bucket.val)
+        Some(bucket.val.indexed_value())
     }
 
     /// The index slot can be reused by an immediate unset. Duplicate
@@ -2287,6 +2287,33 @@ mod entry_read_tests {
             Some(Zval::Long(3))
         ));
         drop(reads);
+    }
+
+    #[test]
+    fn indexed_string_reads_follow_replacement_while_a_snapshot_is_held() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"field\0name");
+        let text = ZStr::from_slice(b"original");
+        let mut table = ZArray::new();
+        table.set(Key::Str(key.clone()), Zval::Str(text.clone()));
+        let held = table.read_entry_at(0).unwrap();
+        let query = ZStr::from_slice(key.as_bytes());
+        assert_eq!(
+            table.query_zstr(
+                &query,
+                |v| matches!(v, Zval::Str(s) if ZStr::ptr_eq(s, &text))
+            ),
+            Some(true)
+        );
+        assert_eq!(text.rc_count(), 2);
+        drop(table.native_replace(Key::Str(query.clone()), Zval::Long(42)));
+        assert!(matches!(
+            table.query_zstr(&query, Zval::clone),
+            Some(Zval::Long(42))
+        ));
+        assert!(matches!(held.value(), Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+        drop(held);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

@@ -1254,6 +1254,12 @@ impl ZObj {
     pub fn refcount(&self) -> usize {
         KernelRc::strong_count(&self.0)
     }
+    /// Releasing one such owner neither destroys the object nor registers
+    /// another GC root. The check is valid only for the immediate release.
+    #[inline(always)]
+    pub(crate) fn is_buffered_and_shared(&self) -> bool {
+        self.0.gc_idx.get() != 0 && self.refcount() > 1
+    }
     pub fn flags(&self) -> u32 {
         self.0.flags.get()
     }
@@ -1798,6 +1804,31 @@ mod tests {
         assert_eq!(crate::vm::gc::status().3, 0);
         assert_eq!(object.refcount(), 1);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn stack_cleanup_rechecks_buffered_objects_before_the_last_owner() {
+        use crate::kernel::vec::reset_stack_values;
+
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        object.set_flag(oflags::NATIVE_DTOR);
+        let handle = object.handle();
+        let mut first = [Zval::Obj(object.clone())];
+        assert!(!object.is_buffered_and_shared());
+        reset_stack_values(&mut first);
+        assert_eq!(crate::vm::gc::status().3, 1);
+        assert!(!object.is_buffered_and_shared());
+        let second = object.clone();
+        assert!(object.is_buffered_and_shared());
+        let mut slots = [Zval::Obj(object), Zval::Long(1), Zval::Obj(second)];
+        reset_stack_values(&mut slots);
+        assert!(slots.iter().all(Zval::is_undef));
+        let queue = take_dtor_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].handle, handle);
+        drop(queue);
+        assert_eq!(crate::vm::gc::status().3, 0);
     }
 
     #[test]

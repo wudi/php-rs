@@ -127,14 +127,40 @@ impl<T: ArrayPayload> ArraySlot<T> {
 }
 
 impl ArraySlot<crate::array::Key> {
-    /// The index also covers keys promoted by a held read.
+    /// Test the common inline string directly. An integer with the same
+    /// index tag is a miss, but a promoted key still needs comparison.
     #[inline(always)]
     pub(crate) fn string_key(&self) -> Option<&crate::zval::ZStr> {
+        use crate::array::Key;
+        if let Repr::Inline(Key::Str(text)) = &self.0 {
+            return Some(text);
+        }
+        self.other_string_key()
+    }
+
+    #[cold]
+    fn other_string_key(&self) -> Option<&crate::zval::ZStr> {
         use crate::array::Key;
         match &**self {
             Key::Str(s) => Some(s),
             Key::Int(_) => None,
         }
+    }
+
+    /// Only scalar tables with no promoted slots use the bulk key walk.
+    /// Integer keys include the placeholders left by interior deletions.
+    #[inline(always)]
+    pub(crate) fn scalar_string_key(&self) -> Option<&crate::zval::ZStr> {
+        debug_assert!(self.is_inline());
+        match &self.0 {
+            Repr::Inline(crate::array::Key::Str(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self.0, Repr::Inline(_))
     }
 
     /// Bulk copies are only valid before slot promotion. Validate the
@@ -149,6 +175,20 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// The index normally points directly at a live inline value.
+    #[inline(always)]
+    pub(crate) fn indexed_value(&self) -> &crate::zval::Zval {
+        if let Repr::Inline(value) = &self.0 {
+            return value;
+        }
+        self.other_indexed_value()
+    }
+
+    #[cold]
+    fn other_indexed_value(&self) -> &crate::zval::Zval {
+        self
+    }
+
     /// Position scans need only the tag. Avoid projecting holes to a
     /// borrowed sentinel and then inspecting that sentinel a second time.
     #[inline(always)]

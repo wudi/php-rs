@@ -699,7 +699,7 @@ impl KernelVec<crate::array::Bucket> {
                 );
                 // Inspect the tag in place. Integer keys (including holes)
                 // have no owner to move out of the detached bucket.
-                if let crate::array::Key::Str(text) = b.key.inline_key() {
+                if let Some(text) = b.key.scalar_string_key() {
                     drop(ptr::read(text));
                 }
             }
@@ -718,30 +718,26 @@ impl KernelVec<crate::array::Bucket> {
         }
     }
 
-    /// Retain the key while copying its bucket, avoiding a second pass over
-    /// the destination. Every value must be an inline scalar or a hole.
+    /// Copy the entire run, including holes, then retain the string keys
+    /// from the source. Every value must be an inline scalar or a hole.
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        // Retain independent keys together, then transfer a whole run of
-        // consecutive buckets. Holes keep their offsets and have no owner.
+        // SAFETY: the new allocation has room for the full source. Keep
+        // the copies outside the live prefix until their owners have been
+        // acquired, so unwind only drops completed groups.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // Validate the whole group first. No owning handle needs to
-            // survive the next slot's representation check on unwind.
-            let keys = group.each_ref().map(|b| b.key.inline_key());
-            let retained = keys.map(Clone::clone);
-            // SAFETY: the destination has room for all source buckets.
-            // Each retained key becomes the owner in its copied bucket.
-            unsafe { ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4) };
+            // Check all four tags before retaining anything. A single
+            // branch protects the raw copy from duplicating an Rc slot.
+            assert!(group.iter().fold(true, |ok, b| ok & b.key.is_inline()));
+            let retained = group.each_ref().map(|b| b.key.scalar_string_key().cloned());
             std::mem::forget(retained);
             out.len += 4;
         }
         for bucket in tail {
-            let key = bucket.key.inline_key().clone();
-            // SAFETY: same as above for the final partial group.
-            unsafe { ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1) };
-            std::mem::forget(key);
+            std::mem::forget(bucket.key.inline_key().clone());
             out.len += 1;
         }
         out
@@ -841,9 +837,10 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
     &mut slots[..used]
 }
 
-/// A stack reservation must read as Undef on reuse. Non-final strings
-/// and arrays can only decrement a count. Enter guarded cleanup before
-/// the first release that could run a destructor or retire an allocation.
+/// A stack reservation must read as Undef on reuse. Non-final strings,
+/// arrays and already buffered objects can only decrement a count.
+/// Enter guarded cleanup before a release can run a destructor or retire
+/// an allocation.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     // A short frame fits in two groups of four tags. Walk it once in
@@ -873,6 +870,12 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
                     unreachable!()
                 };
                 drop(array);
+            }
+            Zval::Obj(object) if object.is_buffered_and_shared() => {
+                let Zval::Obj(object) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                drop(object);
             }
             _ => return reset_slot_owners::<true>(&mut live[i..]),
         }

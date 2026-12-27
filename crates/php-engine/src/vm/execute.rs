@@ -1666,7 +1666,7 @@ pub(crate) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
 pub(crate) fn can_release_slot(slot: &Zval) -> bool {
     match slot {
         Zval::Arr(a) => ArrayHandle::strong_count(a) > 1,
-        Zval::Obj(o) => o.gc_idx.get() != 0 && o.refcount() > 1,
+        Zval::Obj(o) => o.is_buffered_and_shared(),
         _ => slot_is_safe_overwrite(slot),
     }
 }
