@@ -462,6 +462,10 @@ struct InlinedLeafCall {
 enum UserCallReceiver {
     None,
     This,
+    /// A non-static self:: or parent:: call keeps the runtime receiver.
+    Forwarded(ClassId),
+    /// Named static dispatch to an ancestor's declaration.
+    InheritedStatic(ClassId),
     Cv(u32),
     /// `InitMethodCall` on an object held in `Tmp(tmp)` (e.g., `$this->prop->method(...)`).
     Tmp(u32),
@@ -498,6 +502,17 @@ struct VirtualUserCall {
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
     nested_user_call: Option<Box<VirtualUserCall>>,
+}
+
+impl VirtualUserCall {
+    fn can_promote_into_argument(&self) -> bool {
+        // Keep the pending outer call intact when a scope or receiver
+        // guard can fail after earlier arguments have been evaluated.
+        !matches!(
+            self.receiver,
+            UserCallReceiver::Forwarded(_) | UserCallReceiver::InheritedStatic(_)
+        )
+    }
 }
 
 /// Collect distinct `FeResetR` iterator tmp slots in `oa` (at most `MAX_INLINE_FE_ITERS`).
@@ -4626,13 +4641,8 @@ fn emit_method_code(
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, slow);
                         a.cbnz(RET0, lbl_true);
-                    } else if op.op2.is_unused()
-                        && (op.ext & 0xff) == fetch_class::STATIC
-                        && !mode.is_frameless()
-                    {
-                        a.ldr(MJ_SCR3, SP, OFF_CALLED_SCOPE);
-                        a.cbz(MJ_SCR3, slow);
-                        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
+                    } else if op.op2.is_unused() && (op.ext & 0xff) == fetch_class::STATIC {
+                        emit_called_class(&mut a, abi, mode, scope_id, slow);
                         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR4);
                         a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
                         a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
@@ -6524,7 +6534,9 @@ fn emit_inlined_leaf_call(
             a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
             a.str(MJ_SCR0, SP, OFF_CV_OBJ);
         }
-        UserCallReceiver::DynamicClosureCv(_)
+        UserCallReceiver::Forwarded(_)
+        | UserCallReceiver::InheritedStatic(_)
+        | UserCallReceiver::DynamicClosureCv(_)
         | UserCallReceiver::DynamicClosureTmp(_)
         | UserCallReceiver::InitProps { .. }
         | UserCallReceiver::NewObject { .. } => {
@@ -6767,6 +6779,49 @@ pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
         && func.accepts_positional_values(func.required as usize)
 }
 
+/// A literal self:: or parent:: can name an instance method without
+/// consulting the receiver's overrides. Only use declarations on the
+/// lookup class itself, with visibility proven by the lexical relationship.
+fn forwarded_instance_method(
+    oa: &OpArray,
+    ip: usize,
+    scope: ClassId,
+    mode: EmitMode,
+) -> Option<ResolvedUserCall> {
+    let op = &oa.ops[ip];
+    let Operand::Const(ci) = op.op2 else {
+        return None;
+    };
+    let Zval::Str(name) = oa.literals.get(ci as usize)? else {
+        return None;
+    };
+    crate::opcode::adjacent_call_end(&oa.ops, ip)?;
+    let lexical = crate::class::class_by_id(scope);
+    let target = match op.ext & 0xff {
+        fetch_class::SELF => &lexical,
+        fetch_class::PARENT => lexical.parent.as_ref()?,
+        _ => return None,
+    };
+    let method = target.methods.get(&name.to_ascii_lowercase())?;
+    if target.is_trait()
+        || target.is_interface()
+        || method.flags & (acc::STATIC | acc::CTOR | acc::CHANGED) != 0
+        || method.scope != Some(target.id)
+        || (method.visibility() == acc::PRIVATE && target.id != scope)
+    {
+        return None;
+    }
+    let FuncBody::User(body) = &method.body else {
+        return None;
+    };
+    if !is_frameless_eligible(method, body)
+        && (mode.is_frameless() || !is_framed_direct_eligible(method, body))
+    {
+        return None;
+    }
+    Some((None, method.clone(), body.clone()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_virtual_user_calls(
     vm: &Vm<'_>,
@@ -6903,6 +6958,13 @@ fn analyze_virtual_user_calls(
                 }
                 (recv, resolved)
             }
+            Opcode::InitStaticMethodCall
+                if op.op1.is_unused()
+                    && let Some(scope) = scope_id
+                    && let Some(item) = forwarded_instance_method(oa, i, scope, mode) =>
+            {
+                (UserCallReceiver::Forwarded(scope), vec![item])
+            }
             Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
@@ -6935,7 +6997,6 @@ fn analyze_virtual_user_calls(
                 let Some(item) = crate::class::query_class_by_id(ce_id, |ce| {
                     let (_, m) = ce.methods.get_index(method_idx)?;
                     if m.flags & acc::STATIC != 0
-                        && m.scope == Some(ce.id)
                         && let FuncBody::User(callee_oa) = &m.body
                         && (is_frameless_eligible(m, callee_oa)
                             || (!mode.is_frameless() && is_framed_direct_eligible(m, callee_oa)))
@@ -6949,7 +7010,22 @@ fn analyze_virtual_user_calls(
                     i += 1;
                     continue;
                 };
-                (UserCallReceiver::None, vec![item])
+                let receiver = if item.1.scope == Some(ce_id) {
+                    UserCallReceiver::None
+                } else {
+                    // Keep relative forwarding and unrepresentable class IDs
+                    // on the VM path. A named cache hit already proves visibility.
+                    if !matches!(op.op1, Operand::Const(_))
+                        || crate::opcode::adjacent_call_end(ops, i).is_none()
+                        || ce_id as usize > super::abi::CALL_CONTEXT_MASK
+                        || !is_frameless_eligible(&item.1, &item.2)
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    UserCallReceiver::InheritedStatic(ce_id)
+                };
+                (receiver, vec![item])
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                 let Some(func) = oa.cached_function(i) else {
@@ -7869,6 +7945,7 @@ fn promote_nested_builtin_calls(
             }
             if nested_ip.is_none()
                 && let Some(inner) = virtual_user_calls.get(&p)
+                && inner.can_promote_into_argument()
                 && inner.do_ip + 1 < max_end
                 && !jump_targets[inner.do_ip + 1]
                 && let Operand::Tmp(dst_tmp) = ops[inner.do_ip].result
@@ -8081,6 +8158,7 @@ fn promote_nested_user_calls(
             }
             if nested_ip.is_none()
                 && let Some(inner) = virtual_user_calls.get(&p)
+                && inner.can_promote_into_argument()
                 && inner.do_ip + 1 < max_end
                 && !jump_targets[inner.do_ip + 1]
                 && let Operand::Tmp(dst_tmp) = ops[inner.do_ip].result
@@ -9466,23 +9544,10 @@ fn emit_virtual_user_call(
     if let Some((scope, called)) = ucall.relative_scope {
         // Check before producing any argument temporaries. A miss resumes
         // at INIT with the original caller and all operands intact.
-        if mode.is_frameless() {
-            // Match push_materialized_frameless_frame: a receiver supplies
-            // the called class, otherwise the declared scope does.
-            let matched = a.label();
-            a.cbz(MJ_THIS, if scope == called { matched } else { slow_init });
-            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
-            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.mov_imm64(MJ_SCR1, called as u64);
-            a.cmp_w(MJ_SCR0, MJ_SCR1);
-            a.b_cond(Cond::Ne, slow_init);
-            a.bind(matched);
-        } else {
-            a.ldr(MJ_SCR0, SP, OFF_CALLED_SCOPE);
-            a.mov_imm64(MJ_SCR1, called as u64 + 1);
-            a.cmp(MJ_SCR0, MJ_SCR1);
-            a.b_cond(Cond::Ne, slow_init);
-        }
+        emit_called_class(a, abi, mode, Some(scope), slow_init);
+        a.mov_imm64(MJ_SCR1, called as u64);
+        a.cmp_w(MJ_SCR3, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow_init);
     }
     let do_op = &ops[ucall.do_ip];
     let result_unused =
@@ -9542,13 +9607,13 @@ fn emit_virtual_user_call(
             arm.callee_num_slots as u64
         }
     };
-    // Relative static arms already checked the live called class above.
-    // Analysis requires the target to declare the method on that same
-    // class, which is the called scope constructed by the framed helper.
+    // The framed helper derives the called scope from the declaration.
+    // If an inherited entry is paused, bail out before evaluating arguments.
     let allow_framed_direct = !mode.is_frameless()
         && matches!(
             ucall.receiver,
             UserCallReceiver::None
+                | UserCallReceiver::Forwarded(_)
                 | UserCallReceiver::This
                 | UserCallReceiver::Cv(_)
                 | UserCallReceiver::Tmp(_)
@@ -9672,10 +9737,24 @@ fn emit_virtual_user_call(
     }
 
     match ucall.receiver {
-        UserCallReceiver::None => {
+        UserCallReceiver::None
+        | UserCallReceiver::InheritedStatic(_)
+        | UserCallReceiver::Forwarded(_) => {
             let arm = ucall.arms[0];
-            a.mov_imm64(MJ_SCR0, 0);
-            a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            if let UserCallReceiver::Forwarded(scope) = ucall.receiver {
+                a.cbz(MJ_THIS, slow_init);
+                a.mov(ARG0, MJ_THIS);
+                a.mov_imm64(ARG1, scope as u64);
+                a.call_abs(
+                    CALL_TMP,
+                    super::abi::jit_forwarded_receiver as *const () as usize,
+                );
+                a.cbz(RET0, slow_init);
+                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+            } else {
+                a.mov_imm64(MJ_SCR0, 0);
+                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            }
             a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
             a.ldr(MJ_SCR1, MJ_SCR1, 0);
             if let Some(lbl_fd) = lbl_framed_direct
@@ -10209,15 +10288,16 @@ fn emit_virtual_user_call(
     a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
     a.ldr(ARG2, SP, OFF_CALLEE_THIS);
     a.mov(ARG3, MJ_TIMEOUT);
-    a.mov_imm64(
-        ARG4,
-        super::abi::pack_frameless_call(
-            ucall.do_ip + 1,
-            ucall.args.len(),
-            ucall.receiver == UserCallReceiver::This,
-            receiver_tmp,
-        ) as u64,
+    let mut info = super::abi::pack_frameless_call(
+        ucall.do_ip + 1,
+        ucall.args.len(),
+        ucall.receiver == UserCallReceiver::This,
+        receiver_tmp,
     );
+    if let UserCallReceiver::InheritedStatic(called) = ucall.receiver {
+        info |= super::abi::INHERITED_STATIC | ((called as usize) << 48);
+    }
+    a.mov_imm64(ARG4, info as u64);
     a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
     a.ldr(CALL_TMP, SP, OFF_CALLEE_ENTRY);
     a.blr(CALL_TMP);
@@ -10967,6 +11047,46 @@ fn resolve_folded_global_const(vm: &Vm<'_>, op: &Op, literals: &[Zval]) -> Optio
 // ============================================================================
 // Portable Frame / Operand / Property / Type Emitters
 // ============================================================================
+
+/// Load the late-bound class ID into MJ_SCR3 using the same precedence
+/// as frame materialization. The declaring scope remains lexical.
+fn emit_called_class(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    mode: EmitMode,
+    scope: Option<ClassId>,
+    slow: Label,
+) {
+    if !mode.is_frameless() {
+        a.ldr(MJ_SCR3, SP, OFF_CALLED_SCOPE);
+        a.cbz(MJ_SCR3, slow);
+        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
+        return;
+    }
+    let no_receiver = a.label();
+    let done = a.label();
+    a.cbz(MJ_THIS, no_receiver);
+    a.ldr(MJ_SCR3, MJ_THIS, abi.zobj_ce_off);
+    a.ldr_w(MJ_SCR3, MJ_SCR3, abi.ce_rc_id_off);
+    a.b(done);
+    a.bind(no_receiver);
+    load_fi_or_depth(a, MJ_SCR3);
+    a.lsr_imm(MJ_SCR3, MJ_SCR3, 48);
+    a.mov_imm64(MJ_SCR0, (super::abi::INHERITED_STATIC >> 48) as u64);
+    a.tst_w(MJ_SCR3, MJ_SCR0);
+    let inherited = a.label();
+    a.b_cond(Cond::Ne, inherited);
+    if let Some(id) = scope {
+        a.mov_imm64(MJ_SCR3, id as u64);
+        a.b(done);
+    } else {
+        a.b(slow);
+    }
+    a.bind(inherited);
+    a.mov_imm64(MJ_SCR0, super::abi::CALL_CONTEXT_MASK as u64);
+    a.and(MJ_SCR3, MJ_SCR3, MJ_SCR0);
+    a.bind(done);
+}
 
 fn store_fi_or_depth(a: &mut Assembler, src: Reg) {
     if let Some(r) = MJ_FI {

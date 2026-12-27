@@ -58,3 +58,41 @@ try {
     echo $e->getMessage(), ' ', $child->calls, "\n";
 }
 var_dump($base->framed(9));
+
+// The same inherited body runs with distinct called classes. Its cold
+// branch materializes the frame and must retain both lexical and late scope.
+class DispatchKind {
+    public static function matches($value, $inspect) {
+        if ($inspect) {
+            throw new LogicException(self::class . '/' . static::class . '/' . get_called_class());
+        }
+        return $value instanceof static;
+    }
+    protected function step($n) { return $n + 1; }
+}
+class DispatchLeft extends DispatchKind {
+    private function offset($n) { return $n + 2; }
+    public function run($n) { return self::offset($n) + parent::step($n); }
+}
+class DispatchRight extends DispatchKind {}
+class DispatchLeaf extends DispatchLeft {
+    public function step($n) { return -1; }
+    public function offset($n) { return -2; }
+}
+function matchKinds($value, $inspect) {
+    return (int) DispatchLeft::matches($value, false)
+        + 2 * (int) DispatchRight::matches($value, $inspect);
+}
+$leaf = new DispatchLeaf;
+$right = new DispatchRight;
+$total = 0;
+for ($i = 0; $i < 150; ++$i) {
+    $total += matchKinds($i % 2 ? $leaf : $right, false) + $leaf->run($i);
+}
+var_dump($total, matchKinds(new DispatchKind, false));
+try {
+    matchKinds($leaf, true);
+} catch (LogicException $e) {
+    echo $e->getMessage(), "\n";
+}
+var_dump(matchKinds($right, false), $leaf->run(3));

@@ -2909,6 +2909,13 @@ pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot:
     ))
 }
 
+/// A relative instance call owns its receiver on materialization. The
+/// caller keeps it alive on a native return, and an existing GC entry
+/// makes the omitted non-final release a no-op for the collector.
+pub(super) extern "C" fn jit_forwarded_receiver(obj: &ZObject, scope: ClassId) -> usize {
+    usize::from(obj.gc_idx.get() != 0 && (obj.ce.id == scope || obj.ce.instance_of_id(scope)))
+}
+
 /// Check `instanceof` for a `Zval::Obj` raw payload against a target `ClassId`.
 pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -> usize {
     let obj_raw = obj_w1 as usize;
@@ -4795,11 +4802,14 @@ pub(crate) struct FramelessMeta {
 
 /// The low word is the caller IP after the call (zero for synchronous VM
 /// clients). The high word holds the argument count (16 bits), one plus
-/// the caller's temporary receiver slot (14 bits, zero if absent), and two
-/// flags. Compiled callers have at most 512 slots and frameless callees
-/// have at most 128 locals plus one extra argument on VM entry.
+/// the caller's temporary receiver slot (13 bits, zero if absent), and three
+/// flags. An inherited static call has no receiver and uses the slot field
+/// for its called class ID instead. Compiled callers have at most 512 slots
+/// and frameless callees have at most 128 locals plus one extra argument.
 pub(crate) const EXTRA_SCALAR_SLOT: usize = 1 << 63;
 pub(crate) const BORROWED_THIS: usize = 1 << 62;
+pub(super) const INHERITED_STATIC: usize = 1 << 61;
+pub(super) const CALL_CONTEXT_MASK: usize = (1 << 13) - 1;
 
 pub(crate) fn pack_frameless_call(
     caller_resume_ip: usize,
@@ -4809,7 +4819,7 @@ pub(crate) fn pack_frameless_call(
 ) -> usize {
     debug_assert!(u32::try_from(caller_resume_ip).is_ok() && u16::try_from(nargs).is_ok());
     let slot = receiver_tmp.map_or(0, |i| i as usize + 1);
-    debug_assert!(slot < 1 << 14 && !(slot != 0 && borrowed_this));
+    debug_assert!(slot <= CALL_CONTEXT_MASK && !(slot != 0 && borrowed_this));
     (slot << 48) | (nargs << 32) | caller_resume_ip | if borrowed_this { BORROWED_THIS } else { 0 }
 }
 
@@ -4886,8 +4896,13 @@ unsafe fn push_materialized_frameless_frame(
     closure_obj: usize,
 ) -> usize {
     let nargs = (pkt.call_info >> 32) as u16 as u32;
-    let receiver_slot =
-        ((pkt.call_info & !(EXTRA_SCALAR_SLOT | BORROWED_THIS)) >> 48).checked_sub(1);
+    let context = (pkt.call_info >> 48) & CALL_CONTEXT_MASK;
+    let inherited = pkt.call_info & INHERITED_STATIC != 0;
+    let receiver_slot = if inherited {
+        None
+    } else {
+        context.checked_sub(1)
+    };
     let extra_scalar = pkt.call_info & EXTRA_SCALAR_SLOT != 0;
     let num_params = meta.func.num_params();
     let extra_general = if !extra_scalar && (nargs as usize) > num_params {
@@ -4945,10 +4960,14 @@ unsafe fn push_materialized_frameless_frame(
             std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
         Some((*borrowed).clone())
     };
-    let called_scope = this
-        .as_ref()
-        .map(|o| o.ce().clone())
-        .or_else(|| meta.scope.clone());
+    let called_scope = if inherited {
+        debug_assert!(this.is_none() && meta.func.is_static());
+        Some(crate::class::class_by_id(context as ClassId))
+    } else {
+        this.as_ref()
+            .map(|o| o.ce().clone())
+            .or_else(|| meta.scope.clone())
+    };
     let mut frame = crate::vm::Frame::with_slots_and_scope(
         meta.func.clone(),
         Some(meta.oa.clone()),
