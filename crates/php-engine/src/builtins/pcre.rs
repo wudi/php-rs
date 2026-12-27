@@ -822,7 +822,11 @@ impl Globals {
     ) -> Option<bool> {
         // The index only selects a candidate. Weak keeps the pattern's
         // address reserved, and the full subject comparison includes NULs.
-        let cacheable = !pce.jit && subject.len() <= SHORT_SUBJECT;
+        // Direct JIT matches use the same per-thread stack and limits until
+        // apply_match_limits invalidates the table. Keep UTF validation on
+        // the normal match path when the pattern also has a JIT entry.
+        let cacheable =
+            subject.len() <= SHORT_SUBJECT && (!pce.jit || options == PCRE2_NO_UTF_CHECK);
         let index = (regex.len()
             ^ subject.len()
             ^ usize::from(subject.first().copied().unwrap_or(0))
@@ -841,14 +845,18 @@ impl Globals {
         }
         let matched = rc >= 0;
         if cacheable {
-            let mut bytes = [0; SHORT_SUBJECT];
-            bytes[..subject.len()].copy_from_slice(subject);
-            self.predicates[index] = Some(PredicateResult {
+            let entry = self.predicates[index].get_or_insert_with(|| PredicateResult {
                 pattern: Rc::downgrade(pce),
-                bytes,
-                len: subject.len() as u8,
+                bytes: [0; SHORT_SUBJECT],
+                len: 0,
                 matched,
             });
+            if entry.pattern.as_ptr() != Rc::as_ptr(pce) {
+                entry.pattern = Rc::downgrade(pce);
+            }
+            entry.bytes[..subject.len()].copy_from_slice(subject);
+            entry.len = subject.len() as u8;
+            entry.matched = matched;
         }
         Some(matched)
     }

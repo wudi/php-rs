@@ -627,7 +627,25 @@ impl Vm<'_> {
         self.resolve_callable(fi, v, false, true)
     }
 
+    // A closure already carries the resolved function, receiver and scope.
+    // Keep it out of the name lookup and diagnostic paths for callback rows.
+    #[inline]
     fn resolve_callable(
+        &mut self,
+        fi: usize,
+        v: &Zval,
+        for_dynamic_call: bool,
+        use_lookup_scope: bool,
+    ) -> Option<Call> {
+        if let Zval::Obj(o) = v
+            && let Some(call) = self.closure_call(o)
+        {
+            return Some(call);
+        }
+        self.resolve_other_callable(fi, v, for_dynamic_call, use_lookup_scope)
+    }
+
+    fn resolve_other_callable(
         &mut self,
         fi: usize,
         v: &Zval,
@@ -747,9 +765,6 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
-                if let Some(c) = self.closure_call(o) {
-                    return Some(c);
-                }
                 let invoke = o.ce().magic.invoke.clone();
                 #[cfg(not(target_os = "wasi"))]
                 let invoke = crate::builtins::ffi::pointer_invoke_method(o).or(invoke);
@@ -1215,6 +1230,14 @@ impl Vm<'_> {
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
         }
+        self.enter_pending_user(fi, op);
+        true
+    }
+
+    // Builtins also probe the user path. Only reserve space for a Call
+    // and its possible frame after all dispatch guards have succeeded.
+    #[inline(never)]
+    fn enter_pending_user(&mut self, fi: usize, op: &Op) {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let FuncBody::User(oa) = &call.func.body else {
             unreachable!()
@@ -1308,7 +1331,7 @@ impl Vm<'_> {
                 if !op.result.is_unused() {
                     self.set(fi, op.result, Zval::Null);
                 }
-                return true;
+                return;
             }
         }
         #[cfg(all(
@@ -1329,7 +1352,7 @@ impl Vm<'_> {
             if !op.result.is_unused() {
                 self.set(fi, op.result, ret);
             }
-            return true;
+            return;
         }
         let oa = oa.clone();
         let num_slots = oa.num_slots as usize;
@@ -1370,9 +1393,9 @@ impl Vm<'_> {
                     } else {
                         self.set(fi, op.result, value);
                     }
-                    return true;
+                    return;
                 }
-                crate::jit::FramelessCallOutcome::Unwound => return true,
+                crate::jit::FramelessCallOutcome::Unwound => return,
                 crate::jit::FramelessCallOutcome::Skipped(()) => {}
             }
         }
@@ -1437,14 +1460,13 @@ impl Vm<'_> {
         };
         if call.closure.is_none() {
             self.frames.push_with(build);
-            return true;
+            return;
         }
         let mut f = build();
         if let Some(c) = call.closure {
             self.setup_closure_frame(&mut f, c);
         }
         self.frames.push(f);
-        true
     }
 
     #[inline]
@@ -4731,42 +4753,7 @@ impl Vm<'_> {
             } else {
                 args
             };
-            let extra = N > func.num_params();
-            let count = oa.num_slots as usize;
-            let capacity = count + usize::from(extra);
-            let mut slots = self
-                .slot_pool
-                .frame_with_args(capacity, args.into_iter().map(Zval::unref));
-            if extra {
-                slots.swap(func.num_params(), count);
-            }
-            let entry = func.prepared_entry(N as u32, &slots);
-            let line = self.frames[fi].line();
-            let build = || {
-                let mut frame =
-                    Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
-                frame.ip = entry;
-                frame.num_args = N as u32;
-                if extra {
-                    if Call::extra_scalar(&frame.slots, count) {
-                        frame.flags |= fflags::EXTRA_SCALAR;
-                    } else {
-                        // Keep owning extras in Arguments so they retire in the
-                        // same order as in do_call, after the receiver.
-                        frame.args.push(frame.slots.pop().unwrap());
-                    }
-                }
-                frame.this = call.this.clone();
-                frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
-                frame.call_line = line;
-                frame
-            };
-            if let Some(closure) = &call.closure {
-                let mut frame = build();
-                self.setup_closure_frame(&mut frame, closure.clone());
-                return self.execute_nested_frame(|| frame);
-            }
-            return self.execute_nested_frame(build);
+            return self.invoke_fixed_frame(call, oa, scope, args);
         }
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.
@@ -4777,6 +4764,56 @@ impl Vm<'_> {
             return Some(result);
         }
         self.invoke_call_args(crate::builtins::array::clone_call(call), args)
+    }
+
+    // Keep frame construction and its unwind cleanup off the native stack
+    // of callbacks that complete in the leaf evaluator or frameless JIT.
+    #[inline(never)]
+    fn invoke_fixed_frame<const N: usize>(
+        &mut self,
+        call: &Call,
+        oa: &crate::opcode::OpArrayRef,
+        scope: Option<Rc<ClassEntry>>,
+        args: [Zval; N],
+    ) -> Option<Zval> {
+        let func = &call.func;
+        let fi = self.frames.len() - 1;
+        let extra = N > func.num_params();
+        let count = oa.num_slots as usize;
+        let capacity = count + usize::from(extra);
+        let mut slots = self
+            .slot_pool
+            .frame_with_args(capacity, args.into_iter().map(Zval::unref));
+        if extra {
+            slots.swap(func.num_params(), count);
+        }
+        let entry = func.prepared_entry(N as u32, &slots);
+        let line = self.frames[fi].line();
+        let build = || {
+            let mut frame =
+                Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+            frame.ip = entry;
+            frame.num_args = N as u32;
+            if extra {
+                if Call::extra_scalar(&frame.slots, count) {
+                    frame.flags |= fflags::EXTRA_SCALAR;
+                } else {
+                    // Keep owning extras in Arguments so they retire in the
+                    // same order as in do_call, after the receiver.
+                    frame.args.push(frame.slots.pop().unwrap());
+                }
+            }
+            frame.this = call.this.clone();
+            frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
+            frame.call_line = line;
+            frame
+        };
+        if let Some(closure) = &call.closure {
+            let mut frame = build();
+            self.setup_closure_frame(&mut frame, closure.clone());
+            return self.execute_nested_frame(|| frame);
+        }
+        self.execute_nested_frame(build)
     }
 
     fn invoke_call_args(
@@ -4921,6 +4958,38 @@ impl Vm<'_> {
 
     pub(super) fn call_set_hook(&mut self, o: &ZObj, setter: &FuncRef, value: Zval) -> Option<()> {
         if let Some(oa) = self.direct_instance_body(setter, 1) {
+            // The writer keeps the receiver alive. A side exit materializes
+            // the hook before reentry, including its scope and backing write.
+            // An unbuffered receiver needs the ordinary frame's GC notification.
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let value = if o.gc_idx.get() != 0
+                && o.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
+                && setter.scope == Some(o.ce().id)
+                && self.const_expr_loc.is_none()
+                && self.can_omit_prefix_frame()
+            {
+                match oa.jit().try_call_frameless_args(
+                    self,
+                    setter,
+                    &oa,
+                    Some(o.ce().clone()),
+                    Some(o),
+                    0,
+                    [value],
+                ) {
+                    crate::jit::FramelessCallOutcome::Returned(result) => {
+                        drop(result);
+                        return Some(());
+                    }
+                    crate::jit::FramelessCallOutcome::Unwound => return None,
+                    crate::jit::FramelessCallOutcome::Skipped([value]) => value,
+                }
+            } else {
+                value
+            };
             return self
                 .enter_instance_method(o.clone(), setter.clone(), oa, std::iter::once(value))
                 .map(drop);
