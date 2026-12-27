@@ -22,6 +22,7 @@
 
 mod array_predicate;
 mod guarded_read;
+mod property_dim;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -2388,6 +2389,7 @@ fn emit_method_code(
                     a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
                     a.tst_w(MJ_SCR0, MJ_SCR1);
                     a.b_cond(Cond::Ne, slow);
+                    property_dim::emit(&mut a, abi, oa, scope_id, ip, prop_slot, &op_labels);
                     a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
                     emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone);
                 } else if let Operand::Tmp(dst) = op.result
@@ -2816,13 +2818,17 @@ fn emit_method_code(
                         a.b_cond(Cond::Ne, slow);
                     }
                     if let Operand::Tmp(dst) = op.result {
-                        // A scalar assignment expression can write both
-                        // destinations without cloning an owner or running
-                        // a destructor between the two stores.
+                        // The old destinations must not run destructors.
+                        // A string result needs a second owner for the property.
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                         emit_guard_scalar_slot(&mut a, abi, MJ_THIS_PROPS, prop_slot as u32, slow);
                         emit_load_operand_tag(&mut a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
-                        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, OutsideMask(slow));
+                        a.branch_tag(
+                            MJ_SCR0,
+                            abi.scalar_tag_mask | 0xffff,
+                            MJ_SCR1,
+                            OutsideMask(slow),
+                        );
                     }
                     emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
                     emit_guard_prop_write_type(
@@ -2848,6 +2854,12 @@ fn emit_method_code(
                     );
                     if let Operand::Tmp(dst) = op.result {
                         a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                        let scalar = a.label();
+                        a.uxtb(MJ_SCR3, RET0);
+                        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+                        a.b_cond(Cond::Hs, scalar);
+                        a.bl(lbl_stub_clone);
+                        a.bind(scalar);
                     }
                     emit_overwrite_slot_and_drop(
                         &mut a,

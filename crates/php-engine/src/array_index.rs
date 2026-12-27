@@ -123,6 +123,19 @@ impl HashIndex {
         }
     }
 
+    /// Moving an existing bucket without changing its key leaves the
+    /// probe chain and both occupancy counts intact.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(super) fn relocate(&mut self, slot: usize, old: u32, new: u32) {
+        let entry = &mut self.slots.as_mut_slice()[slot];
+        debug_assert_eq!(*entry as u32, old);
+        *entry = (*entry & !(u32::MAX as u64)) | u64::from(new);
+    }
+
     #[inline]
     pub(super) fn remove(&mut self, hash: u64, equal: impl FnMut(&u32) -> bool) {
         if let Some((slot, pos)) = self.find_entry(hash, equal) {

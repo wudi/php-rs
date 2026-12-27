@@ -830,6 +830,54 @@ impl ZArray {
         Self::overwrite_scalar(body.val_slot_mut_known(position), value)
     }
 
+    /// Read a plain value, unset its string key, then append it under the
+    /// same bytes. Only an interior bucket with spare space can move without
+    /// shrinking, compacting, growing or changing the internal cursor.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_reinsert_zstr(&mut self, key: &ZStr) -> Option<Zval> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let body = self.body.inline.get_mut();
+        if body
+            .has_flag(ArrayBody::NATIVE_ALIAS | ArrayBody::HAS_PROMOTED_SLOT | ArrayBody::IMMUTABLE)
+        {
+            return None;
+        }
+        let (pos, Some(slot)) = body.find_zstr_entry(key)? else {
+            return None;
+        };
+        let limit = body.bucket_capacity();
+        let ArrayData::Hash(buckets, index) = &mut body.data else {
+            return None;
+        };
+        let end = buckets.len();
+        if pos == body.ip as usize || pos + 1 == end || end >= limit || end == buckets.capacity() {
+            return None;
+        }
+        let bucket = &mut buckets[pos];
+        let value = match &*bucket.val {
+            v @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null | Zval::Str(_)) => {
+                v.clone()
+            }
+            _ => return None,
+        };
+        // Reinsert the caller's key owner even when the old key compared
+        // equal. Leave a hole at the old offset for by-reference cursors.
+        bucket.key = crate::array_storage::ArraySlot::new(Key::Int(0));
+        let val = std::mem::replace(&mut bucket.val, crate::array_storage::ArraySlot::hole());
+        buckets.push(super::Bucket {
+            key: crate::array_storage::ArraySlot::new(Key::Str(key.clone())),
+            val,
+        });
+        index.relocate(slot, pos as u32, end as u32);
+        Some(value)
+    }
+
     /// Single-lookup assign for a non-numeric string key on a uniquely-owned array.
     /// Avoids cloning `key` when updating an existing bucket, and returns `false`
     /// without mutating if the existing value fails `can_release`.
@@ -1835,6 +1883,37 @@ impl ZArray {
 mod scalar_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn reinsert_keeps_holes_and_replaces_the_key_owner() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::with_hash_capacity(8);
+        let old = ZStr::from_slice(b"non-interned key");
+        let new = ZStr::from_slice(old.as_bytes());
+        table.insert_unique_str_key("first".into(), Zval::Null);
+        table.insert_unique_str_key(old.clone(), Zval::Long(42));
+        table.insert_unique_str_key("ref".into(), Zval::Ref(ZRef::new(Zval::Long(3))));
+        table.insert_unique_str_key("last".into(), Zval::Bool(true));
+        assert!(table.try_reinsert_zstr(&"first".into()).is_none());
+        assert!(table.try_reinsert_zstr(&"last".into()).is_none());
+        assert!(table.try_reinsert_zstr(&"ref".into()).is_none());
+        assert!(matches!(
+            table.try_reinsert_zstr(&new),
+            Some(Zval::Long(42))
+        ));
+        assert_eq!((table.len(), table.used(), table.ip()), (4, 5, 0));
+        assert_eq!(table.find_zstr_pos(&old), Some(4));
+        assert_eq!(table.find_str_pos(b"ref"), Some(2));
+        assert!(
+            matches!(&*table.iter().next_back().unwrap().0, Key::Str(s) if ZStr::ptr_eq(s, &new))
+        );
+        assert!(matches!(table.remove(&Key::Str(old)), Some(Zval::Long(42))));
+        assert_eq!(table.find_zstr_pos(&new), None);
+    }
 
     #[test]
     fn property_replacement_consumes_the_source_only_on_a_live_hit() {

@@ -2746,28 +2746,26 @@ pub(crate) unsafe extern "C" fn jit_fetch_static_prop_r(
     1
 }
 
-/// Fast numeric binary arithmetic (`0 = Add`, `1 = Sub`, `2 = Mul`) for
-/// `Long`/`Double` pairs (including int overflow to float). Returns `1` on hit, `0` on slow.
+/// Handle boolean operands, mixed numbers and overflowing integer pairs
+/// using the same conversions as the interpreter.
 pub(crate) unsafe extern "C" fn jit_num_arith(
     a: *const Zval,
     b: *const Zval,
     kind: usize,
     out: *mut Zval,
 ) -> usize {
-    let (fa, fb) = match (unsafe { &*a }, unsafe { &*b }) {
-        (Zval::Double(x), Zval::Double(y)) => (*x, *y),
-        (Zval::Long(x), Zval::Double(y)) => (*x as f64, *y),
-        (Zval::Double(x), Zval::Long(y)) => (*x, *y as f64),
-        (Zval::Long(x), Zval::Long(y)) => (*x as f64, *y as f64),
+    use crate::opcode::Opcode;
+    let code = match kind {
+        0 => Opcode::Add,
+        1 => Opcode::Sub,
+        2 => Opcode::Mul,
         _ => return 0,
     };
-    let res = match kind {
-        0 => fa + fb,
-        1 => fa - fb,
-        2 => fa * fb,
-        _ => return 0,
+    let Some(result) = crate::vm::ops::plain_numeric_result(code, unsafe { &*a }, unsafe { &*b })
+    else {
+        return 0;
     };
-    unsafe { out.write(Zval::Double(res)) };
+    unsafe { out.write(result) };
     1
 }
 
@@ -3528,6 +3526,16 @@ pub(crate) unsafe extern "C" fn jit_note_overflow_at(vm: *mut Vm<'_>, fi: usize,
     }
 }
 
+/// Replacing a one-element list of scalars cannot trigger a PHP destructor,
+/// even if the bucket owns its last handle. Keep the check local to writes
+/// that retire the displaced value after releasing the table borrow.
+#[inline]
+fn can_replace_dimension(value: &Zval) -> bool {
+    crate::vm::execute::can_release_slot(value)
+        || matches!(value, Zval::Arr(a) if a.is_packed() && a.used() == 1
+            && a.query_int(0, crate::vm::execute::slot_is_safe_overwrite) == Some(true))
+}
+
 /// Fast `AssignDim` (`$arr[] = $rhs` or `$arr[$k] = $rhs`) for plain arrays.
 /// Returns `1` on hit, `0` on miss (no mutation on miss!).
 pub(crate) unsafe extern "C" fn jit_assign_dim(
@@ -3578,19 +3586,15 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
     };
     let ok = if let Some(arr) = ArrayHandle::get_mut(owner) {
         match kref {
-            KeyRef::Int(i) => {
-                arr.try_set_int_releasable(i, produce, crate::vm::execute::can_release_slot)
-            }
-            KeyRef::Str(s) => {
-                arr.try_set_zstr_releasable(s, produce, crate::vm::execute::can_release_slot)
-            }
+            KeyRef::Int(i) => arr.try_set_int_releasable(i, produce, can_replace_dimension),
+            KeyRef::Str(s) => arr.try_set_zstr_releasable(s, produce, can_replace_dimension),
         }
     } else {
         let key = match kref {
             KeyRef::Int(i) => Key::Int(i),
             KeyRef::Str(s) => Key::Str(s.clone()),
         };
-        owner.try_set_shared_releasable(key, produce, crate::vm::execute::can_release_slot)
+        owner.try_set_shared_releasable(key, produce, can_replace_dimension)
     };
     if !ok {
         return 0;
