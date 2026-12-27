@@ -4113,11 +4113,17 @@ pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot:
 }
 
 /// An omitted leaf cannot hide frame growth, a stack limit or an interrupt.
-pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize {
+pub(super) extern "C" fn jit_leaf_context(vm: &Vm<'_>) -> usize {
     usize::from(
         vm.can_enter_direct_call()
             && vm.frames.len() < vm.frames.capacity()
-            && vm.can_omit_prefix_frame()
+            && vm.can_omit_prefix_frame(),
+    )
+}
+
+pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize {
+    usize::from(
+        jit_leaf_context(vm) != 0
             && (slots == 0 || crate::kernel::stack::frame_slots_available(slots)),
     )
 }
@@ -4181,24 +4187,43 @@ pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -
     usize::from(obj.ce().instance_of_id(target_ce))
 }
 
-/// The emitter has already excluded an exact class match. A resolved
-/// target's kind selects the same search as ClassEntry::instance_of,
-/// without looking up the target in the class arena for every value.
+/// Each resolved type guard has its own table, so the target is implicit.
+/// Linked classes keep their ancestry for the request. Cache both answers,
+/// including negative instanceof tests, without retaining any receiver.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SubtypeLine {
+    class: usize,
+    matches: usize,
+}
+
+impl Default for SubtypeLine {
+    fn default() -> Self {
+        Self {
+            class: usize::MAX,
+            matches: 0,
+        }
+    }
+}
+
+pub(super) type SubtypeCache = [std::cell::Cell<SubtypeLine>; 8];
+
 pub(super) extern "C" fn jit_subtype<const INTERFACE: bool>(
     obj: &ZObject,
     target: ClassId,
+    line: &std::cell::Cell<SubtypeLine>,
 ) -> usize {
-    if INTERFACE {
-        return usize::from(obj.ce.interfaces.iter().any(|ce| ce.id == target));
-    }
-    let mut parent = obj.ce.parent.as_deref();
-    while let Some(ce) = parent {
-        if ce.id == target {
-            return 1;
-        }
-        parent = ce.parent.as_deref();
-    }
-    0
+    let matches = if INTERFACE {
+        obj.ce.interfaces.iter().any(|ce| ce.id == target)
+    } else {
+        std::iter::successors(obj.ce.parent.as_deref(), |ce| ce.parent.as_deref())
+            .any(|ce| ce.id == target)
+    };
+    line.set(SubtypeLine {
+        class: obj.ce.id as usize,
+        matches: usize::from(matches),
+    });
+    usize::from(matches)
 }
 
 /// A literal user class may be declared or aliased after compilation.

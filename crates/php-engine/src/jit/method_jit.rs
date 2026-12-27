@@ -85,6 +85,9 @@ use crate::zval::Zval;
 pub(crate) struct FramedReturn {
     pub(crate) value: Zval,
     pub(crate) untouched: u32,
+    // Input in the return packet's padding. Only stack-backed slots carry
+    // the alignment guarantee needed to recover the segment header.
+    pub(crate) stack_backed: bool,
 }
 
 /// Native entry point for a frame-resident general compiled PHP method/function.
@@ -928,6 +931,11 @@ fn emit_method_code(
             .values()
             .any(|v| v.nested_user_call.is_some());
 
+    let needs_header =
+        has_native_calls || inlined_leaf_calls.values().any(|leaf| leaf.max_slots != 0);
+    // The stack allocator aligns each segment to its 256 KiB size.
+    const SEGMENT_MASK: u64 = !(256 * 1024 - 1);
+
     // ---- Prologue ----------------------------------------------------------
     a.emit_func_prologue(frame_size);
     match mode {
@@ -954,8 +962,25 @@ fn emit_method_code(
             }
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
-            if has_native_calls {
-                a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
+            if needs_header {
+                let heap = a.label();
+                let ready = a.label();
+                a.ldrb(
+                    MJ_SCR0,
+                    ARG5,
+                    std::mem::offset_of!(FramedReturn, stack_backed) as u32,
+                );
+                a.cbz_w(MJ_SCR0, heap);
+                a.and_mask(RET0, MJ_SLOTS, SEGMENT_MASK, RET0);
+                a.b(ready);
+                a.bind(heap);
+                if has_native_calls {
+                    a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
+                } else {
+                    // Do not initialize a segment just for a speculative getter.
+                    a.mov_imm64(RET0, 0);
+                }
+                a.bind(ready);
                 store_stack_header(&mut a, RET0);
             }
             if virtual_user_calls
@@ -992,11 +1017,19 @@ fn emit_method_code(
             store_out_ret(&mut a, ARG5);
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
-            // Only nested native calls read the header and shadow link.
-            if has_native_calls {
-                // The segment containing the slots is aligned to 256 KiB.
-                a.and_mask(MJ_SCR0, MJ_SLOTS, !(256 * 1024 - 1), MJ_SCR0);
+            if needs_header {
+                // A zero-slot child at capacity starts one past the segment.
+                // The preceding byte is always inside it, even at sp == 0.
+                let inside = if oa.num_slots == 0 {
+                    a.sub_imm(MJ_SCR1, MJ_SLOTS, 1);
+                    MJ_SCR1
+                } else {
+                    MJ_SLOTS
+                };
+                a.and_mask(MJ_SCR0, inside, SEGMENT_MASK, MJ_SCR0);
                 store_stack_header(&mut a, MJ_SCR0);
+            }
+            if has_native_calls {
                 // These fields describe this activation, including the closure
                 // that entered it. Only prev and call_ip vary between children.
                 let zero = a.store_operand(MJ_SCR2, 0);
@@ -1548,7 +1581,7 @@ fn emit_method_code(
             let lbl_ok = a.label();
             a.cmp_w(MJ_SCR2, MJ_SCR3);
             a.b_cond(Cond::Eq, lbl_ok);
-            emit_subtype_check(&mut a, abi, MJ_SCR1, target_ce);
+            emit_subtype_check(&mut a, abi, MJ_SCR1, MJ_SCR2, target_ce, &mut pinned_tables);
             a.cbz(RET0, slow);
             a.bind(lbl_ok);
             if !result_unused && let Operand::Tmp(dst) = do_op.result {
@@ -1577,7 +1610,15 @@ fn emit_method_code(
             if let Some(dst) = dst {
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
             }
-            emit_inlined_leaf_call::<false>(&mut a, abi, leaf, dst, slow, lbl_stub_clone);
+            emit_inlined_leaf_call::<false>(
+                &mut a,
+                abi,
+                leaf,
+                dst,
+                slow,
+                lbl_stub_clone,
+                &mut pinned_tables,
+            );
             if let Some(miss) = fallback {
                 a.b(op_labels[next_ip]);
                 a.bind(miss);
@@ -1897,7 +1938,15 @@ fn emit_method_code(
                                 .get(cv as usize)
                                 .map_or(0, std::cell::Cell::get);
                             let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
-                            emit_guard_loaded_type(&mut a, abi, cv, ty, cached_ce, decl_ce, slow);
+                            emit_guard_loaded_type(
+                                &mut a,
+                                abi,
+                                cv,
+                                ty,
+                                (cached_ce, decl_ce),
+                                slow,
+                                &mut pinned_tables,
+                            );
                         }
                     }
                     a.bind(done);
@@ -2877,9 +2926,9 @@ fn emit_method_code(
                         abi,
                         literals,
                         rhs_op,
-                        rhs_tag_mask,
-                        target_ce,
+                        (rhs_tag_mask, target_ce),
                         slow,
+                        &mut pinned_tables,
                     );
                     a.mov_imm64(ARG0, cell_ptr as u64);
                     emit_operand_ptr(&mut a, rhs_op, ARG1);
@@ -3158,9 +3207,9 @@ fn emit_method_code(
                         abi,
                         literals,
                         rhs_op,
-                        rhs_tag_mask,
-                        target_class,
+                        (rhs_tag_mask, target_class),
                         slow,
+                        &mut pinned_tables,
                     );
                     a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
                     a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
@@ -3220,9 +3269,9 @@ fn emit_method_code(
                         abi,
                         literals,
                         rhs_op,
-                        rhs_tag_mask,
-                        target_class,
+                        (rhs_tag_mask, target_class),
                         slow,
+                        &mut pinned_tables,
                     );
                     a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
                     a.ldrb_slot(MJ_SCR0, MJ_SCR5, prop_slot as u32, MJ_SCR3);
@@ -5013,7 +5062,14 @@ fn emit_method_code(
                         a.mov_imm64(MJ_SCR3, target_ce as u64);
                         a.cmp_w(MJ_SCR2, MJ_SCR3);
                         a.b_cond(Cond::Eq, lbl_true);
-                        emit_subtype_check(&mut a, abi, MJ_SCR1, target_ce);
+                        emit_subtype_check(
+                            &mut a,
+                            abi,
+                            MJ_SCR1,
+                            MJ_SCR2,
+                            target_ce,
+                            &mut pinned_tables,
+                        );
                         a.cbnz(RET0, lbl_true);
                     } else if let Some(key) = unresolved {
                         let name = {
@@ -5341,9 +5397,12 @@ fn emit_method_code(
                             literals,
                             op.op1,
                             ret_ty,
-                            oa.ret_ce_cache.get(),
-                            resolve_single_type_class_id(vm, scope_id, ret_ty),
+                            (
+                                oa.ret_ce_cache.get(),
+                                resolve_single_type_class_id(vm, scope_id, ret_ty),
+                            ),
                             type_miss,
+                            &mut pinned_tables,
                         );
                     }
                     if fuse_ret {
@@ -7417,6 +7476,31 @@ fn analyze_inlined_leaf_calls(
     out
 }
 
+/// Read the live contiguous tail, even inside a loop or after a callback.
+/// The small-frame limit is the same one used by direct frameless calls.
+/// Larger leaves keep the allocator's complete eligibility check.
+fn emit_leaf_guard(a: &mut Assembler, slots: u32, miss: Label) {
+    a.mov(ARG0, MJ_VM);
+    if slots > 128 {
+        a.mov_imm64(ARG1, slots as u64);
+        a.call_abs(
+            CALL_TMP,
+            super::abi::jit_can_inline_leaf as *const () as usize,
+        );
+    } else {
+        if slots != 0 {
+            let hdr = stack_header(a, MJ_SCR0);
+            a.cbz(hdr, miss);
+            a.ldp_slot(MJ_SCR1, MJ_SCR2, hdr, 0, MJ_SCR3);
+            a.add_imm(MJ_SCR1, MJ_SCR1, slots as u16);
+            a.cmp(MJ_SCR1, MJ_SCR2);
+            a.b_cond(Cond::Hi, miss);
+        }
+        a.call_abs(CALL_TMP, super::abi::jit_leaf_context as *const () as usize);
+    }
+    a.cbz(RET0, miss);
+}
+
 /// The destination is already guarded by the caller. A miss in an argument
 /// expression unwinds speculative temporaries and replays the outer INIT.
 fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
@@ -7426,14 +7510,9 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
     dst: Option<u32>,
     slow_init: Label,
     lbl_stub_clone: Label,
+    pinned_tables: &mut PinnedTables,
 ) {
-    a.mov(ARG0, MJ_VM);
-    a.mov_imm64(ARG1, leaf.max_slots as u64);
-    a.call_abs(
-        CALL_TMP,
-        super::abi::jit_can_inline_leaf as *const () as usize,
-    );
-    a.cbz(RET0, slow_init);
+    emit_leaf_guard(a, leaf.max_slots, slow_init);
     // Load receiver pointer into `SP + OFF_CV_OBJ` (if method call).
     match leaf.receiver {
         UserCallReceiver::None => {}
@@ -7534,7 +7613,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                     a.b_cond(Cond::Eq, valid);
                     // A subtype or interface match needs the inheritance table.
                     a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
-                    emit_subtype_check(a, abi, RET1, *class);
+                    emit_subtype_check(a, abi, RET1, MJ_SCR4, *class, pinned_tables);
                     a.cbz(RET0, slow_init);
                     a.load_scratch(RET0, RET1);
                     a.uxtb(MJ_SCR3, RET0);
@@ -10007,7 +10086,15 @@ fn emit_virtual_inter_ops(
                 a.bind(done);
             }
             VirtualInterOp::Leaf(leaf, dst) => {
-                emit_inlined_leaf_call::<true>(a, abi, leaf, Some(*dst), lbl_abort, lbl_stub_clone);
+                emit_inlined_leaf_call::<true>(
+                    a,
+                    abi,
+                    leaf,
+                    Some(*dst),
+                    lbl_abort,
+                    lbl_stub_clone,
+                    pinned_tables,
+                );
             }
             VirtualInterOp::FetchThis { dst_tmp } => {
                 a.cbz(MJ_THIS, lbl_abort);
@@ -11930,14 +12017,8 @@ fn emit_virtual_user_call(
         let miss = a.label();
         a.cmp_imm(MJ_TIMEOUT, 1);
         a.b_cond(Cond::Ls, miss);
-        a.mov(ARG0, MJ_VM);
         debug_assert_eq!(ucall.arms.len(), 1);
-        a.mov_imm64(ARG1, ucall.arms[0].callee_num_slots as u64);
-        a.call_abs(
-            CALL_TMP,
-            super::abi::jit_can_inline_leaf as *const () as usize,
-        );
-        a.cbz(RET0, miss);
+        emit_leaf_guard(a, ucall.arms[0].callee_num_slots, miss);
         match leaf {
             BuiltinLeaf::Table(builtin, table) => {
                 emit_byte_table(a, *builtin, *table, ucall.args[0], miss);
@@ -12689,9 +12770,9 @@ fn emit_guard_prop_write_type(
     abi: &ZvalAbi,
     literals: &[Zval],
     rhs_op: Operand,
-    tag_mask: u32,
-    target_ce: Option<ClassId>,
+    (tag_mask, target_ce): (u32, Option<ClassId>),
     slow: Label,
+    pinned_tables: &mut PinnedTables,
 ) {
     let lbl_ok = a.label();
     emit_load_operand_tag(a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
@@ -12717,7 +12798,7 @@ fn emit_guard_prop_write_type(
         a.mov_imm64(MJ_SCR3, ce_id as u64);
         a.cmp_w(MJ_SCR2, MJ_SCR3);
         a.b_cond(Cond::Eq, lbl_ok);
-        emit_subtype_check(a, abi, MJ_SCR1, ce_id);
+        emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, ce_id, pinned_tables);
         a.cbnz(RET0, lbl_ok);
     }
     a.b(slow);
@@ -14211,21 +14292,46 @@ fn resolve_single_type_class_id(
     }
 }
 
-/// The exact class comparison precedes every statically resolved check.
-fn emit_subtype_check(a: &mut Assembler, abi: &ZvalAbi, payload: Reg, target: ClassId) {
-    a.mov(ARG0, payload);
-    a.mov_imm64(ARG1, target as u64);
-    if let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) {
-        a.add_imm(ARG0, ARG0, abi.zobj_rc_delta as u16);
-        let check = if interface {
-            super::abi::jit_subtype::<true> as *const ()
-        } else {
-            super::abi::jit_subtype::<false> as *const ()
-        };
-        a.call_abs(CALL_TMP, check as usize);
-    } else {
+/// The exact-class comparison has already loaded the receiver's class ID.
+/// A collision always takes the full ancestry check before replacing the line.
+fn emit_subtype_check(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    payload: Reg,
+    class: Reg,
+    target: ClassId,
+    pinned_tables: &mut PinnedTables,
+) {
+    use super::abi::{SubtypeCache, SubtypeLine};
+    let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) else {
+        a.mov(ARG0, payload);
+        a.mov_imm64(ARG1, target as u64);
         a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
-    }
+        return;
+    };
+    let cache = SubtypeCache::default();
+    let mask = cache.len() - 1;
+    debug_assert!(cache.len().is_power_of_two());
+    const { assert!(size_of::<SubtypeLine>() == 16) };
+    let table = pinned_tables.pin(cache);
+    let done = a.label();
+    a.and_mask(MJ_SCR3, class, mask as u64, MJ_SCR5);
+    a.mov_imm64(MJ_SCR5, table as u64);
+    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
+    a.ldp_slot(MJ_SCR3, RET0, MJ_SCR5, 0, MJ_SCR0);
+    a.cmp(MJ_SCR3, class);
+    a.b_cond(Cond::Eq, done);
+    // RET1 can alias ARG2. Capture the payload before passing the cache line.
+    a.add_imm(ARG0, payload, abi.zobj_rc_delta as u16);
+    a.mov_imm64(ARG1, target as u64);
+    a.mov(ARG2, MJ_SCR5);
+    let check = if interface {
+        super::abi::jit_subtype::<true> as *const ()
+    } else {
+        super::abi::jit_subtype::<false> as *const ()
+    };
+    a.call_abs(CALL_TMP, check as usize);
+    a.bind(done);
 }
 
 /// MJ_SCR0 holds the tag of MJ_SLOTS[slot_idx]. Both the fast mask
@@ -14235,9 +14341,9 @@ fn emit_guard_loaded_type(
     abi: &ZvalAbi,
     slot_idx: u32,
     ty: &TypeDecl,
-    cached_ce: u32,
-    decl_ce: Option<ClassId>,
+    (cached_ce, decl_ce): (u32, Option<ClassId>),
     slow: Label,
+    pinned_tables: &mut PinnedTables,
 ) {
     #[cfg(feature = "jit-profile")]
     let start = a.byte_offset();
@@ -14267,7 +14373,7 @@ fn emit_guard_loaded_type(
                     a.cmp_w(MJ_SCR2, MJ_SCR3);
                     a.b_cond(Cond::Eq, lbl_ok);
                 }
-                emit_subtype_check(a, abi, MJ_SCR1, dce);
+                emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, dce, pinned_tables);
                 a.cbnz(RET0, lbl_ok);
             }
         }
@@ -14333,14 +14439,14 @@ fn emit_guard_typed_operand(
     literals: &[Zval],
     op: Operand,
     ty: &TypeDecl,
-    cached_ce: u32,
-    decl_ce: Option<ClassId>,
+    (cached_ce, decl_ce): (u32, Option<ClassId>),
     slow: Label,
+    pinned_tables: &mut PinnedTables,
 ) {
     match op {
         Operand::Cv(i) | Operand::Tmp(i) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
-            emit_guard_loaded_type(a, abi, i, ty, cached_ce, decl_ce, slow);
+            emit_guard_loaded_type(a, abi, i, ty, (cached_ce, decl_ce), slow, pinned_tables);
         }
         Operand::Const(ci) => {
             let v = &literals[ci as usize];

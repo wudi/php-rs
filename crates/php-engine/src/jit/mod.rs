@@ -1059,7 +1059,10 @@ impl OpArrayJit {
             UNARMED_JIT_BUDGET
         };
         let fi_and_start_ip = (start_ip << 32) | (fi & 0xFFFF_FFFF);
-        let mut out_ret = method_jit::FramedReturn::default();
+        let mut out_ret = method_jit::FramedReturn {
+            stack_backed: vm.frames[fi].slots.is_on_stack(),
+            ..Default::default()
+        };
         let exit = unsafe {
             entry(
                 vm as *mut Vm<'_>,
@@ -1381,7 +1384,10 @@ impl OpArrayJit {
             .as_ref()
             .map_or(std::ptr::null(), ZObj::as_ptr);
         let fi_and_start_ip = (fi & 0xFFFF_FFFF) | (start_ip << 32);
-        let mut out_ret = method_jit::FramedReturn::default();
+        let mut out_ret = method_jit::FramedReturn {
+            stack_backed: vm.frames[fi].slots.is_on_stack(),
+            ..Default::default()
+        };
         let budget = if vm.timer.armed() {
             (*timeout_countdown).max(1) as u64
         } else {
