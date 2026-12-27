@@ -1133,6 +1133,7 @@ fn emit_method_code(
     let ops = &oa.ops;
     let literals = &oa.literals;
     let mut ip = 0usize;
+    let mut list_end = 0;
     let mut deferred_assert = None;
     let mut deferred_test = None;
     // A frameless caller provides only a Zval, with no trailing metadata.
@@ -2691,6 +2692,15 @@ fn emit_method_code(
                     a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
                     a.tst_w(MJ_SCR0, MJ_SCR1);
                     a.b_cond(Cond::Ne, slow);
+                    emit_property_offset(
+                        &mut a,
+                        abi,
+                        oa,
+                        ip,
+                        MJ_THIS_PROPS,
+                        prop_slot as u32,
+                        &op_labels,
+                    );
                     property_dim::emit(&mut a, abi, oa, scope_id, ip, prop_slot, &op_labels);
                     a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
                     emit_clone_defined_prop_to_slot(
@@ -2725,6 +2735,15 @@ fn emit_method_code(
                         debug_assert!(!temporary);
                         emit_resolve_cv_obj_props(&mut a, abi, obj_idx, cached_ce, miss);
                         a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                        emit_property_offset(
+                            &mut a,
+                            abi,
+                            oa,
+                            ip,
+                            MJ_SCR5,
+                            prop_slot as u32,
+                            &op_labels,
+                        );
                         a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
                         emit_clone_defined_prop_to_slot(
                             &mut a,
@@ -3991,6 +4010,14 @@ fn emit_method_code(
                     (op.op1, op.op2)
                 };
                 let is_list = op.code == Opcode::FetchListR;
+                if is_list
+                    && ip >= list_end
+                    && abi.slot_inline_matches_zval
+                    && let Some(plan) = PackedList::analyze(vm, oa, scope_id, abi, ip)
+                {
+                    list_end = plan.end;
+                    plan.emit(&mut a, abi, op_labels[list_end], lbl_stub_clone);
+                }
                 if let Operand::Tmp(dst) = op.result
                     && is_readable_op(container)
                     && is_readable_op(key)
@@ -4005,6 +4032,20 @@ fn emit_method_code(
                     }
                     if let Operand::Tmp(t) = key {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if matches!(op.code, Opcode::FetchDimR | Opcode::FetchDimIs)
+                        && let Operand::Cv(src) = container
+                        && let Some(&done) = op_labels.get(ip + 1)
+                        && integer_offset_candidate(literals, key)
+                    {
+                        let fallback = a.label();
+                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                        a.b_cond(Cond::Hs, fallback);
+                        a.ldr_slot_payload(MJ_SCR2, MJ_SLOTS, src, MJ_SCR3);
+                        emit_string_offset(&mut a, abi, literals, key, dst, fallback);
+                        a.b(done);
+                        a.bind(fallback);
                     }
                     if (op.code == Opcode::ArrayKeyExists
                         || (op.code == Opcode::IssetIsEmptyDimObj && op.ext & 1 == 0))
@@ -13298,6 +13339,413 @@ fn emit_property_comparison(
     };
     a.b_cond(taken, labels[branch.jmp as usize]);
     a.b(labels[ip + 4]);
+    a.bind(fallback);
+}
+
+/// A run of by-value list assignments from the same temporary. Keep the
+/// source alive through the normal final FREE, including on a partial list.
+struct PackedList {
+    source: u32,
+    writes: Vec<ListWrite>,
+    owner: Option<ClassId>,
+    end: usize,
+}
+
+struct ListWrite {
+    index: u32,
+    tmp: u32,
+    base: Reg,
+    dst: u32,
+    tags: u32,
+}
+
+impl PackedList {
+    fn analyze(
+        vm: &Vm<'_>,
+        oa: &OpArray,
+        scope: Option<ClassId>,
+        abi: &ZvalAbi,
+        ip: usize,
+    ) -> Option<Self> {
+        let Operand::Tmp(source) = oa.ops[ip].op1 else {
+            return None;
+        };
+        let mut end = ip;
+        let mut writes: Vec<ListWrite> = Vec::new();
+        let mut owner = None;
+        // Bound native code size. Longer lists can start another run.
+        while writes.len() < 16 {
+            let [read, assign, rest @ ..] = &oa.ops[end..] else {
+                break;
+            };
+            let (Operand::Const(key), Operand::Tmp(tmp)) = (read.op2, read.result) else {
+                break;
+            };
+            if read.code != Opcode::FetchListR
+                || read.ext != 0
+                || read.op1 != Operand::Tmp(source)
+                || tmp == source
+                || !assign.result.is_unused()
+            {
+                break;
+            }
+            let Zval::Long(index @ 0..=4094) = oa.literals[key as usize] else {
+                break;
+            };
+            let (base, dst, tags, width) = match assign.code {
+                Opcode::Assign
+                    if assign.op2 == read.result
+                        && let Operand::Cv(dst) = assign.op1 =>
+                {
+                    (MJ_SLOTS, dst, plain_tag_mask(abi), 2)
+                }
+                Opcode::AssignObj
+                    if assign.op1.is_unused()
+                        && assign.ext == 0
+                        && let [data, free, ..] = rest
+                        && data.code == Opcode::OpData
+                        && data.op1 == read.result
+                        && free.code == Opcode::Free
+                        && free.op1 == read.result
+                        && let Some(sid) = scope
+                        && let Some((slot, tags, None)) = resolve_this_prop_write(
+                            vm,
+                            oa,
+                            abi,
+                            scope,
+                            None,
+                            0,
+                            assign.op2,
+                            &oa.literals,
+                            false,
+                        ) =>
+                {
+                    // No coercion, class resolution or property hooks during commit.
+                    owner = Some(sid);
+                    (MJ_THIS_PROPS, slot as u32, tags & plain_tag_mask(abi), 4)
+                }
+                _ => break,
+            };
+            if tags == 0 || writes.iter().any(|w| w.base == base && w.dst == dst) {
+                break;
+            }
+            writes.push(ListWrite {
+                index: index as u32,
+                tmp,
+                base,
+                dst,
+                tags,
+            });
+            end += width;
+        }
+        (writes.len() >= 2 && end < oa.ops.len()).then_some(Self {
+            source,
+            writes,
+            owner,
+            end,
+        })
+    }
+
+    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, done: Label, clone: Label) {
+        let miss = a.label();
+        if let Some(owner) = self.owner {
+            a.cbz(MJ_THIS_PROPS, miss);
+            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            a.mov_imm64(MJ_SCR1, owner as u64);
+            a.cmp_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, miss);
+        }
+        // Check every destination before taking the packed view. An alias,
+        // final release or typed-property failure must see earlier writes
+        // performed in order by the original opcodes.
+        for w in &self.writes {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, w.tmp, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+            a.b_cond(Cond::Ne, miss);
+            if w.base == MJ_THIS_PROPS {
+                emit_guard_obj_slot_writable(a, abi, MJ_THIS, w.dst as usize, miss);
+            }
+            emit_guard_scalar_slot(a, abi, w.base, w.dst, miss);
+        }
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.source, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Ne, miss);
+        a.slot_addr(ARG0, MJ_SLOTS, self.source);
+        a.call_abs(
+            CALL_TMP,
+            super::abi::jit_packed_read_view as *const () as usize,
+        );
+        let required = self.writes.iter().map(|w| w.index).max().unwrap() + 1;
+        a.cmp_imm(RET1, required as u16);
+        a.b_cond(Cond::Lo, miss);
+        a.mov(MJ_SCR5, RET0);
+        for w in &self.writes {
+            a.ldrb_slot(MJ_SCR0, MJ_SCR5, w.index, MJ_SCR3);
+            // ArraySlot can also encode a hole or a promoted read handle.
+            a.cmp_w_imm(MJ_SCR0, 32);
+            a.b_cond(Cond::Hs, miss);
+            a.branch_tag(MJ_SCR0, w.tags, MJ_SCR1, OutsideMask(miss));
+        }
+        // Only plain values reach the inline clone stub. It preserves
+        // MJ_SCR5 and cannot call the VM or invalidate the view.
+        for w in &self.writes {
+            if w.tags & !abi.scalar_tag_mask == 0 {
+                a.ldp_slot(RET0, RET1, MJ_SCR5, w.index, MJ_SCR3);
+            } else {
+                emit_clone_slot(a, abi, MJ_SCR5, w.index, clone);
+            }
+            a.stp_slot(RET0, RET1, w.base, w.dst, MJ_SCR3);
+        }
+        a.b(done);
+        a.bind(miss);
+    }
+}
+
+fn integer_offset_candidate(literals: &[Zval], key: Operand) -> bool {
+    match key {
+        Operand::Const(i) => matches!(literals[i as usize], Zval::Long(_)),
+        Operand::Cv(_) | Operand::Tmp(_) => true,
+        _ => false,
+    }
+}
+
+/// MJ_SCR2 holds a live string header. The unsigned bounds check also
+/// rejects negative offsets, which the ordinary read resolves from the end.
+/// Transferred buffers carry a separate byte pointer and use that path too.
+fn emit_string_offset(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    key: Operand,
+    dst: u32,
+    fallback: Label,
+) {
+    use crate::kernel::string::{BUFFER_BIN, PhpStringHeader};
+    emit_load_long_or_slow(a, abi, literals, key, MJ_SCR1, MJ_SCR0, fallback);
+    a.ldr_w(
+        MJ_SCR0,
+        MJ_SCR2,
+        std::mem::offset_of!(PhpStringHeader, len) as u32,
+    );
+    a.cmp(MJ_SCR1, MJ_SCR0);
+    a.b_cond(Cond::Hs, fallback);
+    a.ldrb(
+        MJ_SCR0,
+        MJ_SCR2,
+        std::mem::offset_of!(PhpStringHeader, bin) as u32,
+    );
+    a.cmp_w_imm(MJ_SCR0, BUFFER_BIN as u16);
+    a.b_cond(Cond::Eq, fallback);
+    a.add(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+    a.ldrb(MJ_SCR1, MJ_SCR2, size_of::<PhpStringHeader>() as u32);
+    a.mov_imm64(MJ_SCR3, super::abi::BYTE_STRINGS.as_ptr() as u64);
+    a.add_lsl(MJ_SCR3, MJ_SCR3, MJ_SCR1, 4);
+    a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
+    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+    if let Operand::Tmp(t) = key
+        && t != dst
+    {
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+    }
+}
+
+/// Identify the true edge of a property membership test. Only boolean
+/// conversions may separate the probe and the branch. In particular a
+/// negated test can jump over arbitrary code on the *other* edge.
+struct PropertyProbe {
+    key: Operand,
+    isset: bool,
+    value: u32,
+    unused: Vec<u32>,
+    hit: Label,
+    missing: Label,
+}
+
+impl PropertyProbe {
+    fn analyze(ops: &[Op], ip: usize, labels: &[Label]) -> Option<Self> {
+        let prop = &ops[ip];
+        if !matches!(prop.op2, Operand::Const(_)) {
+            return None;
+        }
+        let test = &ops[ip + 1];
+        let (key, isset) = match test.code {
+            Opcode::ArrayKeyExists if test.op2 == prop.result => (test.op1, false),
+            Opcode::IssetIsEmptyDimObj if test.ext & 1 == 0 && test.op1 == prop.result => {
+                (test.op2, true)
+            }
+            _ => return None,
+        };
+        if !matches!(key, Operand::Cv(_) | Operand::Const(_)) {
+            return None;
+        }
+        let mut inverted = false;
+        let mut condition = test.result;
+        let mut at = ip + 2;
+        while let Some(op) = ops.get(at)
+            && matches!(op.code, Opcode::Bool | Opcode::QmAssign | Opcode::BoolNot)
+            && op.op1 == condition
+            && matches!(op.result, Operand::Tmp(_))
+        {
+            inverted ^= op.code == Opcode::BoolNot;
+            condition = op.result;
+            at += 1;
+        }
+        let branch = ops.get(at)?;
+        if !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+            || branch.op1 != condition
+            || !branch.result.is_unused()
+            || branch.jmp as usize <= at
+        {
+            return None;
+        }
+        let jump_on_hit = (branch.code == Opcode::JmpNz) ^ inverted;
+        // Straight-line isset on $this already has a short-circuit lowering.
+        if isset && prop.op1.is_unused() && !jump_on_hit && !inverted {
+            return None;
+        }
+        let (read, missing) = if jump_on_hit {
+            (branch.jmp as usize, at + 1)
+        } else {
+            (at + 1, branch.jmp as usize)
+        };
+        let [again, fetch, ..] = ops.get(read..)? else {
+            return None;
+        };
+        if again.code != Opcode::FetchObjR
+            || again.op1 != prop.op1
+            || again.op2 != prop.op2
+            || fetch.code != Opcode::FetchDimR
+            || fetch.op1 != again.result
+            || fetch.op2 != key
+        {
+            return None;
+        }
+        let Operand::Tmp(value) = fetch.result else {
+            return None;
+        };
+        let mut unused = Vec::new();
+        for op in ops[ip + 1..at].iter().chain([again, fetch]) {
+            let Operand::Tmp(tmp) = op.result else {
+                return None;
+            };
+            if op.result != prop.result && !unused.contains(&tmp) {
+                unused.push(tmp);
+            }
+        }
+        Some(Self {
+            key,
+            isset,
+            value,
+            unused,
+            hit: *labels.get(read + 2)?,
+            missing: *labels.get(missing)?,
+        })
+    }
+
+    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot: u32, tmp: u32) {
+        let fallback = a.label();
+        // No skipped instruction may own a live temporary. A missing key
+        // never writes the destination, even if it aliases the first TMP.
+        for &t in &self.unused {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+            a.b_cond(Cond::Ne, fallback);
+        }
+        a.slot_addr(ARG0, base, slot);
+        emit_operand_ptr(a, self.key, ARG1);
+        a.slot_addr(ARG2, MJ_SLOTS, self.value);
+        let helper = if self.isset {
+            super::abi::jit_guarded_dim::<true> as *const ()
+        } else {
+            super::abi::jit_guarded_dim::<false> as *const ()
+        };
+        a.call_abs(CALL_TMP, helper as usize);
+        if base == MJ_SCR5 {
+            a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+        }
+        a.cbz(RET0, fallback);
+        if tmp != self.value {
+            emit_store_undef(a, abi, MJ_SLOTS, tmp);
+        }
+        a.cmp_imm(RET0, 1);
+        a.b_cond(Cond::Eq, self.hit);
+        if tmp == self.value {
+            emit_store_undef(a, abi, MJ_SLOTS, tmp);
+        }
+        a.b(self.missing);
+        a.bind(fallback);
+    }
+}
+
+/// Borrow the guarded property through a callback-free read. The caller
+/// has already checked the property temporary. Keep both original opcode
+/// entries for misses, including uninitialized, hooked and reference reads.
+fn emit_property_offset(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    oa: &OpArray,
+    ip: usize,
+    base: Reg,
+    slot: u32,
+    labels: &[Label],
+) {
+    let [read, dim, _, ..] = &oa.ops[ip..] else {
+        return;
+    };
+    let (Operand::Tmp(tmp), Operand::Tmp(dst)) = (read.result, dim.result) else {
+        return;
+    };
+    if let Some(probe) = PropertyProbe::analyze(&oa.ops, ip, labels) {
+        probe.emit(a, abi, base, slot, tmp);
+        return;
+    }
+    if !matches!(dim.code, Opcode::FetchDimR | Opcode::FetchDimIs)
+        || dim.op1 != read.result
+        || dim.op2 == read.result
+        || dim.ext != 0
+    {
+        return;
+    }
+    let string = integer_offset_candidate(&oa.literals, dim.op2);
+    // The existing property_dim lowering covers implicit array receivers.
+    let array = base == MJ_SCR5 && matches!(dim.op2, Operand::Cv(_) | Operand::Const(_));
+    if !string && !array {
+        return;
+    }
+    let fallback = a.label();
+    let hit = a.label();
+    if dst != tmp {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, fallback);
+    }
+    a.ldrb_slot(MJ_SCR0, base, slot, MJ_SCR3);
+    if array {
+        let other = a.label();
+        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Ne, other);
+        a.slot_addr(ARG0, base, slot);
+        emit_operand_ptr(a, dim.op2, ARG1);
+        a.slot_addr(ARG2, MJ_SLOTS, dst);
+        a.mov_imm64(ARG3, u64::from(dim.code == Opcode::FetchDimIs));
+        a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+        a.cbnz(RET0, hit);
+        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+        a.b(fallback);
+        a.bind(other);
+    }
+    if string {
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, fallback);
+        a.ldr_slot_payload(MJ_SCR2, base, slot, MJ_SCR3);
+        emit_string_offset(a, abi, &oa.literals, dim.op2, dst, fallback);
+    } else {
+        a.b(fallback);
+    }
+    a.bind(hit);
+    if tmp != dst {
+        emit_store_undef(a, abi, MJ_SLOTS, tmp);
+    }
+    a.b(labels[ip + 2]);
     a.bind(fallback);
 }
 

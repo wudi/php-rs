@@ -102,6 +102,18 @@ pub(crate) struct ZvalAbi {
 
 static ZVAL_ABI: LazyLock<ZvalAbi> = LazyLock::new(ZvalAbi::detect);
 
+/// Native string offsets return the same immortal, interned byte strings
+/// as the VM. Copy only initialized fields, including the byte-specific
+/// UTF-8 flag. No request-local string or refcount is retained here.
+pub(super) static BYTE_STRINGS: LazyLock<[[usize; 2]; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|byte| {
+        let value = Zval::Str(ZStr::one_byte(byte as u8));
+        let tag = tag_byte(&value);
+        assert!(tag < 16 && tag & 4 != 0);
+        [tag as usize, owner_ptr(&value) as usize]
+    })
+});
+
 // The supported JIT layouts use the first byte for the tag or string
 // flags. Other bytes may be padding, even in two equal scalar values.
 fn tag_byte<T>(value: &T) -> u8 {
