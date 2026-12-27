@@ -702,8 +702,7 @@ pub(crate) unsafe extern "C" fn jit_packed_write_view(slot: *mut Zval) -> Packed
 
 /// Read `count($arr)` for a plain `Zval::Arr` (or `Zval::Ref` to `Zval::Arr`).
 /// Returns `-1` on miss (e.g., Countable object or non-array).
-pub(crate) unsafe extern "C" fn jit_array_count(slot: *const Zval) -> i64 {
-    let val = unsafe { &*slot };
+pub(crate) extern "C" fn jit_array_count(val: &Zval) -> i64 {
     match val {
         Zval::Arr(arr) => arr.len() as i64,
         Zval::Ref(r) => {
@@ -1438,7 +1437,44 @@ pub(crate) unsafe extern "C" fn jit_exec_op_slow(
     ip: usize,
 ) -> SlowOpResult {
     let vm = unsafe { &mut *vm };
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip);
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
+    SlowOpResult { next_ip, status }
+}
+
+/// The opcode is known at emission time. Keep the VM's normal boundary
+/// around operations that can call PHP or establish a pending call.
+pub(super) extern "C" fn jit_reset_iterator(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        vm.op_fe_reset(fi, cursor.op);
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
+
+pub(super) extern "C" fn jit_begin_method(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        debug_assert_eq!(cursor.op.jmp, 0);
+        vm.op_init_method_call(fi, cursor.op);
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
+
+pub(super) extern "C" fn jit_begin_new(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        vm.op_new(fi, cursor);
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
+
+pub(super) extern "C" fn jit_adjacent_call(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        debug_assert_ne!(cursor.op.jmp, 0);
+        // A failed probe must not scan the same arguments again in dispatch.
+        cursor.direct_fuse_tried = true;
+        vm.try_direct_fused_fcall(fi, cursor)
+    });
     SlowOpResult { next_ip, status }
 }
 
@@ -1491,6 +1527,18 @@ pub(crate) unsafe extern "C" fn jit_arr_is_nonempty(arr_ptr: usize) -> usize {
     let borrowed =
         std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ArrayHandle>(arr_ptr) });
     usize::from(!borrowed.is_empty())
+}
+
+/// A non-array or a final temporary needs the ordinary comparison path.
+pub(super) extern "C" fn jit_empty_array_identity(value: &Zval, temporary: usize) -> usize {
+    if temporary != 0 && !matches!(value, Zval::Arr(array) if ArrayHandle::strong_count(array) > 1)
+    {
+        return 2;
+    }
+    match jit_array_count(value) {
+        -1 => 2,
+        len => usize::from(len == 0),
+    }
 }
 
 /// A captured counter may be an untyped reference. Leave conversions,
@@ -2871,6 +2919,19 @@ pub(crate) unsafe extern "C" fn jit_num_arith(
         return 0;
     };
     unsafe { out.write(result) };
+    1
+}
+
+/// Property compound assignment computes a separate result before the
+/// write. Preserve the VM's sharing of either operand for an empty string.
+pub(super) extern "C" fn jit_concat_property(dst: &mut Zval, rhs: &Zval) -> usize {
+    let (Zval::Str(current), Zval::Str(suffix)) = (dst, rhs) else {
+        return 0;
+    };
+    if !crate::mem::has_string_result_headroom(current.len().saturating_add(suffix.len())) {
+        return 0;
+    }
+    *current = ZStr::concat_exact(current, suffix);
     1
 }
 

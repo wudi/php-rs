@@ -3089,6 +3089,37 @@ fn emit_method_code(
             }
 
             Opcode::AssignObjOp
+                if op.ext == Opcode::Concat as u32
+                    && op.op1.is_unused()
+                    && op.result.is_unused()
+                    && let Some(data) = ops.get(ip + 1)
+                    && data.code == Opcode::OpData
+                    && matches!(data.op1, Operand::Const(_) | Operand::Cv(_))
+                    && let Some(scope) = scope_id
+                    && let Some(slot) = concat_property_slot(scope, op.op2, literals) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                a.cbz(MJ_THIS_PROPS, slow);
+                // A subclass can redeclare a property with hooks or
+                // different asymmetric visibility.
+                a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                a.mov_imm64(MJ_SCR1, scope as u64);
+                a.cmp_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, slow);
+                emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, slot, slow);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
+                emit_operand_ptr(&mut a, data.op1, ARG1);
+                a.call_abs(
+                    CALL_TMP,
+                    super::abi::jit_concat_property as *const () as usize,
+                );
+                a.cbz(RET0, slow);
+                a.bind(op_labels[ip + 1]);
+                ip += 2;
+            }
+
+            Opcode::AssignObjOp
             | Opcode::PreIncObj
             | Opcode::PostIncObj
             | Opcode::PreDecObj
@@ -4129,9 +4160,29 @@ fn emit_method_code(
 
                     let lbl_eq = a.label();
                     let lbl_ne = a.label();
-                    emit_strict_identity(
-                        &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
-                    );
+                    // Against [] identity depends only on the live element count.
+                    // A CV may hold a reference. Consuming a temporary must
+                    // leave another array owner to retain its elements.
+                    if let (value, Operand::Const(k)) | (Operand::Const(k), value) =
+                        (op.op1, op.op2)
+                        && matches!(&literals[k as usize], Zval::Arr(arr) if arr.is_empty())
+                        && matches!(value, Operand::Cv(_) | Operand::Tmp(_))
+                    {
+                        emit_operand_ptr(&mut a, value, ARG0);
+                        a.mov_imm64(ARG1, u64::from(matches!(value, Operand::Tmp(_))));
+                        a.call_abs(
+                            CALL_TMP,
+                            super::abi::jit_empty_array_identity as *const () as usize,
+                        );
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cbnz(RET0, lbl_eq);
+                        a.b(lbl_ne);
+                    } else {
+                        emit_strict_identity(
+                            &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
+                        );
+                    }
 
                     let invert = op.code == Opcode::IsNotIdentical;
                     if fuse_branch {
@@ -5102,6 +5153,27 @@ fn emit_method_code(
                 ip += 1;
             }
 
+            // Calls that cannot omit their frame still have a known handler.
+            // A nested expression starts a pending method call. An adjacent
+            // function call can dispatch all its sends in one VM operation.
+            _ if !mode.is_frameless()
+                && let Some((handler, next)) = framed_handler(op, ip) =>
+            {
+                #[cfg(feature = "jit-profile")]
+                a.region("framed_handler", Some(ip));
+                emit_framed_handler(
+                    &mut a,
+                    handler,
+                    ip,
+                    next,
+                    &op_labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
+                );
+                ip += 1;
+            }
+
             _ => {
                 let expected = if matches!(
                     op.code,
@@ -5152,6 +5224,21 @@ fn emit_method_code(
         if site.exit_only && !mode.is_frameless() {
             a.mov_imm64(RET0, site.ip as u64);
             a.b(lbl_exit_interp);
+        } else if !mode.is_frameless()
+            && ops
+                .get(site.ip)
+                .is_some_and(|op| op.code == Opcode::FeResetR)
+        {
+            emit_framed_handler(
+                &mut a,
+                super::abi::jit_reset_iterator as *const () as usize,
+                site.ip,
+                site.ip + 1,
+                &op_labels,
+                lbl_dispatch_ip,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+            );
         } else {
             emit_op_slow(
                 &mut a,
@@ -7285,10 +7372,25 @@ fn analyze_virtual_user_calls(
                 (UserCallReceiver::InitProps { plan, dst_tmp }, Vec::new())
             }
             Opcode::New
-                if (!mode.is_frameless()
-                    || oa.cached_class(i).is_some_and(|c| c.magic.dtor.is_none()))
-                    && let Operand::Tmp(dst_tmp) = op.result
-                    && let Some(ce) = oa.cached_class(i)
+                if let Operand::Tmp(dst_tmp) = op.result
+                    && let Some(ce) = oa.cached_class(i).or_else(|| {
+                        // Unlike a named NEW, self uses the lexical scope and
+                        // never populates the class cache. Only fold adjacent
+                        // sends, so allocation cannot cross an argument call.
+                        if !op.op1.is_unused()
+                            || op.ext & 0xff != fetch_class::SELF
+                            || crate::opcode::adjacent_call_end(ops, i).is_none()
+                        {
+                            return None;
+                        }
+                        let ce = crate::class::class_by_id(scope_id?);
+                        (ce.statics_ready.get()
+                            && ce.flags & cflags::DEPRECATED == 0
+                            && ce.magic.dtor.is_none()
+                            && ce.magic.ctor.as_ref()?.scope == Some(ce.id))
+                        .then_some(ce)
+                    })
+                    && (!mode.is_frameless() || ce.magic.dtor.is_none())
                     && ce.plain_instantiation
                     && ce.defaults_ready.get()
                     && let Some(ctor) = &ce.magic.ctor
@@ -10942,6 +11044,32 @@ fn resolve_static_prop_write(
     }
 }
 
+/// Require a writable string slot declared by the exact calling class.
+/// The helper also checks the live slot, including reference wrappers.
+fn concat_property_slot(scope: ClassId, operand: Operand, literals: &[Zval]) -> Option<usize> {
+    let Operand::Const(index) = operand else {
+        return None;
+    };
+    let Zval::Str(name) = literals.get(index as usize)? else {
+        return None;
+    };
+    crate::class::query_class_by_id(scope, |ce| {
+        let prop = ce.props.get(name)?;
+        (!ce.has_internal_property_handlers
+            && prop.ce == scope
+            && prop.flags & acc::DEPRECATED == 0
+            && !prop.is_static()
+            && !prop.is_readonly()
+            && !prop.is_virtual()
+            && !prop.has_hooks()
+            && prop
+                .ty
+                .as_ref()
+                .is_none_or(|ty| ty.mask & mask::STRING != 0))
+        .then_some(prop.slot as usize)
+    })?
+}
+
 /// Declared slots keep their offsets in plain subclasses. The method
 /// prologue checks this invariant before setting MJ_THIS_PROPS.
 fn declared_this_prop_slot(
@@ -11326,6 +11454,50 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
     label
 }
 
+fn framed_handler(op: &Op, ip: usize) -> Option<(usize, usize)> {
+    let handler = match op.code {
+        Opcode::InitMethodCall if op.jmp == 0 => super::abi::jit_begin_method as *const (),
+        Opcode::New => super::abi::jit_begin_new as *const (),
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
+            return Some((
+                super::abi::jit_adjacent_call as *const () as usize,
+                ip + op.jmp as usize + 1,
+            ));
+        }
+        _ => return None,
+    };
+    Some((handler as usize, ip + 1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_framed_handler(
+    a: &mut Assembler,
+    handler: usize,
+    ip: usize,
+    expected_next: usize,
+    op_labels: &[Label],
+    lbl_dispatch_ip: Label,
+    lbl_exit_interp: Label,
+    lbl_exit_frame_done: Label,
+) {
+    a.mov(ARG0, MJ_VM);
+    load_fi_or_depth(a, ARG1);
+    a.mov_imm64(ARG2, ip as u64);
+    a.call_abs(CALL_TMP, handler);
+    let lbl_ok = a.label();
+    a.cbz(RET1, lbl_ok);
+    a.cmp_imm(RET1, 2);
+    a.b_cond(Cond::Eq, lbl_exit_frame_done);
+    a.b(lbl_exit_interp);
+    a.bind(lbl_ok);
+    if expected_next < op_labels.len() {
+        a.mov_imm64(MJ_SCR3, expected_next as u64);
+        a.cmp(RET0, MJ_SCR3);
+        a.b_cond(Cond::Eq, op_labels[expected_next]);
+    }
+    a.b(lbl_dispatch_ip);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_op_slow(
     a: &mut Assembler,
@@ -11342,24 +11514,16 @@ fn emit_op_slow(
     #[cfg(feature = "jit-profile")]
     a.region("slow", Some(ip));
     match mode {
-        EmitMode::Framed => {
-            a.mov(ARG0, MJ_VM);
-            load_fi_or_depth(a, ARG1);
-            a.mov_imm64(ARG2, ip as u64);
-            a.call_abs(CALL_TMP, jit_exec_op_slow as *const () as usize);
-            let lbl_ok = a.label();
-            a.cbz(RET1, lbl_ok);
-            a.cmp_imm(RET1, 2);
-            a.b_cond(Cond::Eq, lbl_exit_frame_done);
-            a.b(lbl_exit_interp);
-            a.bind(lbl_ok);
-            if expected_next < op_labels.len() {
-                a.mov_imm64(MJ_SCR3, expected_next as u64);
-                a.cmp(RET0, MJ_SCR3);
-                a.b_cond(Cond::Eq, op_labels[expected_next]);
-            }
-            a.b(lbl_dispatch_ip);
-        }
+        EmitMode::Framed => emit_framed_handler(
+            a,
+            jit_exec_op_slow as *const () as usize,
+            ip,
+            expected_next,
+            op_labels,
+            lbl_dispatch_ip,
+            lbl_exit_interp,
+            lbl_exit_frame_done,
+        ),
         EmitMode::Frameless {
             meta_ptr,
             num_fe_iters,

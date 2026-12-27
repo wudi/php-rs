@@ -5312,13 +5312,18 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    pub(crate) fn exec_single_op_for_jit(&mut self, fi: usize, ip: usize) -> (usize, usize) {
+    #[inline]
+    pub(crate) fn exec_single_op_for_jit(
+        &mut self,
+        fi: usize,
+        ip: usize,
+        handler: impl FnOnce(&mut Self, usize, &mut DispatchCursor<'_>) -> bool,
+    ) -> (usize, usize) {
         let frame = &mut self.frames[fi];
         let Some(oa) = frame.oa.clone() else {
             return (0, 2);
         };
         let ops: &[Op] = &oa.ops;
-        let depth = fi + 1;
         let op = &ops[ip];
         frame.ip = ip as u32 + 1;
         let mut cursor = DispatchCursor {
@@ -5330,9 +5335,23 @@ impl Vm<'_> {
             fast_pure: false,
             direct_fuse_tried: false,
         };
+        if !handler(self, fi, &mut cursor) {
+            self.dispatch(fi, &mut cursor);
+        }
+        self.finish_jit_dispatch(fi, &oa, cursor)
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn try_jit_dispatch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) -> bool {
+        let op = cursor.op;
+        let ip = cursor.ip;
+        let ops = cursor.ops;
         // The native single-op bridge bypasses the outer interpreter match.
         // Reuse the validated call spans here before creating a pending call.
-        let direct = match op.code {
+        match op.code {
             Opcode::InitStaticMethodCall
                 if op.jmp != 0
                     && op.class_call_span() != 0
@@ -5343,12 +5362,7 @@ impl Vm<'_> {
                     .is_some_and(|(ce, midx)| {
                         ce.methods.get_index(midx).is_some_and(|(_, func)| {
                             func.is_static()
-                                && self.try_direct_fused_static_method_call(
-                                    fi,
-                                    &mut cursor,
-                                    &ce,
-                                    func,
-                                )
+                                && self.try_direct_fused_static_method_call(fi, cursor, &ce, func)
                         })
                     })
             }
@@ -5357,16 +5371,17 @@ impl Vm<'_> {
                     && op.ext != 0
                     && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
             {
-                self.try_path_builtin(fi, &mut cursor)
+                self.try_path_builtin(fi, cursor)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
-                if self.can_fuse_jit_next_op(fi, &cursor) =>
+                if self.can_fuse_jit_next_op(fi, cursor) =>
             {
-                self.try_jit_call_tail(fi, &mut cursor, ip)
+                self.try_jit_call_tail(fi, cursor, ip)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                 if self.try_send_value(fi, op) {
-                    return (ip + 1, 0);
+                    cursor.fast_pure = true;
+                    return true;
                 }
                 false
             }
@@ -5374,15 +5389,26 @@ impl Vm<'_> {
                 if let Some(echo) = ops.get(ip + 1)
                     && echo.code == Opcode::Echo =>
             {
-                self.jit_fetch_and_echo(fi, &mut cursor, echo);
+                self.jit_fetch_and_echo(fi, cursor, echo);
                 true
             }
             Opcode::DoFcall => self.try_fast_do_fcall_user(fi, op),
             _ => false,
-        };
-        if !direct {
-            self.dispatch(fi, &mut cursor);
         }
+    }
+
+    // All framed bridges share call-tail fusion, event handling and unwind.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn finish_jit_dispatch(
+        &mut self,
+        fi: usize,
+        oa: &OpArray,
+        mut cursor: DispatchCursor<'_>,
+    ) -> (usize, usize) {
+        let depth = fi + 1;
         loop {
             if cursor.fast_pure {
                 return (self.frames[fi].ip as usize, 0);
@@ -5440,7 +5466,7 @@ impl Vm<'_> {
             break;
         }
         let mut timeout_countdown = cursor.timeout_countdown;
-        let Some(next_ip) = self.finish_opcode(fi, &oa, &cursor, false, &mut timeout_countdown)
+        let Some(next_ip) = self.finish_opcode(fi, oa, &cursor, false, &mut timeout_countdown)
         else {
             if self.frames.len() != depth {
                 return (0, 2);

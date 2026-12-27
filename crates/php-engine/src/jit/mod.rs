@@ -2800,6 +2800,96 @@ mod tests {
     }
 
     #[test]
+    fn frameless_property_operations_preserve_aliases_and_lexical_scope() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Record {
+                public string $text = '';
+                public array $items = [];
+                private function __construct(string $prefix = '') { $this->text = $prefix; }
+                static function make($s): self { return new self($s); }
+                function append($s) { $this->text .= $s; }
+                function populated(): bool { return $this->items !== []; }
+            }
+            class ChildRecord extends Record {}
+            class Hooked extends Record {
+                public string $text { get => $this->text; set { echo 'set:'; $this->text = $value; } }
+                public function __construct() { $this->text = 'x'; }
+            }
+            function emptyRef(&$a) { if ([] === $a) return 'e'; return 'n'; }
+            for ($i = 0; $i < 120; ++$i) {
+                $r = ChildRecord::make('a');
+                $r->append('b');
+                $x = $r->populated();
+                $a = [];
+                $v = emptyRef($a);
+            }
+            echo get_class($r), ':', $r->text, ':', (int)$x, ':', $v, ':';
+            $r->items[4] = 3;
+            $a = [1];
+            echo (int)$r->populated(), ':', emptyRef($a), ':';
+            $alias = &$r->text;
+            $r->append('c');
+            echo $alias, ':';
+            $h = new Hooked;
+            $h->append('y');
+            echo $h->text, ':';
+            try { Record::make([]); } catch (TypeError $e) { echo 'type'; }
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"Record:ab:0:e:1:n:abc:set:set:xy:type");
+        let ce = &vm.classes[b"record".as_slice()];
+        for method in ["make", "append", "populated"] {
+            let jit = ce.methods[method.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{method}");
+            assert_eq!(jit.frameless_pause.get(), 0, "{method}");
+        }
+    }
+
+    #[test]
+    fn framed_iterator_and_nested_calls_resume_once_on_exception() {
+        let before = super::TEST_COMPILED_METHODS.get();
+        let out = eval_php(
+            r#"<?php
+            class Values implements IteratorAggregate {
+                public int $calls = 0;
+                function getIterator(): Traversable {
+                    ++$this->calls;
+                    if ($this->calls == 100) throw new Exception('iterator');
+                    return new ArrayIterator($this->calls % 2 ? [2, 3] : []);
+                }
+                function consume($item) { return $item->n; }
+            }
+            class Entry {
+                function __construct(public int $n) {
+                    if ($n === 999) throw new Exception('constructor');
+                }
+            }
+            function collect($values, $offset) {
+                $sum = 0;
+                foreach ($values as $v) $sum += $values->consume(new Entry($v + $offset));
+                return $sum;
+            }
+            $values = new Values;
+            $total = 0;
+            for ($i = 0; $i < 120; ++$i) {
+                try { $total += collect($values, $i == 110 ? 997 : 0); }
+                catch (Exception $e) { echo $e->getMessage(), ':'; }
+            }
+            echo $values->calls, ':', $total;
+            "#,
+        );
+        assert_eq!(out, "iterator:constructor:120:295");
+        assert!(super::TEST_COMPILED_METHODS.get() > before);
+    }
+
+    #[test]
     fn committed_arguments_survive_a_frameless_side_exit() {
         let before = super::TEST_COMMITTED_ENTRIES.get();
         let out = eval_php(
