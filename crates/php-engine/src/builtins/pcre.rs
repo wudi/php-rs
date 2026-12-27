@@ -136,76 +136,51 @@ enum ShortResult {
     },
 }
 
+// Keep both ways' headers together. A short binary key fits in the header,
+// so a predicate hit need not fetch a 128-byte subject or copy capture data.
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
-    bytes: [u8; CACHED_SUBJECT],
+    prefix: u64,
     start: u8,
     len: u8,
     result: ShortResult,
 }
 
 impl ShortMatch {
-    // Keep JIT patterns needing UTF validation on the ordinary match path.
     #[inline]
-    fn index(pce: &Rc<Pce>, subject: &[u8], options: u32, start: usize) -> Option<usize> {
-        if subject.len() > CACHED_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
-            return None;
+    fn prefix(subject: &[u8]) -> u64 {
+        // The length is checked separately. Two overlapping words cover
+        // four through seven bytes, including any embedded or trailing NULs.
+        match subject {
+            [] => 0,
+            [a] => u64::from(*a),
+            [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
+            [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
+            _ if subject.len() < 8 => {
+                let first = u32::from_le_bytes(*subject.first_chunk().unwrap());
+                let last = u32::from_le_bytes(*subject.last_chunk().unwrap());
+                u64::from(first) | (u64::from(last) << 32)
+            }
+            _ => u64::from_le_bytes(*subject.first_chunk().unwrap()),
         }
-        // Fold every word, including an overlapping tail, into one
-        // multiplicative index. lookup() still verifies the full binary key.
-        let hash = if let Some(first) = subject.first_chunk::<8>() {
-            let mut word = u64::from_le_bytes(*first) ^ subject.len() as u64;
+    }
+
+    #[inline]
+    fn index(pce: &Rc<Pce>, subject: &[u8], prefix: u64, start: usize) -> usize {
+        let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
+        if subject.len() > 8 {
             let mut rest = subject;
             while rest.len() > 16 {
                 rest = &rest[8..];
                 word = word.rotate_left(23) ^ u64::from_le_bytes(*rest.first_chunk().unwrap());
             }
             word ^= u64::from_le_bytes(*rest.last_chunk().unwrap()).rotate_left(29);
-            word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - SHORT_MATCH_SLOTS.ilog2())
-        } else {
-            crate::array::hash_bytes(subject)
-        };
-        // Mix the address before indexing so aligned compiled patterns
-        // with the same subject can use every set.
-        let pattern = (Rc::as_ptr(pce) as usize >> 4) ^ start;
-        let mixed = (pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        Some(
-            ((hash ^ (mixed >> (u64::BITS - SHORT_MATCH_SLOTS.ilog2()))) as usize)
-                % (SHORT_MATCH_SLOTS / 2),
-        )
-    }
-
-    #[inline]
-    fn lookup(&self, pce: &Rc<Pce>, subject: &[u8], start: usize) -> Option<ShortResult> {
-        // Weak reserves the address. Always verify the complete binary key.
-        (self.pattern.as_ptr() == Rc::as_ptr(pce)
-            && usize::from(self.start) == start
-            && &self.bytes[..usize::from(self.len)] == subject)
-            .then_some(self.result)
-    }
-
-    #[inline]
-    fn store(
-        slot: &mut Option<Self>,
-        pce: &Rc<Pce>,
-        subject: &[u8],
-        start: usize,
-        result: ShortResult,
-    ) {
-        let entry = slot.get_or_insert_with(|| Self {
-            pattern: Rc::downgrade(pce),
-            bytes: [0; CACHED_SUBJECT],
-            start: 0,
-            len: 0,
-            result,
-        });
-        if entry.pattern.as_ptr() != Rc::as_ptr(pce) {
-            entry.pattern = Rc::downgrade(pce);
         }
-        entry.bytes[..subject.len()].copy_from_slice(subject);
-        entry.len = subject.len() as u8;
-        entry.start = start as u8;
-        entry.result = result;
+        // Mix aligned pattern addresses and subject bytes before selecting
+        // the set. The index alone never establishes equality.
+        let pattern = (Rc::as_ptr(pce) as usize >> 4) ^ start;
+        let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
     }
 }
 
@@ -214,6 +189,7 @@ struct Globals {
     /// Candidate positions in the compiled cache, without retaining PHP strings.
     recent: [usize; 64],
     short_matches: Box<[Option<ShortMatch>]>,
+    subject_tails: Box<[[u8; CACHED_SUBJECT - 8]]>,
     // Each pair shares one most-recently-used bit. No PHP owners are held.
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     cctx: *mut pcre2_compile_context_8,
@@ -259,6 +235,10 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     std::iter::repeat_with(|| None)
                         .take(SHORT_MATCH_SLOTS)
                         .collect()
+                },
+                subject_tails: {
+                    let _metadata = crate::mem::pause();
+                    vec![[0; CACHED_SUBJECT - 8]; SHORT_MATCH_SLOTS].into_boxed_slice()
                 },
                 cctx,
                 mctx,
@@ -782,24 +762,67 @@ impl Globals {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
     #[inline]
-    fn probe_match(
+    fn probe_match<T>(
         &mut self,
         pce: &Rc<Pce>,
         subject: &[u8],
         options: u32,
         start: usize,
-    ) -> (Option<usize>, Option<ShortResult>) {
-        let Some(set) = ShortMatch::index(pce, subject, options, start) else {
+        project: impl Fn(&ShortResult) -> T,
+    ) -> (Option<usize>, Option<T>) {
+        // JIT patterns needing UTF validation use the ordinary match path.
+        if subject.len() > CACHED_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
             return (None, None);
-        };
+        }
+        let prefix = ShortMatch::prefix(subject);
+        let set = ShortMatch::index(pce, subject, prefix, start);
         let way = &mut self.recent_way[set];
         let first = 2 * set + usize::from(*way);
-        let lookup = |i: usize| self.short_matches[i].as_ref()?.lookup(pce, subject, start);
+        let lookup = |i: usize| {
+            let entry = self.short_matches[i].as_ref()?;
+            // Weak reserves the address even after cache eviction.
+            (entry.pattern.as_ptr() == Rc::as_ptr(pce)
+                && usize::from(entry.start) == start
+                && usize::from(entry.len) == subject.len()
+                && entry.prefix == prefix
+                && (subject.len() <= 8
+                    || self.subject_tails[i][..subject.len() - 8] == subject[8..]))
+                .then(|| project(&entry.result))
+        };
         if let Some(result) = lookup(first) {
             return (Some(first), Some(result));
         }
         *way ^= 1;
         (Some(first ^ 1), lookup(first ^ 1))
+    }
+
+    fn store_match(
+        &mut self,
+        i: usize,
+        pce: &Rc<Pce>,
+        subject: &[u8],
+        start: usize,
+        result: ShortResult,
+    ) {
+        let prefix = ShortMatch::prefix(subject);
+        let entry = self.short_matches[i].get_or_insert_with(|| ShortMatch {
+            pattern: Rc::downgrade(pce),
+            prefix,
+            start: 0,
+            len: 0,
+            result,
+        });
+        if entry.pattern.as_ptr() != Rc::as_ptr(pce) {
+            entry.pattern = Rc::downgrade(pce);
+        }
+        if subject.len() > 8 {
+            let tail = &subject[8..];
+            self.subject_tails[i][..tail.len()].copy_from_slice(tail);
+        }
+        entry.prefix = prefix;
+        entry.len = subject.len() as u8;
+        entry.start = start as u8;
+        entry.result = result;
     }
 
     /// Pattern delimiters and prefixes often repeat. Use an interior byte
@@ -863,7 +886,7 @@ impl ReplacementSpans {
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let (index, cached) = g.probe_match(&pce, subject, options, 0);
+            let (index, cached) = g.probe_match(&pce, subject, options, 0, |r| *r);
             let mut run = Self::default();
             match cached {
                 Some(ShortResult::Miss) => return Some(run),
@@ -918,7 +941,7 @@ impl ReplacementSpans {
                         len: run.len as u8,
                     }
                 };
-                ShortMatch::store(&mut g.short_matches[i], &pce, subject, 0, result);
+                g.store_match(i, &pce, subject, 0, result);
             }
             Some(run)
         })
@@ -1027,9 +1050,11 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
 impl Globals {
     /// Errors retry in the framed handler so it can publish the PCRE error.
     fn test_pattern(&mut self, pce: &Rc<Pce>, subject: &[u8], options: u32) -> Option<bool> {
-        let (index, cached) = self.probe_match(pce, subject, options, 0);
+        let (index, cached) = self.probe_match(pce, subject, options, 0, |r| {
+            !matches!(r, ShortResult::Miss)
+        });
         if let Some(result) = cached {
-            return Some(!matches!(result, ShortResult::Miss));
+            return Some(result);
         }
         let rc = Matcher::with_context(pce, subject, self.mctx).first(0, options);
         if rc < 0 && rc != PCRE2_ERROR_NOMATCH {
@@ -1037,8 +1062,8 @@ impl Globals {
         }
         let matched = rc >= 0;
         if let Some(i) = index {
-            ShortMatch::store(
-                &mut self.short_matches[i],
+            self.store_match(
+                i,
                 pce,
                 subject,
                 0,
@@ -1087,7 +1112,7 @@ pub(crate) fn fast_preg_match_matches(
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let (index, cached) = g.probe_match(&pce, subject, options, start_offset as usize);
+        let (index, cached) = g.probe_match(&pce, subject, options, start_offset as usize, |r| *r);
         Some((pce, g.mctx, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
@@ -1123,15 +1148,7 @@ pub(crate) fn fast_preg_match_matches(
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
-            with_g(|g| {
-                ShortMatch::store(
-                    &mut g.short_matches[i],
-                    &pce,
-                    subject,
-                    start_offset as usize,
-                    result,
-                )
-            });
+            with_g(|g| g.store_match(i, &pce, subject, start_offset as usize, result));
         }
     };
     if rc == PCRE2_ERROR_NOMATCH {

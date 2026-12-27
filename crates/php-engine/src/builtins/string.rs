@@ -410,50 +410,43 @@ fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
     let Some(r) = url_parse(url) else {
         return Some(Zval::Bool(false));
     };
-    let comp = |v: Option<Cow<'_, [u8]>>| match v {
-        None => Zval::Null,
-        Some(Cow::Borrowed(bytes)) => Zval::Str(ZStr::from_slice(bytes)),
-        Some(Cow::Owned(bytes)) => zs(bytes),
+    let text = |v: Cow<'_, [u8]>| match v {
+        Cow::Borrowed(bytes) => Zval::Str(ZStr::from_slice(bytes)),
+        Cow::Owned(bytes) => zs(bytes),
     };
+    let port = |p: u16| Zval::Long(i64::from(p));
     if key > -1 {
-        return Some(match key {
-            0 => comp(r.scheme),
-            1 => comp(r.host),
-            2 => r.port.map_or(Zval::Null, |p| Zval::Long(p as i64)),
-            3 => comp(r.user),
-            4 => comp(r.pass),
-            5 => comp(r.path),
-            6 => comp(r.query),
-            7 => comp(r.fragment),
-            _ => return None,
-        });
+        return Some(
+            match key {
+                0 => r.scheme.map(text),
+                1 => r.host.map(text),
+                2 => r.port.map(port),
+                3 => r.user.map(text),
+                4 => r.pass.map(text),
+                5 => r.path.map(text),
+                6 => r.query.map(text),
+                7 => r.fragment.map(text),
+                _ => return None,
+            }
+            .unwrap_or(Zval::Null),
+        );
     }
-    let mut a = ZArray::new();
-    if r.scheme.is_some() {
-        a.set(Key::from_bytes(b"scheme"), comp(r.scheme));
-    }
-    if r.host.is_some() {
-        a.set(Key::from_bytes(b"host"), comp(r.host));
-    }
-    if let Some(p) = r.port {
-        a.set(Key::from_bytes(b"port"), Zval::Long(p as i64));
-    }
-    if r.user.is_some() {
-        a.set(Key::from_bytes(b"user"), comp(r.user));
-    }
-    if r.pass.is_some() {
-        a.set(Key::from_bytes(b"pass"), comp(r.pass));
-    }
-    if r.path.is_some() {
-        a.set(Key::from_bytes(b"path"), comp(r.path));
-    }
-    if r.query.is_some() {
-        a.set(Key::from_bytes(b"query"), comp(r.query));
-    }
-    if r.fragment.is_some() {
-        a.set(Key::from_bytes(b"fragment"), comp(r.fragment));
-    }
-    Some(Zval::Arr(ArrayHandle::new(a)))
+    // Component names are distinct nonnumeric strings in publication order.
+    // Build the mixed table directly, without a probe per component.
+    let fields: [(&[u8], Option<Zval>); 8] = [
+        (b"scheme", r.scheme.map(text)),
+        (b"host", r.host.map(text)),
+        (b"port", r.port.map(port)),
+        (b"user", r.user.map(text)),
+        (b"pass", r.pass.map(text)),
+        (b"path", r.path.map(text)),
+        (b"query", r.query.map(text)),
+        (b"fragment", r.fragment.map(text)),
+    ];
+    let entries = fields
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|v| (ZStr::from_slice(name), v)));
+    Some(Zval::arr(ZArray::from_unique_str_keys(8, entries)))
 }
 
 fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {

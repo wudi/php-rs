@@ -2854,6 +2854,11 @@ impl Vm<'_> {
                 && !crate::mem::overflow_pending()
         };
         match &*call.args {
+            [Zval::Obj(callback), Zval::Arr(input)]
+                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
+            {
+                self.map_string_closure(callback, input)
+            }
             [Zval::Arr(first), Zval::Arr(second)]
                 if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn)
                     && can_omit() =>
@@ -2948,6 +2953,51 @@ impl Vm<'_> {
             }
             _ => None,
         }
+    }
+
+    /// A complete, non-reentrant map needs neither an internal frame nor
+    /// a resolved callback per row. Only speculate on short dense lists.
+    /// A partial prefix contains strings only and cannot have invoked PHP.
+    fn map_string_closure(&self, callback: &ZObj, input: &ZArray) -> Option<Zval> {
+        let func = {
+            let extra = callback.extra.borrow();
+            let crate::object::Extra::Closure(c) = &*extra else {
+                return None;
+            };
+            if c.fake
+                || c.magic_name.is_some()
+                || c.this.is_some()
+                || !matches!(
+                    c.func.op_array()?.leaf_plan(),
+                    crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+                )
+            {
+                return None;
+            }
+            c.func.clone()
+        };
+        let len = input.len();
+        if !(1..=64).contains(&len)
+            || !input.is_packed()
+            || input.used() != len
+            || self.frames.len() + 1 >= self.frames.capacity().min(MAX_FRAMES)
+            || !crate::mem::has_reference_headroom()
+        {
+            return None;
+        }
+        // map_string_prefix checks the live builtin binding, parameter and
+        // return types, coverage, stack space and each string allocation.
+        let mut output = ZArray::with_capacity(len);
+        if self.map_string_prefix(&Call::new(func), input, &mut output) != len
+            || !crate::mem::has_reference_headroom()
+        {
+            return None;
+        }
+        let result = Zval::arr(output);
+        // The ordinary handler releases its resolved closure before the
+        // argument buffer is dropped with GC root insertion suppressed.
+        callback.note_possible_root();
+        Some(result)
     }
 
     #[cold]

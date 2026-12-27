@@ -681,7 +681,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(removed)
 }
 
-fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if args.len() == 2 {
         let [cb, input] = args.deref_prefix();
         let a = match input {
