@@ -43,6 +43,20 @@ impl Storage {
         &mut self.slots
     }
 
+    #[inline]
+    fn push(&mut self, value: Zval) {
+        if self.slots.is_empty() {
+            self.backing.push(value);
+            return;
+        }
+        self.backing.push(Zval::Undef);
+        if self.slots.len() == self.slots.capacity() {
+            let _metadata = crate::mem::pause();
+            self.slots.reserve(1);
+        }
+        self.slots.push(ValueSlot::new(value));
+    }
+
     /// Only for scalar queries and PHP copies. No borrow may span reentry.
     #[inline]
     fn inspect<R>(&self, index: usize, f: impl FnOnce(&Zval) -> R) -> Option<R> {
@@ -479,16 +493,24 @@ impl Arguments {
     pub fn push(&mut self, value: Zval) {
         self.assert_full_view();
         let mut storage = self.ensure_storage().borrow_mut();
-        if storage.slots.is_empty() {
-            storage.backing.push(value);
+        storage.push(value);
+    }
+
+    /// A plain signature has only literal defaults. Clone each one just
+    /// before its push so growth and heap charges follow the normal order.
+    #[inline]
+    pub(crate) fn push_defaults(&mut self, params: &[crate::func::ParamInfo]) {
+        if params.is_empty() {
             return;
         }
-        storage.backing.push(Zval::Undef);
-        if storage.slots.len() == storage.slots.capacity() {
-            let _metadata = crate::mem::pause();
-            storage.slots.reserve(1);
+        self.assert_full_view();
+        let mut storage = self.ensure_storage().borrow_mut();
+        for param in params {
+            let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
+                unreachable!("plain builtin defaults are literals");
+            };
+            storage.push(value.clone());
         }
-        storage.slots.push(ValueSlot::new(value));
     }
 
     pub fn pop(&mut self) -> Option<Zval> {
@@ -788,6 +810,44 @@ mod tests {
         assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
         drop(read);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn literal_defaults_preserve_growth_and_live_slots() {
+        use crate::constexpr::CExpr;
+        use crate::func::ParamInfo;
+
+        let defaults = [
+            Zval::Long(-1),
+            Zval::Null,
+            Zval::str("text"),
+            Zval::Bool(true),
+        ];
+        let params = defaults.each_ref().map(|value| {
+            let mut param = ParamInfo::new("optional");
+            param.default = Some(CExpr::Lit(value.clone()));
+            param
+        });
+        for promoted in [false, true] {
+            let mut args = Arguments::from([Zval::Long(7)]);
+            let mut ordinary = args.clone();
+            let read = promoted.then(|| args.at(0));
+            let shared = args.share();
+            args.push_defaults(&params);
+            for value in &defaults {
+                ordinary.push(value.clone());
+            }
+            assert_eq!(args.capacity(), ordinary.capacity());
+            assert_eq!(shared.len(), ordinary.len());
+            assert!(matches!(shared.copy_value(0), Some(Zval::Long(7))));
+            assert!(matches!(shared.copy_value(1), Some(Zval::Long(-1))));
+            assert!(matches!(shared.copy_value(2), Some(Zval::Null)));
+            assert_eq!(shared.string_value(3).unwrap().as_bytes(), b"text");
+            assert!(matches!(shared.copy_value(4), Some(Zval::Bool(true))));
+            if let Some(read) = read {
+                assert!(matches!(&*read, Zval::Long(7)));
+            }
+        }
     }
 
     #[test]

@@ -44,12 +44,12 @@ pub struct Pce {
     capture_count: u32,
     name_count: u32,
     subpats_table: RefCell<Option<Rc<Vec<Option<ZStr>>>>>,
-    cached_md: std::cell::Cell<*mut pcre2_match_data_8>,
+    cached_md: std::cell::Cell<(*mut pcre2_match_data_8, usize)>,
 }
 
 impl Drop for Pce {
     fn drop(&mut self) {
-        let md = self.cached_md.get();
+        let (md, _) = self.cached_md.get();
         if !md.is_null() {
             unsafe { pcre2_match_data_free_8(md) };
         }
@@ -202,9 +202,19 @@ fn ini_jit(vm: &Vm) -> bool {
 
 /// The match context with the current INI limits applied.
 fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
-    let bt = ini_long(vm, b"pcre.backtrack_limit", 1000000) as u32;
-    let rl = ini_long(vm, b"pcre.recursion_limit", 100000) as u32;
-    let jit = ini_jit(vm);
+    const BACKTRACK: u32 = 1_000_000;
+    const RECURSION: u32 = 100_000;
+    // The INI table stores overrides only. Avoid hashing all three keys
+    // when it is empty, but still restore the thread's context if needed.
+    let (bt, rl, jit) = if vm.ini.is_empty() {
+        (BACKTRACK, RECURSION, !cfg!(target_os = "wasi"))
+    } else {
+        (
+            ini_long(vm, b"pcre.backtrack_limit", BACKTRACK.into()) as u32,
+            ini_long(vm, b"pcre.recursion_limit", RECURSION.into()) as u32,
+            ini_jit(vm),
+        )
+    };
     with_g(|g| unsafe {
         // This thread can serve several VMs. Compare the live settings
         // on every match, including after nested calls.
@@ -525,7 +535,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         capture_count,
         name_count,
         subpats_table: RefCell::new(None),
-        cached_md: std::cell::Cell::new(std::ptr::null_mut()),
+        cached_md: std::cell::Cell::default(),
     });
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
@@ -595,13 +605,13 @@ struct MatchData<'a> {
 
 impl<'a> MatchData<'a> {
     fn new(pce: &'a Pce) -> MatchData<'a> {
-        let cached = pce.cached_md.replace(std::ptr::null_mut());
-        let md = if !cached.is_null() {
-            cached
-        } else {
-            unsafe { pcre2_match_data_create_from_pattern_8(pce.re, std::ptr::null_mut()) }
-        };
-        let n = unsafe { pcre2_get_ovector_count_8(md) } as usize;
+        // The offset capacity belongs to the match data allocation. Take
+        // both out of the cache until any nested matches have finished.
+        let (mut md, mut n) = pce.cached_md.take();
+        if md.is_null() {
+            md = unsafe { pcre2_match_data_create_from_pattern_8(pce.re, std::ptr::null_mut()) };
+            n = unsafe { pcre2_get_ovector_count_8(md) } as usize;
+        }
         MatchData { pce, md, n }
     }
     fn ov(&self, count: i32) -> &[usize] {
@@ -625,8 +635,8 @@ impl<'a> MatchData<'a> {
 
 impl Drop for MatchData<'_> {
     fn drop(&mut self) {
-        if self.pce.cached_md.get().is_null() {
-            self.pce.cached_md.set(self.md);
+        if self.pce.cached_md.get().0.is_null() {
+            self.pce.cached_md.set((self.md, self.n));
         } else {
             unsafe { pcre2_match_data_free_8(self.md) }
         }

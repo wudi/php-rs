@@ -71,33 +71,34 @@ impl Call {
     /// Stop at the first coercion: a callback may change later references.
     #[inline]
     fn checked_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
-        if self.has_named
-            || self.named.is_some()
-            || !self.func.plain_builtin_arity(self.args.len())
-            || self.args.iter().any(Zval::is_undef)
-        {
+        let n = self.args.len();
+        if self.has_named || self.named.is_some() || !self.func.plain_builtin_arity(n) {
             return None;
         }
-        Some(
-            self.args
-                .iter()
-                .zip(&self.func.params)
-                .take_while(|(v, p)| {
-                    p.ty.as_ref().is_none_or(|t| {
-                        t.accepts_scalar(v.ty())
-                            || (t.mask & crate::types::mask::CALLABLE != 0
-                                && match v {
-                                    Zval::Obj(o) => {
-                                        o.ce().lcname.as_bytes() == b"closure"
-                                            || o.ce().magic.invoke.is_some()
-                                    }
-                                    Zval::Arr(a) => vm.plain_method_callable(a),
-                                    _ => false,
-                                })
-                    })
-                })
-                .count(),
-        )
+        for (i, (value, param)) in self.args.iter().zip(&self.func.params).enumerate() {
+            if value.is_undef() {
+                return None;
+            }
+            let Some(ty) = &param.ty else { continue };
+            if ty.accepts_scalar(value.ty()) {
+                continue;
+            }
+            if ty.mask & crate::types::mask::CALLABLE != 0
+                && match value {
+                    Zval::Obj(o) => {
+                        o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some()
+                    }
+                    Zval::Arr(a) => vm.plain_method_callable(a),
+                    _ => false,
+                }
+            {
+                continue;
+            }
+            // A hole anywhere requires full argument preparation. Do not
+            // inspect the remaining types until this coercion has run.
+            return (!self.args[i + 1..].iter().any(Zval::is_undef)).then_some(i);
+        }
+        Some(n)
     }
 
     /// A surplus scalar has no destructor or reference identity. Keep it
@@ -444,7 +445,7 @@ impl Vm<'_> {
             .as_ref()
             .and_then(|oa| oa.cached_function(opi))
         {
-            self.push_call(fi, Call::new(f));
+            self.push_call_with(fi, || Call::new(f));
             return;
         }
         let Zval::Str(name) = self.lit(fi, i) else {
@@ -463,7 +464,7 @@ impl Vm<'_> {
                 if let Some(oa) = self.frames[fi].oa.as_ref() {
                     oa.set_cached_function(opi, f.clone());
                 }
-                self.push_call(fi, Call::new(f))
+                self.push_call_with(fi, || Call::new(f))
             }
             None => {
                 let mut m = b"Call to undefined function ".to_vec();
@@ -1389,11 +1390,16 @@ impl Vm<'_> {
 
     #[inline(always)]
     pub(crate) fn push_call(&mut self, fi: usize, call: Call) {
+        self.push_call_with(fi, || call);
+    }
+
+    #[inline(always)]
+    fn push_call_with(&mut self, fi: usize, init: impl FnOnce() -> Call) {
         let frame_needs_buf = self.frames[fi].calls.capacity() == 0;
         if frame_needs_buf && let Some(buf) = self.call_buf_pool.pop() {
             self.frames[fi].calls.install_payload(buf);
         }
-        self.frames[fi].calls.push(call);
+        self.frames[fi].calls.push_with(init);
     }
 
     #[inline]
@@ -1417,14 +1423,9 @@ impl Vm<'_> {
         };
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        if self.call_buf_pool.len() < 32
-            && let Some(mut buf) = self.frames[fi].calls.take_nonempty_payload()
-        {
-            buf.clear();
-            self.call_buf_pool.push(buf);
-        }
-        let frame = &mut self.frames[fi];
-        if frame.cold.is_none() && frame.slots.is_on_stack() {
+        // Direct calls often retire a stack reservation with no pending
+        // call buffer. Keep pool access and buffer cleanup off that path.
+        if frame.calls.capacity() == 0 && frame.cold.is_none() && frame.slots.is_on_stack() {
             frame.slots.clamp_frame_len(used);
             self.frames.truncate(fi);
             return;
@@ -1432,7 +1433,14 @@ impl Vm<'_> {
         self.recycle_frame_storage(fi, used);
     }
 
+    #[inline(never)]
     fn recycle_frame_storage(&mut self, fi: usize, used: usize) {
+        if self.call_buf_pool.len() < 32
+            && let Some(mut buf) = self.frames[fi].calls.take_nonempty_payload()
+        {
+            buf.clear();
+            self.call_buf_pool.push(buf);
+        }
         if let Some(mut cold) = self.frames[fi].cold.take()
             && self.cold_frame_pool.len() < 32
             && cold.prev.is_none()
@@ -2656,9 +2664,9 @@ impl Vm<'_> {
                 && call.checked_builtin_prefix(self) == Some(call.args.len())
             {
                 let call = self.frames[fi].calls.pop().unwrap();
-                let frame = self.builtin_frame(fi, call.func, call.args, call.dynamic, unused);
+                let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
                 let idx = self.frames.len();
-                self.frames.push(frame);
+                self.frames.push_with(init);
                 Self::fill_builtin_defaults(&mut self.frames[idx]);
                 self.run_builtin_frame(fi, idx, op.result, unused, false, None);
                 return;
@@ -2911,7 +2919,8 @@ impl Vm<'_> {
                     None
                 };
                 let args = std::mem::take(&mut call.args);
-                let mut f = self.builtin_frame(fi, func.clone(), args, call.dynamic, unused);
+                let init = self.builtin_frame_init(fi, func.clone(), args, call.dynamic, unused);
+                let mut f = init();
                 let strict = f.flags & fflags::STRICT_CALLER != 0;
                 if self.exc_handler_call {
                     f.flags |= fflags::EXC_HANDLER;
@@ -2990,37 +2999,36 @@ impl Vm<'_> {
         }
     }
 
-    #[inline]
-    fn builtin_frame(
+    /// Prepare the arguments before stack growth. The positional path can
+    /// then initialize the whole internal frame in its final stack slot.
+    #[inline(always)]
+    fn builtin_frame_init(
         &mut self,
         fi: usize,
         func: FuncRef,
         args: crate::value_buffer::ValueBuffer,
         dynamic: bool,
         unused: bool,
-    ) -> Frame {
-        // strictness is the immediate caller's `declare(strict_types)`.
-        // An internal caller (`call_user_func`) has none, so the inner
-        // call is weak even when user code above it is strict.
-        let strict = self
-            .frames
-            .get(fi)
+    ) -> impl FnOnce() -> Frame + use<> {
+        // Only the immediate caller's declare(strict_types) applies.
+        let caller = self.frames.get(fi);
+        let strict = caller
             .and_then(|f| f.oa.as_ref())
             .is_some_and(|o| o.strict_types);
-        let mut f = Frame::with_slots(func, None, crate::value_buffer::ValueBuffer::new());
-        f.flags = fflags::INTERNAL;
+        let call_line = caller.map_or(0, Frame::line);
+        let mut flags = fflags::INTERNAL;
         if dynamic {
-            f.flags |= fflags::DYNAMIC;
+            flags |= fflags::DYNAMIC;
         }
         if strict {
-            f.flags |= fflags::STRICT_CALLER;
+            flags |= fflags::STRICT_CALLER;
         }
         // USED_RET() as the builtin sees it (array_splice's GH-16649 path)
         if unused {
-            f.flags |= fflags::RESULT_UNUSED;
+            flags |= fflags::RESULT_UNUSED;
         }
-        f.num_args = args.len() as u32;
-        f.args = if !args.is_empty()
+        let num_args = args.len() as u32;
+        let args = if !args.is_empty()
             && let Some(mut pooled) = self.args_pool.pop()
         {
             pooled.refill_from_buffer(args);
@@ -3028,19 +3036,22 @@ impl Vm<'_> {
         } else {
             args.into()
         };
-        f.call_line = self.frames.get(fi).map_or(0, Frame::line);
-        f
+        move || {
+            let mut frame = Frame::with_slots(func, None, crate::value_buffer::ValueBuffer::new());
+            frame.flags = flags;
+            frame.num_args = num_args;
+            frame.args = args;
+            frame.call_line = call_line;
+            frame
+        }
     }
 
     #[inline]
     fn fill_builtin_defaults(frame: &mut Frame) {
         let n = frame.num_args as usize;
-        for param in &frame.func.params[n..frame.func.num_params()] {
-            let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
-                unreachable!("plain builtin defaults are literals");
-            };
-            frame.args.push(value.clone());
-        }
+        frame
+            .args
+            .push_defaults(&frame.func.params[n..frame.func.num_params()]);
     }
 
     /// Both entry paths have installed the frame and completed ZPP. Keep

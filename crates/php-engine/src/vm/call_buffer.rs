@@ -68,6 +68,11 @@ impl<T> FrameControlBuffer<T> {
     }
 
     #[inline(always)]
+    pub(crate) fn push_with(&mut self, init: impl FnOnce() -> T) {
+        self.values.get_or_insert_default().push_with(init);
+    }
+
+    #[inline(always)]
     pub fn pop(&mut self) -> Option<T> {
         self.values.as_mut()?.pop()
     }
