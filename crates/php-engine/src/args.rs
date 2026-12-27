@@ -494,16 +494,25 @@ impl Arguments {
         ArgumentValues::from_exact_iter(self.copies())
     }
 
-    /// Keep constructor arguments alive after their frame is retired. Move
-    /// an exclusive SEND buffer out, leaving its metadata available for the
-    /// pool. Published slots and live views still need a separate snapshot.
+    /// Retire the constructor's argument store while keeping its values alive
+    /// past the receiver. A promoted store still owns its original SEND
+    /// buffer, with one Undef for each slot. Restore the values there before
+    /// returning the buffer. Shared stores and views need a separate snapshot.
     pub(crate) fn take_or_copy_values(&mut self) -> ArgumentValues {
         if self.start == 0
             && self.end == usize::MAX
             && let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut)
-            && cell.get_mut().slots.is_empty()
         {
-            return std::mem::take(&mut cell.get_mut().backing);
+            let storage = cell.get_mut();
+            if !storage.slots.is_empty() {
+                debug_assert_eq!(storage.slots.len(), storage.backing.len());
+                for (dst, slot) in storage.backing.iter_mut().zip(storage.slots.drain(..)) {
+                    // Retire writable handles and copy only versions still
+                    // held by an escaping read.
+                    *dst = slot.into_value();
+                }
+            }
+            return std::mem::take(&mut storage.backing);
         }
         self.to_values()
     }
@@ -789,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn constructor_snapshot_moves_only_exclusive_unpublished_values() {
+    fn constructor_snapshot_reuses_exclusive_buffers_and_preserves_reads() {
         let _request = crate::RequestGuard::begin();
         let r = ZRef::new(Zval::Long(7));
         let values = ArgumentValues::from_exact_iter([Zval::Ref(r.clone())].into_iter());
@@ -806,9 +815,15 @@ mod tests {
         assert!(args.clear_for_pool());
         let mut args = Arguments::from(moved);
         let read = args.at(0);
-        let copy = args.take_or_copy_values();
-        assert_eq!(args.len(), 1);
-        assert!(matches!((&*read, &copy[0]), (Zval::Ref(a), Zval::Ref(b)) if ZRef::ptr_eq(a, b)));
+        let handle = args.slot_handle(0).unwrap();
+        let restored = args.take_or_copy_values();
+        assert_eq!(restored.as_ptr(), ptr);
+        assert!(args.is_empty());
+        assert!(handle.replace(Zval::Null).is_err());
+        assert!(
+            matches!((&*read, &restored[0]), (Zval::Ref(a), Zval::Ref(b)) if ZRef::ptr_eq(a, b))
+        );
+        assert!(args.clear_for_pool());
     }
 
     #[test]

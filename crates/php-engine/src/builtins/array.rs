@@ -692,8 +692,8 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if cb.is_null() {
             return Zval::Arr(a);
         }
-        let fi = vm.caller_frame_idx();
-        let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        let mut fallback = None;
+        let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
             return Zval::Null;
         };
         let n = a.len();
@@ -702,29 +702,32 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         if a.is_packed() && n == a.used() {
             if n == 1
-                && let Some(value) = a.query_entry_at(0, |_, v| v.deref())
+                && let Some(value) = a.query_int(0, Zval::deref)
             {
-                let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
+                let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                     return Zval::Null;
                 };
                 return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
             }
             let mut out = ZArray::with_capacity(n);
-            let start = if let Some(builtin) = vm.unary_callback_builtin(&call) {
-                // No PHP callbacks under the table borrow. A coercion or
-                // interrupt resumes at the first element still unprocessed.
-                let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
-                    out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
-                    Ok(())
-                });
-                out.len()
+            let start = if let Some(call) = callback.resolved_call() {
+                if let Some(builtin) = vm.unary_callback_builtin(call) {
+                    // No PHP callbacks under the table borrow. A coercion or
+                    // interrupt resumes at the first element still unprocessed.
+                    let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
+                        out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
+                        Ok(())
+                    });
+                    out.len()
+                } else {
+                    vm.map_string_prefix(call, &a, &mut out)
+                }
             } else {
-                vm.map_string_prefix(&call, &a, &mut out)
+                0
             };
             if start == n {
                 return Zval::arr(out);
             }
-            let callback = vm.fixed_callback(&call);
             for position in start..n {
                 let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                     continue;
@@ -737,7 +740,6 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::arr(out);
         }
         let mut out = ZArray::with_capacity(n);
-        let callback = vm.fixed_callback(&call);
         for position in 0..a.used() {
             let Some((key, value)) = a.map_input_at(position) else {
                 continue;
@@ -909,35 +911,49 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
-    let Some(call) = prepare_cb(vm, &cb) else {
-        return Zval::Null;
+    let mut fallback = None;
+    let callback = match mode {
+        1 => vm
+            .resolve_fixed_callback(&cb, &mut fallback)
+            .map(FilterCallback::Both),
+        2 => vm
+            .resolve_fixed_callback(&cb, &mut fallback)
+            .map(FilterCallback::Key),
+        _ => vm
+            .resolve_fixed_callback(&cb, &mut fallback)
+            .map(FilterCallback::Value),
     };
-    let prepare = |vm: &Vm| match mode {
-        1 => FilterCallback::Both(vm.fixed_callback(&call)),
-        2 => FilterCallback::Key(vm.fixed_callback(&call)),
-        _ => FilterCallback::Value(vm.fixed_callback(&call)),
+    let Some(callback) = callback else {
+        return Zval::Null;
     };
     #[cfg(not(target_os = "wasi"))]
     if vm.fiber_yielder().is_none() && !has_direct_references(&a) {
-        let mut pos = if mode != 1
-            && mode != 2
-            && a.len() == a.used()
-            && let Some(builtin) = vm.unary_callback_builtin(&call)
-        {
-            let Some(processed) = a.filter_prefix(&mut out, |value| {
-                let result = vm.eval_unary_scalar(builtin, value)?;
-                filter_truth(&result)
-            }) else {
-                return Zval::arr(out);
-            };
-            processed
+        let resolved = match &callback {
+            FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.resolved_call(),
+            FilterCallback::Both(cb) => cb.resolved_call(),
+        };
+        let mut pos = if let Some(call) = resolved {
+            if mode != 1
+                && mode != 2
+                && a.len() == a.used()
+                && let Some(builtin) = vm.unary_callback_builtin(call)
+            {
+                let Some(processed) = a.filter_prefix(&mut out, |value| {
+                    let result = vm.eval_unary_scalar(builtin, value)?;
+                    filter_truth(&result)
+                }) else {
+                    return Zval::arr(out);
+                };
+                processed
+            } else {
+                vm.filter_row_prefix(call, &a, mode, &mut out)
+            }
         } else {
-            vm.filter_row_prefix(&call, &a, mode, &mut out)
+            0
         };
         if pos == a.used() {
             return Zval::arr(out);
         }
-        let callback = prepare(vm);
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;
             let result = match &callback {
@@ -962,7 +978,6 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
-    let callback = prepare(vm);
     for (entry, key, value) in a.filter_inputs(mode != 2) {
         let result = match &callback {
             FilterCallback::Key(cb) => vm.invoke_fixed_callback(cb, [key_zval(&key)]),

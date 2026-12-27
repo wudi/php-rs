@@ -265,14 +265,68 @@ impl Call {
     }
 }
 
-/// A builtin can reuse the signature and lexical scope of a resolved
-/// callback across rows. The call owns the receiver and closure throughout.
-/// Only declaration facts live here. Interrupts, coverage and stack space
-/// must be checked again after every invocation.
-pub(crate) struct FixedCallback<'a, const N: usize> {
-    call: &'a Call,
+/// A resolved closure needs no pending SEND buffer or named argument
+/// storage. Keep the same receiver and closure owners as a resolved Call,
+/// including across reentry. Other callables borrow the builtin's Call.
+pub(crate) enum FixedCallback<'a, const N: usize> {
+    Resolved {
+        call: &'a Call,
+        body: Option<&'a crate::opcode::OpArrayRef>,
+        scope: Option<Rc<ClassEntry>>,
+    },
+    Closure {
+        func: FuncRef,
+        this: Option<ZObj>,
+        called_scope: Option<Rc<ClassEntry>>,
+        closure: ZObj,
+        scope: Option<Rc<ClassEntry>>,
+    },
+}
+
+struct CallbackBinding<'a> {
+    func: &'a FuncRef,
     body: Option<&'a crate::opcode::OpArrayRef>,
-    scope: Option<Rc<ClassEntry>>,
+    scope: &'a Option<Rc<ClassEntry>>,
+    this: &'a Option<ZObj>,
+    called_scope: &'a Option<Rc<ClassEntry>>,
+    closure: Option<&'a ZObj>,
+}
+
+impl<const N: usize> FixedCallback<'_, N> {
+    #[inline]
+    fn binding(&self) -> CallbackBinding<'_> {
+        match self {
+            Self::Resolved { call, body, scope } => CallbackBinding {
+                func: &call.func,
+                body: *body,
+                scope,
+                this: &call.this,
+                called_scope: &call.called_scope,
+                closure: call.closure.as_ref(),
+            },
+            Self::Closure {
+                func,
+                this,
+                called_scope,
+                closure,
+                scope,
+            } => CallbackBinding {
+                func,
+                body: func.op_array(),
+                scope,
+                this,
+                called_scope,
+                closure: Some(closure),
+            },
+        }
+    }
+
+    pub(crate) fn resolved_call(&self) -> Option<&Call> {
+        match self {
+            Self::Resolved { call, .. } => Some(call),
+            Self::Closure { .. } => None,
+        }
+    }
 }
 
 /// Maximum frame depth before "Maximum call stack size" (approximation of
@@ -4840,7 +4894,8 @@ impl Vm<'_> {
         callback: &FixedCallback<'_, 1>,
         bytes: &[u8],
     ) -> Option<Zval> {
-        let call = callback.call;
+        // Capturing callbacks cannot be stateless transforms.
+        let call = callback.resolved_call()?;
         if call.magic_name.is_some() || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0) {
             return None;
         }
@@ -4911,7 +4966,55 @@ impl Vm<'_> {
         let scope = body.and(func.scope).map(|sid| {
             self.resolve_scope_ce(self.frames.len() - 1, sid, call.called_scope.as_ref())
         });
-        FixedCallback { call, body, scope }
+        FixedCallback::Resolved { call, body, scope }
+    }
+
+    /// Capturing closures cannot use the stateless map/filter prefix
+    /// evaluators. Resolve them directly into the reusable callback.
+    #[inline]
+    fn capturing_callback<const N: usize>(
+        &self,
+        value: &Zval,
+    ) -> Option<FixedCallback<'static, N>> {
+        let Zval::Obj(closure) = value else {
+            return None;
+        };
+        let extra = closure.extra.borrow();
+        let crate::object::Extra::Closure(c) = &*extra else {
+            return None;
+        };
+        if c.fake
+            || c.magic_name.is_some()
+            || c.extra_named
+            || Self::positional_user_body(&c.func, N)?.statics.is_empty()
+            || N > c.func.num_params() + 1
+        {
+            return None;
+        }
+        let scope = c
+            .func
+            .scope
+            .map(|sid| self.resolve_scope_ce(self.frames.len() - 1, sid, c.called_scope.as_ref()));
+        Some(FixedCallback::Closure {
+            func: c.func.clone(),
+            this: c.this.clone(),
+            called_scope: c.called_scope.clone(),
+            closure: closure.clone(),
+            scope,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn resolve_fixed_callback<'a, const N: usize>(
+        &mut self,
+        value: &Zval,
+        fallback: &'a mut Option<Call>,
+    ) -> Option<FixedCallback<'a, N>> {
+        if let Some(callback) = self.capturing_callback(value) {
+            return Some(callback);
+        }
+        let call = self.callable_to_call(self.caller_frame_idx(), value, false)?;
+        Some(self.fixed_callback(fallback.insert(call)))
     }
 
     #[inline]
@@ -4930,16 +5033,16 @@ impl Vm<'_> {
         callback: &FixedCallback<'_, N>,
         args: [Zval; N],
     ) -> Option<Zval> {
-        let call = callback.call;
-        let func = &call.func;
-        if let Some(oa) = callback.body
+        let binding = callback.binding();
+        let func = binding.func;
+        if let Some(oa) = binding.body
             && self.can_invoke_direct_user()
         {
             let fi = self.frames.len() - 1;
             if let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
                 && let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } =
                     oa.leaf_plan()
-                && call.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
+                && binding.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
                 && func.flags & acc::FAKE_CLOSURE == 0
                 && oa.statics.is_empty()
                 && let Some(result) =
@@ -4947,22 +5050,22 @@ impl Vm<'_> {
             {
                 return Some(result);
             }
-            let scope = &callback.scope;
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
-            let args = if call.this.is_some()
-                || call.called_scope.is_none()
-                || call.called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
+            let args = if binding.this.is_some()
+                || binding.called_scope.is_none()
+                || binding.called_scope.as_ref().map(|c| c.id)
+                    == binding.scope.as_ref().map(|s| s.id)
             {
-                let closure_ptr = call.closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
+                let closure_ptr = binding.closure.map_or(0, |c| c.as_ptr() as usize);
                 match oa.jit().try_call_frameless_args(
                     self,
                     func,
                     oa,
-                    scope.clone(),
-                    call.this.as_ref(),
+                    binding.scope.clone(),
+                    binding.this.as_ref(),
                     closure_ptr,
                     args,
                 ) {
@@ -4973,8 +5076,13 @@ impl Vm<'_> {
             } else {
                 args
             };
-            return self.invoke_fixed_frame(call, oa, scope.clone(), args);
+            return self.invoke_fixed_frame(binding, oa, args);
         }
+        let FixedCallback::Resolved { call, .. } = callback else {
+            // Interrupts, observers and stack checks require normal dispatch.
+            let call = self.closure_call(binding.closure?)?;
+            return self.invoke_call_args(call, args);
+        };
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.
         if let [value] = args.as_slice()
@@ -4991,12 +5099,18 @@ impl Vm<'_> {
     #[inline(never)]
     fn invoke_fixed_frame<const N: usize>(
         &mut self,
-        call: &Call,
+        binding: CallbackBinding<'_>,
         oa: &crate::opcode::OpArrayRef,
-        scope: Option<Rc<ClassEntry>>,
         args: [Zval; N],
     ) -> Option<Zval> {
-        let func = &call.func;
+        let CallbackBinding {
+            func,
+            scope,
+            this,
+            called_scope,
+            closure,
+            ..
+        } = binding;
         let fi = self.frames.len() - 1;
         let extra = N > func.num_params();
         let count = oa.num_slots as usize;
@@ -5011,7 +5125,7 @@ impl Vm<'_> {
         let line = self.frames[fi].line();
         let build = || {
             let mut frame =
-                Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+                Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope.clone());
             frame.ip = entry;
             frame.num_args = N as u32;
             if extra {
@@ -5023,12 +5137,12 @@ impl Vm<'_> {
                     frame.args.push(frame.slots.pop().unwrap());
                 }
             }
-            frame.this = call.this.clone();
-            frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
+            frame.this = this.clone();
+            frame.called_scope = called_scope.clone().or_else(|| frame.scope.clone());
             frame.call_line = line;
             frame
         };
-        if let Some(closure) = &call.closure {
+        if let Some(closure) = closure {
             let mut frame = build();
             self.setup_closure_frame(&mut frame, closure.clone());
             return self.execute_nested_frame(|| frame);

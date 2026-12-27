@@ -1328,6 +1328,7 @@ impl MatchState {
         if rc <= 0 && rc != PCRE2_ERROR_NOMATCH {
             return None;
         }
+        let mut predicate = ShortResult::Matched;
         if !KEEP_CAPTURES && rc > 0 {
             // php_pcre.c:1438 retries even a single match without a
             // captures argument. This search can hit a live PCRE limit.
@@ -1337,6 +1338,16 @@ impl MatchState {
                 if retry < 0 && retry != PCRE2_ERROR_NOMATCH {
                     return None;
                 }
+            } else if index.is_some()
+                && class.is_none()
+                && ov[0] < ov[1]
+                && let Some(hit) = ShortCaptures::pack(ov)
+                && !matcher.md.has_mark()
+            {
+                // A later capture or replacement can reuse this first
+                // search. An anchored retry overwrites the original offsets
+                // and must only publish the predicate outcome.
+                predicate = ShortResult::Captures(hit);
             }
             if let Some(class) = class {
                 class.remember(subject, self.applied_limits);
@@ -1351,7 +1362,7 @@ impl MatchState {
             } else if rc == PCRE2_ERROR_NOMATCH {
                 Some(ShortResult::Miss)
             } else {
-                Some(ShortResult::Matched)
+                Some(predicate)
             };
             if let Some(result) = result {
                 self.store_match(i, pce, subject, result);
@@ -2381,13 +2392,11 @@ fn preg_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn replace_in_subject_func(
     vm: &mut Vm,
     regex: &Zval,
-    call: &crate::vm::Call,
+    repl: &Repl,
     subject: ZStr,
     limit: usize,
     rc: &mut usize,
-    flags: i64,
 ) -> Option<ZStr> {
-    let repl = Repl::Func(vm.fixed_callback(call), flags);
     match regex {
         Zval::Arr(rx) => {
             let mut subject = subject;
@@ -2398,13 +2407,13 @@ fn replace_in_subject_func(
                 let re_s = vm.to_zstr(&value)?;
                 drop(value);
                 let pce = get_compiled(vm, &re_s)?;
-                subject = replace_impl(vm, &pce, &subject, &repl, limit, rc)?;
+                subject = replace_impl(vm, &pce, &subject, repl, limit, rc)?;
             }
             Some(subject)
         }
         Zval::Str(re_s) => {
             let pce = get_compiled(vm, re_s)?;
-            replace_impl(vm, &pce, &subject, &repl, limit, rc)
+            replace_impl(vm, &pce, &subject, repl, limit, rc)
         }
         _ => None,
     }
@@ -2414,10 +2423,9 @@ fn replace_in_subject_func(
 fn preg_replace_func_impl(
     vm: &mut Vm,
     regex: &Zval,
-    call: &crate::vm::Call,
+    repl: &Repl,
     subject: &Zval,
     limit: i64,
-    flags: i64,
     rc: &mut usize,
 ) -> Zval {
     let limit = limit_of(limit);
@@ -2431,14 +2439,13 @@ fn preg_replace_func_impl(
                 };
                 let Some(sv) = vm.to_zstr(&value) else { break };
                 drop(value);
-                if let Some(r) = replace_in_subject_func(vm, regex, call, sv, limit, rc, flags) {
+                if let Some(r) = replace_in_subject_func(vm, regex, repl, sv, limit, rc) {
                     out.set(k.clone(), Zval::Str(r));
                 }
             }
             Zval::arr(out)
         }
-        Zval::Str(s) => match replace_in_subject_func(vm, regex, call, s.clone(), limit, rc, flags)
-        {
+        Zval::Str(s) => match replace_in_subject_func(vm, regex, repl, s.clone(), limit, rc) {
             Some(r) => Zval::Str(r),
             None => Zval::Null,
         },
@@ -2462,12 +2469,15 @@ pub(crate) fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+    let mut fallback = None;
+    let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
         return Zval::Null;
     };
     let mut rc = 0usize;
-    let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
+    // One binding for every subject. Only the callback declaration and
+    // scope are shared, each match still gets its own captures and call.
+    let repl = Repl::Func(callback, flags);
+    let r = preg_replace_func_impl(vm, &regex, &repl, &subject, limit, &mut rc);
     if supplied > 4 {
         args.write_reference(4, Zval::Long(rc as i64));
     }
@@ -2496,19 +2506,12 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             vm.arg_type_error(1, "must contain only valid callbacks");
             return Zval::Null;
         }
-        let fi = vm.caller_frame_idx();
-        let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        let mut fallback = None;
+        let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
             return Zval::Null;
         };
-        let r = preg_replace_func_impl(
-            vm,
-            &Zval::Str(re.clone()),
-            &call,
-            &subject,
-            limit,
-            flags,
-            &mut rc,
-        );
+        let repl = Repl::Func(callback, flags);
+        let r = preg_replace_func_impl(vm, &Zval::Str(re.clone()), &repl, &subject, limit, &mut rc);
         if r.is_null() {
             return Zval::Null;
         }
