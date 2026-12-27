@@ -714,6 +714,14 @@ impl KernelVec<crate::array::Bucket> {
         let mut out = Self::with_capacity(capacity.max(self.len));
         let (groups, tail) = self.as_slice().as_chunks::<8>();
         for group in groups {
+            // Validate all tags together. The retain loop then needs only
+            // the counted-string test, also for holes and integer keys.
+            assert!(
+                group
+                    .iter()
+                    .fold(true, |valid, b| valid & b.key.is_inline_key()),
+                "expected unpromoted array keys"
+            );
             // SAFETY: the destination has room for every source bucket.
             // Keep the copied bytes outside its live prefix until each
             // inline key has acquired its own count. If validation panics,
@@ -725,10 +733,10 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            // Use the same walk for dense and sparse runs. Cloning the
-            // inline key skips holes, integer keys and permanent strings.
             for bucket in group {
-                std::mem::forget(bucket.key.inline_key().clone());
+                if let Some(key) = bucket.key.counted_string_key() {
+                    key.retain();
+                }
                 out.len += 1;
             }
         }
@@ -911,7 +919,21 @@ fn reset_non_owning_slot<const ON_STACK: bool>(slot: &mut Zval) -> bool {
 /// Heap property and argument buffers can retire a shared prefix just
 /// like stack frames. Only the stack must also overwrite scalar slots.
 #[inline(always)]
-fn reset_live_slots<const ON_STACK: bool>(mut live: &mut [Zval]) {
+fn reset_live_slots<const ON_STACK: bool>(live: &mut [Zval]) {
+    let (rest, _) = reset_shared_prefix::<ON_STACK>(live);
+    if !rest.is_empty() {
+        reset_slot_owners::<ON_STACK>(rest);
+    }
+}
+
+/// Stop before the first release that can destroy a payload or register a
+/// GC root. Recheck each count in order since two slots may alias. The flag
+/// records whether an object or array was encountered by property cleanup.
+#[inline(always)]
+pub(crate) fn reset_shared_prefix<const RESET_SCALARS: bool>(
+    mut live: &mut [Zval],
+) -> (&mut [Zval], bool) {
+    let mut compound = false;
     // A shared release cannot reenter PHP. Defer the tag store until after
     // the decrement so it cannot alias the count load used by the guard.
     // Keep the slot cleared on unwind as well.
@@ -935,20 +957,23 @@ fn reset_live_slots<const ON_STACK: bool>(mut live: &mut [Zval]) {
 
     // Keep the unprocessed suffix ready for guarded cleanup.
     while let Some(slot) = live.first_mut() {
-        if !reset_non_owning_slot::<ON_STACK>(slot) {
+        if !reset_non_owning_slot::<RESET_SCALARS>(slot) {
             match slot {
                 Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
                 Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                    compound = true;
                     release_shared!(slot, array)
                 }
                 Zval::Obj(object) if object.is_buffered_and_shared() => {
+                    compound = true;
                     release_shared!(slot, object)
                 }
-                _ => return reset_slot_owners::<ON_STACK>(live),
+                _ => break,
             }
         }
         live = &mut live[1..];
     }
+    (live, compound)
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
@@ -969,13 +994,15 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     // already undefined slots untouched and dispatch each other tag once.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
-        match slot {
-            Zval::Undef => {}
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                if ON_STACK {
-                    *slot = Zval::Undef;
-                }
+        if scalar_slot(slot) {
+            if ON_STACK && !slot.is_undef() {
+                // SAFETY: no scalar holds an owner. Assignment here would
+                // dispatch through Zval drop glue for an already checked tag.
+                unsafe { ptr::write(slot, Zval::Undef) };
             }
+            continue;
+        }
+        match slot {
             Zval::Str(text) => release_slot_owner!(slot, text),
             Zval::Arr(array) => release_slot_owner!(slot, array),
             Zval::Obj(object) => release_slot_owner!(slot, object),

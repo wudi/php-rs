@@ -944,44 +944,15 @@ impl Drop for ZObject {
             return;
         }
         let props = self.props.get_mut();
-        let mut has_compound =
+        let extra =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
-        let mut plain = !has_compound && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
-        // Once nested cleanup is required, only reference sources can
-        // still affect the release path. Scan the suffix for that tag alone.
-        let mut suffix = &props[..];
-        if !has_compound {
-            while let [value, rest @ ..] = suffix {
-                match value {
-                    Zval::Ref(_) | Zval::Obj(_) => {
-                        has_compound = true;
-                        plain = false;
-                        break;
-                    }
-                    Zval::Arr(array) => {
-                        has_compound = true;
-                        plain = plain && array.has_only_scalars();
-                        if !plain {
-                            break;
-                        }
-                    }
-                    Zval::Resource(_) | Zval::Indirect(_) => {
-                        plain = false;
-                        if has_compound {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                suffix = rest;
-            }
-        }
-        let has_ref = suffix.iter().any(|v| matches!(v, Zval::Ref(_)));
-
-        if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
-            && self.gc_idx.get() == 0
-            && !has_compound
-        {
+        let ordinary = !extra && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
+        let rooted_heap =
+            ordinary && self.gc_idx.get() != 0 && matches!(props, ObjectProps::Heap(_));
+        // Rooted property buffers can release their non-final owners while
+        // walking the slots, once the store identity has been checked.
+        let plan = (!rooted_heap).then(|| PropertyRelease::inspect(props, extra, ordinary));
+        if ordinary && self.gc_idx.get() == 0 && plan.is_some_and(|p| !p.compound) {
             props.retire_slots();
             let _ = STORE.try_with(|store| {
                 if let Ok(mut store) = store.try_borrow_mut() {
@@ -1004,14 +975,14 @@ impl Drop for ZObject {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = if plain {
-                // Strings and scalar tables cannot enqueue a destructor.
-                // Retire the GC entry only after checking request identity.
-                crate::vm::gc::remove_root(&self.gc_idx);
-                self.release_declared_properties();
-                false
-            } else {
-                self.release_contents(has_compound, has_ref)
+            let defer_dtor = match plan {
+                Some(plan) if plan.plain => {
+                    crate::vm::gc::remove_root(&self.gc_idx);
+                    self.release_declared_properties();
+                    false
+                }
+                Some(plan) => self.release_contents(plan.compound, plan.references),
+                None => self.release_rooted_heap(),
             };
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
@@ -1019,12 +990,79 @@ impl Drop for ZObject {
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            self.release_contents(has_compound, has_ref);
+            let plan = plan
+                .unwrap_or_else(|| PropertyRelease::inspect(self.props.get_mut(), false, false));
+            self.release_contents(plan.compound, plan.references);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PropertyRelease {
+    compound: bool,
+    plain: bool,
+    references: bool,
+}
+
+impl PropertyRelease {
+    #[inline]
+    fn inspect(mut slots: &[Zval], mut compound: bool, mut plain: bool) -> Self {
+        // Once a nested release needs queue tracking, only reference
+        // sources can affect cleanup of the remaining slots.
+        if !compound {
+            while let [value, rest @ ..] = slots {
+                match value {
+                    Zval::Ref(_) | Zval::Obj(_) => {
+                        compound = true;
+                        plain = false;
+                        break;
+                    }
+                    Zval::Arr(array) => {
+                        compound = true;
+                        plain = plain && array.has_only_scalars();
+                        if !plain {
+                            break;
+                        }
+                    }
+                    Zval::Resource(_) | Zval::Indirect(_) => {
+                        plain = false;
+                        if compound {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                slots = rest;
+            }
+        }
+        Self {
+            compound,
+            plain,
+            references: slots.iter().any(|v| matches!(v, Zval::Ref(_))),
         }
     }
 }
 
 impl ZObject {
+    #[inline]
+    fn release_rooted_heap(&mut self) -> bool {
+        crate::vm::gc::remove_root(&self.gc_idx);
+        let ObjectProps::Heap(values) = self.props.get_mut() else {
+            unreachable!()
+        };
+        // Each successful release leaves Undef in the original slot. A
+        // reference or a final owner stops the walk before its count changes,
+        // so the suffix retains its original declaration indexes.
+        let (rest, compound) = crate::kernel::vec::reset_shared_prefix::<true>(values);
+        if rest.is_empty() {
+            values.clamp_frame_len(0);
+            drop(std::mem::take(values));
+            return false;
+        }
+        let plan = PropertyRelease::inspect(rest, compound, false);
+        self.release_contents(plan.compound, plan.references)
+    }
+
     fn release_contents(&mut self, has_compound: bool, has_ref: bool) -> bool {
         // Nested destruction must precede reuse of this handle. Observe
         // the queue itself across the release with one TLS lookup. Do not
@@ -1681,6 +1719,48 @@ mod tests {
             drop(parent);
             assert_eq!(text.rc_count(), 1);
             assert_eq!(crate::vm::gc::status().3, 0);
+            assert_eq!(bare_object().handle(), handle);
+        }
+    }
+
+    #[test]
+    fn rooted_heap_rechecks_repeated_owners_and_retires_the_buffer() {
+        use crate::array::{ArrayHandle, ZArray};
+
+        let _request = crate::RequestGuard::begin();
+        let ce = bare_object().ce.clone();
+        let text = ZStr::from_slice(b"held");
+        let child = bare_object();
+        drop(child.clone());
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let roots = crate::vm::gc::status().3;
+        for final_array in [false, true] {
+            let items = if final_array {
+                ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]))
+            } else {
+                array.clone()
+            };
+            let parent = ZObj::new(
+                ce.clone(),
+                vec![
+                    Zval::Str(text.clone()),
+                    Zval::Arr(items.clone()),
+                    Zval::Obj(child.clone()),
+                    Zval::Long(42),
+                    Zval::Arr(items),
+                    Zval::Obj(child.clone()),
+                    Zval::Undef,
+                ],
+                Extra::None,
+            );
+            let handle = parent.handle();
+            drop(parent.clone());
+            assert_eq!(crate::vm::gc::status().3, roots + 1);
+            drop(parent);
+            assert_eq!(crate::vm::gc::status().3, roots);
+            assert_eq!(child.refcount(), 1);
+            assert_eq!(ArrayHandle::strong_count(&array), 1);
+            assert_eq!(text.rc_count(), 2);
             assert_eq!(bare_object().handle(), handle);
         }
     }
