@@ -409,8 +409,8 @@ impl<T> KernelVec<T> {
         }
     }
 
-    /// Extend from an `ExactSizeIterator` using direct pointer writes and a
-    /// single length update on drop (zero per-element capacity checks).
+    /// Let mapped iterators write directly into reserved slots. In particular,
+    /// cloning property defaults need not pass each value through Option<Zval>.
     #[inline]
     pub(crate) fn extend_exact(&mut self, iter: impl ExactSizeIterator<Item = T>) {
         let add = iter.len();
@@ -434,15 +434,17 @@ impl<T> KernelVec<T> {
             vec: self,
             len: start,
         };
-        let mut cur = start;
-        for item in iter {
-            debug_assert!(cur < guard.vec.cap);
+        let end = start + add;
+        iter.for_each(|item| {
+            // ExactSizeIterator is a safe trait. Bound even a misreported
+            // length to the reservation, and publish only completed writes.
+            assert!(guard.len < end, "iterator exceeded its exact length");
+            // SAFETY: reserve made start..end writable before iteration.
             unsafe {
-                base.add(cur).write(item);
+                base.add(guard.len).write(item);
             }
-            cur += 1;
-            guard.len = cur;
-        }
+            guard.len += 1;
+        });
     }
 
     #[inline]
@@ -718,28 +720,32 @@ impl KernelVec<crate::array::Bucket> {
         }
     }
 
-    /// Copy the entire run, including holes, then retain the string keys
-    /// from the source. Every value must be an inline scalar or a hole.
+    /// Copy and retain one group at a time so the key scan and the bucket
+    /// copy use the same source cache lines. Values are scalars or holes.
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        // SAFETY: the new allocation has room for the full source. Keep
-        // the copies outside the live prefix until their owners have been
-        // acquired, so unwind only drops completed groups.
-        unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // Check all four tags before retaining anything. A single
-            // branch protects the raw copy from duplicating an Rc slot.
+            // Validate all four tags before duplicating any owners.
             assert!(group.iter().fold(true, |ok, b| ok & b.key.is_inline()));
-            let retained = group
-                .each_ref()
-                .map(|b| b.key.counted_string_key().cloned());
+            let keys = group.each_ref().map(|b| b.key.counted_string_key());
+            let retained = keys.map(|key| key.cloned());
+            // SAFETY: the destination has room for the full source. The
+            // copied keys take over the retained counts before publication.
+            unsafe {
+                ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4);
+            }
             std::mem::forget(retained);
             out.len += 4;
         }
         for bucket in tail {
-            std::mem::forget(bucket.key.inline_key().clone());
+            let key = bucket.key.inline_key().clone();
+            // SAFETY: as above, with one initialized inline key.
+            unsafe {
+                ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1);
+            }
+            std::mem::forget(key);
             out.len += 1;
         }
         out
@@ -881,6 +887,27 @@ macro_rules! release_slot_owner {
 /// an allocation.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
+    // A shared release cannot reenter PHP. Defer the tag store until after
+    // the decrement so it cannot alias the count load used by the guard.
+    // Keep the slot cleared on unwind as well.
+    struct ClearSlot<'a>(&'a mut Zval);
+    impl Drop for ClearSlot<'_> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            // SAFETY: the payload was moved to the local owner below.
+            unsafe { ptr::write(self.0, Zval::Undef) };
+        }
+    }
+    macro_rules! release_shared {
+        ($slot:ident, $owner:ident) => {{
+            // SAFETY: the match exclusively borrows the active payload.
+            // ClearSlot retires its old representation exactly once.
+            let owner = unsafe { ptr::read($owner) };
+            let _clear = ClearSlot($slot);
+            drop(owner);
+        }};
+    }
+
     // A short frame fits in two groups of four tags. Walk it once in
     // release order instead of scanning backwards before that walk.
     let live = if slots.len() <= 8 {
@@ -895,12 +922,12 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
                 // SAFETY: scalars have no destructor.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
-            Zval::Str(text) if text.rc_count() > 1 => release_slot_owner!(slot, text),
+            Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
             Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                release_slot_owner!(slot, array)
+                release_shared!(slot, array)
             }
             Zval::Obj(object) if object.is_buffered_and_shared() => {
-                release_slot_owner!(slot, object)
+                release_shared!(slot, object)
             }
             _ => return reset_slot_owners::<true>(&mut live[i..]),
         }
@@ -1279,6 +1306,55 @@ mod tests {
             drop(values);
             assert!(drops.borrow().iter().copied().eq((1..count).chain([0])));
         }
+    }
+
+    #[test]
+    fn exact_extension_publishes_only_completed_owners_on_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::rc::Rc;
+
+        let _request = crate::RequestGuard::begin();
+        let owner = Rc::new(());
+        for stop in 0..6 {
+            let mut values = KernelVec::new();
+            values.push(owner.clone());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                values.extend_exact((0..6).map(|i| {
+                    assert_ne!(i, stop);
+                    owner.clone()
+                }));
+            }));
+            assert!(result.is_err());
+            assert_eq!(values.len(), stop + 1);
+            assert_eq!(Rc::strong_count(&owner), stop + 2);
+            drop(values);
+            assert_eq!(Rc::strong_count(&owner), 1);
+        }
+    }
+
+    #[test]
+    fn exact_extension_checks_the_reported_bound_before_writing() {
+        struct ExtraItem(std::ops::Range<usize>);
+        impl Iterator for ExtraItem {
+            type Item = usize;
+            fn next(&mut self) -> Option<usize> {
+                self.0.next()
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.0.len().saturating_sub(1);
+                (len, Some(len))
+            }
+        }
+        impl ExactSizeIterator for ExtraItem {}
+
+        let _request = crate::RequestGuard::begin();
+        let mut values = KernelVec::with_capacity(4);
+        values.push(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.extend_exact(ExtraItem(1..5));
+        }));
+        assert!(result.is_err());
+        assert_eq!(values.as_slice(), &[0, 1, 2, 3]);
     }
 
     #[test]
