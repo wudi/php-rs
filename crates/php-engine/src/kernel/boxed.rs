@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
-use super::heap::{BIN_SIZES, LARGE_BIN, alloc_bytes_deferred, free_bytes, size_to_bin};
+use super::heap::{BIN_SIZES, LARGE_BIN, alloc_bytes, free_bytes, size_to_bin};
 
 pub(crate) struct KernelBox<T> {
     ptr: NonNull<T>,
@@ -28,13 +28,10 @@ impl<T> KernelBox<T> {
         assert!(size_of::<T>() > 0, "KernelBox does not support ZSTs");
         let bytes = size_of::<T>();
         if align_of::<T>() <= 8 {
-            let (raw, _bin, _cap, charge) = unsafe { alloc_bytes_deferred(bytes) };
+            let (raw, _bin, _cap) = unsafe { alloc_bytes(bytes) };
             let ptr = raw.cast::<T>();
             unsafe {
                 ptr.as_ptr().write(value);
-            }
-            if charge != 0 && !crate::mem::accounting_paused() {
-                crate::mem::note_alloc(charge);
             }
             Self {
                 ptr,

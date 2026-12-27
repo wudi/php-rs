@@ -1,6 +1,6 @@
 //! Single-threaded request-scoped slab/arena allocator modelled on the PHP heap.
 //!
-//! Small allocations (`<= 3072` bytes) are served from 29 size-classed
+//! Small allocations (`<= 16384` bytes) are served from 34 size-classed
 //! intrusive free lists carved out of 2 MiB chunks in O(1) time (~1.5 ns,
 //! zero locks, zero atomics). Larger allocations fall back to the global
 //! allocator and notify the request heap model directly.
@@ -43,22 +43,17 @@ pub(crate) const BIN_SIZES: [usize; NUM_BINS] = [
     896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 4096, 6144, 8192, 12288, 16384,
 ];
 
-const TABLE_MAX_SIZE: usize = 3072;
-
-/// Compile-time lookup table mapping `size.div_ceil(8)` -> bin index (`0..29`).
-const SIZE_TO_BIN: [u8; (TABLE_MAX_SIZE / 8) + 1] = {
-    let mut table = [0u8; (TABLE_MAX_SIZE / 8) + 1];
-    let mut q = 0usize;
-    while q <= TABLE_MAX_SIZE / 8 {
-        let bytes = q * 8;
-        let mut b = 0usize;
-        while b < NUM_BINS {
-            if BIN_SIZES[b] >= bytes {
-                table[q] = b as u8;
-                break;
-            }
-            b += 1;
+/// All slab requests use one lookup, including the larger, sparse bins.
+/// Walk both sorted ranges once when generating the table.
+const SIZE_TO_BIN: [u8; MAX_SMALL_SIZE / 8 + 1] = {
+    let mut table = [0; MAX_SMALL_SIZE / 8 + 1];
+    let mut bin = 0;
+    let mut q = 0;
+    while q < table.len() {
+        if q * 8 > BIN_SIZES[bin] {
+            bin += 1;
         }
+        table[q] = bin as u8;
         q += 1;
     }
     table
@@ -66,19 +61,8 @@ const SIZE_TO_BIN: [u8; (TABLE_MAX_SIZE / 8) + 1] = {
 
 #[inline(always)]
 pub(crate) fn size_to_bin(size: usize) -> Option<u8> {
-    if size <= TABLE_MAX_SIZE {
-        let q = size.div_ceil(8);
-        Some(SIZE_TO_BIN[q])
-    } else if size <= 4096 {
-        Some(29)
-    } else if size <= 6144 {
-        Some(30)
-    } else if size <= 8192 {
-        Some(31)
-    } else if size <= 12288 {
-        Some(32)
-    } else if size <= MAX_SMALL_SIZE {
-        Some(33)
+    if size <= MAX_SMALL_SIZE {
+        Some(SIZE_TO_BIN[size.div_ceil(8)])
     } else {
         None
     }
@@ -124,27 +108,25 @@ impl RequestHeap {
     }
 
     #[inline(always)]
-    unsafe fn alloc_bin(&mut self, bin: usize) -> (*mut u8, usize) {
+    unsafe fn try_alloc_bin(&mut self, bin: usize) -> *mut u8 {
         let slot = self.free_slots[bin];
         if !slot.is_null() {
             unsafe {
                 self.free_slots[bin] = (*slot).next;
             }
             self.live_slots += 1;
-            return (slot as *mut u8, 0);
+            return slot.cast();
         }
         let cur = self.bump_cur[bin];
         if cur < self.bump_end[bin] {
             let slot_size = BIN_SIZES[bin];
             self.bump_cur[bin] = unsafe { cur.add(slot_size) };
             self.live_slots += 1;
-            return (cur, 0);
+            return cur;
         }
-        unsafe { self.refill_bin(bin) }
+        ptr::null_mut()
     }
 
-    #[cold]
-    #[inline(never)]
     unsafe fn refill_bin(&mut self, bin: usize) -> (*mut u8, usize) {
         let slot_size = BIN_SIZES[bin];
         let slab_bytes = SLAB_REFILL_BYTES.max(slot_size * 4);
@@ -254,6 +236,33 @@ impl SlabCache {
         }
     }
 
+    /// Only a refill can acquire a new chunk. Keep its accounting off
+    /// both the free-list and bump paths. Vectors account for their own
+    /// logical capacity, so they never charge the underlying chunk here.
+    #[inline(always)]
+    fn alloc_bin<const CHARGE: bool>(&self, bin: usize) -> NonNull<u8> {
+        let heap = self.get();
+        // SAFETY: the cache is thread-local. Both mutable borrows end
+        // before any accounting or safepoint update.
+        let slot = unsafe { (*heap).try_alloc_bin(bin) };
+        if let Some(ptr) = NonNull::new(slot) {
+            return ptr;
+        }
+        self.refill(bin, CHARGE)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&self, bin: usize, charge: bool) -> NonNull<u8> {
+        // SAFETY: the thread-local heap is live and exclusively accessed
+        // for the duration of the refill.
+        let (slot, bytes) = unsafe { (*self.get()).refill_bin(bin) };
+        if charge && bytes != 0 && !crate::mem::accounting_paused() {
+            crate::mem::note_alloc(bytes);
+        }
+        NonNull::new(slot).expect("slab refill returned a null slot")
+    }
+
     #[cold]
     #[inline(never)]
     fn init_heap_ptr(&self) -> *mut RequestHeap {
@@ -284,16 +293,13 @@ pub(crate) unsafe fn alloc_bytes_and_charge_slab(
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
         return crate::mem::with_heap(|local| {
-            let heap = local.slabs.get();
-            // SAFETY: the heap is local to this thread. End the mutable
-            // borrow before accounting can update a safepoint.
-            let (raw_ptr, _) = unsafe { (*heap).alloc_bin(b) };
-            let ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
-            let ep = local.epoch_and_note_buffer_alloc_on(raw_ptr as usize, charged_size, is_raw);
+            let ptr = local.slabs.alloc_bin::<false>(b);
+            let ep =
+                local.epoch_and_note_buffer_alloc_on(ptr.as_ptr() as usize, charged_size, is_raw);
             (ptr, bin, BIN_SIZES[b], ep)
         });
     }
-    let (ptr, bin, cap, _charge) = unsafe { alloc_large_deferred(size) };
+    let (ptr, bin, cap) = unsafe { alloc_large(size, false) };
     let ep = crate::mem::epoch_and_note_buffer_alloc(ptr.as_ptr() as usize, charged_size, is_raw);
     (ptr, bin, cap, ep)
 }
@@ -337,44 +343,40 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
     }
 }
 
-/// Allocate `size` bytes (8-byte aligned). Returns `(ptr, bin, actual_cap, charge)`
-/// where `charge` is non-zero only when a new chunk or large allocation should
-/// be reported to `crate::mem::note_alloc` (allowing callers to drop a source
-/// buffer before charging so peak usage is never double-counted).
+/// Allocate 8-byte aligned storage. A vector with a separate allocation
+/// ticket passes false, including when moving to a larger size class.
 #[inline(always)]
-pub(crate) unsafe fn alloc_bytes_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
+pub(super) unsafe fn alloc_storage<const CHARGE: bool>(size: usize) -> (NonNull<u8>, u8, usize) {
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
-        let heap = crate::mem::with_heap(|local| local.slabs.get());
-        let (raw, new_chunk) = unsafe { (*heap).alloc_bin(b) };
-        // SAFETY: `alloc_bin` always returns a non-null pointer from a live chunk.
-        let ptr = unsafe { NonNull::new_unchecked(raw) };
-        return (ptr, bin, BIN_SIZES[b], new_chunk);
+        let ptr = crate::mem::with_heap(|local| local.slabs.alloc_bin::<CHARGE>(b));
+        return (ptr, bin, BIN_SIZES[b]);
     }
-    unsafe { alloc_large_deferred(size) }
+    unsafe { alloc_large(size, CHARGE) }
 }
 
-/// Allocate `size` bytes and charge immediately.
 #[inline(always)]
 pub(crate) unsafe fn alloc_bytes(size: usize) -> (NonNull<u8>, u8, usize) {
-    let (ptr, bin, cap, charge) = unsafe { alloc_bytes_deferred(size) };
-    if charge != 0 && !crate::mem::accounting_paused() {
-        crate::mem::note_alloc(charge);
-    }
-    (ptr, bin, cap)
+    unsafe { alloc_storage::<true>(size) }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn alloc_large_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
+unsafe fn alloc_large(size: usize, charge: bool) -> (NonNull<u8>, u8, usize) {
     let aligned_size = size.next_multiple_of(8);
     let layout = Layout::from_size_align(aligned_size, 8).expect("valid large layout");
-    let _physical = crate::mem::pause();
-    let raw = unsafe { alloc(layout) };
-    let Some(ptr) = NonNull::new(raw) else {
-        handle_alloc_error(layout);
+    let ptr = {
+        let _physical = crate::mem::pause();
+        let raw = unsafe { alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        ptr
     };
-    (ptr, LARGE_BIN, aligned_size, aligned_size)
+    if charge && !crate::mem::accounting_paused() {
+        crate::mem::note_alloc(aligned_size);
+    }
+    (ptr, LARGE_BIN, aligned_size)
 }
 
 /// Free a block previously returned by `alloc_bytes`.
@@ -460,6 +462,47 @@ mod tests {
             assert_eq!(b1, b2);
             assert_eq!(c1, c2);
             free_bytes(p2, b2, c2);
+        }
+    }
+
+    #[test]
+    fn refill_charges_only_new_chunks_without_a_separate_ticket() {
+        // Start with a fresh slab heap so the exact refill boundaries are known.
+        for charge in [true, false] {
+            std::thread::spawn(move || {
+                crate::mem::reset_request();
+                crate::mem::calibrate();
+                let baseline = crate::mem::usage_now();
+                let mut slots = [NonNull::dangling(); CHUNK_SIZE / MAX_SMALL_SIZE];
+                for slot in &mut slots {
+                    // SAFETY: the array retains every distinct slot until the
+                    // end of the test. No slot is reused during the refills.
+                    let (ptr, bin, cap) = unsafe {
+                        if charge {
+                            alloc_bytes(MAX_SMALL_SIZE)
+                        } else {
+                            alloc_storage::<false>(MAX_SMALL_SIZE)
+                        }
+                    };
+                    assert_eq!(bin as usize, NUM_BINS - 1);
+                    assert_eq!(cap, MAX_SMALL_SIZE);
+                    *slot = ptr;
+                }
+                // Chunk metadata prevents all slots fitting into one chunk.
+                let live = crate::mem::usage_now();
+                if charge {
+                    assert!(live >= baseline + CHUNK_SIZE);
+                } else {
+                    assert_eq!(live, baseline);
+                }
+                for ptr in slots {
+                    // SAFETY: these are live slabs in the largest bin.
+                    unsafe { free_storage(ptr, (NUM_BINS - 1) as u8, MAX_SMALL_SIZE) };
+                }
+                assert_eq!(crate::mem::usage_now(), live);
+            })
+            .join()
+            .unwrap();
         }
     }
 

@@ -16,7 +16,7 @@ use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
 use super::heap::{
-    LARGE_BIN, alloc_bytes, alloc_bytes_and_charge_slab, alloc_bytes_deferred, free_bytes,
+    LARGE_BIN, alloc_bytes, alloc_bytes_and_charge_slab, alloc_storage, free_bytes,
     free_storage_and_unaccount_slab,
 };
 use super::stack::{alloc_frame_slots, free_frame_slots};
@@ -220,7 +220,7 @@ impl<T> KernelVec<T> {
             let (raw, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
             (raw.cast::<T>(), bin, Some(ticket))
         } else if align_of::<T>() <= 8 {
-            let (raw, bin, _, _) = unsafe { alloc_bytes_deferred(bytes) };
+            let (raw, bin, _) = unsafe { alloc_storage::<false>(bytes) };
             (raw.cast::<T>(), bin, None)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
@@ -893,9 +893,9 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// A short call often owns only scalars and handles also held by its
-/// caller. Retire that prefix without carrying destructor unwind state.
-/// Recheck every count in order, including consecutive aliases.
+/// A stack frame can release every kind of owner in one ordered walk.
+/// Unlike property cleanup, there is no store borrow to end at the first
+/// final release. Let each drop test its own count exactly once.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = if slots.len() <= 8 {
@@ -903,16 +903,6 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     } else {
         skip_undef_groups(slots)
     };
-    let rest = reset_prefix::<true>(live);
-    if !rest.is_empty() {
-        reset_stack_suffix(rest);
-    }
-}
-
-// The first final release, root notification or reference needs the full
-// ordered cleanup guard. Keep it for the rest of this frame.
-#[inline(never)]
-fn reset_stack_suffix(live: &mut [Zval]) {
     reset_slot_owners::<true>(live, |_, _| {});
 }
 
@@ -921,25 +911,13 @@ fn reset_stack_suffix(live: &mut [Zval]) {
 /// scalar tables can be released in full under the store borrow.
 #[inline(always)]
 pub(crate) fn reset_property_prefix(live: &mut [Zval]) -> usize {
-    live.len() - reset_prefix::<false>(live).len()
-}
-
-#[inline(always)]
-fn reset_prefix<const ON_STACK: bool>(mut live: &mut [Zval]) -> &mut [Zval] {
-    while let Some(slot) = live.first_mut() {
+    for (index, slot) in live.iter_mut().enumerate() {
         if let Zval::Str(text) = slot {
-            if ON_STACK && text.counted().is_some() && text.rc_count() == 1 {
-                break;
-            }
             drop(take_slot_owner!(slot, text));
         } else if scalar_slot(slot) {
-            if ON_STACK {
-                // SAFETY: no owner. Only stack slots are reused as Undef.
-                unsafe { ptr::write(slot, Zval::Undef) };
-            }
+            continue;
         } else if let Zval::Arr(array) = slot
-            && (crate::array::ArrayHandle::strong_count(array) > 1
-                || (!ON_STACK && array.has_only_scalars()))
+            && (crate::array::ArrayHandle::strong_count(array) > 1 || array.has_only_scalars())
         {
             drop(take_slot_owner!(slot, array));
         } else if let Zval::Obj(object) = slot
@@ -947,11 +925,10 @@ fn reset_prefix<const ON_STACK: bool>(mut live: &mut [Zval]) -> &mut [Zval] {
         {
             take_slot_owner!(slot, object).drop_borrow();
         } else {
-            break;
+            return index;
         }
-        live = &mut live[1..];
     }
-    live
+    live.len()
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
@@ -976,12 +953,13 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
-        // Permanent strings and scalars occupy adjacent tag ranges. Neither
-        // needs a payload load or a destructor. Counted interned views still
-        // own a handle and must go through the ordinary string release.
-        if scalar_slot(slot)
-            || (ON_STACK && matches!(slot, Zval::Str(text) if text.counted().is_none()))
-        {
+        // Test the string tag range once. Its own drop distinguishes
+        // counted views from permanent strings without a payload read.
+        if let Zval::Str(text) = slot {
+            drop(take_slot_owner!(slot, text));
+            continue;
+        }
+        if scalar_slot(slot) {
             if ON_STACK {
                 // SAFETY: this slot carries no count or other owned resource.
                 unsafe { ptr::write(slot, Zval::Undef) };
@@ -989,7 +967,6 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
             continue;
         }
         match slot {
-            Zval::Str(text) => drop(take_slot_owner!(slot, text)),
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
                 let owner = take_slot_owner!(slot, object);

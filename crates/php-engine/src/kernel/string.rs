@@ -44,7 +44,6 @@ pub(crate) struct PhpStringHeader {
     pub(crate) bin: u8,
     /// Shared result of successful UTF-8 validation of these exact bytes.
     checked_utf8: Cell<bool>,
-    _pad: [u8; 6],
 }
 
 impl PhpStringHeader {
@@ -126,7 +125,6 @@ const fn make_static_header(len: u32, hash: u64, valid_utf8: bool) -> PhpStringH
         cap: len,
         bin: super::heap::LARGE_BIN,
         checked_utf8: Cell::new(valid_utf8),
-        _pad: [0; 6],
     }
 }
 
@@ -320,7 +318,7 @@ impl StringHandle {
 
     /// Copy the initial bytes into a new inline string.
     #[inline]
-    fn alloc_with_bytes(src: &[u8], min_cap: usize, flags: StringViewFlags) -> Self {
+    fn alloc_with_bytes(src: &[u8], min_cap: usize) -> Self {
         let len = src.len();
         let need_cap = min_cap.max(len);
         let total = HEADER_SIZE
@@ -330,7 +328,8 @@ impl StringHandle {
         let actual_cap = actual_total - HEADER_SIZE;
         debug_assert!(actual_cap >= need_cap);
         let cap_u32 = u32::try_from(actual_cap).expect("string capacity exceeds u32::MAX");
-        let len_u32 = u32::try_from(len).expect("string length exceeds u32::MAX");
+        // The checked capacity covers both the initial span and any
+        // reserved suffix, so the initial length also fits in u32.
         let header_ptr = raw.cast::<PhpStringHeader>();
         unsafe {
             ptr::write(
@@ -338,17 +337,16 @@ impl StringHandle {
                 PhpStringHeader {
                     rc: Cell::new(1),
                     hash: Cell::new(0),
-                    len: len_u32,
+                    len: len as u32,
                     cap: cap_u32,
                     bin,
                     checked_utf8: Cell::new(false),
-                    _pad: [0; 6],
                 },
             );
             copy_span(src, raw.as_ptr().add(HEADER_SIZE));
         }
         Self {
-            flags,
+            flags: StringViewFlags::Plain,
             ptr: header_ptr,
             _not_send: PhantomData,
         }
@@ -361,7 +359,7 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
-        Self::alloc_with_bytes(bytes, bytes.len(), StringViewFlags::Plain)
+        Self::alloc_with_bytes(bytes, bytes.len())
     }
 
     /// Allocate a single inline slab string copying `src[..prefix]` verbatim
@@ -369,7 +367,7 @@ impl StringHandle {
     #[inline]
     pub(crate) fn from_mapped_bytes(src: &[u8], prefix: usize, map: &[u8; 256]) -> Self {
         let len = src.len();
-        let out = Self::alloc_with_bytes(&src[..prefix], len, StringViewFlags::Plain);
+        let out = Self::alloc_with_bytes(&src[..prefix], len);
         // SAFETY: `out` is fresh, uniquely owned, and has capacity >= `len`.
         unsafe {
             let data = out.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
@@ -389,7 +387,7 @@ impl StringHandle {
             .checked_add(right.len())
             .expect("string length overflow");
         let len_u32 = u32::try_from(len).expect("string length exceeds u32::MAX");
-        let out = Self::alloc_with_bytes(left, len, StringViewFlags::Plain);
+        let out = Self::alloc_with_bytes(left, len);
         // SAFETY: out is fresh, uniquely owned and has room for both spans.
         // The inputs may alias each other but neither can overlap out.
         // Publish the full length only after initializing the suffix.
@@ -443,7 +441,7 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self::alloc_with_bytes(&[], capacity, StringViewFlags::Plain)
+        Self::alloc_with_bytes(&[], capacity)
     }
 
     #[inline]
@@ -459,7 +457,6 @@ impl StringHandle {
                 cap: 0,
                 bin: BUFFER_BIN,
                 checked_utf8: Cell::new(false),
-                _pad: [0; 6],
             },
             bytes,
             _allocation: allocation,
@@ -566,7 +563,7 @@ impl StringHandle {
         } else {
             min_cap
         };
-        *self = Self::alloc_with_bytes(self.as_bytes(), grown, StringViewFlags::Plain);
+        *self = Self::alloc_with_bytes(self.as_bytes(), grown);
     }
 
     #[inline]
