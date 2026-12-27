@@ -97,14 +97,15 @@ impl DimensionRead {
 
     #[inline(always)]
     pub(crate) fn query(self, container: &Zval, key: &Zval) -> Option<Zval> {
-        // Plain array reads need neither reference borrows nor predicate handling.
-        // A missing ordinary key still reaches diagnostics with both inputs intact.
-        if matches!(self, Self::Read | Self::Silent)
-            && let Zval::Arr(array) = container
-        {
-            let found = match key {
-                Zval::Long(index) => array.query_int(*index, Zval::deref),
-                Zval::Str(name) => array.query_string_offset(name, Zval::deref),
+        // Plain reads need neither reference borrows nor predicate handling.
+        // A missing ordinary offset still reaches diagnostics with both inputs intact.
+        if matches!(self, Self::Read | Self::Silent) {
+            let found = match (container, key) {
+                (Zval::Arr(array), Zval::Long(index)) => array.query_int(*index, Zval::deref),
+                (Zval::Arr(array), Zval::Str(name)) => array.query_string_offset(name, Zval::deref),
+                (Zval::Str(string), Zval::Long(offset)) => {
+                    string_byte(string, *offset).map(|byte| Zval::Str(ZStr::one_byte(byte)))
+                }
                 _ => return self.query_general(container, key),
             };
             return found.or_else(|| (self == Self::Silent).then_some(Zval::Null));

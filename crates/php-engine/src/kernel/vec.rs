@@ -675,46 +675,33 @@ impl KernelVec<crate::array::Bucket> {
     /// Only inline string keys own storage in an unpromoted scalar table.
     #[inline]
     pub(crate) fn clear_keys_only_no_val_drop(&mut self) {
-        let len = self.len;
-        if len == 0 {
-            return;
-        }
-        let base = self.ptr.as_ptr();
-        self.len = 0;
-        let release_key = |i| {
-            // SAFETY: each index in the detached prefix is visited once.
-            // The scalar payload and an integer key require no cleanup.
-            unsafe {
-                let b = &mut *base.add(i);
-                debug_assert!(
-                    b.val.is_hole()
-                        || matches!(
-                            &*b.val,
-                            Zval::Undef
-                                | Zval::Null
-                                | Zval::Bool(_)
-                                | Zval::Long(_)
-                                | Zval::Double(_)
-                        )
-                );
-                // Inspect the tag in place. Integer keys (including holes)
-                // have no owner to move out of the detached bucket.
-                if let Some(text) = b.key.counted_string_key() {
-                    drop(ptr::read(text));
-                }
+        let len = std::mem::take(&mut self.len);
+        // SAFETY: the detached prefix is initialized and the allocation
+        // stays live until all of its key owners have been released.
+        let buckets = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), len) };
+        debug_assert!(
+            buckets
+                .iter()
+                .all(|b| b.val.is_hole() || scalar_slot(&b.val))
+        );
+        let release_key = |key: Option<&crate::zval::ZStr>| {
+            if let Some(text) = key {
+                // SAFETY: visit each detached bucket once. A counted key
+                // owns one handle, even if other keys share its buffer.
+                drop(unsafe { ptr::read(text) });
             }
         };
-        // As in clone_hash_scalars, expose several independent string
-        // headers per iteration. Last owners still free in bucket order.
-        let grouped = len / 4 * 4;
-        for i in (0..grouped).step_by(4) {
-            release_key(i);
-            release_key(i + 1);
-            release_key(i + 2);
-            release_key(i + 3);
+        // Collect the key pointers before any final release can interrupt
+        // the tag scan. Release the handles in original bucket order.
+        let (groups, tail) = buckets.as_chunks::<4>();
+        for group in groups {
+            let keys = group.each_ref().map(|b| b.key.counted_string_key());
+            for key in keys {
+                release_key(key);
+            }
         }
-        for i in grouped..len {
-            release_key(i);
+        for bucket in tail {
+            release_key(bucket.key.counted_string_key());
         }
     }
 
@@ -899,6 +886,20 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     reset_live_slots::<true>(live);
 }
 
+/// Permanent strings, like scalars, need no release. Test their inline
+/// flags before loading a reference count from the string header.
+#[inline(always)]
+fn reset_non_owning_slot<const ON_STACK: bool>(slot: &mut Zval) -> bool {
+    if scalar_slot(slot) || matches!(slot, Zval::Str(text) if !text.is_refcounted()) {
+        if ON_STACK {
+            // SAFETY: neither case owns a count or requires a destructor.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        }
+        return true;
+    }
+    false
+}
+
 /// Heap property and argument buffers can retire a shared prefix just
 /// like stack frames. Only the stack must also overwrite scalar slots.
 #[inline(always)]
@@ -924,24 +925,19 @@ fn reset_live_slots<const ON_STACK: bool>(mut live: &mut [Zval]) {
         }};
     }
 
-    // Keep the unprocessed suffix ready for guarded cleanup. Reset the
-    // whole scalar tag range together, including already undefined slots.
+    // Keep the unprocessed suffix ready for guarded cleanup.
     while let Some(slot) = live.first_mut() {
-        match slot {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                if ON_STACK {
-                    // SAFETY: scalars have no destructor.
-                    unsafe { ptr::write(slot, Zval::Undef) };
+        if !reset_non_owning_slot::<ON_STACK>(slot) {
+            match slot {
+                Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
+                Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                    release_shared!(slot, array)
                 }
+                Zval::Obj(object) if object.is_buffered_and_shared() => {
+                    release_shared!(slot, object)
+                }
+                _ => return reset_slot_owners::<ON_STACK>(live),
             }
-            Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
-            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                release_shared!(slot, array)
-            }
-            Zval::Obj(object) if object.is_buffered_and_shared() => {
-                release_shared!(slot, object)
-            }
-            _ => return reset_slot_owners::<ON_STACK>(live),
         }
         live = &mut live[1..];
     }
@@ -964,18 +960,15 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     // Both callers already handled leading scalars.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
+        if reset_non_owning_slot::<ON_STACK>(slot) {
+            continue;
+        }
         match slot {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                if ON_STACK {
-                    // SAFETY: the scalar carries no owner.
-                    unsafe { ptr::write(slot, Zval::Undef) };
-                }
-            }
             Zval::Str(text) => release_slot_owner!(slot, text),
             Zval::Arr(array) => release_slot_owner!(slot, array),
             Zval::Obj(object) => release_slot_owner!(slot, object),
             Zval::Ref(reference) => release_slot_owner!(slot, reference),
-            Zval::Resource(_) | Zval::Indirect(_) => drop_rare_slot(std::mem::take(slot)),
+            _ => drop_rare_slot(std::mem::take(slot)),
         }
     }
 }
@@ -1566,6 +1559,36 @@ mod tests {
                 assert_eq!(reused.as_ptr(), base);
                 assert!(reused.iter().all(Zval::is_undef));
             }
+        }
+    }
+
+    #[test]
+    fn slot_cleanup_distinguishes_permanent_strings_from_counted_interned_views() {
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"held");
+        let byte = ZStr::one_byte(0xff);
+        let before = byte.rc_count();
+        for stack in [true, false] {
+            let mut slots = if stack {
+                KernelVec::try_stack_capacity(6).unwrap()
+            } else {
+                KernelVec::with_capacity(6)
+            };
+            // Exercise both sides of the transition to guarded cleanup.
+            slots.push(Zval::Str(byte.clone()));
+            slots.push(Zval::Str(ZStr::interned(text.rc())));
+            slots.push(Zval::str("final owner"));
+            slots.push(Zval::Str(ZStr::interned_empty()));
+            slots.push(Zval::Str(byte.clone()));
+            slots.push(Zval::Str(ZStr::interned(text.rc())));
+            assert_eq!(text.rc_count(), 3);
+            slots.clear_zvals_fast();
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(byte.rc_count(), before);
+            slots.resize_undef(6, true);
+            assert!(slots.iter().all(Zval::is_undef));
         }
     }
 
