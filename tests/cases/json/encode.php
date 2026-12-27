@@ -15,6 +15,14 @@ echo json_encode($s, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS), 
 echo json_encode($s, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), "\n";
 echo json_encode(""), json_encode("0"), "\n";
 
+// The first escape may occur after a long plain prefix in a key or value.
+foreach ([JSON_HEX_TAG, JSON_HEX_AMP, JSON_HEX_APOS, JSON_HEX_QUOT] as $flag) {
+    $prefix = str_repeat("a", 228);
+    $text = $prefix . "<&'\"/>é";
+    echo json_encode([$text => $text], $flag | JSON_UNESCAPED_SLASHES), "\n";
+    var_dump(json_encode($prefix . "\xff", $flag), json_last_error());
+}
+
 // numeric check
 echo json_encode(["1", "1.5", "-3", " 12", "12 ", "1e3", "0x1A", "abc", "1e999", "99999999999999999999", ""], JSON_NUMERIC_CHECK), "\n";
 echo json_encode(["12" => "34"], JSON_NUMERIC_CHECK | JSON_FORCE_OBJECT), "\n";

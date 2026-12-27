@@ -308,15 +308,26 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
+        Self::map_slice(slice, clone_slot)
+    }
+
+    /// Copy directly from each source slot into its final location. In
+    /// particular the heap path need not route each value through Option<Zval>.
+    #[inline]
+    fn map_slice(slice: &[Zval], copy: impl Fn(&Zval) -> Zval) -> Self {
         match slice {
             [] => Self::Empty,
-            [a] => Self::from_one(clone_slot(a)),
-            [a, b] => Self::from_two(clone_slot(a), clone_slot(b)),
-            [a, b, c] => Self::from_three(clone_slot(a), clone_slot(b), clone_slot(c)),
-            [a, b, c, d] => {
-                Self::from_four(clone_slot(a), clone_slot(b), clone_slot(c), clone_slot(d))
+            [a] => Self::from_one(copy(a)),
+            [a, b] => Self::from_two(copy(a), copy(b)),
+            [a, b, c] => Self::from_three(copy(a), copy(b), copy(c)),
+            [a, b, c, d] => Self::from_four(copy(a), copy(b), copy(c), copy(d)),
+            many => {
+                let mut values = OwnedVec::with_capacity(many.len());
+                for value in many {
+                    values.push(copy(value));
+                }
+                Self::Heap(values)
             }
-            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(clone_slot))),
         }
     }
 
@@ -840,7 +851,9 @@ impl ZObj {
         }
     }
 
-    #[inline]
+    // Keep the root buffer and overflow TLS lookups inside the conditional
+    // notification. Inlining can hoist both out of a slot cleanup loop.
+    #[inline(never)]
     pub(crate) fn note_possible_root(&self) {
         crate::vm::gc::possible_root(&self.0);
     }
@@ -1044,7 +1057,10 @@ impl ZObject {
             values.into_iter().for_each(drop_slot);
         }
         drop(self.dyn_props.get_mut().take());
-        drop(std::mem::replace(self.extra.get_mut(), Extra::None));
+        let extra = self.extra.get_mut();
+        if !matches!(*extra, Extra::None) {
+            drop(std::mem::replace(extra, Extra::None));
+        }
     }
 }
 
@@ -1118,10 +1134,10 @@ impl ZObj {
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
         let props = {
             let defaults = ce.defaults.borrow();
-            ObjectProps::from_exact_iter(defaults.iter().map(|value| {
+            ObjectProps::map_slice(&defaults, |value| {
                 Self::mark_shared_source(value);
                 clone_slot(value)
-            }))
+            })
         };
         Self::allocate(ce, props, Extra::None)
     }

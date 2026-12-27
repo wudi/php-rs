@@ -190,7 +190,10 @@ impl Deref for JsonOutput {
 
 impl ByteOutput for JsonOutput {
     fn push(&mut self, byte: u8) {
-        self.extend_from_slice(&[byte]);
+        self.reserve(1);
+        if !crate::mem::overflow_pending() {
+            self.0.push(byte);
+        }
     }
 
     fn extend_from_slice(&mut self, bytes: &[u8]) {
@@ -276,7 +279,10 @@ fn escape_string(
             buf.truncate(checkpoint);
             return false;
         }
-        if copy_ascii_runs {
+        // The initial reservation covers the entire unescaped string.
+        // With hex flags, batch the ordinary prefix too. After an escape,
+        // keep the bytewise growth points of the hex-encoding path.
+        if copy_ascii_runs || i == 0 {
             let tail = &s[i..];
             let ordinary = tail
                 .iter()
@@ -284,9 +290,12 @@ fn escape_string(
                     !(0x20..0x80).contains(&c)
                         || matches!(c, b'"' | b'\\')
                         || (escape_slashes && c == b'/')
+                        || (!copy_ascii_runs && matches!(c, b'<' | b'>' | b'&' | b'\''))
                 })
                 .unwrap_or(tail.len());
-            buf.extend_from_slice(&tail[..ordinary]);
+            if ordinary != 0 {
+                buf.extend_from_slice(&tail[..ordinary]);
+            }
             i += ordinary;
             if i == s.len() {
                 break;

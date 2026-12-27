@@ -149,6 +149,10 @@ fn equal_key_bytes(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     match a.len() {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a.first_chunk::<2>() == b.first_chunk::<2>(),
+        3 => a.first_chunk::<2>() == b.first_chunk::<2>() && a[2] == b[2],
         4..=8 => {
             a.first_chunk::<4>() == b.first_chunk::<4>()
                 && a.last_chunk::<4>() == b.last_chunk::<4>()
@@ -1278,7 +1282,9 @@ impl ArrayBody {
     /// property names still resolve by reverse bucket order.
     #[inline(always)]
     fn find_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>, &Bucket)> {
-        if self.storage_flags.get() & 1 != 0 {
+        // Removing the last element can leave a fully allocated hash
+        // table. Such misses need neither a key hash nor a probe.
+        if self.n_live == 0 || self.storage_flags.get() & 1 != 0 {
             return None;
         }
         let ArrayData::Hash(buckets, ix) = &self.data else {

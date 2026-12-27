@@ -78,7 +78,9 @@ impl<T> KernelRc<T> {
         }
     }
 
-    #[inline]
+    // Construct the payload in the allocation without passing a large
+    // captured property table across a separate closure call boundary.
+    #[inline(always)]
     pub(crate) fn new_cyclic<F>(data_fn: F) -> Self
     where
         F: FnOnce(&KernelWeak<T>) -> T,

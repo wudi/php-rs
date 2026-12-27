@@ -600,7 +600,7 @@ impl Zval {
     pub fn deref(&self) -> Zval {
         match self {
             Zval::Ref(r) => r.get(),
-            v => v.clone(),
+            v => crate::kernel::vec::clone_slot(v),
         }
     }
 
