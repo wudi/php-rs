@@ -25,6 +25,8 @@ struct Storage {
     // Drop the slots before releasing the charged argument buffer.
     slots: Vec<ValueSlot>,
     backing: ArgumentValues,
+    // An idle builtin store has no reservation until its next call.
+    pooled: bool,
 }
 
 impl Storage {
@@ -46,6 +48,15 @@ impl Storage {
     #[inline]
     fn push(&mut self, value: Zval) {
         if self.slots.is_empty() {
+            // Direct builtin calls push into an empty argument store without
+            // a pending SEND. Reserve room for the arguments and literal
+            // defaults together. Growth moves the live prefix to the heap.
+            if self.pooled
+                && self.backing.capacity() == 0
+                && let Some(values) = ArgumentValues::try_stack_capacity(8)
+            {
+                self.backing = values;
+            }
             self.backing.push(value);
             return;
         }
@@ -135,6 +146,7 @@ impl From<ArgumentValues> for Arguments {
             storage: Some(KernelRc::new(RefCell::new(Storage {
                 slots: Vec::new(),
                 backing: values,
+                pooled: false,
             }))),
             start: 0,
             end: usize::MAX,
@@ -173,6 +185,7 @@ impl Arguments {
             let storage = storage.get_mut();
             debug_assert!(storage.slots.is_empty() && storage.backing.is_empty());
             storage.backing = values.into_values();
+            storage.pooled = false;
             self.start = 0;
             self.end = usize::MAX;
         } else {
@@ -194,6 +207,7 @@ impl Arguments {
             storage.backing.clamp_frame_len(0);
         }
         drop(std::mem::take(&mut storage.backing));
+        storage.pooled = true;
         self.start = 0;
         self.end = usize::MAX;
         true
@@ -498,7 +512,9 @@ impl Arguments {
         };
         match KernelRc::try_unwrap(storage) {
             Ok(storage) => {
-                let Storage { slots, mut backing } = storage.into_inner();
+                let Storage {
+                    slots, mut backing, ..
+                } = storage.into_inner();
                 for (slot, value) in backing.iter_mut().zip(slots) {
                     *slot = value.into_value();
                 }
@@ -922,6 +938,46 @@ mod tests {
         assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
         drop(read);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn pooled_builtin_arguments_grow_off_stack_and_release_before_reuse() {
+        let _request = crate::RequestGuard::begin();
+        let mut args = Arguments::from([Zval::Null]);
+        assert!(args.clear_for_pool());
+        let output = ZRef::new(Zval::Null);
+        for _ in 0..2 {
+            args.push(Zval::Ref(output.clone()));
+            let capacity = args.capacity();
+            assert!(
+                args.storage
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .backing
+                    .is_on_stack()
+            );
+            let view = args.slice(..1);
+            for i in 0..capacity {
+                args.push(Zval::Long(i as i64));
+            }
+            assert!(
+                !args
+                    .storage
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .backing
+                    .is_on_stack()
+            );
+            view.write_reference(0, Zval::Long(17));
+            assert!(matches!(output.get(), Zval::Long(17)));
+            assert!(!args.clear_for_pool());
+            drop(view);
+            assert!(args.clear_for_pool());
+            assert_eq!(args.capacity(), 0);
+            assert_eq!(output.refcount(), 1);
+        }
     }
 
     #[test]

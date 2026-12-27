@@ -2879,8 +2879,24 @@ impl Vm<'_> {
                 Zval::Str(pattern),
                 Zval::Str(replacement),
                 Zval::Str(subject),
+                tail @ ..,
             ] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) && can_omit() => {
-                pcre::cached_literal_replace(self, pattern, replacement, subject)
+                let count = match tail {
+                    [] | [Zval::Long(-1)] => None,
+                    [Zval::Long(-1), Zval::Ref(r)]
+                        if !r.has_sources()
+                            && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
+                    {
+                        Some(r)
+                    }
+                    _ => return None,
+                };
+                let (result, replaced) =
+                    pcre::cached_literal_replace(self, pattern, replacement, subject)?;
+                if let Some(r) = count {
+                    r.set(Zval::Long(replaced as i64));
+                }
+                Some(Zval::Str(result))
             }
             [Zval::Str(pattern), callback, Zval::Str(subject), tail @ ..]
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)

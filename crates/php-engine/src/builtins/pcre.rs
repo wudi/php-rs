@@ -113,9 +113,11 @@ impl Pce {
 // Store bytes and native offsets only. Even a cache hit builds fresh PHP
 // captures with the current flags, without retaining strings or arrays.
 pub(crate) const SHORT_SUBJECT: usize = 64;
+// Keep the callback transform scratch buffer independent of the cache key.
+const CACHED_SUBJECT: usize = 128;
 const SHORT_OFFSETS: usize = 8;
 const SHORT_MATCH_SLOTS: usize = 512;
-const _: () = assert!(SHORT_SUBJECT < u8::MAX as usize);
+const _: () = assert!(CACHED_SUBJECT < u8::MAX as usize);
 const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 
 #[derive(Clone, Copy)]
@@ -136,17 +138,17 @@ enum ShortResult {
 
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
-    bytes: [u8; SHORT_SUBJECT],
+    bytes: [u8; CACHED_SUBJECT],
+    start: u8,
     len: u8,
     result: ShortResult,
 }
 
 impl ShortMatch {
-    // Only searches starting at offset zero are shared. Keep JIT patterns
-    // needing UTF validation on the ordinary match path.
+    // Keep JIT patterns needing UTF validation on the ordinary match path.
     #[inline]
-    fn index(pce: &Rc<Pce>, subject: &[u8], options: u32) -> Option<usize> {
-        if subject.len() > SHORT_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
+    fn index(pce: &Rc<Pce>, subject: &[u8], options: u32, start: usize) -> Option<usize> {
+        if subject.len() > CACHED_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
             return None;
         }
         // Fold every word, including an overlapping tail, into one
@@ -163,22 +165,37 @@ impl ShortMatch {
         } else {
             crate::array::hash_bytes(subject)
         };
-        Some((hash as usize ^ (Rc::as_ptr(pce) as usize >> 4)) % SHORT_MATCH_SLOTS)
+        // Mix the address before indexing so aligned compiled patterns
+        // with the same subject can use every set.
+        let pattern = (Rc::as_ptr(pce) as usize >> 4) ^ start;
+        let mixed = (pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        Some(
+            ((hash ^ (mixed >> (u64::BITS - SHORT_MATCH_SLOTS.ilog2()))) as usize)
+                % (SHORT_MATCH_SLOTS / 2),
+        )
     }
 
     #[inline]
-    fn lookup(&self, pce: &Rc<Pce>, subject: &[u8]) -> Option<ShortResult> {
+    fn lookup(&self, pce: &Rc<Pce>, subject: &[u8], start: usize) -> Option<ShortResult> {
         // Weak reserves the address. Always verify the complete binary key.
         (self.pattern.as_ptr() == Rc::as_ptr(pce)
+            && usize::from(self.start) == start
             && &self.bytes[..usize::from(self.len)] == subject)
             .then_some(self.result)
     }
 
     #[inline]
-    fn store(slot: &mut Option<Self>, pce: &Rc<Pce>, subject: &[u8], result: ShortResult) {
+    fn store(
+        slot: &mut Option<Self>,
+        pce: &Rc<Pce>,
+        subject: &[u8],
+        start: usize,
+        result: ShortResult,
+    ) {
         let entry = slot.get_or_insert_with(|| Self {
             pattern: Rc::downgrade(pce),
-            bytes: [0; SHORT_SUBJECT],
+            bytes: [0; CACHED_SUBJECT],
+            start: 0,
             len: 0,
             result,
         });
@@ -187,6 +204,7 @@ impl ShortMatch {
         }
         entry.bytes[..subject.len()].copy_from_slice(subject);
         entry.len = subject.len() as u8;
+        entry.start = start as u8;
         entry.result = result;
     }
 }
@@ -196,6 +214,8 @@ struct Globals {
     /// Candidate positions in the compiled cache, without retaining PHP strings.
     recent: [usize; 64],
     short_matches: Box<[Option<ShortMatch>]>,
+    // Each pair shares one most-recently-used bit. No PHP owners are held.
+    recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     applied_limits: Option<(u32, u32, bool)>,
@@ -233,6 +253,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             Globals {
                 cache: FastIndexMap::default(),
                 recent: [usize::MAX; 64],
+                recent_way: [0; SHORT_MATCH_SLOTS / 2],
                 short_matches: {
                     let _metadata = crate::mem::pause();
                     std::iter::repeat_with(|| None)
@@ -758,6 +779,29 @@ struct Matcher<'a> {
 }
 
 impl Globals {
+    /// Probe the recent way first. On a miss return the older slot for
+    /// replacement, so a stream of new subjects cannot evict a hot neighbor.
+    #[inline]
+    fn probe_match(
+        &mut self,
+        pce: &Rc<Pce>,
+        subject: &[u8],
+        options: u32,
+        start: usize,
+    ) -> (Option<usize>, Option<ShortResult>) {
+        let Some(set) = ShortMatch::index(pce, subject, options, start) else {
+            return (None, None);
+        };
+        let way = &mut self.recent_way[set];
+        let first = 2 * set + usize::from(*way);
+        let lookup = |i: usize| self.short_matches[i].as_ref()?.lookup(pce, subject, start);
+        if let Some(result) = lookup(first) {
+            return (Some(first), Some(result));
+        }
+        *way ^= 1;
+        (Some(first ^ 1), lookup(first ^ 1))
+    }
+
     /// Pattern delimiters and prefixes often repeat. Use an interior byte
     /// and length to select a candidate, then verify the entire binary key.
     /// Insertions keep indices stable. Eviction clears them before retain.
@@ -819,8 +863,7 @@ impl ReplacementSpans {
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let index = ShortMatch::index(&pce, subject, options);
-            let cached = index.and_then(|i| g.short_matches[i].as_ref()?.lookup(&pce, subject));
+            let (index, cached) = g.probe_match(&pce, subject, options, 0);
             let mut run = Self::default();
             match cached {
                 Some(ShortResult::Miss) => return Some(run),
@@ -875,7 +918,7 @@ impl ReplacementSpans {
                         len: run.len as u8,
                     }
                 };
-                ShortMatch::store(&mut g.short_matches[i], &pce, subject, result);
+                ShortMatch::store(&mut g.short_matches[i], &pce, subject, 0, result);
             }
             Some(run)
         })
@@ -887,13 +930,13 @@ pub(crate) fn cached_literal_replace(
     regex: &ZStr,
     replacement: &ZStr,
     subject: &ZStr,
-) -> Option<Zval> {
+) -> Option<(ZStr, usize)> {
     if memchr::memchr2(b'\\', b'$', replacement).is_some() {
-        return replacement_misses(vm, regex, subject).then(|| Zval::Str(subject.clone()));
+        return replacement_misses(vm, regex, subject).then(|| (subject.clone(), 0));
     }
     let run = ReplacementSpans::collect(vm, regex, subject, false)?;
     if run.len == 0 {
-        return Some(Zval::Str(subject.clone()));
+        return Some((subject.clone(), 0));
     }
     let mut len = subject.len();
     for &(start, end) in run.pairs() {
@@ -910,7 +953,7 @@ pub(crate) fn cached_literal_replace(
         copied = end;
     }
     out.extend_from_slice(&subject[copied..]);
-    Some(Zval::Str(out))
+    Some((out, run.len))
 }
 
 /// A proven unary transform cannot reenter PHP or change the match limits
@@ -984,12 +1027,8 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
 impl Globals {
     /// Errors retry in the framed handler so it can publish the PCRE error.
     fn test_pattern(&mut self, pce: &Rc<Pce>, subject: &[u8], options: u32) -> Option<bool> {
-        let slot = ShortMatch::index(pce, subject, options).map(|i| &mut self.short_matches[i]);
-        if let Some(result) = slot
-            .as_deref()
-            .and_then(Option::as_ref)
-            .and_then(|entry| entry.lookup(pce, subject))
-        {
+        let (index, cached) = self.probe_match(pce, subject, options, 0);
+        if let Some(result) = cached {
             return Some(!matches!(result, ShortResult::Miss));
         }
         let rc = Matcher::with_context(pce, subject, self.mctx).first(0, options);
@@ -997,11 +1036,12 @@ impl Globals {
             return None;
         }
         let matched = rc >= 0;
-        if let Some(slot) = slot {
+        if let Some(i) = index {
             ShortMatch::store(
-                slot,
+                &mut self.short_matches[i],
                 pce,
                 subject,
+                0,
                 if matched {
                     ShortResult::Matched
                 } else {
@@ -1047,12 +1087,7 @@ pub(crate) fn fast_preg_match_matches(
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let index = if start_offset == 0 {
-            ShortMatch::index(&pce, subject, options)
-        } else {
-            None
-        };
-        let cached = index.and_then(|i| g.short_matches[i].as_ref()?.lookup(&pce, subject));
+        let (index, cached) = g.probe_match(&pce, subject, options, start_offset as usize);
         Some((pce, g.mctx, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
@@ -1088,7 +1123,15 @@ pub(crate) fn fast_preg_match_matches(
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
-            with_g(|g| ShortMatch::store(&mut g.short_matches[i], &pce, subject, result));
+            with_g(|g| {
+                ShortMatch::store(
+                    &mut g.short_matches[i],
+                    &pce,
+                    subject,
+                    start_offset as usize,
+                    result,
+                )
+            });
         }
     };
     if rc == PCRE2_ERROR_NOMATCH {
@@ -1952,10 +1995,24 @@ fn replace_in_subject(
 }
 
 fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zval {
-    let regex = arg(args, 0);
-    let replace = arg(args, 1);
-    let subject = arg(args, 2);
+    let [regex, replace, subject] = args.deref_prefix();
     let limit = limit_of(long_arg(args, 3, -1));
+    // Direct builtin calls arrive here without the pending-call probe.
+    // Only complete runs can supply both the result and the output count.
+    if limit == usize::MAX
+        && vm.exception.is_none()
+        && let (Zval::Str(pattern), Zval::Str(text), Zval::Str(input)) =
+            (&regex, &replace, &subject)
+        && input.len() <= CACHED_SUBJECT
+        && let Some((result, count)) = cached_literal_replace(vm, pattern, text, input)
+    {
+        args.write_reference(4, Zval::Long(count as i64));
+        return if is_filter && count == 0 {
+            Zval::Null
+        } else {
+            Zval::Str(result)
+        };
+    }
     if matches!(replace, Zval::Arr(_)) && !matches!(regex, Zval::Arr(_)) {
         vm.arg_type_error(
             1,
