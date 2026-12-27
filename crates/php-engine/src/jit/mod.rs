@@ -3047,6 +3047,38 @@ mod tests {
     }
 
     #[test]
+    fn array_union_and_silent_scalar_offsets_stay_frameless() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function prepend($n, $row) { return ['id' => $n] + $row; }
+                function field($row, $key) { return $row[$key] ?? 'absent'; }
+                $row = ['id' => 0, 'keep' => 4];
+                for ($i = 0; $i < 128; ++$i) {
+                    $updated = prepend($i, $row);
+                    $missing = field(null, 'id');
+                }
+                echo $updated['id'], ':', $updated['keep'], ':', $row['id'], ':', $missing;
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"127:4:0:absent");
+        for name in ["prepend", "field"] {
+            let jit = vm.functions[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing frameless entry for {name}");
+            };
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
+        }
+    }
+
+    #[test]
     fn scalar_builtin_arguments_keep_callbacks_frameless() {
         let _request = crate::RequestGuard::begin();
         let mut vm = crate::Vm::new();

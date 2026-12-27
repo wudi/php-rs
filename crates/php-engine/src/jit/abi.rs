@@ -2365,17 +2365,26 @@ pub(crate) struct FramedCallTarget {
     pub(crate) func: *const crate::func::FuncRef,
     pub(crate) oa: *const crate::opcode::OpArrayRef,
     pub(crate) this_obj: *const ZObject,
-    pub(crate) argv: *const *const Zval,
+    pub(crate) call_line: u32,
     pub(crate) out_ret: *mut Zval,
     /// Bits 63..60 hold flags, 47..40 the temporary send mask, 39..32
     /// the argument count and 31..0 the caller resume IP.
     pub(crate) argc_and_resume: usize,
+    // Only the positional prefix is initialized by the caller.
+    pub(crate) argv: [std::mem::MaybeUninit<*const Zval>; 8],
 }
 
 impl FramedCallTarget {
     #[inline]
     fn argc(&self) -> usize {
         (self.argc_and_resume >> 32) & 0xff
+    }
+
+    #[inline]
+    unsafe fn arguments(&self) -> &[*const Zval] {
+        // SAFETY: the emitter writes exactly argc pointers into this packet.
+        debug_assert!(self.argc() <= self.argv.len());
+        unsafe { std::slice::from_raw_parts(self.argv.as_ptr().cast(), self.argc()) }
     }
 
     /// Called once per positional send after the last replay guard.
@@ -2401,7 +2410,6 @@ unsafe fn jit_call_user_framed_must_complete(
 ) -> usize {
     let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
-    let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
@@ -2436,7 +2444,7 @@ unsafe fn jit_call_user_framed_must_complete(
         .or_else(|| func.scope.map(crate::class::class_by_id));
     call.this = this;
     call.is_ctor = is_ctor;
-    let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
+    let argv = unsafe { target.arguments() };
     let args: Vec<Zval> = argv
         .iter()
         .enumerate()
@@ -2495,7 +2503,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         }
         return 0;
     }
-    let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
+    let argv = unsafe { target.arguments() };
     // Ordinary sends have just passed emit_guard_user_arg. Only a
     // nested call can commit the outer call without those guards. Keep
     // the scan after NEW as well, since it allocates between guard and call.
@@ -2603,32 +2611,32 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         .map(|o| o.ce().clone())
         .or_else(|| scope.clone());
 
-    let call_line = vm.frames[fi].line();
     let child_fi = vm.frames.len();
+    // Keep extra-argument storage out of the initializer so ordinary calls
+    // can construct the frame directly in the reserved vector slot.
     vm.frames.push_with(|| {
-        let mut frame =
-            crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
-        frame.ip = entry;
-        frame.num_args = argc as u32;
-        if extra {
-            if crate::vm::Call::extra_scalar(&frame.slots, count) {
-                frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
-            } else {
-                frame.args.push(frame.slots.pop().unwrap());
-            }
-        }
-        frame.this = this;
-        frame.called_scope = called_scope;
-        frame.flags |= crate::vm::fflags::NESTED;
-        if implicit_this {
-            frame.flags |= crate::vm::fflags::BORROWED_THIS;
-        }
-        if is_ctor {
-            frame.flags |= crate::vm::fflags::CTOR;
-        }
-        frame.call_line = call_line;
-        frame
+        crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope)
     });
+    let frame = &mut vm.frames[child_fi];
+    frame.ip = entry;
+    frame.num_args = argc as u32;
+    frame.this = this;
+    frame.called_scope = called_scope;
+    frame.flags |= crate::vm::fflags::NESTED;
+    if implicit_this {
+        frame.flags |= crate::vm::fflags::BORROWED_THIS;
+    }
+    if is_ctor {
+        frame.flags |= crate::vm::fflags::CTOR;
+    }
+    frame.call_line = target.call_line;
+    if extra {
+        if crate::vm::Call::extra_scalar(&frame.slots, count) {
+            frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
+        } else {
+            frame.args.push(frame.slots.pop().unwrap());
+        }
+    }
 
     let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
     let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -2695,7 +2703,9 @@ unsafe fn finish_direct_call(
     {
         return METHOD_EXIT_FRAME_DONE;
     }
-    unsafe { *target.out_ret = value };
+    // Both normal and committed calls start with an empty scratch slot.
+    debug_assert!(unsafe { (*target.out_ret).is_undef() });
+    unsafe { target.out_ret.write(value) };
     METHOD_EXIT_RETURN
 }
 
@@ -2940,16 +2950,40 @@ pub(crate) extern "C" fn jit_identical_longs(a: &Zval, b: &Zval) -> usize {
     }
 }
 
-/// Handle boolean operands, mixed numbers and overflowing integer pairs
-/// using the same conversions as the interpreter.
-pub(crate) unsafe extern "C" fn jit_num_arith(
+/// A miss leaves both operands intact. A committed array union can schedule
+/// work while releasing its operands, in which case resume after the ADD.
+/// The low two mask bits mark CVs and the next two mark owned temporaries.
+pub(crate) unsafe extern "C" fn jit_binary_arith(
     a: *const Zval,
     b: *const Zval,
     kind: usize,
     out: *mut Zval,
-    cv_mask: usize,
+    operands: usize,
+    vm: *mut Vm<'_>,
 ) -> usize {
     use crate::opcode::Opcode;
+    if kind == 0 && matches!(unsafe { (&*a, &*b) }, (Zval::Arr(_), Zval::Arr(_))) {
+        let vm = unsafe { &mut *vm };
+        if vm.jit_has_pending_events() || (a == b && operands & 12 != 0) {
+            return 0;
+        }
+        // Match rd() for plain arrays. Move both temporary inputs before
+        // publishing the result, which may reuse either temporary slot.
+        let read = |p: *const Zval, bit| {
+            if operands & bit != 0 {
+                unsafe { std::mem::take(&mut *p.cast_mut()) }
+            } else {
+                unsafe { (*p).clone() }
+            }
+        };
+        let left = read(a, 4);
+        let right = read(b, 8);
+        let result = vm.binary_op(Opcode::Add, &left, &right);
+        unsafe { out.write(result) };
+        drop(left);
+        drop(right);
+        return 1 + usize::from(vm.jit_has_pending_events());
+    }
     let code = match kind {
         0 => Opcode::Add,
         1 => Opcode::Sub,
@@ -2960,7 +2994,7 @@ pub(crate) unsafe extern "C" fn jit_num_arith(
     // take the VM path so its owner is released at the usual point.
     let (a, b) = unsafe { (&*a, &*b) };
     let local = |v: &Zval, bit| match v {
-        Zval::Ref(_) if cv_mask & bit != 0 => read_long(v).map(Zval::Long),
+        Zval::Ref(_) if operands & bit != 0 => read_long(v).map(Zval::Long),
         _ => None,
     };
     let left = local(a, 1);
@@ -3644,7 +3678,20 @@ pub(crate) unsafe extern "C" fn jit_fetch_dim_r(
     } else {
         crate::vm::execute::DimensionRead::Silent
     };
-    let Some(value) = kind.query(container, unsafe { &*key }) else {
+    let key = unsafe { &*key };
+    // A silent offset on a non-string scalar is absent. An undefined key
+    // can still invoke an error handler that replaces the container.
+    if flags == 1
+        && matches!(
+            container,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        )
+        && matches!(key, Zval::Long(_) | Zval::Str(_))
+    {
+        unsafe { out.write(Zval::Null) };
+        return 1;
+    }
+    let Some(value) = kind.query(container, key) else {
         return 0;
     };
     unsafe { out.write(value) };

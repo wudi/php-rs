@@ -33,24 +33,24 @@ use super::abi::{
     jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty, jit_array_count,
     jit_array_key_exists, jit_array_pop_this_prop, jit_assertions_enabled, jit_assign_dim,
     jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop,
-    jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table,
-    jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope, jit_case_dispatch,
-    jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
-    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
-    jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
-    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
-    jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
-    jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_func_num_args,
-    jit_identical_longs, jit_init_array, jit_instanceof_ce, jit_instanceof_dynamic,
-    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
-    jit_note_obj_possible_root, jit_note_overflow_at, jit_num_arith, jit_prepare_closure_call_pic,
-    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
-    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_send_positional_framed,
-    jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw, jit_str_len1_truthy,
-    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
-    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
-    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
+    jit_byte_table, jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope,
+    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim,
+    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
+    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
+    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
+    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
+    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
+    jit_func_num_args, jit_identical_longs, jit_init_array, jit_instanceof_ce,
+    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
+    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
+    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
+    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
+    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
+    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
+    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
     jit_zval_drop_raw_frameless,
 };
 use super::arch::{
@@ -4415,12 +4415,22 @@ fn emit_method_code(
                         emit_operand_ptr(&mut a, op.op1, ARG0);
                         emit_operand_ptr(&mut a, op.op2, ARG1);
                         a.mov_imm64(ARG2, fk);
-                        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                        let cv_mask = u64::from(matches!(op.op1, Operand::Cv(_)))
-                            | (u64::from(matches!(op.op2, Operand::Cv(_))) << 1);
-                        a.mov_imm64(ARG4, cv_mask);
-                        a.call_abs(CALL_TMP, jit_num_arith as *const () as usize);
+                        // The destination is scalar or reuses a consumed
+                        // temporary. The helper can publish directly into it.
+                        a.slot_addr(ARG3, MJ_SLOTS, dst);
+                        let operands = u64::from(matches!(op.op1, Operand::Cv(_)))
+                            | (u64::from(matches!(op.op2, Operand::Cv(_))) << 1)
+                            | (u64::from(matches!(op.op1, Operand::Tmp(_))) << 2)
+                            | (u64::from(matches!(op.op2, Operand::Tmp(_))) << 3);
+                        a.mov_imm64(ARG4, operands);
+                        a.mov(ARG5, MJ_VM);
+                        a.call_abs(CALL_TMP, jit_binary_arith as *const () as usize);
                         a.cbz(RET0, slow);
+                        if op.code == Opcode::Add {
+                            let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                            a.cmp_imm(RET0, 2);
+                            a.b_cond(Cond::Eq, exit);
+                        }
                         if let Operand::Tmp(t) = op.op1
                             && t != dst
                         {
@@ -4431,9 +4441,6 @@ fn emit_method_code(
                         {
                             emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                         }
-                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
-                        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                         a.bind(lbl_arith_done);
                     }
                 } else {
@@ -10765,15 +10772,20 @@ fn emit_virtual_user_call(
                     a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
                 }
             }
-            // Populate `argv[0..argc]` at `SP + OFF_FE_ITERS + 48` (64 bytes = 8 args)
-            // and `FramedCallTarget` at `SP + OFF_FE_ITERS` (48 bytes).
+            // Framed callers have no inline iterators. The packet and its
+            // argument pointers fit entirely below the saved called scope.
+            use super::abi::FramedCallTarget;
+            const ARGV: u32 = std::mem::offset_of!(FramedCallTarget, argv) as u32;
+            const {
+                assert!(OFF_FE_ITERS + size_of::<FramedCallTarget>() as u32 <= OFF_CALLED_SCOPE);
+            }
             let mut move_mask = 0u8;
             for (idx, &arg) in ucall.args.iter().enumerate() {
                 if matches!(arg, VirtualArg::Op(Operand::Tmp(_))) {
                     move_mask |= 1 << idx;
                 }
                 emit_varg_ptr(a, arg, MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 48 + (idx as u32) * 8);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + ARGV + (idx as u32) * 8);
             }
             let mut flags_bits: u64 = if ucall.nested_user_call.is_some() {
                 super::abi::FRAMED_CALL_MUST_COMPLETE as u64
@@ -10792,7 +10804,9 @@ fn emit_virtual_user_call(
                 }
             }
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 16);
-            a.add_imm(MJ_SCR0, SP, (OFF_FE_ITERS + 48) as u16);
+            // The saved caller IP is do_ip + 1, so Frame::line() would
+            // reload this exact line from the caller's op array.
+            a.mov_imm64(MJ_SCR0, do_op.line as u64);
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 24);
             a.add_imm(MJ_SCR0, SP, OFF_SCRATCH_ZVAL as u16);
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 32);
