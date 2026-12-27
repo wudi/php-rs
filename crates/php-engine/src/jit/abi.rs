@@ -2618,7 +2618,14 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
     if entry != 0 && !callee_oa.jit().check_or_bind_scope(m.scope) {
         entry = 0;
     }
-    if entry == 0 && super::method_jit::is_frameless_eligible(m, callee_oa) {
+    // A paused or unsupported target cannot publish a new entry. Avoid
+    // rescanning its bytecode for eligibility on every receiver miss.
+    if entry == 0
+        && matches!(
+            *callee_oa.jit().frameless_state.borrow(),
+            super::FramelessState::Cold
+        )
+    {
         let callee_scope = match m.scope {
             Some(sid) if sid == ce.id => Some(ce.clone()),
             Some(sid) => Some(crate::class::class_by_id(sid)),
@@ -3536,22 +3543,50 @@ fn can_replace_dimension(value: &Zval) -> bool {
             && a.query_int(0, crate::vm::execute::slot_is_safe_overwrite) == Some(true))
 }
 
-/// Fast `AssignDim` (`$arr[] = $rhs` or `$arr[$k] = $rhs`) for plain arrays.
-/// Returns `1` on hit, `0` on miss (no mutation on miss!).
+/// A by-reference builtin can leave an ordinary array property wrapped.
+/// A value read copies the array handle, never the reference itself.
+pub(crate) extern "C" fn jit_read_array_reference(slot: &Zval, dst: &mut Zval) -> usize {
+    let Zval::Ref(r) = slot else { return 0 };
+    let Ok(value) = r.0.val.try_borrow() else {
+        return 0;
+    };
+    let Zval::Arr(array) = &*value else { return 0 };
+    *dst = Zval::Arr(array.clone());
+    1
+}
+
+/// Assign a dimension of an array or an array held by a reference.
+/// Return 0 before mutation on a miss, 1 on success or 2 for pending overflow.
 pub(crate) unsafe extern "C" fn jit_assign_dim(
     container: *mut Zval,
     key_or_null: *const Zval,
     rhs_slot: *mut Zval,
     move_rhs: usize,
 ) -> usize {
-    let Zval::Arr(owner) = (unsafe { &mut *container }) else {
+    if std::ptr::eq(container, rhs_slot) || std::ptr::eq(container, key_or_null) {
         return 0;
-    };
+    }
+    with_array_mut(unsafe { &mut *container }, |owner| {
+        // The emitter keeps the key and RHS live until a successful write.
+        unsafe { assign_array_dim(owner, key_or_null, rhs_slot, move_rhs) }
+    })
+    .unwrap_or(0)
+}
+
+unsafe fn assign_array_dim(
+    owner: &mut ArrayHandle,
+    key_or_null: *const Zval,
+    rhs_slot: *mut Zval,
+    move_rhs: usize,
+) -> usize {
     let rhs_ref = unsafe { &*rhs_slot };
     if matches!(rhs_ref, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
     if key_or_null.is_null() {
+        if owner.next_index() == i64::MAX {
+            return 0;
+        }
         let val = if move_rhs != 0 {
             unsafe { std::mem::take(&mut *rhs_slot) }
         } else {
@@ -4112,158 +4147,82 @@ pub(crate) unsafe extern "C" fn jit_fe_free_inline(fe: *mut JitFeIter) {
     }
 }
 
-/// Fast `UnsetDim` on a plain `Zval::Arr`.
-/// Returns `1` = ok, `0` = slow path, `2` = mutated + overflow pending.
-/// Fast `$obj->prop1->prop2 = $val` (`PathBegin(VAR) + PathObj + AssignObj + OpData`).
-/// Returns `0` = miss (no mutation), `1` = written cleanly, `2` = written with pending dtor/exc.
-pub(crate) unsafe extern "C" fn jit_assign_nested_obj_prop(
-    vm: *mut Vm<'_>,
-    base_ptr: *const Zval,
-    prop1_ptr: *const Zval,
-    prop2_ptr: *const Zval,
-    val_ptr: *const Zval,
+/// Resolve both properties under the caller's scope before committing a
+/// nested write. No callbacks or final releases may run with borrowed slots.
+pub(crate) extern "C" fn jit_assign_nested_obj_prop(
+    vm: &mut Vm<'_>,
+    base: &ZObject,
+    first: &Zval,
+    second: &Zval,
+    value: &Zval,
     scope_plus_1: usize,
 ) -> usize {
-    let vm = unsafe { &mut *vm };
-    let Zval::Obj(base_obj) = (unsafe { &*base_ptr }) else {
+    use crate::vm::objects::PropLookup;
+    const BLOCKED: u32 =
+        oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
+    let (Zval::Str(first), Zval::Str(second)) = (first, second) else {
         return 0;
     };
-    let Zval::Str(p1_name) = (unsafe { &*prop1_ptr }) else {
-        return 0;
-    };
-    let Zval::Str(p2_name) = (unsafe { &*prop2_ptr }) else {
-        return 0;
-    };
-    let val = unsafe { &*val_ptr };
-    if matches!(val, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-        return 0;
-    }
-    let scope_id = if scope_plus_1 == 0 {
-        None
-    } else {
-        Some((scope_plus_1 - 1) as crate::class::ClassId)
-    };
-    let blocked = crate::object::oflags::LAZY_GHOST
-        | crate::object::oflags::LAZY_PROXY
-        | crate::object::oflags::LAZY_UNINIT
-        | crate::object::oflags::PROPS_FROZEN;
-    if base_obj.ce.has_internal_property_handlers || base_obj.flags() & blocked != 0 {
-        return 0;
-    }
-    let Some(p1_info) = base_obj.ce.props.get(p1_name) else {
-        return 0;
-    };
-    if p1_info.is_static()
-        || p1_info.has_hooks()
-        || p1_info.is_virtual()
-        || (p1_info.flags & crate::func::acc::PRIVATE != 0 && scope_id != Some(p1_info.ce))
-        || (p1_info.flags & crate::func::acc::PROTECTED != 0
-            && !scope_id.is_some_and(|sid| {
-                sid == p1_info.ce
-                    || crate::class::query_class_by_id(sid, |s| {
-                        s.instance_of_id(p1_info.ce) || base_obj.ce.instance_of_id(sid)
-                    })
-                    .unwrap_or(false)
-            }))
+    if base.ce.has_internal_property_handlers
+        || base.flags.get() & BLOCKED != 0
+        || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
     {
         return 0;
     }
-    let inner_obj = {
-        let Ok(props) = base_obj.props.try_borrow() else {
-            return 0;
-        };
-        match props.get(p1_info.slot as usize) {
-            Some(Zval::Obj(o)) => o.clone(),
-            _ => return 0,
-        }
+    let scope = scope_plus_1
+        .checked_sub(1)
+        .map(|id| crate::class::class_by_id(id as ClassId));
+    let PropLookup::Slot(index, info) = vm.prop_lookup_inner(&base.ce, first, scope.as_ref(), true)
+    else {
+        return 0;
     };
-    if inner_obj.ce.has_internal_property_handlers || inner_obj.flags() & blocked != 0 {
+    if info.is_virtual() || base.slot_flag(index) != 0 {
         return 0;
     }
-    let Some(p2_info) = inner_obj.ce.props.get(p2_name) else {
+    let Ok(props) = base.props.try_borrow() else {
         return 0;
     };
-    if p2_info.is_static()
-        || p2_info.has_hooks()
-        || p2_info.is_virtual()
-        || p2_info.is_readonly()
-        || (p2_info.flags & (crate::func::acc::PRIVATE | crate::func::acc::PRIVATE_SET) != 0
-            && scope_id != Some(p2_info.ce))
-        || (p2_info.flags & (crate::func::acc::PROTECTED | crate::func::acc::PROTECTED_SET) != 0
-            && !scope_id.is_some_and(|sid| {
-                sid == p2_info.ce
-                    || crate::class::query_class_by_id(sid, |s| {
-                        s.instance_of_id(p2_info.ce) || inner_obj.ce.instance_of_id(sid)
-                    })
-                    .unwrap_or(false)
-            }))
+    let Some(Zval::Obj(inner)) = props.get(index) else {
+        return 0;
+    };
+    if inner.ce.has_internal_property_handlers || inner.flags() & BLOCKED != 0 {
+        return 0;
+    }
+    let PropLookup::Slot(target, info) =
+        vm.prop_lookup_inner(&inner.ce, second, scope.as_ref(), true)
+    else {
+        return 0;
+    };
+    if info.is_virtual()
+        || info.is_readonly()
+        || !Vm::has_set_access(&info, scope.as_ref())
+        || inner.slot_flag(target) != 0
+        || info
+            .ty
+            .as_ref()
+            .is_some_and(|ty| !crate::vm::calls::accepts_plain_value_cached(ty, value, None))
     {
         return 0;
     }
-    let slot2 = p2_info.slot as usize;
-    if inner_obj.slot_flag(slot2) != 0 {
+    // A self-link conflicts with the outer borrow. The VM also handles
+    // reference targets and displaced values that could invoke destructors.
+    let Ok(mut slots) = inner.props.try_borrow_mut() else {
+        return 0;
+    };
+    let Some(slot) = slots.get_mut(target) else {
+        return 0;
+    };
+    if !crate::vm::execute::can_release_slot(slot) {
         return 0;
     }
-    if let Some(ref ty) = p2_info.ty {
-        let ok = if ty.accepts_scalar(val.ty()) {
-            true
-        } else if let Zval::Obj(vo) = val {
-            ty.classes.iter().any(|tc| match tc {
-                crate::types::TypeClass::Name(cname) => {
-                    let b = cname.as_bytes();
-                    if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
-                        vo.ce.instance_of_id(p2_info.ce)
-                    } else {
-                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                        vm.classes
-                            .get(trimmed.to_ascii_lowercase().as_slice())
-                            .is_some_and(|c| vo.ce.instance_of_id(c.id))
-                    }
-                }
-                crate::types::TypeClass::Inter(_) => false,
-            })
-        } else {
-            false
-        };
-        if !ok {
-            return 0;
-        }
-    }
-    let displaced = {
-        let Ok(mut props) = inner_obj.props.try_borrow_mut() else {
-            return 0;
-        };
-        let Some(slot) = props.get_mut(slot2) else {
-            return 0;
-        };
-        if matches!(slot, Zval::Ref(_)) {
-            return 0;
-        }
-        std::mem::replace(slot, val.clone())
-    };
-    drop(displaced);
-    drop(inner_obj);
-    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-        vm.run_dtors_safe();
-        if vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-        {
-            return 2;
-        }
-    }
+    *slot = value.clone();
     1
 }
 
-// A previous by-reference send may have left the property in a reference
-// container. Mutate its array in place, preserving aliases and type sources.
-// Return an owned element so a self-reference is read after the borrow ends.
-fn with_property_array(
-    value: &mut Zval,
-    op: impl FnOnce(&mut ArrayHandle) -> Zval,
-) -> Option<Zval> {
+// Locals and properties can remain wrapped after a by-reference send.
+// Mutate only an existing array, preserving aliases and type sources.
+// Return owned results so a self-reference is read after the borrow ends.
+fn with_array_mut<T>(value: &mut Zval, op: impl FnOnce(&mut ArrayHandle) -> T) -> Option<T> {
     let mut inner;
     let value = if let Zval::Ref(r) = value {
         inner = r.0.val.try_borrow_mut().ok()?;
@@ -4283,7 +4242,7 @@ pub(crate) unsafe extern "C" fn jit_end_this_prop(
     container: *mut Zval,
     out_slot: *mut Zval,
 ) -> usize {
-    let Some(val) = with_property_array(unsafe { &mut *container }, |owner| {
+    let Some(val) = with_array_mut(unsafe { &mut *container }, |owner| {
         crate::builtins::array::pointer_element(ArrayHandle::make_mut(owner), b'e')
     }) else {
         return 0;
@@ -4296,7 +4255,7 @@ pub(crate) unsafe extern "C" fn jit_array_pop_this_prop(
     container: *mut Zval,
     out_slot: *mut Zval,
 ) -> usize {
-    let Some(val) = with_property_array(unsafe { &mut *container }, |owner| {
+    let Some(val) = with_array_mut(unsafe { &mut *container }, |owner| {
         if owner.is_empty() {
             return Zval::Null;
         }

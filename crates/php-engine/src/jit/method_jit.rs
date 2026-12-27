@@ -489,8 +489,7 @@ struct VirtualUserCall {
     /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
     arms: Vec<UserCallArm>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
-    /// Optional megamorphic fallback `(method_name_zstr, scope_id_plus_1)` for `InitMethodCall`
-    /// when a 5th+ class arrives at a polymorphic interface call site!
+    /// Runtime lookup for receiver classes missing from the compiled arms.
     megamorphic_method: Option<(crate::zval::ZStr, usize)>,
     args: Vec<VirtualArg>,
     produced_tmps: Vec<u32>,
@@ -2391,7 +2390,14 @@ fn emit_method_code(
                     a.b_cond(Cond::Ne, slow);
                     property_dim::emit(&mut a, abi, oa, scope_id, ip, prop_slot, &op_labels);
                     a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
-                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone);
+                    emit_clone_defined_prop_to_slot(
+                        &mut a,
+                        abi,
+                        dst,
+                        slow,
+                        lbl_stub_clone,
+                        Some(prop_slot),
+                    );
                 } else if let Operand::Tmp(dst) = op.result
                     && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
                     && let Some((cached_ce, prop_slot)) =
@@ -2427,7 +2433,7 @@ fn emit_method_code(
                     emit_resolve_cv_obj_props(&mut a, abi, obj_idx, cached_ce, lbl_miss);
                     a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
                     a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
-                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone);
+                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone, None);
                     if is_tmp && obj_idx != dst {
                         emit_drop_slot_already_guarded(
                             &mut a,
@@ -2583,12 +2589,12 @@ fn emit_method_code(
                 }
             }
 
-            // Direct `$obj->prop1->prop2 = $val` (`PathBegin(VAR) + PathObj + AssignObj + OpData`)!
+            // A nested write can start at either a local or the method receiver.
             Opcode::PathBegin
-                if !mode.is_frameless()
-                    && op.ext == path_base::VAR
-                    && let Operand::Cv(obj_cv) = op.op1
-                    && ip + 3 < ops.len()
+                if matches!(
+                    (op.ext, op.op1),
+                    (path_base::VAR, Operand::Cv(_)) | (path_base::THIS, Operand::Unused)
+                ) && ip + 3 < ops.len()
                     && !jump_targets[ip + 1]
                     && !jump_targets[ip + 2]
                     && !jump_targets[ip + 3]
@@ -2603,8 +2609,17 @@ fn emit_method_code(
             {
                 let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 4);
                 let val_op = ops[ip + 3].op1;
+                if let Operand::Cv(obj_cv) = op.op1 {
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+                    a.b_cond(Cond::Ne, slow);
+                    a.ldr_slot_payload(ARG1, MJ_SLOTS, obj_cv, MJ_SCR3);
+                    a.add_imm(ARG1, ARG1, abi.zobj_rc_delta as u16);
+                } else {
+                    a.cbz(MJ_THIS, slow);
+                    a.mov(ARG1, MJ_THIS);
+                }
                 a.mov(ARG0, MJ_VM);
-                a.slot_addr(ARG1, MJ_SLOTS, obj_cv);
                 emit_operand_ptr(&mut a, ops[ip + 1].op2, ARG2);
                 emit_operand_ptr(&mut a, ops[ip + 2].op2, ARG3);
                 emit_operand_ptr(&mut a, val_op, ARG4);
@@ -2615,14 +2630,9 @@ fn emit_method_code(
                 );
                 a.cbz(RET0, slow);
                 if let Operand::Tmp(t) = val_op {
-                    a.str(RET0, SP, OFF_ARGV);
                     emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
                     emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    a.ldr(RET0, SP, OFF_ARGV);
                 }
-                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 4);
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Eq, exit);
                 bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..ip + 4);
                 ip += 4;
             }
@@ -2818,17 +2828,10 @@ fn emit_method_code(
                         a.b_cond(Cond::Ne, slow);
                     }
                     if let Operand::Tmp(dst) = op.result {
-                        // The old destinations must not run destructors.
-                        // A string result needs a second owner for the property.
+                        // Neither destination may release an owner between the
+                        // two stores of an assignment expression.
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                         emit_guard_scalar_slot(&mut a, abi, MJ_THIS_PROPS, prop_slot as u32, slow);
-                        emit_load_operand_tag(&mut a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
-                        a.branch_tag(
-                            MJ_SCR0,
-                            abi.scalar_tag_mask | 0xffff,
-                            MJ_SCR1,
-                            OutsideMask(slow),
-                        );
                     }
                     emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
                     emit_guard_prop_write_type(
@@ -2854,12 +2857,12 @@ fn emit_method_code(
                     );
                     if let Operand::Tmp(dst) = op.result {
                         a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                        let scalar = a.label();
+                        // The result and the property each own one copy.
+                        let ready = a.label();
                         a.uxtb(MJ_SCR3, RET0);
-                        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-                        a.b_cond(Cond::Hs, scalar);
+                        a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(ready));
                         a.bl(lbl_stub_clone);
-                        a.bind(scalar);
+                        a.bind(ready);
                     }
                     emit_overwrite_slot_and_drop(
                         &mut a,
@@ -6680,7 +6683,15 @@ fn analyze_virtual_user_calls(
                             resolved.push(item);
                         }
                     }
-                    if resolved.is_empty() {
+                    // Cold zero-argument calls can resolve a traversal's next
+                    // receiver at runtime. Keep sends on the normal path until
+                    // the function JIT has seen their argument types.
+                    if resolved.is_empty()
+                        && (matches!(recv, UserCallReceiver::This)
+                            || !ops
+                                .get(i + 1)
+                                .is_some_and(|next| next.code == Opcode::DoFcall))
+                    {
                         cold_sites.push(i as u32);
                         i += 1;
                         continue;
@@ -6707,7 +6718,9 @@ fn analyze_virtual_user_calls(
                 }
                 if let Operand::Const(name_ci) = op.op2
                     && let Some(Zval::Str(mname)) = literals.get(name_ci as usize)
-                    && (entries.len() >= 2 || resolved.is_empty())
+                    // The first observed receiver need not represent the rest of a
+                    // traversal. Keep the cached arm first, then resolve misses.
+                    && (!matches!(recv, UserCallReceiver::This) || entries.len() >= 2 || resolved.is_empty())
                 {
                     let lc = if op.ext & METHOD_NAME_LOWERCASE != 0 {
                         mname.clone()
@@ -8198,7 +8211,7 @@ fn emit_virtual_inter_ops(
                 a.tst_w(MJ_SCR0, MJ_SCR1);
                 a.b_cond(Cond::Ne, lbl_abort);
                 a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, *prop_slot as u32, MJ_SCR3);
-                emit_clone_defined_prop_to_slot(a, abi, *dst_tmp, lbl_abort, lbl_stub_clone);
+                emit_clone_defined_prop_to_slot(a, abi, *dst_tmp, lbl_abort, lbl_stub_clone, None);
             }
             VirtualInterOp::FoldedConst { dst_tmp, val } => {
                 emit_load_const_cloned(a, abi, val, RET0, RET1, lbl_stub_clone);
@@ -9317,7 +9330,8 @@ fn emit_virtual_user_call(
     );
     let may_have_extra = !ucall.args.is_empty()
         && (is_dynamic_closure
-            || ucall.megamorphic_method.is_some()
+            || (ucall.megamorphic_method.is_some()
+                && (ucall.arms.len() != 1 || matches!(ucall.receiver, UserCallReceiver::This)))
             || ucall
                 .arms
                 .iter()
@@ -9643,6 +9657,14 @@ fn emit_virtual_user_call(
                 a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                 a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
                 if !may_have_extra {
+                    // Keep the single cached arm's compact argument layout. A
+                    // different target with fewer parameters needs the VM's
+                    // extra-argument storage before any sends are consumed.
+                    if !ucall.args.is_empty() {
+                        a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
+                        a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
+                        a.b_cond(Cond::Lo, slow_init);
+                    }
                     a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
                     a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
                 }
@@ -11143,17 +11165,34 @@ fn emit_clone_defined_prop_to_slot(
     dst: u32,
     slow: Label,
     lbl_stub_clone: Label,
+    this_prop: Option<usize>,
 ) {
     a.uxtb(MJ_SCR3, RET0);
     a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, slow);
     a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-    a.b_cond(Cond::Eq, slow);
+    let done = a.label();
+    if let Some(slot) = this_prop {
+        let plain = a.label();
+        a.b_cond(Cond::Ne, plain);
+        a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
+        a.slot_addr(ARG1, MJ_SLOTS, dst);
+        a.call_abs(
+            CALL_TMP,
+            super::abi::jit_read_array_reference as *const () as usize,
+        );
+        a.cbz(RET0, slow);
+        a.b(done);
+        a.bind(plain);
+    } else {
+        a.b_cond(Cond::Eq, slow);
+    }
     let lbl_store = a.label();
     a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_store));
     a.bl(lbl_stub_clone);
     a.bind(lbl_store);
     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+    a.bind(done);
 }
 
 fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {
