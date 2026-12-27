@@ -328,6 +328,27 @@ impl ShortMatch {
         let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
     }
+
+    // The first eight bytes are in the header. Overlap them when needed
+    // to store and compare one or two whole words for short tails.
+    #[inline]
+    fn tail(subject: &[u8]) -> &[u8] {
+        match subject.len() {
+            9..=16 => subject.last_chunk::<8>().unwrap(),
+            17..=24 => subject.last_chunk::<16>().unwrap(),
+            _ => &subject[8..],
+        }
+    }
+
+    #[inline]
+    fn tail_matches(saved: &[u8; CACHED_SUBJECT - 8], subject: &[u8]) -> bool {
+        let tail = Self::tail(subject);
+        match tail.len() {
+            8 => saved[..8] == tail[..8],
+            16 => saved[..16] == tail[..16],
+            n => saved[..n] == *tail,
+        }
+    }
 }
 
 // Keep the immutable compiled entry borrowed while updating match state.
@@ -1008,8 +1029,8 @@ impl MatchState {
                 && usize::from(entry.len) == subject.len()
                 && entry.prefix == prefix
                 && (subject.len() <= 8
-                    || self.subject_tails[i][..subject.len() - 8] == subject[8..]))
-                .then(|| project(&entry.result))
+                    || ShortMatch::tail_matches(&self.subject_tails[i], subject)))
+            .then(|| project(&entry.result))
         };
         if let Some(result) = lookup(first) {
             return (slot(first), Some(result));
@@ -1033,7 +1054,7 @@ impl MatchState {
             entry.pattern = pce.identity.clone();
         }
         if subject.len() > 8 {
-            let tail = &subject[8..];
+            let tail = ShortMatch::tail(subject);
             self.subject_tails[i][..tail.len()].copy_from_slice(tail);
         }
         entry.prefix = prefix;
@@ -1656,12 +1677,17 @@ fn subpat_array(
             match_value(s, a, b, unmatched_as_null)
         }
     };
-    if names.is_none() && mark.is_none() {
+    // An optional named group beyond the last published capture does not
+    // make the result mixed. Otherwise start with a hash table so capture
+    // zero and any leading numeric groups never need to move from packed
+    // storage. Count only published names, including unmatched nulls.
+    let named = names.map_or(0, |names| names[..len].iter().flatten().count());
+    if named == 0 && mark.is_none() {
         return ZArray::from_exact_values((0..len).map(offsets).map(value));
     }
     // Named entries precede their numeric aliases. Duplicate names keep
     // the participating capture if a later alternative did not match.
-    let mut ht = ZArray::new();
+    let mut ht = ZArray::from_unique_str_keys(len + named + usize::from(mark.is_some()), []);
     for i in 0..len {
         let pair = offsets(i);
         let v = value(pair);

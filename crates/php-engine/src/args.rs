@@ -494,6 +494,20 @@ impl Arguments {
         ArgumentValues::from_exact_iter(self.copies())
     }
 
+    /// Keep constructor arguments alive after their frame is retired. Move
+    /// an exclusive SEND buffer out, leaving its metadata available for the
+    /// pool. Published slots and live views still need a separate snapshot.
+    pub(crate) fn take_or_copy_values(&mut self) -> ArgumentValues {
+        if self.start == 0
+            && self.end == usize::MAX
+            && let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut)
+            && cell.get_mut().slots.is_empty()
+        {
+            return std::mem::take(&mut cell.get_mut().backing);
+        }
+        self.to_values()
+    }
+
     pub(crate) fn to_packed_array(&self) -> crate::array::ZArray {
         crate::array::ZArray::from_exact_values(self.copies())
     }
@@ -772,6 +786,29 @@ mod tests {
         assert!(!args.clear_for_pool());
         drop(identity);
         assert!(args.clear_for_pool());
+    }
+
+    #[test]
+    fn constructor_snapshot_moves_only_exclusive_unpublished_values() {
+        let _request = crate::RequestGuard::begin();
+        let r = ZRef::new(Zval::Long(7));
+        let values = ArgumentValues::from_exact_iter([Zval::Ref(r.clone())].into_iter());
+        let ptr = values.as_ptr();
+        let mut args = Arguments::from(values);
+        let view = args.share();
+        let copy = args.take_or_copy_values();
+        assert_ne!(copy.as_ptr(), ptr);
+        assert_eq!(view.len(), 1);
+        drop((view, copy));
+        let moved = args.take_or_copy_values();
+        assert_eq!(moved.as_ptr(), ptr);
+        assert!(args.is_empty());
+        assert!(args.clear_for_pool());
+        let mut args = Arguments::from(moved);
+        let read = args.at(0);
+        let copy = args.take_or_copy_values();
+        assert_eq!(args.len(), 1);
+        assert!(matches!((&*read, &copy[0]), (Zval::Ref(a), Zval::Ref(b)) if ZRef::ptr_eq(a, b)));
     }
 
     #[test]

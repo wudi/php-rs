@@ -3477,14 +3477,14 @@ impl Vm<'_> {
         let ctor = self.frames[idx].ctor_this().cloned();
         // only a constructor frame keeps its args alive; an extra clone
         // here would postpone the args' release past `$this`'s
+        let mut call_args = std::mem::take(&mut self.frames[idx].args);
         let ctor_args = if ctor.is_some() {
-            self.frames[idx].args.to_values()
+            call_args.take_or_copy_values()
         } else {
             ArgumentValues::default()
         };
         // `vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
         // (vm_def.h:4145-4152), and Frame drops `this` before `args`
-        let mut call_args = std::mem::take(&mut self.frames[idx].args);
         if self.args_pool.len() < 16 {
             let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
             if recycled {

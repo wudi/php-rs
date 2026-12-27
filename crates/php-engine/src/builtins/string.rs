@@ -2860,7 +2860,17 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
         return Some(Zval::Str(input.clone()));
     };
     let Some(next) = find(&src[first + 1..]) else {
-        return map.query_str(&src[first..=first], |value| {
+        // The byte index already identifies the live rule. Small maps
+        // without an index take at most two comparisons. Query by ordinal
+        // rather than hashing the byte again, even with deleted buckets.
+        let rule = match keys {
+            [a, _] => usize::from(src[first] != *a),
+            [a, _, _] if src[first] == *a => 0,
+            [_, b, _] if src[first] == *b => 1,
+            [_, _, _] => 2,
+            _ => usize::from(rules()[usize::from(src[first])]) - 1,
+        };
+        return map.query_nth_value(rule, |value| {
             let Zval::Str(rep) = value else {
                 unreachable!()
             };
@@ -3145,6 +3155,17 @@ fn replace_substring(sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>) -> Zval {
     let len = sv.len() - (e - a) + rv.len();
     if len == 0 {
         return Zval::Str(ZStr::from_slice(&[]));
+    }
+    // With one empty span the other two can initialize the entire
+    // allocation directly, without growing the published length in steps.
+    if rv.is_empty() {
+        return Zval::Str(ZStr::concat_bytes(&sv[..a], &sv[e..], false));
+    }
+    if a == 0 {
+        return Zval::Str(ZStr::concat_bytes(rv, &sv[e..], false));
+    }
+    if e == sv.len() {
+        return Zval::Str(ZStr::concat_bytes(&sv[..a], rv, false));
     }
     let mut out = ZStr::with_capacity(len);
     out.extend_from_slice(&sv[..a]);
