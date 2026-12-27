@@ -497,6 +497,12 @@ enum UserCallReceiver {
     },
 }
 
+struct MethodMiss {
+    name: crate::zval::ZStr,
+    scope: Option<ClassId>,
+    cold_cache: Option<(*const crate::opcode::ClassMemberCache, u32)>,
+}
+
 /// Pre-analyzed direct frameless JIT-to-JIT user call span (`InitMethodCall` /
 /// `InitStaticMethodCall` / `Init[Ns]FcallByName` / `InitDynamicCall` ... `DoFcall`).
 struct VirtualUserCall {
@@ -511,7 +517,7 @@ struct VirtualUserCall {
     short_call: Option<*const super::abi::ShortCall>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
     /// Runtime lookup for receiver classes missing from the compiled arms.
-    megamorphic_method: Option<(crate::zval::ZStr, Option<ClassId>)>,
+    megamorphic_method: Option<MethodMiss>,
     args: Vec<VirtualArg>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
@@ -3110,18 +3116,8 @@ fn emit_method_code(
                     {
                         cold_sites.push(ip as u32);
                     }
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 2,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    a.b(slow);
                     ip += 2;
                     a.bind(op_labels[ip - 1]);
                     continue;
@@ -5061,6 +5057,14 @@ fn emit_method_code(
                     if !fuse_ret && op.op1 != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
+                    // Check a referenced CV only on a failed native type
+                    // guard. A successful copy leaves the alias in the frame.
+                    let ref_return = (fuse_ret
+                        && matches!(op.op1, Operand::Cv(_))
+                        && ret_ty.mask & mask::ANY != 0
+                        && !ret_ty.has_classes())
+                    .then(|| a.label());
+                    let type_miss = ref_return.unwrap_or(slow);
                     if ret_ty.mask & mask::STATIC != 0
                         && ret_ty.mask & mask::CALLABLE == 0
                         && ret_ty.classes.is_empty()
@@ -5077,7 +5081,7 @@ fn emit_method_code(
                             ret_ty,
                             oa.ret_ce_cache.get(),
                             resolve_single_type_class_id(vm, scope_id, ret_ty),
-                            slow,
+                            type_miss,
                         );
                     }
                     if fuse_ret {
@@ -5090,6 +5094,18 @@ fn emit_method_code(
                             lbl_stub_clone,
                             lbl_exit_return,
                         );
+                        if let Some(miss) = ref_return {
+                            a.bind(miss);
+                            emit_operand_ptr(&mut a, op.op1, ARG0);
+                            a.mov_imm64(ARG1, ret_ty.mask as u64);
+                            load_out_ret(&mut a, ARG2);
+                            a.call_abs(
+                                CALL_TMP,
+                                super::abi::jit_return_reference as *const () as usize,
+                            );
+                            a.cbz(RET0, slow);
+                            a.b(lbl_exit_return);
+                        }
                         ip += 2;
                         a.bind(op_labels[ip - 1]);
                         emit_op_slow(
@@ -7242,7 +7258,7 @@ fn analyze_virtual_user_calls(
 
         // Determine receiver + cached callee arms (up to 4 PIC arms + megamorphic fallback for methods).
         let mut relative_scope = None;
-        let mut megamorphic_method: Option<(crate::zval::ZStr, Option<ClassId>)> = None;
+        let mut megamorphic_method = None;
         let (receiver, arms): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 => {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
@@ -7339,7 +7355,12 @@ fn analyze_virtual_user_calls(
                     } else {
                         mname.to_ascii_lowercase()
                     };
-                    megamorphic_method = Some((lc, scope_id));
+                    megamorphic_method = Some(MethodMiss {
+                        name: lc,
+                        scope: scope_id,
+                        cold_cache: (entries.is_empty() && site != 0)
+                            .then_some((&oa.method_cache, site)),
+                    });
                 }
                 if resolved.is_empty() && megamorphic_method.is_none() {
                     i += 1;
@@ -10236,13 +10257,14 @@ fn emit_virtual_user_call(
 
     let emit_method_miss =
         |a: &mut Assembler, pinned_tables: &mut PinnedTables, lbl_mega_or_slow| {
-            let Some((lc_name, scope)) = &ucall.megamorphic_method else {
+            let Some(miss) = &ucall.megamorphic_method else {
                 return;
             };
             a.bind(lbl_mega_or_slow);
             let site = pinned_tables.pin(super::abi::MethodSite {
-                name: lc_name.clone(),
-                scope: *scope,
+                name: miss.name.clone(),
+                scope: miss.scope,
+                cold_cache: miss.cold_cache,
                 nargs: ucall.args.len(),
                 allow_framed: lbl_framed_direct.is_some(),
                 entries: Default::default(),
@@ -11788,6 +11810,33 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
 fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
     use super::abi;
     let op = ops.get(ip)?;
+    // Preserve the VM's fused sends and adjacent call spans. A named
+    // static cache entry needs no late-bound or lexical scope lookup.
+    let pending = match op.code {
+        Opcode::InitMethodCall => op.jmp == 0 && op.ext & !METHOD_NAME_LOWERCASE != 0,
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName => op.jmp == 0 && op.ext == 0,
+        Opcode::InitStaticMethodCall => {
+            op.jmp != 0
+                && matches!(op.op1, Operand::Const(_))
+                && op.class_call_span() == 0
+                && op.ext & crate::opcode::PARENT_HOOK == 0
+        }
+        _ => false,
+    };
+    if pending
+        && ops.get(ip + 1).is_some_and(|next| {
+            !matches!(
+                next.code,
+                Opcode::SendVal
+                    | Opcode::SendVar
+                    | Opcode::SendVarEx
+                    | Opcode::PathBegin
+                    | Opcode::DoFcall
+            )
+        })
+    {
+        return Some((abi::jit_begin_pending as *const () as usize, ip + 1));
+    }
     let handler = match op.code {
         Opcode::FeResetR => abi::jit_reset_iterator as *const (),
         // Keep the VM's fused fetch/echo path when available.
@@ -11802,6 +11851,16 @@ fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
         Opcode::SendUnpack => abi::jit_unpack as *const (),
         Opcode::AssignOp if op.ext == Opcode::Concat as u32 => abi::jit_concat_assign as *const (),
         Opcode::InitMethodCall if op.jmp == 0 => abi::jit_begin_method as *const (),
+        Opcode::InitStaticMethodCall if op.class_call_span() == 0 => {
+            abi::jit_begin_static as *const ()
+        }
+        Opcode::InitStaticMethodCall => {
+            return Some((
+                abi::jit_adjacent_static as *const () as usize,
+                ip + op.class_call_span() as usize + 1,
+            ));
+        }
+        Opcode::AssignObj | Opcode::AssignObjOp => abi::jit_assign_property as *const (),
         Opcode::New => abi::jit_begin_new as *const (),
         Opcode::InitMethodCall if op.ext != 0 => {
             return Some((

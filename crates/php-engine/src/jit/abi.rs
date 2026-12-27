@@ -1458,10 +1458,112 @@ macro_rules! framed_op {
 framed_op!(jit_reset_iterator, op_fe_reset);
 framed_op!(jit_fetch_iterator, op_fe_fetch);
 framed_op!(jit_begin_method, op_init_method_call);
+framed_op!(jit_begin_static, op_init_static_method_call);
 framed_op!(jit_begin_function, op_init_fcall);
 framed_op!(jit_receive, op_recv);
 framed_op!(jit_unpack, op_send_unpack);
 framed_op!(jit_concat_assign, op_assign_op);
+
+/// Non-adjacent calls can start with an argument expression instead of
+/// a SEND. Resolve the target before moving a temporary receiver.
+#[inline]
+fn cached_pending_call(frame: &mut crate::vm::Frame, ip: usize) -> Option<crate::vm::Call> {
+    use crate::opcode::{METHOD_NAME_LOWERCASE, Opcode};
+    use crate::vm::Call;
+
+    let oa = frame.oa.as_ref()?;
+    let op = &oa.ops[ip];
+    match op.code {
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+            Some(Call::new(oa.cached_function(ip)?))
+        }
+        Opcode::InitStaticMethodCall => {
+            let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
+            let ce = crate::class::class_by_id(id);
+            let mut call = Call::new(ce.methods.get_index(index)?.1.clone());
+            call.called_scope = Some(ce);
+            Some(call)
+        }
+        Opcode::InitMethodCall => {
+            let receiver = match op.op1 {
+                Operand::Unused => frame.this.as_ref()?,
+                Operand::Cv(i) | Operand::Tmp(i) => match &frame.slots[i as usize] {
+                    Zval::Obj(o) => o,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let ce = receiver.ce();
+            if ce.has_internal_handlers {
+                return None;
+            }
+            let index = oa.method_cache.get_scoped(
+                op.ext & !METHOD_NAME_LOWERCASE,
+                ce.id,
+                frame.scope.as_ref().map(|s| s.id),
+            )?;
+            let mut call = Call::new(ce.methods.get_index(index)?.1.clone());
+            call.called_scope = Some(ce.clone());
+            call.implicit_this = op.op1.is_unused();
+            // Transfer a temporary only after the last possible miss.
+            call.this = Some(if let Operand::Tmp(i) = op.op1 {
+                let Zval::Obj(o) = std::mem::take(&mut frame.slots[i as usize]) else {
+                    unreachable!()
+                };
+                o
+            } else {
+                receiver.clone()
+            });
+            Some(call)
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let Some(call) = cached_pending_call(&mut vm.frames[fi], ip) else {
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
+        return SlowOpResult { next_ip, status };
+    };
+    vm.frames[fi].ip = ip as u32 + 1;
+    vm.push_call(fi, call);
+    if vm.jit_has_pending_events() {
+        // Buffer growth can request an OOM check. Finish the committed
+        // INIT through the normal event boundary without pushing twice.
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
+        return SlowOpResult { next_ip, status };
+    }
+    SlowOpResult {
+        next_ip: ip + 1,
+        status: 0,
+    }
+}
+
+pub(super) extern "C" fn jit_adjacent_static(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        if !vm.try_jit_dispatch(fi, cursor) {
+            vm.op_init_static_method_call(fi, cursor.op);
+        }
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
+
+pub(super) extern "C" fn jit_assign_property(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        vm.op_assign_obj(fi, cursor.op, ip);
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
 
 pub(super) extern "C" fn jit_begin_new(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
@@ -2865,6 +2967,7 @@ unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval
 /// sends. Linked class tables keep stable indices for the request. Never
 /// cache a receiver, a native entry or a private ancestor substitution.
 pub(super) struct MethodSite {
+    pub(super) cold_cache: Option<(*const crate::opcode::ClassMemberCache, u32)>,
     pub(super) name: ZStr,
     pub(super) scope: Option<ClassId>,
     pub(super) nargs: usize,
@@ -2938,6 +3041,15 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
         && let Ok(index) = u32::try_from(index)
     {
         slot.set(Some((ce.id, index)));
+        if is_public_direct && let Some((cache, id)) = site.cold_cache {
+            // The caller's op array owns this native site and outlives
+            // its code. Let the next compilation see receivers first
+            // resolved by the native lookup, just as on a VM cache miss.
+            let cache = unsafe { &*cache };
+            if cache.get_named(id).is_none() {
+                cache.insert(id, ce.id, index as usize);
+            }
+        }
     }
     let mut entry = callee_oa.jit().frameless_entry.get();
     if entry != 0 && !callee_oa.jit().check_or_bind_scope(m.scope) {
@@ -3226,6 +3338,20 @@ pub(crate) unsafe extern "C" fn jit_concat_zvals(
 
 pub(crate) extern "C" fn jit_reference_matches(slot: &Zval, mask: u32) -> usize {
     usize::from(crate::vm::calls::reference_matches_mask(slot, mask))
+}
+
+/// A by-value return of an aliased local copies its current value. Leave
+/// conversions, undefined values and class resolution to VERIFY_RETURN_TYPE.
+pub(super) extern "C" fn jit_return_reference(slot: &Zval, mask: u32, out: &mut Zval) -> usize {
+    let Zval::Ref(reference) = slot else { return 0 };
+    let Ok(value) = reference.0.val.try_borrow() else {
+        return 0;
+    };
+    if value.is_undef() || crate::vm::typecheck::plain_type_mask_pub(&value) & mask == 0 {
+        return 0;
+    }
+    *out = value.clone();
+    1
 }
 
 /// The called class is stable for this activation, including after an
