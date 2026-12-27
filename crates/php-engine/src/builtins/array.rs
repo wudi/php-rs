@@ -312,7 +312,22 @@ fn array_merge_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+/// A pending call still owns both tables. A mutable temporary with no
+/// replacements can be returned directly, preserving its cursor and aliases.
+pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
+    if second.is_empty() && ArrayHandle::strong_count(first) == 1 && !first.is_immutable() {
+        return Zval::Arr(first.clone());
+    }
+    let mut out = (**first).clone();
+    replace_entries(&mut out, second);
+    Zval::arr(out)
+}
+
+fn replace_entries(out: &mut ZArray, source: &ZArray) {
+    source.for_each_entry(|k, v| out.set(k.clone(), v.clone()));
+}
+
+pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut out = match args.copy_value(0) {
         Some(Zval::Arr(first)) => {
             // array.c:4300 can reuse a mutable temporary. With no entries
@@ -332,7 +347,7 @@ fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // preserve numeric keys and reference wrappers when copying values.
     for i in 1..args.len() {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
-            a.for_each_entry(|k, v| out.set(k.clone(), v.clone()));
+            replace_entries(&mut out, &a);
         }
     }
     Zval::arr(out)
@@ -667,9 +682,9 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let cb = arg(args, 0);
     if args.len() == 2 {
-        let a = match arg(args, 1) {
+        let [cb, input] = args.deref_prefix();
+        let a = match input {
             Zval::Arr(a) => a,
             _ => ArrayHandle::new(ZArray::new()),
         };
@@ -728,6 +743,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
+    let cb = arg(args, 0);
     let arrays: Vec<ArrayHandle> = (1..args.len())
         .map(|i| match arg(args, i) {
             Zval::Arr(a) => a,
@@ -843,11 +859,22 @@ fn filter_checked_result(vm: &mut Vm, value: &Zval) -> Option<bool> {
     (vm.exception.is_none() && !vm.is_exiting()).then(|| truthy(value))
 }
 
+// The array tracks whether any bucket can hold a reference. Plain arrays
+// need no pre-scan before callback iteration.
+#[cfg(not(target_os = "wasi"))]
+fn has_direct_references(a: &ZArray) -> bool {
+    let mut found = false;
+    a.for_each_direct_ref(|_| found = true);
+    found
+}
+
 fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let a = arr(args, 0);
-    let mode = l(args, 2, 0);
+    let [input, cb, mode] = args.deref_prefix();
+    let Zval::Arr(a) = input else {
+        return Zval::new_arr();
+    };
+    let mode = to_long(&mode);
     let mut out = ZArray::new();
-    let cb = arg(args, 1);
     if cb.is_null() {
         // A NAN conversion can invoke an error handler. Finish the plain
         // prefix under one borrow, then release it before any diagnostics.
@@ -874,10 +901,7 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     #[cfg(not(target_os = "wasi"))]
-    if vm.fiber_yielder().is_none()
-        && a.try_for_each_entry(|_, v| (!v.is_ref()).then_some(()).ok_or(()))
-            .is_ok()
-    {
+    if vm.fiber_yielder().is_none() && !has_direct_references(&a) {
         let mut pos = if mode != 1
             && mode != 2
             && a.len() == a.used()

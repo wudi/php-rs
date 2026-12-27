@@ -187,9 +187,8 @@ impl Arguments {
             return false;
         };
         let storage = storage.get_mut();
-        if storage.backing.capacity() == 0 && storage.slots.capacity() == 0 {
-            return false;
-        }
+        // Even a zero-argument handler shares a stable store with its
+        // frame. Reuse that allocation once all views and identities retire.
         if !storage.slots.is_empty() {
             storage.slots.clear();
             storage.backing.clamp_frame_len(0);
@@ -255,6 +254,18 @@ impl Arguments {
     #[inline]
     pub fn deref_value(&self, index: usize) -> Option<Zval> {
         self.inspect(index, Zval::deref)
+    }
+
+    /// Snapshot leading positional values under one borrow. As with arg(),
+    /// absent arguments read as null. Callbacks only see the owned copies.
+    #[inline]
+    pub(crate) fn deref_prefix<const N: usize>(&self) -> [Zval; N] {
+        let storage = self.storage.as_ref().map(|s| s.borrow());
+        std::array::from_fn(|i| {
+            self.absolute_index(i)
+                .and_then(|index| storage.as_ref()?.inspect(index, Zval::deref))
+                .unwrap_or(Zval::Null)
+        })
     }
 
     /// Keep only the reference needed across reentry, without promoting
@@ -671,6 +682,38 @@ mod tests {
         let next_identity = next.identity_token();
         assert!(!identity.matches(&next));
         assert!(next_identity.matches(&next));
+    }
+
+    #[test]
+    fn empty_store_reuse_respects_views_and_weak_identities() {
+        let _request = crate::RequestGuard::begin();
+        let mut args = Arguments::new();
+        let view = args.share();
+        assert!(!args.clear_for_pool());
+        drop(view);
+        assert!(args.clear_for_pool());
+        args.refill_from_buffer(crate::value_buffer::ValueBuffer::new());
+        let identity = args.identity_token();
+        assert!(!args.clear_for_pool());
+        drop(identity);
+        assert!(args.clear_for_pool());
+    }
+
+    #[test]
+    fn prefix_snapshots_respect_range_and_promoted_slots() {
+        let _request = crate::RequestGuard::begin();
+        let r = ZRef::new(Zval::Long(7));
+        let args = Arguments::from([Zval::Null, Zval::Ref(r.clone()), Zval::Long(3)]);
+        let view = args.slice(1..2);
+        let snapshot = view.deref_prefix::<2>();
+        let read = view.at(0);
+        r.set(Zval::Long(8));
+        assert!(matches!(snapshot, [Zval::Long(7), Zval::Null]));
+        assert!(matches!(
+            view.deref_prefix::<2>(),
+            [Zval::Long(8), Zval::Null]
+        ));
+        assert!(matches!(&*read, Zval::Ref(_)));
     }
 
     #[test]

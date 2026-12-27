@@ -726,14 +726,32 @@ fn cached_pattern(
 /// Use the same UTF validation and match limits as replace_impl. Leave
 /// cache fills, named capture setup and error reporting to the full call.
 pub(crate) fn replacement_misses(vm: &Vm, regex: &ZStr, subject: &ZStr) -> bool {
-    let Some((pce, context)) = cached_pattern(vm, regex, |g, regex| {
-        let pce = g.cache.get(regex.as_bytes())?;
-        (pce.name_count == 0 || pce.subpats_table.borrow().is_some()).then(|| pce.clone())
-    }) else {
+    cached_miss(vm, regex, subject).is_some()
+}
+
+// A set-order miss produces a single empty array. Pattern order still
+// publishes an entry for every capture, even when nothing matched.
+pub(crate) fn empty_match_set(vm: &Vm, regex: &ZStr, subject: &ZStr, flags: i64) -> bool {
+    if flags & !(PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL) != PREG_SET_ORDER {
+        return false;
+    }
+    let Some(pce) = cached_miss(vm, regex, subject) else {
         return false;
     };
+    if pce.utf() {
+        remember_valid_utf8(subject);
+    }
+    true
+}
+
+fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
+    let (pce, context) = cached_pattern(vm, regex, |g, regex| {
+        let pce = g.cache.get(regex.as_bytes())?;
+        (pce.name_count == 0 || pce.subpats_table.borrow().is_some()).then(|| pce.clone())
+    })?;
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    Matcher::with_context(&pce, subject, context).first(0, options) == PCRE2_ERROR_NOMATCH
+    let rc = Matcher::with_context(&pce, subject, context).first(0, options);
+    (rc == PCRE2_ERROR_NOMATCH).then_some(pce)
 }
 
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
@@ -1044,7 +1062,7 @@ fn set_ref(v: &Zval, val: Zval) {
 fn preg_match(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_match(vm, args, false)
 }
-fn preg_match_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+pub(crate) fn preg_match_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_match(vm, args, true)
 }
 
@@ -1717,14 +1735,12 @@ fn preg_replace_func_impl(
     }
 }
 
-fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+pub(crate) fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // ZPP appends literal defaults to args. Only supplied slots (including
     // named argument gaps) can contain a count reference. Avoid promoting a
     // default null to an escaping read on every replacement.
     let supplied = vm.frame().num_args;
-    let regex = arg(args, 0);
-    let cb = arg(args, 1);
-    let subject = arg(args, 2);
+    let [regex, cb, subject] = args.deref_prefix();
     let limit = if supplied > 3 {
         long_arg(args, 3, -1)
     } else {

@@ -2727,6 +2727,25 @@ impl Vm<'_> {
                 && self.bundled_function_semantics(&call.func)
                 && let Some(start) = call.checked_builtin_prefix(self)
             {
+                if start == call.args.len()
+                    && let Some(value) = self.checked_builtin_result(call)
+                {
+                    // Unused results retire before the arguments. As in
+                    // run_builtin_frame, argument release cannot add GC roots.
+                    // A scalar result may also have allocated an output array.
+                    let value = (!crate::mem::overflow_pending())
+                        .then_some(value)
+                        .map(|v| if unused { Zval::Undef } else { v });
+                    super::gc::suppress_roots(|| self.frames[fi].calls.drop_last());
+                    if let Some(value) = value {
+                        self.set(fi, op.result, value);
+                    } else {
+                        self.set(fi, op.result, Zval::Undef);
+                        self.memory_overflow();
+                        self.report_oom_now();
+                    }
+                    return;
+                }
                 let call = self.frames[fi].calls.pop().unwrap();
                 let n = call.args.len();
                 let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
@@ -2756,6 +2775,86 @@ impl Vm<'_> {
             return;
         }
         self.do_call(fi, call, op.result, unused, false);
+    }
+
+    /// These handlers need the complete positional signature check, including
+    /// callable visibility. Keep the caller on top until that check finishes.
+    fn checked_builtin_result(&self, call: &Call) -> Option<Zval> {
+        use crate::builtins::{array, pcre};
+        use crate::func::BuiltinFn;
+
+        let FuncBody::Builtin(handler) = call.func.body else {
+            return None;
+        };
+        let can_omit = || {
+            !self.exiting
+                && !self.abandoning
+                && self.can_enter_direct_call()
+                && self.can_omit_prefix_frame()
+                && !crate::mem::overflow_pending()
+        };
+        match &*call.args {
+            [Zval::Arr(first), Zval::Arr(second)]
+                if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn)
+                    && can_omit() =>
+            {
+                Some(array::replace_pair(first, second))
+            }
+            [
+                Zval::Str(pattern),
+                Zval::Str(subject),
+                Zval::Ref(out),
+                Zval::Long(flags),
+            ] if std::ptr::fn_addr_eq(handler, pcre::preg_match_all as BuiltinFn)
+                && can_omit()
+                && !out.has_sources()
+                && super::execute::slot_is_safe_overwrite(&out.borrow())
+                && crate::mem::has_reference_headroom()
+                && pcre::empty_match_set(self, pattern, subject, *flags) =>
+            {
+                out.set(Zval::new_arr());
+                Some(Zval::Long(0))
+            }
+            [Zval::Str(pattern), callback, Zval::Str(subject), tail @ ..]
+                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
+                    && can_omit() =>
+            {
+                // A method array passed plain_method_callable. Resolving an
+                // unrooted closure or bound receiver can add a GC root.
+                match callback {
+                    Zval::Arr(_) => {}
+                    Zval::Obj(o) if o.gc_idx.get() != 0 => {
+                        let extra = o.extra.borrow();
+                        let crate::object::Extra::Closure(c) = &*extra else {
+                            return None;
+                        };
+                        if c.fake || c.this.as_ref().is_some_and(|this| this.gc_idx.get() == 0) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                let count = match tail {
+                    [] | [Zval::Long(_)] => None,
+                    [Zval::Long(_), Zval::Ref(r)]
+                    | [Zval::Long(_), Zval::Ref(r), Zval::Long(_)]
+                        if !r.has_sources()
+                            && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
+                    {
+                        Some(r)
+                    }
+                    _ => return None,
+                };
+                if !pcre::replacement_misses(self, pattern, subject) {
+                    return None;
+                }
+                if let Some(r) = count {
+                    r.set(Zval::Long(0));
+                }
+                Some(Zval::Str(subject.clone()))
+            }
+            _ => None,
+        }
     }
 
     #[cold]
@@ -3102,9 +3201,7 @@ impl Vm<'_> {
             flags |= fflags::RESULT_UNUSED;
         }
         let num_args = args.len() as u32;
-        let args = if !args.is_empty()
-            && let Some(mut pooled) = self.args_pool.pop()
-        {
+        let args = if let Some(mut pooled) = self.args_pool.pop() {
             pooled.refill_from_buffer(args);
             pooled
         } else {

@@ -363,12 +363,28 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         -1
     };
-    let Some(r) = url_parse(&url) else {
-        return Zval::Bool(false);
+    parse_url_value(&url, key).unwrap_or_else(|| {
+        vm.arg_value_error(
+            2,
+            &format!("must be a valid URL component identifier, {key} given"),
+        );
+        Zval::Null
+    })
+}
+
+// Parse before checking the component. A malformed URL returns false even
+// when the component would otherwise require a diagnostic.
+fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
+    let Some(r) = url_parse(url) else {
+        return Some(Zval::Bool(false));
     };
-    let comp = |v: Option<Cow<'_, [u8]>>| v.map_or(Zval::Null, |b| zs(b.into_owned()));
+    let comp = |v: Option<Cow<'_, [u8]>>| match v {
+        None => Zval::Null,
+        Some(Cow::Borrowed(bytes)) => Zval::Str(ZStr::from_slice(bytes)),
+        Some(Cow::Owned(bytes)) => zs(bytes),
+    };
     if key > -1 {
-        return match key {
+        return Some(match key {
             0 => comp(r.scheme),
             1 => comp(r.host),
             2 => r.port.map_or(Zval::Null, |p| Zval::Long(p as i64)),
@@ -377,14 +393,8 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             5 => comp(r.path),
             6 => comp(r.query),
             7 => comp(r.fragment),
-            _ => {
-                vm.arg_value_error(
-                    2,
-                    &format!("must be a valid URL component identifier, {key} given"),
-                );
-                Zval::Null
-            }
-        };
+            _ => return None,
+        });
     }
     let mut a = ZArray::new();
     if r.scheme.is_some() {
@@ -411,7 +421,7 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if r.fragment.is_some() {
         a.set(Key::from_bytes(b"fragment"), comp(r.fragment));
     }
-    Zval::Arr(ArrayHandle::new(a))
+    Some(Zval::Arr(ArrayHandle::new(a)))
 }
 
 fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -569,6 +579,9 @@ fn position_result(found: Option<usize>) -> Zval {
 
 pub(crate) fn is_fast_string_query(name: &[u8], handler: BuiltinFn) -> bool {
     let expected: BuiltinFn = match name {
+        b"substr_replace" => substr_replace,
+        b"parse_url" => parse_url,
+        b"str_repeat" => str_repeat,
         b"strpos" => strpos,
         b"str_contains" => str_contains,
         b"str_starts_with" => str_starts_with,
@@ -581,6 +594,38 @@ pub(crate) fn is_fast_string_query(name: &[u8], handler: BuiltinFn) -> bool {
 }
 
 pub(crate) fn fast_string_query(name: &[u8], args: &[Zval]) -> Option<Zval> {
+    match (name, args) {
+        (b"parse_url", [Zval::Str(url), tail @ ..]) => {
+            let key = match tail {
+                [] => -1,
+                [Zval::Long(key)] if *key <= 7 => *key,
+                _ => return None,
+            };
+            if !crate::mem::has_string_result_headroom(url.len()) {
+                return None;
+            }
+            return parse_url_value(url, key);
+        }
+        (b"str_repeat", [Zval::Str(st), Zval::Long(n)]) => {
+            let count = usize::try_from(*n).ok()?;
+            if !crate::mem::has_string_result_headroom(st.len().checked_mul(count)?) {
+                return None;
+            }
+            return Some(Zval::Str(ZStr::from_buffer(ByteBuffer::repeat(st, count))));
+        }
+        (b"substr_replace", [Zval::Str(s), Zval::Str(rep), Zval::Long(start), tail @ ..]) => {
+            let length = match tail {
+                [] | [Zval::Null] => None,
+                [Zval::Long(n)] => Some(*n),
+                _ => return None,
+            };
+            if !crate::mem::has_string_result_headroom(s.len().saturating_add(rep.len())) {
+                return None;
+            }
+            return Some(replace_substring(s, rep, *start, length));
+        }
+        _ => {}
+    }
     let [Zval::Str(h), Zval::Str(n), rest @ ..] = args else {
         return None;
     };
@@ -2965,6 +3010,32 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     Zval::Str(ZStr::from_mapped_bytes(bytes, first, map))
 }
 
+fn replace_substring(sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>) -> Zval {
+    // PHP clamps the offset to [0, len] and then the length so that
+    // offset + length never exceeds len (unlike substr(), which only
+    // clamps the end).
+    let slen = sv.len() as i64;
+    let f = if st < 0 {
+        slen.saturating_add(st).max(0)
+    } else {
+        st.min(slen)
+    };
+    let mut l = ln.unwrap_or(slen);
+    if l < 0 {
+        l = (slen - f).saturating_add(l).max(0);
+    }
+    let (a, e) = (f as usize, f.saturating_add(l).min(slen) as usize);
+    let len = sv.len() - (e - a) + rv.len();
+    if len == 0 {
+        return Zval::Str(ZStr::from_slice(&[]));
+    }
+    let mut out = ZStr::with_capacity(len);
+    out.extend_from_slice(&sv[..a]);
+    out.extend_from_slice(rv);
+    out.extend_from_slice(&sv[e..]);
+    Zval::Str(out)
+}
+
 fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let subj = arg(args, 0);
     let rep = arg(args, 1);
@@ -2982,26 +3053,6 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
-    let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> ByteBuffer {
-        // PHP clamps the offset to [0, len] and then the length so that
-        // offset + length never exceeds len (unlike substr(), which only
-        // clamps the end).
-        let slen = sv.len() as i64;
-        let f = if st < 0 {
-            slen.saturating_add(st).max(0)
-        } else {
-            st.min(slen)
-        };
-        let mut l = ln.unwrap_or(slen);
-        if l < 0 {
-            l = (slen - f).saturating_add(l).max(0);
-        }
-        let (a, e) = (f as usize, f.saturating_add(l).min(slen) as usize);
-        let mut out = ByteBuffer::from_slice(&sv[..a]);
-        out.extend_from_slice(rv);
-        out.extend_from_slice(&sv[e..]);
-        out
-    };
     let get_i = |v: &Zval, i: usize, def: Option<i64>| -> Option<i64> {
         match v {
             Zval::Arr(a) => a.query_nth_value(i, to_long).or(def),
@@ -3036,14 +3087,14 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 };
                 let st = get_i(&start, i, Some(0)).unwrap_or(0);
                 let ln = get_i(&len, i, None);
-                out.set(
-                    k.clone(),
-                    Zval::Str(ZStr::from_buffer(one(&sv, &rv, st, ln))),
-                );
+                out.set(k.clone(), replace_substring(&sv, &rv, st, ln));
             }
             Zval::arr(out)
         }
         v => {
+            if let (Zval::Str(sv), Zval::Str(rv)) = (v, &rep) {
+                return replace_substring(sv, rv, to_long(&start), get_i(&len, 0, None));
+            }
             let sv = _vm.zval_to_bytes_silent(v);
             let rv = match &rep {
                 Zval::Arr(r) => r
@@ -3059,7 +3110,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             } else {
                 get_i(&len, 0, None)
             };
-            Zval::Str(ZStr::from_buffer(one(&sv, &rv, st, ln)))
+            replace_substring(&sv, &rv, st, ln)
         }
     }
 }

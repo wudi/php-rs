@@ -255,7 +255,7 @@ fn escape_string(
     {
         match info.num {
             Num::Long(l) => {
-                buf.extend_from_slice(l.to_string().as_bytes());
+                buf.extend_from_slice(itoa::Buffer::new().format(l).as_bytes());
                 return true;
             }
             Num::Double(d) if d.is_finite() => {
@@ -572,7 +572,7 @@ fn encode_entries(
                 }
                 Key::Int(i) => {
                     buf.push(b'"');
-                    buf.extend_from_slice(i.to_string().as_bytes());
+                    buf.extend_from_slice(itoa::Buffer::new().format(*i).as_bytes());
                     buf.push(b'"');
                 }
             }
@@ -665,7 +665,7 @@ fn encode_zval(
         Zval::Undef | Zval::Null => buf.extend_from_slice(b"null"),
         Zval::Bool(true) => buf.extend_from_slice(b"true"),
         Zval::Bool(false) => buf.extend_from_slice(b"false"),
-        Zval::Long(l) => buf.extend_from_slice(l.to_string().as_bytes()),
+        Zval::Long(l) => buf.extend_from_slice(itoa::Buffer::new().format(*l).as_bytes()),
         Zval::Double(d) => {
             if d.is_finite() {
                 encode_double(vm, buf, *d, options);
@@ -721,7 +721,7 @@ pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
 }
 
 fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let val = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let val = args.copy_value(0).unwrap_or(Zval::Null);
     let options = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
