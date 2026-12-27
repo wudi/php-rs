@@ -45,27 +45,32 @@ fn strlen(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
 pub(crate) fn url_encode(st: &[u8], raw: bool) -> ByteBuffer {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     // php_url_encode_helper: string_safe_alloc(3, len, 0, false), then
     // string_truncate — so `memory_limit` sees a 3x request (gh15179)
     let mut out = ByteBuffer::with_capacity(3 * st.len());
+    encode_bytes(st, raw, |byte| out.push(byte));
+    out.shrink_to_fit();
+    out
+}
+
+#[inline]
+fn encode_bytes(st: &[u8], raw: bool, mut push: impl FnMut(u8)) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &c in st {
         if !raw && c == b' ' {
-            out.push(b'+');
+            push(b'+');
         } else if (c < b'0' && c != b'-' && c != b'.')
             || (c < b'A' && c > b'9')
             || (c > b'Z' && c < b'a' && c != b'_')
             || (c > b'z' && (!raw || c != b'~'))
         {
-            out.push(b'%');
-            out.push(HEX[(c >> 4) as usize]);
-            out.push(HEX[(c & 15) as usize]);
+            push(b'%');
+            push(HEX[(c >> 4) as usize]);
+            push(HEX[(c & 15) as usize]);
         } else {
-            out.push(c);
+            push(c);
         }
     }
-    out.shrink_to_fit();
-    out
 }
 
 /// `php_url_decode_ex`; `plus` maps `+` to space.
@@ -76,25 +81,52 @@ pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
 fn decode_from(st: &[u8], plus: bool, start: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     out.extend_from_slice(&st[..start]);
-    let mut i = start;
+    decode_bytes(&st[start..], plus, |byte| out.push(byte));
+    out
+}
+
+#[inline]
+fn decode_bytes(st: &[u8], plus: bool, mut push: impl FnMut(u8)) {
+    let mut i = 0;
     while i < st.len() {
         let c = st[i];
         if plus && c == b'+' {
-            out.push(b' ');
+            push(b' ');
         } else if c == b'%'
             && i + 2 < st.len()
             && st[i + 1].is_ascii_hexdigit()
             && st[i + 2].is_ascii_hexdigit()
         {
             let hex = |b: u8| (b as char).to_digit(16).unwrap() as u8;
-            out.push(hex(st[i + 1]) << 4 | hex(st[i + 2]));
+            push(hex(st[i + 1]) << 4 | hex(st[i + 2]));
             i += 2;
         } else {
-            out.push(c);
+            push(c);
         }
         i += 1;
     }
-    out
+}
+
+/// The VM has validated the unary function and both signatures. These
+/// transforms consume binary strings and emit at most three bytes per byte.
+pub(super) fn transform_bytes(
+    builtin: crate::func::FastBuiltin,
+    bytes: &[u8],
+    mut push: impl FnMut(u8),
+) -> Option<()> {
+    use crate::func::FastBuiltin;
+    match builtin {
+        FastBuiltin::Rawurlencode | FastBuiltin::Urlencode => {
+            encode_bytes(bytes, builtin == FastBuiltin::Rawurlencode, push);
+        }
+        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => {
+            decode_bytes(bytes, builtin == FastBuiltin::Urldecode, push);
+        }
+        FastBuiltin::Strtolower => bytes.iter().for_each(|b| push(b.to_ascii_lowercase())),
+        FastBuiltin::Strtoupper => bytes.iter().for_each(|b| push(b.to_ascii_uppercase())),
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Both decoders return a fresh string even when the input is unchanged.

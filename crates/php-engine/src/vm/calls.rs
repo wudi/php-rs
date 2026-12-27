@@ -93,7 +93,11 @@ impl Call {
     /// Inspect the contiguous arguments before installing the internal frame.
     /// Stop at the first coercion: a callback may change later references.
     #[inline]
-    fn checked_positional_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
+    fn checked_positional_builtin_prefix(
+        &self,
+        vm: &Vm,
+        method: &mut Option<FuncRef>,
+    ) -> Option<usize> {
         debug_assert!(!self.has_named && self.named.is_none());
         let n = self.args.len();
         if self.func.is_variadic() && n > self.func.num_params() {
@@ -122,7 +126,10 @@ impl Call {
                     Zval::Obj(o) => {
                         o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some()
                     }
-                    Zval::Arr(a) => vm.plain_method_callable(a),
+                    Zval::Arr(a) => {
+                        *method = vm.plain_method_target(a);
+                        method.is_some()
+                    }
                     _ => false,
                 }
             {
@@ -1207,7 +1214,7 @@ impl Vm<'_> {
         crate::class::class_by_id(sid)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn try_fast_do_fcall_user(&mut self, fi: usize, op: &Op) -> bool {
         let Some(call) = self.frames.get(fi).and_then(|frame| frame.calls.last()) else {
             return false;
@@ -1355,9 +1362,6 @@ impl Vm<'_> {
             return;
         }
         let oa = oa.clone();
-        let num_slots = oa.num_slots as usize;
-        let nparams = call.func.num_params();
-        let n = call.args.len();
         let scope = call
             .func
             .scope
@@ -1381,10 +1385,10 @@ impl Vm<'_> {
         if can_frameless_pending && !call.is_ctor && !call.dynamic && call.closure.is_none() {
             // A call with no SEND has no reservation yet. Keep the logical
             // argument count at zero until either entry takes the locals.
-            if n == 0
+            if call.args.is_empty()
                 && call.args.capacity() == 0
                 && !oa.is_generator
-                && let Some(values) = ArgumentValues::try_stack_capacity(num_slots)
+                && let Some(values) = ArgumentValues::try_stack_capacity(oa.num_slots as usize)
             {
                 call.args = crate::value_buffer::ValueBuffer::from_values(values);
             }
@@ -1408,6 +1412,22 @@ impl Vm<'_> {
                 crate::jit::FramelessCallOutcome::Skipped(()) => {}
             }
         }
+        self.install_pending_frame(call, oa, scope, op);
+    }
+
+    // Keep frame assembly, extra argument storage and closure setup off the
+    // native stack while a compiled pending call runs or materializes.
+    #[inline(never)]
+    fn install_pending_frame(
+        &mut self,
+        mut call: Call,
+        oa: crate::opcode::OpArrayRef,
+        scope: Option<Rc<ClassEntry>>,
+        op: &Op,
+    ) {
+        let num_slots = oa.num_slots as usize;
+        let nparams = call.func.num_params();
+        let n = call.args.len();
         let called_scope = call.called_scope.take();
         let mut extra_args = None;
         let mut extra_scalar = false;
@@ -2752,9 +2772,12 @@ impl Vm<'_> {
                 && self.sandbox.is_none()
                 && self.bundled_function_semantics(&call.func)
             {
-                let checked = call.checked_positional_builtin_prefix(self);
+                // A fully checked call has had no opportunity to reenter PHP.
+                // Discard the resolved method before any coercion or handler.
+                let mut method = None;
+                let checked = call.checked_positional_builtin_prefix(self, &mut method);
                 if checked == Some(call.args.len())
-                    && let Some(value) = self.checked_builtin_result(call)
+                    && let Some(value) = self.checked_builtin_result(call, method.take())
                 {
                     // Unused results retire before the arguments. As in
                     // run_builtin_frame, argument release cannot add GC roots.
@@ -2772,6 +2795,7 @@ impl Vm<'_> {
                     }
                     return;
                 }
+                drop(method);
                 let call = self.frames[fi].calls.pop().unwrap();
                 let n = call.args.len();
                 let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
@@ -2815,7 +2839,7 @@ impl Vm<'_> {
 
     /// These handlers need the complete positional signature check, including
     /// callable visibility. Keep the caller on top until that check finishes.
-    fn checked_builtin_result(&self, call: &Call) -> Option<Zval> {
+    fn checked_builtin_result(&self, call: &Call, method: Option<FuncRef>) -> Option<Zval> {
         use crate::builtins::{array, pcre};
         use crate::func::BuiltinFn;
 
@@ -2862,20 +2886,30 @@ impl Vm<'_> {
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
                     && can_omit() =>
             {
-                // A method array passed plain_method_callable. Resolving an
+                // A method array passed plain_method_target. Resolving an
                 // unrooted closure or bound receiver can add a GC root.
-                match callback {
-                    Zval::Arr(_) => {}
+                let target = match callback {
+                    Zval::Arr(_) => method?,
                     Zval::Obj(o) if o.gc_idx.get() != 0 => {
                         let extra = o.extra.borrow();
                         let crate::object::Extra::Closure(c) = &*extra else {
                             return None;
                         };
-                        if c.fake || c.this.as_ref().is_some_and(|this| this.gc_idx.get() == 0) {
+                        if c.fake
+                            || c.magic_name.is_some()
+                            || c.this.as_ref().is_some_and(|this| this.gc_idx.get() == 0)
+                        {
                             return None;
                         }
+                        c.func.clone()
                     }
                     _ => return None,
+                };
+                if tail.is_empty()
+                    && subject.len() <= pcre::SHORT_SUBJECT
+                    && let Some(builtin) = self.capture_transform(&target)
+                {
+                    return pcre::cached_callback_replace(self, pattern, subject, builtin);
                 }
                 let count = match tail {
                     [] | [Zval::Long(_)] => None,
@@ -3128,7 +3162,7 @@ impl Vm<'_> {
                 }
                 let bundled = self.bundled_function_semantics(&func);
                 let checked = if bundled && !call.has_named && call.named.is_none() {
-                    call.checked_positional_builtin_prefix(self)
+                    call.checked_positional_builtin_prefix(self, &mut None)
                 } else {
                     None
                 };
@@ -4695,10 +4729,23 @@ impl Vm<'_> {
     /// sends its string at index zero to a resolved unary transform. Check
     /// both signatures and the live function cache before eliding the read.
     pub(crate) fn transform_single_capture(&self, call: &Call, bytes: &[u8]) -> Option<Zval> {
+        if call.magic_name.is_some() || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0) {
+            return None;
+        }
+        let builtin = self.capture_transform(&call.func)?;
+        if !crate::mem::has_string_result_headroom(bytes.len()) {
+            return None;
+        }
+        // Check the result allocation against the budget left after creating
+        // the same owned string that would occupy the capture bucket.
+        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice(bytes)))
+    }
+
+    /// The caller has ruled out magic dispatch and unbuffered receivers.
+    fn capture_transform(&self, func: &FuncRef) -> Option<crate::func::FastBuiltin> {
         use crate::opcode::LeafPlan;
         use crate::zval::Ty;
 
-        let func = &call.func;
         let oa = func.op_array()?;
         let LeafPlan::StringUnaryTransform {
             key: Some(key),
@@ -4711,8 +4758,6 @@ impl Vm<'_> {
             return None;
         };
         if !matches!(oa.literals.get(key as usize), Some(Zval::Long(0)))
-            || call.magic_name.is_some()
-            || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
             || !oa.statics.is_empty()
             || func.flags & (acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) != 0
             || func.hook.is_some()
@@ -4737,13 +4782,10 @@ impl Vm<'_> {
             || !inner.accepts_positional_values(1)
             || !self.bundled_function_semantics(&inner)
             || !self.can_omit_prefix_frame()
-            || !crate::mem::has_string_result_headroom(bytes.len())
         {
             return None;
         }
-        // Check the result allocation against the budget left after creating
-        // the same owned string that would occupy the capture bucket.
-        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice(bytes)))
+        Some(builtin)
     }
 
     /// The builtin keeps the resolved callback across rows. A positional
@@ -5157,30 +5199,26 @@ impl Vm<'_> {
     /// The handler still resolves the callback from its live arguments after
     /// any later coercions. A normal check drops a receiver copy, which can
     /// register a new GC root, so leave unbuffered receivers to that path.
-    fn plain_method_callable(&self, array: &ZArray) -> bool {
+    fn plain_method_target(&self, array: &ZArray) -> Option<FuncRef> {
         if array.len() != 2 {
-            return false;
+            return None;
         }
-        let Some(Some(name)) = array.query_int(1, |v| match v {
+        let name = array.query_int(1, |v| match v {
             Zval::Str(s) if find_double_colon(s).is_none() => Some(s.clone()),
             _ => None,
-        }) else {
-            return false;
-        };
+        })??;
         array.query_int(0, |v| {
-            let Zval::Obj(receiver) = v else { return false };
+            let Zval::Obj(receiver) = v else { return None };
             let ce = receiver.ce();
             if receiver.gc_idx.get() == 0 || ce.has_internal_handlers || name.len() > 64 {
-                return false;
+                return None;
             }
             let mut buffer = [0; 64];
             let lc = super::lowercase_lookup_name(&name, &mut buffer);
-            let Some(method) = ce.methods.get(lc.as_ref()) else {
-                return false;
-            };
+            let method = ce.methods.get(lc.as_ref())?;
             // CHANGED can select a different private method in the caller.
             // The pending builtin's caller is still the top frame here.
-            method.flags & (acc::ABSTRACT | acc::CHANGED) == 0
+            (method.flags & (acc::ABSTRACT | acc::CHANGED) == 0
                 && (method.flags & acc::PUBLIC != 0
                     || (!self.main_finished
                         && method.scope.is_some()
@@ -5188,8 +5226,9 @@ impl Vm<'_> {
                             == self
                                 .frames
                                 .last()
-                                .and_then(|f| f.scope.as_ref().map(|s| s.id))))
-        }) == Some(true)
+                                .and_then(|f| f.scope.as_ref().map(|s| s.id)))))
+            .then(|| method.clone())
+        })?
     }
 
     fn check_callable_at(

@@ -112,9 +112,9 @@ impl Pce {
 
 // Store bytes and native offsets only. Even a cache hit builds fresh PHP
 // captures with the current flags, without retaining strings or arrays.
-const SHORT_SUBJECT: usize = 64;
+pub(crate) const SHORT_SUBJECT: usize = 64;
 const SHORT_OFFSETS: usize = 8;
-const SHORT_MATCH_SLOTS: usize = 128;
+const SHORT_MATCH_SLOTS: usize = 512;
 const _: () = assert!(SHORT_SUBJECT < u8::MAX as usize);
 const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 
@@ -122,6 +122,12 @@ const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 enum ShortResult {
     Miss,
     Matched,
+    // Complete, nonempty, unmarked whole-match runs. These offsets
+    // describe successive matches, never subgroups of a single match.
+    Spans {
+        offsets: [[u8; 2]; SHORT_OFFSETS / 2],
+        len: u8,
+    },
     Captures {
         offsets: [u8; SHORT_OFFSETS],
         len: u8,
@@ -136,7 +142,7 @@ struct ShortMatch {
 }
 
 impl ShortMatch {
-    // Only the first match at offset zero is shared. Keep JIT patterns
+    // Only searches starting at offset zero are shared. Keep JIT patterns
     // needing UTF validation on the ordinary match path.
     #[inline]
     fn index(pce: &Rc<Pce>, subject: &[u8], options: u32) -> Option<usize> {
@@ -299,7 +305,7 @@ fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
     // PCRE directives. Bound iteration by capacity, including deleted keys.
     let (bt, rl, jit) = if vm.ini.is_empty() {
         (BACKTRACK, RECURSION, !cfg!(target_os = "wasi"))
-    } else if vm.ini.capacity() <= 7 {
+    } else if vm.ini.capacity() <= 14 {
         let mut bt = BACKTRACK;
         let mut rl = RECURSION;
         let mut jit = !cfg!(target_os = "wasi");
@@ -718,6 +724,9 @@ impl<'a> MatchData<'a> {
         let pairs = (count.max(1) as usize).min(self.n);
         unsafe { std::slice::from_raw_parts(pcre2_get_ovector_pointer_8(self.md), pairs * 2) }
     }
+    fn has_mark(&self) -> bool {
+        !unsafe { pcre2_get_mark_8(self.md) }.is_null()
+    }
     fn mark(&self) -> Option<Vec<u8>> {
         let p = unsafe { pcre2_get_mark_8(self.md) };
         if p.is_null() {
@@ -790,59 +799,153 @@ fn with_cached_pattern<R>(
     })
 }
 
-#[inline]
-fn cached_pattern(vm: &Vm, regex: &ZStr) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
-    with_cached_pattern(vm, regex, |g, pce| Some((pce, g.mctx)))
+#[derive(Default)]
+struct ReplacementSpans {
+    pairs: [(usize, usize); 8],
+    len: usize,
 }
 
-/// A literal replacement needs only the whole-match offsets. Collect a
-/// bounded run before allocating so a retry, a match error or a large
-/// result can still enter the framed handler with no PHP-visible changes.
+impl ReplacementSpans {
+    fn pairs(&self) -> &[(usize, usize)] {
+        &self.pairs[..self.len]
+    }
+
+    // Only whole matches are needed for literal replacements and callbacks
+    // whose sole input is the string at capture zero. Do not retain PHP
+    // values or callback results. Every caller still validates its target.
+    fn collect(vm: &Vm, regex: &ZStr, subject: &ZStr, callback: bool) -> Option<Self> {
+        with_cached_pattern(vm, regex, |g, pce| {
+            if callback && pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+                return None;
+            }
+            let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
+            let index = ShortMatch::index(&pce, subject, options);
+            let cached = index.and_then(|i| g.short_matches[i].as_ref()?.lookup(&pce, subject));
+            let mut run = Self::default();
+            match cached {
+                Some(ShortResult::Miss) => return Some(run),
+                Some(ShortResult::Spans { offsets, len }) => {
+                    if callback && pce.capture_count != 0 {
+                        return None;
+                    }
+                    run.len = usize::from(len);
+                    for (pair, span) in run.pairs.iter_mut().zip(offsets) {
+                        *pair = (usize::from(span[0]), usize::from(span[1]));
+                    }
+                    return Some(run);
+                }
+                _ => {}
+            }
+            let mut matcher = Matcher::with_context(&pce, subject, g.mctx);
+            let mut rc = matcher.first(0, options);
+            let mut end = 0;
+            let mut marked = false;
+            while rc > 0 {
+                let ov = matcher.md.ov(rc);
+                // Empty matches require an anchored retry. Leave those and
+                // unusual spans (including reversed offsets) to replace_impl.
+                if ov[0] < end || ov[1] <= ov[0] || ov[1] > subject.len() {
+                    return None;
+                }
+                marked |= matcher.md.has_mark();
+                if callback && (marked || pce.capture_count != 0) {
+                    return None;
+                }
+                *run.pairs.get_mut(run.len)? = (ov[0], ov[1]);
+                run.len += 1;
+                end = ov[1];
+                rc = matcher.next(end);
+            }
+            if rc != PCRE2_ERROR_NOMATCH {
+                return None;
+            }
+            if let Some(i) = index
+                && !marked
+                && run.len <= SHORT_OFFSETS / 2
+            {
+                let result = if run.len == 0 {
+                    ShortResult::Miss
+                } else {
+                    let mut offsets = [[0; 2]; SHORT_OFFSETS / 2];
+                    for (dst, &(start, end)) in offsets.iter_mut().zip(run.pairs()) {
+                        *dst = [start as u8, end as u8];
+                    }
+                    ShortResult::Spans {
+                        offsets,
+                        len: run.len as u8,
+                    }
+                };
+                ShortMatch::store(&mut g.short_matches[i], &pce, subject, result);
+            }
+            Some(run)
+        })
+    }
+}
+
 pub(crate) fn cached_literal_replace(
     vm: &Vm,
     regex: &ZStr,
     replacement: &ZStr,
     subject: &ZStr,
 ) -> Option<Zval> {
-    let (pce, context) = cached_pattern(vm, regex)?;
-    let mut matcher = Matcher::with_context(&pce, subject, context);
-    let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    let mut rc = matcher.first(0, options);
-    if rc == PCRE2_ERROR_NOMATCH {
+    if memchr::memchr2(b'\\', b'$', replacement).is_some() {
+        return replacement_misses(vm, regex, subject).then(|| Zval::Str(subject.clone()));
+    }
+    let run = ReplacementSpans::collect(vm, regex, subject, false)?;
+    if run.len == 0 {
         return Some(Zval::Str(subject.clone()));
     }
-    if rc <= 0 || memchr::memchr2(b'\\', b'$', replacement).is_some() {
-        return None;
-    }
-    let mut spans = [(0, 0); 8];
-    let mut count = 0;
-    let mut end = 0;
     let mut len = subject.len();
-    while rc > 0 {
-        let ov = matcher.md.ov(rc);
-        // Empty matches require the anchored nonempty retry. Leave unusual
-        // spans (including reversed offsets from \K) to replace_impl too.
-        if ov[0] < end || ov[1] <= ov[0] || ov[1] > subject.len() {
-            return None;
-        }
-        *spans.get_mut(count)? = (ov[0], ov[1]);
-        count += 1;
-        len = (len - (ov[1] - ov[0])).checked_add(replacement.len())?;
-        end = ov[1];
-        rc = matcher.next(end);
+    for &(start, end) in run.pairs() {
+        len = (len - (end - start)).checked_add(replacement.len())?;
     }
-    if rc != PCRE2_ERROR_NOMATCH || !crate::mem::has_string_result_headroom(len) {
+    if !crate::mem::has_string_result_headroom(len) {
         return None;
     }
     let mut out = ZStr::with_capacity(len);
     let mut copied = 0;
-    for &(start, end) in &spans[..count] {
+    for &(start, end) in run.pairs() {
         out.extend_from_slice(&subject[copied..start]);
         out.extend_from_slice(replacement);
         copied = end;
     }
     out.extend_from_slice(&subject[copied..]);
     Some(Zval::Str(out))
+}
+
+/// A proven unary transform cannot reenter PHP or change the match limits
+/// between matches. Other callbacks must still run in their builtin frame.
+pub(crate) fn cached_callback_replace(
+    vm: &Vm,
+    regex: &ZStr,
+    subject: &ZStr,
+    builtin: crate::func::FastBuiltin,
+) -> Option<Zval> {
+    let run = ReplacementSpans::collect(vm, regex, subject, true)?;
+    if run.len == 0 {
+        return Some(Zval::Str(subject.clone()));
+    }
+    // Spans are disjoint. Even if every byte needs escaping, the result
+    // fits in this scratch buffer. Allocate only the final PHP string.
+    let mut out = [0; 3 * SHORT_SUBJECT];
+    if subject.len() > SHORT_SUBJECT || !crate::mem::has_string_result_headroom(out.len()) {
+        return None;
+    }
+    let mut len = 0;
+    let mut copied = 0;
+    for &(start, end) in run.pairs() {
+        let next = len + (start - copied);
+        out[len..next].copy_from_slice(&subject[copied..start]);
+        len = next;
+        super::string::transform_bytes(builtin, &subject[start..end], |byte| {
+            out[len] = byte;
+            len += 1;
+        })?;
+        copied = end;
+    }
+    let tail = &subject[copied..];
+    out[len..len + tail.len()].copy_from_slice(tail);
+    Some(Zval::Str(ZStr::from_slice(&out[..len + tail.len()])))
 }
 
 /// A cached replacement can return the original string on a clean miss.
