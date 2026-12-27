@@ -1704,9 +1704,9 @@ pub(crate) enum LeafPlan {
         call_ip: u32,
         builtin: crate::func::FastBuiltin,
     },
-    /// One string parameter feeds a resolved allocating string transform.
+    /// A parameter or a literal dimension of it feeds a string transform.
     StringUnaryTransform {
-        call_ip: u32,
+        key: Option<u32>,
         builtin: crate::func::FastBuiltin,
     },
     /// Two or three values feed a resolved substring operation.
@@ -2045,19 +2045,36 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             builtin @ (crate::func::FastBuiltin::Strtolower
             | crate::func::FastBuiltin::Strtoupper
             | crate::func::FastBuiltin::Rawurldecode
-            | crate::func::FastBuiltin::Urldecode),
+            | crate::func::FastBuiltin::Urldecode
+            | crate::func::FastBuiltin::Rawurlencode
+            | crate::func::FastBuiltin::Urlencode),
         ) = crate::func::FastBuiltin::from_name(name.as_bytes())
     {
-        let (input, tail, return_ip) = match tail {
+        let (input, key, tail, return_ip) = match tail {
             [cast, rest @ ..]
                 if cast.code == Opcode::Cast
                     && cast.ext == crate::compile::expr::CAST_STRING
                     && cast.op1 == first.result
                     && matches!(cast.result, Operand::Tmp(_)) =>
             {
-                (cast.result, rest, 5)
+                (cast.result, None, rest, 5)
             }
-            _ => (first.result, tail, 4),
+            [base, dim, send, ..]
+                if base.code == Opcode::PathBegin
+                    && base.op1 == first.result
+                    && base.ext == 0
+                    && dim.code == Opcode::PathDim
+                    && dim.op1 == Operand::Path
+                    && dim.ext == 0
+                    && send.code == Opcode::SendVarEx
+                    && send.ext == 1 =>
+            {
+                let Operand::Const(key) = dim.op2 else {
+                    return LeafPlan::None;
+                };
+                (Operand::Path, Some(key), &tail[2..], 6)
+            }
+            _ => (first.result, None, tail, 4),
         };
         if let [send, call, ..] = tail
             && matches!(
@@ -2071,10 +2088,7 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             && matches!(call.result, Operand::Tmp(_))
             && returns(return_ip, call.result)
         {
-            return LeafPlan::StringUnaryTransform {
-                call_ip: 1,
-                builtin,
-            };
+            return LeafPlan::StringUnaryTransform { key, builtin };
         }
     }
     if let [first, second, third, init, send_a, send_b, send_c, call, ..] = &ops[..]

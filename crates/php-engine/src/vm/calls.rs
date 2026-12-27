@@ -2627,17 +2627,42 @@ impl Vm<'_> {
             && call.func.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
-            && let Some(value) = self.prepared_builtin_result(call)
         {
-            drop(self.frames[fi].calls.pop());
-            if let Some(value) = self.guard_builtin_oom(value) {
-                self.set(fi, op.result, if unused { Zval::Undef } else { value });
-            } else {
-                self.set(fi, op.result, Zval::Undef);
-                self.memory_overflow();
-                self.report_oom_now();
+            if let Some(value) = self.prepared_builtin_result(call) {
+                drop(self.frames[fi].calls.pop());
+                if let Some(value) = self.guard_builtin_oom(value) {
+                    self.set(fi, op.result, if unused { Zval::Undef } else { value });
+                } else {
+                    self.set(fi, op.result, Zval::Undef);
+                    self.memory_overflow();
+                    self.report_oom_now();
+                }
+                return;
             }
-            return;
+            // A bundled global with exact positional arguments can enter its
+            // handler straight from the pending call. Keep the internal frame:
+            // even a fully checked signature can call PHP or raise an error.
+            if call.func.scope.is_none()
+                && call.this.is_none()
+                && call.called_scope.is_none()
+                && call.closure.is_none()
+                && !call.is_ctor
+                && !self.exc_handler_call
+                && !self.error_handler_call
+                && self.exception.is_none()
+                && !self.bailout
+                && self.sandbox.is_none()
+                && self.bundled_function_semantics(&call.func)
+                && call.checked_builtin_prefix(self) == Some(call.args.len())
+            {
+                let call = self.frames[fi].calls.pop().unwrap();
+                let frame = self.builtin_frame(fi, call.func, call.args, call.dynamic, unused);
+                let idx = self.frames.len();
+                self.frames.push(frame);
+                Self::fill_builtin_defaults(&mut self.frames[idx]);
+                self.run_builtin_frame(fi, idx, op.result, unused, false, None);
+                return;
+            }
         }
         let call = self.frames[fi].calls.pop().unwrap();
         // A userland call enters through `VM_ENTER_EX`: its interrupt
@@ -2879,15 +2904,6 @@ impl Vm<'_> {
                     drop(call);
                     return Some(value);
                 }
-                let h = func.builtin_handler().unwrap();
-                // strictness is the immediate caller's `declare(strict_types)`.
-                // An internal caller (`call_user_func`) has none, so the inner
-                // call is weak even when user code above it is strict.
-                let strict = self
-                    .frames
-                    .get(fi)
-                    .and_then(|f| f.oa.as_ref())
-                    .is_some_and(|o| o.strict_types);
                 let bundled = self.bundled_function_semantics(&func);
                 let checked = if bundled {
                     call.checked_builtin_prefix(self)
@@ -2895,12 +2911,8 @@ impl Vm<'_> {
                     None
                 };
                 let args = std::mem::take(&mut call.args);
-                let mut f =
-                    Frame::with_slots(func.clone(), None, crate::value_buffer::ValueBuffer::new());
-                f.flags |= fflags::INTERNAL;
-                if call.dynamic {
-                    f.flags |= fflags::DYNAMIC;
-                }
+                let mut f = self.builtin_frame(fi, func.clone(), args, call.dynamic, unused);
+                let strict = f.flags & fflags::STRICT_CALLER != 0;
                 if self.exc_handler_call {
                     f.flags |= fflags::EXC_HANDLER;
                     self.exc_handler_call = false;
@@ -2909,31 +2921,14 @@ impl Vm<'_> {
                     f.flags |= fflags::ERROR_HANDLER;
                     self.error_handler_call = false;
                 }
-                if strict {
-                    f.flags |= fflags::STRICT_CALLER;
-                }
-                // USED_RET() as the builtin sees it (array_splice's GH-16649 path)
-                if unused {
-                    f.flags |= fflags::RESULT_UNUSED;
-                }
                 f.this = call.this.take();
                 f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
                 if let Some(c) = call.closure.take() {
                     f.closure = Some(c);
                 }
-                f.num_args = args.len() as u32;
-                if !args.is_empty()
-                    && let Some(mut pooled) = self.args_pool.pop()
-                {
-                    pooled.refill_from_buffer(args);
-                    f.args = pooled;
-                } else {
-                    f.args = args.into();
-                }
                 if let Some(named) = call.named.take() {
                     f.cold_mut().named_extra = Some(named);
                 }
-                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 if call.is_ctor {
                     // an internal constructor (`ReflectionClass::__construct`)
                     // that throws leaves the object only in the caller's temp
@@ -2960,14 +2955,8 @@ impl Vm<'_> {
                     return None;
                 }
                 let ok = if let Some(start) = checked {
-                    let frame = &mut self.frames[idx];
-                    let n = frame.num_args as usize;
-                    for param in &func.params[n..func.num_params()] {
-                        let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
-                            unreachable!("plain builtin defaults are literals");
-                        };
-                        frame.args.push(value.clone());
-                    }
+                    let n = self.frames[idx].num_args as usize;
+                    Self::fill_builtin_defaults(&mut self.frames[idx]);
                     start == n || self.coerce_builtin_args(&func, idx, start..n, strict, bundled)
                 } else {
                     self.prepare_builtin_args(&func, idx, named.as_deref(), strict, bundled)
@@ -2989,105 +2978,7 @@ impl Vm<'_> {
                         return None;
                     }
                 }
-                let mut args = self.frames[idx].args.share();
-                let r = h(self, &mut args);
-                drop(args);
-                // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
-                // call, with its frame still on the stack for the trace. An
-                // earlier queued OOM is reported here, not before the call.
-                if self.delayed_oom.is_some() {
-                    self.handle_delayed_oom();
-                    return None;
-                }
-                // PHP's bailout aborts inside the builtin, so its frame is
-                // still there for the fatal error's trace
-                if crate::mem::overflow_pending() {
-                    self.memory_overflow();
-                    self.report_oom_now();
-                    return None;
-                }
-                // `VM_FCALL_INTERRUPT_CHECK`: the check runs before the
-                // call frame is freed, so a timeout raised here still shows
-                // the builtin in the trace
-                if self.timer.armed() && self.timer.expired() {
-                    self.execution_timeout();
-                    return None;
-                }
-                // an internal constructor that threw releases the object held
-                // only by the caller's NEW temp
-                if self.exception.is_some()
-                    && let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned())
-                {
-                    self.release_failed_ctor(&o, fi);
-                }
-                // `VM_FCALL_INTERRUPT_CHECK` after the internal call
-                // returns (and after every user-function call completes).
-                // It runs before the call frame is freed, so a handler the
-                // signal dispatcher runs still sees this builtin in its trace
-                // (vm_def.h:4142).
-                if crate::builtins::pcntl::interrupt_pending() {
-                    crate::builtins::pcntl::dispatch_interrupt(self);
-                    if self.exception.is_some() || self.exiting || self.bailout {
-                        self.frames.truncate(idx);
-                        return None;
-                    }
-                }
-                // A destructor queued by this builtin (`headers_sent` replacing
-                // a by-ref argument) runs before the frame is popped, so its
-                // trace caller is `[internal function]` and the builtin stays
-                // on the stack (gh17442).
-                if crate::object::dtors_pending() {
-                    self.run_dtors_safe();
-                }
-                if self.frames.len() <= idx {
-                    return None;
-                }
-                // `DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER` frees the return
-                // value before releasing `$this` (vm_execute.h:2062/2067)
-                let r = if unused && !nested {
-                    drop(r);
-                    Zval::Undef
-                } else {
-                    r
-                };
-                // drop the internal frame in place (the handler left it on
-                // top): popping it copies the whole frame out first
-                let ctor = self.frames[idx].ctor_this().cloned();
-                // only a constructor frame keeps its args alive; an extra clone
-                // here would postpone the args' release past `$this`'s
-                let ctor_args = if ctor.is_some() {
-                    self.frames[idx].args.to_values()
-                } else {
-                    ArgumentValues::default()
-                };
-                // `vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
-                // (vm_def.h:4145-4152), and Frame drops `this` before `args`
-                let mut call_args = std::mem::take(&mut self.frames[idx].args);
-                if self.args_pool.len() < 16 {
-                    let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
-                    if recycled {
-                        self.args_pool.push(call_args);
-                    } else {
-                        crate::vm::gc::suppress_roots(|| drop(call_args));
-                    }
-                } else {
-                    crate::vm::gc::suppress_roots(|| drop(call_args));
-                }
-                self.frames.truncate(idx);
-                if let Some(o) = ctor {
-                    self.assign_promoted_params(&o, &func, &ctor_args);
-                }
-                if self.exception.is_some() || self.exiting || self.bailout {
-                    return None;
-                }
-                if nested {
-                    return Some(r);
-                }
-                if call.is_ctor {
-                    return None;
-                }
-                self.set(fi, ret, r);
-                None
+                self.run_builtin_frame(fi, idx, ret, unused, nested, call.is_ctor.then_some(&func))
             }
             FuncBody::None => {
                 self.plain_error(format!(
@@ -3097,6 +2988,172 @@ impl Vm<'_> {
                 None
             }
         }
+    }
+
+    #[inline]
+    fn builtin_frame(
+        &mut self,
+        fi: usize,
+        func: FuncRef,
+        args: crate::value_buffer::ValueBuffer,
+        dynamic: bool,
+        unused: bool,
+    ) -> Frame {
+        // strictness is the immediate caller's `declare(strict_types)`.
+        // An internal caller (`call_user_func`) has none, so the inner
+        // call is weak even when user code above it is strict.
+        let strict = self
+            .frames
+            .get(fi)
+            .and_then(|f| f.oa.as_ref())
+            .is_some_and(|o| o.strict_types);
+        let mut f = Frame::with_slots(func, None, crate::value_buffer::ValueBuffer::new());
+        f.flags = fflags::INTERNAL;
+        if dynamic {
+            f.flags |= fflags::DYNAMIC;
+        }
+        if strict {
+            f.flags |= fflags::STRICT_CALLER;
+        }
+        // USED_RET() as the builtin sees it (array_splice's GH-16649 path)
+        if unused {
+            f.flags |= fflags::RESULT_UNUSED;
+        }
+        f.num_args = args.len() as u32;
+        f.args = if !args.is_empty()
+            && let Some(mut pooled) = self.args_pool.pop()
+        {
+            pooled.refill_from_buffer(args);
+            pooled
+        } else {
+            args.into()
+        };
+        f.call_line = self.frames.get(fi).map_or(0, Frame::line);
+        f
+    }
+
+    #[inline]
+    fn fill_builtin_defaults(frame: &mut Frame) {
+        let n = frame.num_args as usize;
+        for param in &frame.func.params[n..frame.func.num_params()] {
+            let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
+                unreachable!("plain builtin defaults are literals");
+            };
+            frame.args.push(value.clone());
+        }
+    }
+
+    /// Both entry paths have installed the frame and completed ZPP. Keep
+    /// the interrupt checks and release order identical for both paths.
+    fn run_builtin_frame(
+        &mut self,
+        fi: usize,
+        idx: usize,
+        ret: Operand,
+        unused: bool,
+        nested: bool,
+        ctor_func: Option<&FuncRef>,
+    ) -> Option<Zval> {
+        let h = self.frames[idx].func.builtin_handler().unwrap();
+        let mut args = self.frames[idx].args.share();
+        let r = h(self, &mut args);
+        drop(args);
+        // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
+        // call, with its frame still on the stack for the trace. An
+        // earlier queued OOM is reported here, not before the call.
+        if self.delayed_oom.is_some() {
+            self.handle_delayed_oom();
+            return None;
+        }
+        // PHP's bailout aborts inside the builtin, so its frame is
+        // still there for the fatal error's trace
+        if crate::mem::overflow_pending() {
+            self.memory_overflow();
+            self.report_oom_now();
+            return None;
+        }
+        // `VM_FCALL_INTERRUPT_CHECK`: the check runs before the
+        // call frame is freed, so a timeout raised here still shows
+        // the builtin in the trace
+        if self.timer.armed() && self.timer.expired() {
+            self.execution_timeout();
+            return None;
+        }
+        // an internal constructor that threw releases the object held
+        // only by the caller's NEW temp
+        if self.exception.is_some()
+            && let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned())
+        {
+            self.release_failed_ctor(&o, fi);
+        }
+        // `VM_FCALL_INTERRUPT_CHECK` after the internal call
+        // returns (and after every user-function call completes).
+        // It runs before the call frame is freed, so a handler the
+        // signal dispatcher runs still sees this builtin in its trace
+        // (vm_def.h:4142).
+        if crate::builtins::pcntl::interrupt_pending() {
+            crate::builtins::pcntl::dispatch_interrupt(self);
+            if self.exception.is_some() || self.exiting || self.bailout {
+                self.frames.truncate(idx);
+                return None;
+            }
+        }
+        // A destructor queued by this builtin (`headers_sent` replacing
+        // a by-ref argument) runs before the frame is popped, so its
+        // trace caller is `[internal function]` and the builtin stays
+        // on the stack (gh17442).
+        if crate::object::dtors_pending() {
+            self.run_dtors_safe();
+        }
+        if self.frames.len() <= idx {
+            return None;
+        }
+        // `DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER` frees the return
+        // value before releasing `$this` (vm_execute.h:2062/2067)
+        let r = if unused && !nested {
+            drop(r);
+            Zval::Undef
+        } else {
+            r
+        };
+        // drop the internal frame in place (the handler left it on
+        // top): popping it copies the whole frame out first
+        let ctor = self.frames[idx].ctor_this().cloned();
+        // only a constructor frame keeps its args alive; an extra clone
+        // here would postpone the args' release past `$this`'s
+        let ctor_args = if ctor.is_some() {
+            self.frames[idx].args.to_values()
+        } else {
+            ArgumentValues::default()
+        };
+        // `vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
+        // (vm_def.h:4145-4152), and Frame drops `this` before `args`
+        let mut call_args = std::mem::take(&mut self.frames[idx].args);
+        if self.args_pool.len() < 16 {
+            let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
+            if recycled {
+                self.args_pool.push(call_args);
+            } else {
+                crate::vm::gc::suppress_roots(|| drop(call_args));
+            }
+        } else {
+            crate::vm::gc::suppress_roots(|| drop(call_args));
+        }
+        self.frames.truncate(idx);
+        if let (Some(o), Some(func)) = (ctor, ctor_func) {
+            self.assign_promoted_params(&o, func, &ctor_args);
+        }
+        if self.exception.is_some() || self.exiting || self.bailout {
+            return None;
+        }
+        if nested {
+            return Some(r);
+        }
+        if ctor_func.is_some() {
+            return None;
+        }
+        self.set(fi, ret, r);
+        None
     }
 
     /// `verify_constructor`'s promoted-parameter assignments for an
@@ -4322,14 +4379,14 @@ impl Vm<'_> {
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
             let fi = self.frames.len() - 1;
-            if let [value @ Zval::Str(_)] = args.as_slice()
-                && let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } =
+            if let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
+                && let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } =
                     oa.leaf_plan()
-                && call.this.is_none()
+                && call.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
                 && func.flags & acc::FAKE_CLOSURE == 0
                 && oa.statics.is_empty()
                 && let Some(result) =
-                    self.string_transform_leaf(fi, func, Operand::Unused, call_ip, builtin, value)
+                    self.string_transform_leaf(fi, func, Operand::Unused, key, builtin, value)
             {
                 return Some(result);
             }

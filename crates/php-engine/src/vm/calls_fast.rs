@@ -655,47 +655,125 @@ impl Vm<'_> {
         Some(value)
     }
 
-    /// Share the checked string-only leaf between positional calls and
-    /// callbacks. No conversion, reference or return check may enter PHP.
-    pub(super) fn string_transform_leaf(
+    /// Validate the wrapper and the live namespace resolution before borrowing
+    /// any input. The transform's INIT immediately follows its single RECV.
+    fn check_string_transform(
         &self,
         fi: usize,
         func: &FuncRef,
         result: Operand,
-        call_ip: u32,
         builtin: FastBuiltin,
-        value: &Zval,
-    ) -> Option<Zval> {
+        input: crate::zval::Ty,
+    ) -> Option<()> {
         let [param] = func.params.as_slice() else {
             return None;
         };
-        let Zval::Str(s) = value else { return None };
         if param.by_ref
             || param.default.is_some()
             || param.variadic
             || param
                 .ty
                 .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+                .is_some_and(|ty| !ty.accepts_scalar(input))
             || func
                 .ret_type
                 .as_ref()
                 .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::String))
-            || !crate::mem::has_string_result_headroom(s.len())
         {
             return None;
         }
         self.check_leaf_frame(fi, func, result)?;
-        let inner = func.op_array()?.cached_function(call_ip as usize)?;
-        if inner.fast_builtin() != Some(builtin)
-            || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-            || !self.bundled_function_semantics(&inner)
-            || !inner.accepts_positional_values(1)
-        {
+        let inner = func.op_array()?.cached_function(1)?;
+        (inner.fast_builtin() == Some(builtin)
+            && inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
+            && self.bundled_function_semantics(&inner)
+            && inner.accepts_positional_values(1))
+        .then_some(())
+    }
+
+    fn transform_string(&self, builtin: FastBuiltin, value: &Zval) -> Option<Zval> {
+        let Zval::Str(s) = value else { return None };
+        if !crate::mem::has_string_result_headroom(unary_scalar_bound(builtin, s.len())?) {
             return None;
         }
         let value = self.eval_fast_fused_builtin(builtin, &[value])?;
         self.guard_builtin_oom(value)
+    }
+
+    /// A missing key, reference or non-string must execute the original
+    /// read and SEND so diagnostics and conversions retain their frames.
+    pub(super) fn string_transform_leaf(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        result: Operand,
+        key: Option<u32>,
+        builtin: FastBuiltin,
+        value: &Zval,
+    ) -> Option<Zval> {
+        match (key, value) {
+            (None, Zval::Str(_)) => {
+                self.check_string_transform(fi, func, result, builtin, value.ty())?;
+                self.transform_string(builtin, value)
+            }
+            // Leave shared rows to the frameless JIT. For a temporary with
+            // just the selected string there are no other owners to retire.
+            (Some(key), Zval::Arr(array))
+                if ArrayHandle::strong_count(array) == 1 && array.len() == 1 =>
+            {
+                self.check_string_transform(fi, func, result, builtin, value.ty())?;
+                let key = func.op_array()?.literals.get(key as usize)?;
+                super::execute::query_plain_dimension(array, key, |v| {
+                    self.transform_string(builtin, v)
+                })??
+            }
+            _ => None,
+        }
+    }
+
+    /// Process only the non-reentrant prefix of a dense map. The callback
+    /// cannot change resolution or observe borrowed strings in this loop.
+    /// Resume at the first unprocessed row after releasing the table borrow.
+    pub(crate) fn map_string_prefix(&self, call: &Call, input: &ZArray, out: &mut ZArray) -> usize {
+        let func = &call.func;
+        let Some(oa) = func.op_array() else { return 0 };
+        let crate::opcode::LeafPlan::StringUnaryTransform { key: None, builtin } = oa.leaf_plan()
+        else {
+            return 0;
+        };
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return 0;
+        }
+        if call.this.is_some()
+            || call.magic_name.is_some()
+            || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::FAKE_CLOSURE)
+                != 0
+            || !oa.statics.is_empty()
+            || self.exiting
+            || self.bailout
+            || self.abandoning
+            || self
+                .check_string_transform(
+                    self.frames.len() - 1,
+                    func,
+                    Operand::Unused,
+                    builtin,
+                    crate::zval::Ty::String,
+                )
+                .is_none()
+        {
+            return 0;
+        }
+        debug_assert!(out.is_empty());
+        let _ = input.try_for_each_entry(|_, v| {
+            if !self.can_enter_direct_call() || crate::mem::overflow_pending() {
+                return Err(());
+            }
+            out.push(self.transform_string(builtin, v).ok_or(())?);
+            Ok(())
+        });
+        out.len()
     }
 
     /// Both callers validated the positional sends and the plan's arity.
@@ -801,7 +879,7 @@ impl Vm<'_> {
             }
             return Some(value);
         }
-        if let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } = plan {
+        if let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } = plan {
             let [send] = sends else { return None };
             let frame = &self.frames[fi];
             let value = match send.op1 {
@@ -809,7 +887,7 @@ impl Vm<'_> {
                 Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
                 _ => return None,
             };
-            return self.string_transform_leaf(fi, func, result, call_ip, builtin, value);
+            return self.string_transform_leaf(fi, func, result, key, builtin, value);
         }
         if let crate::opcode::LeafPlan::StringSubstring { call_ip, args } = plan {
             let count = args as usize;

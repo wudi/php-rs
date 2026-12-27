@@ -86,3 +86,33 @@ try {
 } catch (TypeError $e) {
     echo $e->getMessage(), "\n";
 }
+
+// Stop a packed map at the first conversion. It can change later references.
+class MappingText {
+    public function __construct(private mixed &$later) {}
+    public function __toString(): string {
+        echo "mapping conversion\n";
+        $this->later = "changed!";
+        return "a+b";
+    }
+}
+$encode = static fn($v): string => urlencode((string) $v);
+$field = static fn(array $row): string => strtoupper($row['name']);
+for ($i = 0; $i < 32; ++$i) {
+    $strings = array_map($encode, ['apple pie', 'a/b', '0', '']);
+    $fields = array_map($field, [['name' => 'ok'], ['name' => 'also']]);
+}
+$later = 'old';
+var_dump($strings, $fields, array_map($encode, ['a b', new MappingText($later), &$later]));
+var_dump(array_map($field, [['name' => &$later], ['name' => 12]]));
+set_error_handler(static function ($level, $message) {
+    echo $message, "\n";
+    throw new RuntimeException('missing');
+});
+try {
+    array_map($field, [['name' => 'first'], [], ['name' => 'last']]);
+} catch (RuntimeException $e) {
+    echo $e->getMessage(), "\n";
+}
+restore_error_handler();
+var_dump(array_map($field, [['name' => 'after']]));

@@ -683,7 +683,8 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
             }
             let mut out = ZArray::with_capacity(n);
-            for position in 0..n {
+            let start = vm.map_string_prefix(&call, &a, &mut out);
+            for position in start..n {
                 let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                     continue;
                 };
