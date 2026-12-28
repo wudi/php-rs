@@ -2209,12 +2209,12 @@ fn finish_pending_return(
     if frame.flags & crate::vm::fflags::CTOR != 0 {
         // NEW already holds the result and owns failed-construction cleanup.
         drop(output.value);
-        vm.pop_or_recycle_frame_used(fi, used);
+        vm.retire_compiled_frame(fi, used);
     } else if let Operand::Tmp(dst) = frame.ret_op {
         // A pending DO_FCALL returns to the preceding frame. Retire
         // only the live prefix, then publish the result before dtors.
         debug_assert_eq!(frame.flags & crate::vm::fflags::NESTED, 0);
-        vm.pop_or_recycle_frame_used(fi, used);
+        vm.retire_compiled_frame(fi, used);
         vm.frames[fi - 1].slots[dst as usize] = output.value;
     } else {
         // An unused return may run a destructor with the callee visible.
@@ -2508,13 +2508,20 @@ pub(super) extern "C" fn jit_send_closure(
             crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
     {
         values.push(Zval::Obj(closure));
-        let growth = tail.and_then(|t| {
-            values.push(t.argument(vm, fi, target, 1)?);
+        let growth = if let Some(tail) = tail
+            && let Some(value) = tail.argument(vm, fi, target, 1)
+        {
+            values.push(value);
             Some(false)
-        });
+        } else {
+            None
+        };
         let call = vm.frames[fi].calls.last_mut().unwrap();
+        // This INIT installed Call::new and neither binding nor the tail
+        // can reenter PHP. Its empty buffer owns no slots or allocation.
         debug_assert_eq!(call.args.capacity(), 0);
-        call.args = crate::value_buffer::ValueBuffer::from_values(values);
+        let args = crate::value_buffer::ValueBuffer::from_values(values);
+        std::mem::forget(std::mem::replace(&mut call.args, args));
         growth
     } else {
         let call = frame.calls.last_mut().unwrap();
@@ -3643,7 +3650,9 @@ unsafe fn run_direct_frame(
         // Only the two empty sentinels can reach this path. Carry one
         // bit across native entry instead of keeping a saved owner live.
         let restore_null = matches!(vm.nested_ret, Zval::Null);
-        std::mem::forget(std::mem::take(&mut vm.nested_ret));
+        if restore_null {
+            std::mem::forget(std::mem::take(&mut vm.nested_ret));
+        }
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -3696,17 +3705,16 @@ fn direct_frame_result(
             ..
         })) => {
             let used = (oa.num_slots - untouched) as usize;
-            vm.pop_or_recycle_frame_used(child_fi, used);
+            vm.retire_compiled_frame(child_fi, used);
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
             }
             // Only reentrant execution can leave an interpreter result
             // here. Restore the caller first, then retire any live owner.
-            let nested = std::mem::replace(&mut vm.nested_ret, saved_nested);
-            if nested.is_undef() {
-                std::mem::forget(nested);
+            if vm.nested_ret.is_undef() && saved_nested.is_undef() {
+                std::mem::forget(saved_nested);
             } else {
-                drop(nested);
+                drop(std::mem::replace(&mut vm.nested_ret, saved_nested));
             }
             return value;
         }
