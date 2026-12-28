@@ -778,18 +778,6 @@ struct ObjectState {
     dtors: RefCell<Vec<KernelRc<ZObject>>>,
 }
 
-impl ObjectState {
-    #[inline]
-    fn release_nested(&self, object: &mut ZObject, release: impl FnOnce(&mut ZObject)) {
-        let before = self.dtors.borrow().len();
-        release(object);
-        let defer = self.dtors.borrow().len() > before;
-        if let Ok(mut store) = self.handles.try_borrow_mut() {
-            store.release_handle(object, defer);
-        }
-    }
-}
-
 thread_local! {
     static STORE: ObjectState = const { ObjectState {
         handles: RefCell::new(Store {
@@ -974,47 +962,24 @@ impl Drop for ZObject {
             return;
         }
         let result = STORE.try_with(|state| {
-            if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
-                && self
-                    .dyn_props
-                    .get_mut()
-                    .as_ref()
-                    .is_none_or(|table| table.has_only_scalars())
-                && let Ok(mut store) = state.handles.try_borrow_mut()
-            {
-                if !store.owns_handle(self) {
-                    return;
-                }
-                crate::vm::gc::remove_root(&self.gc_idx);
-                // Only scalar dynamic tables and non-reentrant declared
-                // owners may be retired under the store borrow.
-                drop(self.dyn_props.get_mut().take());
-                let props = self.props.get_mut();
-                let first = crate::kernel::vec::reset_property_prefix(props);
-                if first == props.len() {
-                    std::mem::take(props).discard_cleared();
-                    if matches!(*self.extra.get_mut(), Extra::None) {
-                        store.recycle_handle(self.handle, false);
-                    } else {
-                        drop(store);
-                        state.release_nested(self, Self::release_extra);
-                    }
-                } else {
-                    drop(store);
-                    state.release_nested(self, |object| {
-                        object.release_final_slots(first);
-                        object.release_extra();
-                    });
-                }
-                return;
-            }
-            if let Ok(store) = state.handles.try_borrow()
+            // Only request-local registrations need an identity check before
+            // cleanup. reset_store marks surviving objects FREE_CALLED.
+            if (self.gc_idx.get() != 0
+                || flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0)
+                && let Ok(store) = state.handles.try_borrow()
                 && !store.owns_handle(self)
             {
-                // reset_store already dismantled this object's request.
                 return;
             }
-            state.release_nested(self, Self::release_properties);
+            // Keep the handle reserved, but leave the store unborrowed for
+            // the entire release. A nested drop can queue a destructor or
+            // search for a surviving typed property source.
+            let before = state.dtors.borrow().len();
+            self.release_properties();
+            let defer = state.dtors.borrow().len() > before;
+            if let Ok(mut store) = state.handles.try_borrow_mut() {
+                store.release_handle(self, defer);
+            }
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
@@ -1035,13 +1000,16 @@ impl ObjectProps {
 }
 
 impl ZObject {
+    #[inline]
     fn release_properties(&mut self) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
         let has_gc = self.gc_idx.get() != 0;
-        // object_std_dtor releases weak-map values before ordinary properties.
-        if has_weak {
+        // The collector has already purged the batch's map entries before
+        // dismantling it. A second pass would buffer live maps again when
+        // the temporary lookup handles drop outside the collecting phase.
+        if has_weak && flags & oflags::FREE_CALLED == 0 {
             crate::builtins::classobj::notify_freed(self);
         }
         // `object_std_dtor` -> lazy_object_del_info: the handle is
@@ -1056,7 +1024,7 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        self.release_final_slots(0);
+        self.release_final_slots();
         self.release_extra();
     }
 
@@ -1069,13 +1037,22 @@ impl ZObject {
     }
 
     /// Final strong release has already made this object impossible to
-    /// upgrade. Retire the suffix in place, including during a typed-source
+    /// upgrade. Retire its slots in place, including during a typed-source
     /// search. The collector instead detaches the table while it holds the
     /// object alive.
     #[inline]
-    fn release_final_slots(&mut self, first: usize) {
+    fn release_final_slots(&mut self) {
         let props = self.props.get_mut();
-        Self::release_slot_owners(&self.ce, &mut props[first..], first);
+        // Retire small inline tables locally. Wide tables can release every
+        // owner in one pass without probing for a non-reentrant prefix.
+        let first = match props {
+            ObjectProps::Empty => return,
+            ObjectProps::Heap(_) => 0,
+            _ => crate::kernel::vec::reset_property_prefix(props),
+        };
+        if first < props.len() {
+            Self::release_slot_owners(&self.ce, &mut props[first..], first);
+        }
         std::mem::take(props).discard_cleared();
     }
 
@@ -1094,7 +1071,11 @@ impl ZObject {
 }
 
 impl ZObj {
+    #[inline]
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
+        if props.is_empty() {
+            return Self::allocate(ce, ObjectProps::Empty, extra);
+        }
         Self::new_owned(ce, ObjectProps::from_exact_iter(props.into_iter()), extra)
     }
 

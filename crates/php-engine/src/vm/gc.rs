@@ -589,6 +589,8 @@ struct Node {
     /// Position in the corresponding typed hold vector during destruction.
     hold: usize,
     extra_root: bool,
+    /// Trial deletion reached this node through a heap edge, not just a root.
+    has_incoming: bool,
 }
 
 enum WeakNode {
@@ -882,19 +884,26 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trace {
+    /// The same edges, in the same order, are used during release.
+    Stable,
+    /// Conditional edges or a different release order require a local revisit.
+    Revisit,
+    /// A tracer may also invalidate edges already recorded for other nodes.
+    Unstable,
+}
+
 /// `get_gc`: the collectable values an object holds strong references to.
-/// Return whether these are also the stable release edges. Native tracers,
-/// lazy objects, possible map keys and conflicting property orders require
-/// a fresh walk.
-fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
+fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
     let Some(owner) = graph.upgrade(k) else {
-        return false;
+        return Trace::Unstable;
     };
     {
         match owner {
             StrongNode::Obj(o) => {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
-                    return false;
+                    return Trace::Unstable;
                 }
                 // lazy_object_get_gc: a lazy object's collectable values
                 // are its initializer (or an initialized proxy's instance),
@@ -906,7 +915,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                     if let Some(d) = o.dyn_props.borrow().as_ref() {
                         d.for_each_gc_value(|value| zval_key(graph, value, out));
                     }
-                    return false;
+                    return Trace::Unstable;
                 }
                 #[cfg(all(unix, feature = "ext-ev"))]
                 let hidden_data_slot = crate::builtins::ev::gc_hidden_data_slot(&o);
@@ -931,15 +940,28 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                     extra_children(graph, &extra, out, true);
                     // Closure captures and the bound receiver have the same
                     // order in both walks and invoke no native tracer.
-                    if !matches!(*extra, Extra::Closure(_)) {
-                        return false;
+                    match &*extra {
+                        Extra::Closure(_) => {}
+                        // A map's tracer is empty. Its conditional edges are
+                        // processed separately by the key and map walks.
+                        Extra::Native(data)
+                            if data.is::<crate::builtins::classobj::WeakMapData>() =>
+                        {
+                            return Trace::Revisit;
+                        }
+                        _ => return Trace::Unstable,
                     }
                 }
                 // A map has native state, and every key carries HAS_WEAK.
                 // Rule out both roles while we still have the live owner.
-                return stable
+                return if stable
                     && (o.flags.get() & oflags::HAS_WEAK == 0
-                        || !crate::builtins::classobj::has_registered_maps());
+                        || !crate::builtins::classobj::has_registered_maps())
+                {
+                    Trace::Stable
+                } else {
+                    Trace::Revisit
+                };
             }
             StrongNode::Arr(array) => {
                 array.for_each_gc_value(|value| zval_key(graph, value, out));
@@ -947,7 +969,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
             StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), out),
         }
     }
-    true
+    Trace::Stable
 }
 
 /// The values a native or closure `Extra` holds.
@@ -1100,15 +1122,16 @@ impl WeakLinks {
 
 /// Append strong children followed by the values a white WeakMap key
 /// or WeakMap must still visit.
-fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
-    if children(graph, k, out) {
-        return true;
+fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
+    let trace = children(graph, k, out);
+    if trace == Trace::Stable {
+        return trace;
     }
     if let Some(links) = graph.weak_links(k) {
         out.extend(links.key_edges(graph).into_iter().map(|(_, v)| v));
         out.extend(links.map_edges(graph).into_iter().map(|(_, v)| v));
     }
-    false
+    trace
 }
 
 /// For ordinary graphs the grey pass sees all strong edges in release
@@ -1119,6 +1142,9 @@ fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
 struct StrongEdges {
     ranges: Vec<std::ops::Range<usize>>,
     targets: Vec<Key>,
+    // In a mixed scan a live tracer can change previously visited white
+    // nodes. Keep later ranges usable without clearing a sparse table.
+    valid_from: usize,
 }
 
 impl StrongEdges {
@@ -1126,7 +1152,20 @@ impl StrongEdges {
         Self {
             ranges: Vec::with_capacity(capacity),
             targets: Vec::with_capacity(capacity),
+            valid_from: 0,
         }
+    }
+
+    fn invalidate(&mut self) {
+        self.valid_from = self.targets.len();
+    }
+
+    fn scanned(&self, key: Key) -> Option<&[Key]> {
+        let range = self.ranges.get(key)?;
+        // An empty range at the boundary could predate invalidation or
+        // be an unvisited slot. In either case trace it again.
+        (range.start >= self.valid_from && range.end > self.valid_from)
+            .then(|| &self.targets[range.clone()])
     }
 
     /// Trace straight into the final adjacency list. Even when this node
@@ -1136,11 +1175,14 @@ impl StrongEdges {
         &mut self,
         graph: &Graph,
         key: Key,
-        visit: impl FnOnce(&Graph, Key, &mut Vec<Key>) -> bool,
+        visit: impl FnOnce(&Graph, Key, &mut Vec<Key>) -> Trace,
     ) -> (&[Key], bool) {
         let start = self.targets.len();
-        let stable = visit(graph, key, &mut self.targets)
-            && self.targets.len() <= graph.len().saturating_mul(4);
+        let trace = visit(graph, key, &mut self.targets);
+        if trace == Trace::Unstable {
+            self.invalidate();
+        }
+        let stable = trace == Trace::Stable && self.within_budget(graph);
         if stable {
             if key >= self.ranges.len() {
                 self.ranges.resize(key + 1, 0..0);
@@ -1148,6 +1190,10 @@ impl StrongEdges {
             self.ranges[key] = start..self.targets.len();
         }
         (&self.targets[start..], stable)
+    }
+
+    fn within_budget(&self, graph: &Graph) -> bool {
+        self.targets.len() <= graph.len().saturating_mul(4)
     }
 
     fn get(&self, key: Key) -> &[Key] {
@@ -1188,6 +1234,7 @@ impl Collector {
                 color: Color::Black,
                 hold: usize::MAX,
                 extra_root: false,
+                has_incoming: false,
             }
         })
     }
@@ -1213,6 +1260,7 @@ impl Collector {
         let node = self.node(val);
         if first {
             node.rc -= 1;
+            node.has_incoming = true;
         }
         if node.color != Color::Grey {
             stack.push(val);
@@ -1250,6 +1298,7 @@ impl Collector {
             for &c in edges {
                 let cn = self.node(c);
                 cn.rc -= 1;
+                cn.has_incoming = true;
                 if cn.color != Color::Grey {
                     stack.push(c);
                 }
@@ -1357,7 +1406,11 @@ impl Collector {
                 self.scan_black_weak(k, links, stack);
             }
             work.edges.clear();
-            children(&self.graph, k, &mut work.edges);
+            if children(&self.graph, k, &mut work.edges) == Trace::Unstable
+                && let Some(white) = &mut work.white
+            {
+                white.invalidate();
+            }
             for &c in &work.edges {
                 let cn = self.node(c);
                 cn.rc += 1;
@@ -1380,7 +1433,15 @@ impl Collector {
                 self.scan_black(k, work);
             } else {
                 n.color = Color::White;
-                reachable(&self.graph, k, &mut work.stack);
+                if let Some(snapshot) = &mut work.white {
+                    let (edges, keep) = snapshot.trace(&self.graph, k, reachable);
+                    work.stack.extend_from_slice(edges);
+                    if !keep && !snapshot.within_budget(&self.graph) {
+                        work.white = None;
+                    }
+                } else {
+                    reachable(&self.graph, k, &mut work.stack);
+                }
             }
         }
     }
@@ -1415,6 +1476,10 @@ impl Collector {
             if let Some(snapshot) = &work.strong {
                 stack.extend(snapshot.get(k).iter().rev().copied());
             } else if let Some(snapshot) = &mut work.white {
+                if let Some(edges) = snapshot.scanned(k) {
+                    stack.extend(edges.iter().rev().copied());
+                    continue;
+                }
                 let (edges, keep) = snapshot.trace(&self.graph, k, reachable);
                 stack.extend(edges.iter().rev().copied());
                 if !keep {
@@ -1773,6 +1838,10 @@ impl Vm<'_> {
         if let Some(snapshot) = &work.strong {
             c.scan_snapshot(snapshot, &mut work.stack);
         } else {
+            // The ordered scan already visits each prospective white node.
+            // Save its stable edges for collection and release. A node can
+            // still turn black before the scan finishes.
+            work.white = Some(StrongEdges::new(root_count));
             for k in 0..root_count {
                 c.scan(k, &mut work);
             }
@@ -1799,7 +1868,7 @@ impl Vm<'_> {
         // A live native object or registered WeakMap can prevent reuse of
         // grey edges even when every white node has ordinary storage. Record
         // only those nodes, in discovery order before reversing the DFS stack.
-        if work.strong.is_none() && !starts.is_empty() {
+        if work.strong.is_none() && work.white.is_none() && !starts.is_empty() {
             work.white = Some(StrongEdges::new(starts.len()));
         }
         for &k in &starts {
@@ -1837,10 +1906,9 @@ impl Vm<'_> {
                 }
             }
         }
-        // A live WeakMap key is removed from the buffer once it scans black,
-        // and the next refcount drop is often the value array, not the key.
-        // Arrays are not roots, so keep the key buffered or the cycle is
-        // invisible to the next collection (gh10043-005). Consuming `roots`
+        // A key with no incoming edge cannot be part of a map cycle. For a
+        // possible cycle, keep the key buffered: the next release may be
+        // of the value array, which cannot be a root (gh10043-005). Consuming `roots`
         // here also matches PHP: their handles are gone before the
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
@@ -1851,7 +1919,8 @@ impl Vm<'_> {
             let o = ZObj::from_rc(rc);
             if o.flags() & oflags::HAS_WEAK != 0
                 && crate::builtins::classobj::has_registered_maps()
-                && c.get(c.graph.object(o.rc())).unwrap().color != Color::Dead
+                && c.get(c.graph.object(o.rc()))
+                    .is_some_and(|node| node.has_incoming && node.color != Color::Dead)
                 && crate::builtins::classobj::has_weak_entry(&o)
             {
                 weak_alive.push(o);
@@ -2496,6 +2565,30 @@ mod request_reset_tests {
     use super::*;
 
     #[test]
+    fn mixed_scan_invalidates_only_edges_before_a_tracer() {
+        let graph = Graph::default();
+        let array = ArrayHandle::new(ZArray::new());
+        let key = graph.array(&array);
+        let mut edges = StrongEdges::new(1);
+        let duplicate = |_: &Graph, key, out: &mut Vec<Key>| {
+            out.extend([key, key]);
+            Trace::Stable
+        };
+        edges.trace(&graph, key, duplicate);
+        edges.trace(&graph, 1, |_, _, _| Trace::Stable);
+        edges.trace(&graph, 2, |_, _, _| Trace::Revisit);
+        assert_eq!(edges.scanned(key), Some([key, key].as_slice()));
+        assert_eq!(edges.scanned(1), Some([].as_slice()));
+        assert_eq!(edges.scanned(2), None);
+        edges.trace(&graph, 3, |_, _, _| Trace::Unstable);
+        assert_eq!(edges.scanned(key), None);
+        assert_eq!(edges.scanned(1), None);
+        edges.trace(&graph, key, duplicate);
+        assert_eq!(edges.scanned(key), Some([key, key].as_slice()));
+        assert_eq!(edges.scanned(1), None);
+    }
+
+    #[test]
     fn object_marks_retire_before_callbacks_and_on_graph_drop() {
         let _request = crate::RequestGuard::begin();
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
@@ -2521,6 +2614,7 @@ mod request_reset_tests {
             rc: 0,
             hold: 0,
             extra_root: false,
+            has_incoming: true,
         };
         graph.before_destructors(&[Some(dead), None]);
         assert_eq!(held.gc_mark.get(), u32::MAX);
@@ -2572,6 +2666,7 @@ mod request_reset_tests {
             rc: 0,
             hold: 0,
             extra_root: false,
+            has_incoming: true,
         };
         graph.before_destructors(&[Some(dead), None]);
         assert_eq!(ArrayHandle::weak_count(&kept), 0);
