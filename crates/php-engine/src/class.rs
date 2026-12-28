@@ -368,54 +368,37 @@ impl ClassEntry {
 
     /// Compare against an ASCII-lowercased class or interface name.
     pub fn is_subclass_of_name(&self, lcname: &[u8]) -> bool {
-        if self.lcname.as_bytes() == lcname {
+        // Check the header length before resolving the string's byte storage.
+        // The interface list already includes inherited canonical entries.
+        let matches = |name: &ZStr| name.len() == lcname.len() && name.as_bytes() == lcname;
+        if matches(&self.lcname) || self.interfaces.iter().any(|i| matches(&i.lcname)) {
             return true;
         }
-        // mid-link: our own parent is only known by name
-        if self
-            .pending_parent
-            .as_ref()
-            .is_some_and(|p| p.eq_ignore_ascii_case(lcname))
-        {
-            return true;
-        }
-        if self
-            .interfaces
-            .iter()
-            .any(|i| i.lcname.as_bytes() == lcname)
-        {
-            return true;
-        }
-        // Names that are still unlinked, or alias spellings not represented
-        // by the canonical interface entries.
-        if self
-            .extra_interface_names
-            .iter()
-            .any(|i| i.eq_ignore_ascii_case(lcname))
-        {
-            return true;
-        }
-        let mut p = self.parent.as_ref();
-        while let Some(c) = p {
-            if c.lcname.as_bytes() == lcname {
-                return true;
-            }
-            if let Some(pp) = &c.pending_parent {
-                // mid-link: the grandparent is only known by name
-                // (`unlinked_instanceof` looks it up with ALLOW_UNLINKED)
-                if pp.eq_ignore_ascii_case(lcname) {
-                    return true;
-                }
-            }
-            if c.extra_interface_names
-                .iter()
-                .any(|i| i.eq_ignore_ascii_case(lcname))
+        let mut class = self;
+        loop {
+            if (class.pending_parent.is_some() || !class.extra_interface_names.is_empty())
+                && class.matches_declared_name(lcname)
             {
                 return true;
             }
-            p = c.parent.as_ref();
+            let Some(parent) = class.parent.as_deref() else {
+                return false;
+            };
+            if matches(&parent.lcname) {
+                return true;
+            }
+            class = parent;
         }
-        false
+    }
+
+    // Mid-link parents and declared interface aliases can retain their
+    // original spelling. Keep case folding out of the linked hierarchy walk.
+    #[cold]
+    fn matches_declared_name(&self, lcname: &[u8]) -> bool {
+        self.pending_parent
+            .iter()
+            .chain(&self.extra_interface_names)
+            .any(|name| name.eq_ignore_ascii_case(lcname))
     }
 
     pub fn find_method(&self, lcname: &[u8]) -> Option<&FuncRef> {

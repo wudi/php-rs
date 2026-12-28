@@ -1135,9 +1135,9 @@ fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
 }
 
 /// For ordinary graphs the grey pass sees all strong edges in release
-/// order. Retain only indices, never PHP owners. A single native tracer
-/// or WeakMap can make a second walk observably different, so discard
-/// the whole snapshot in that case. Limit scratch space for graphs with
+/// order. Retain only indices, never PHP owners. A native tracer can
+/// invalidate previous ranges, while conditional edges need a local
+/// revisit during the ordered scan. Limit scratch space for graphs with
 /// many duplicate edges to a linear multiple of the node count.
 struct StrongEdges {
     ranges: Vec<std::ops::Range<usize>>,
@@ -1209,8 +1209,8 @@ struct Traversal {
     black: Vec<Key>,
     edges: Vec<Key>,
     strong: Option<StrongEdges>,
-    /// When the whole graph was unstable, the white subgraph may still
-    /// have ordinary release edges. Publish this only after the last white.
+    /// Partial snapshot for the ordered scan. Only publish it as a complete
+    /// release snapshot after visiting every white node.
     white: Option<StrongEdges>,
 }
 
@@ -1288,7 +1288,8 @@ impl Collector {
                     self.note_edge(k, key, val, false, stack);
                 }
             }
-            let (edges, keep) = if let Some(snapshot) = &mut work.strong {
+            let (edges, keep) = if let Some(snapshot) = work.strong.as_mut().or(work.white.as_mut())
+            {
                 snapshot.trace(&self.graph, k, children)
             } else {
                 work.edges.clear();
@@ -1304,7 +1305,19 @@ impl Collector {
                 }
             }
             if !keep {
-                work.strong = None;
+                // Losing the complete snapshot requires the ordered scan.
+                // Keep recording ordinary edges after the last opaque trace
+                // so that scan need not upgrade and enumerate them again.
+                if let Some(snapshot) = work.strong.take() {
+                    work.white = Some(snapshot);
+                }
+                if work
+                    .white
+                    .as_ref()
+                    .is_some_and(|s| !s.within_budget(&self.graph))
+                {
+                    work.white = None;
+                }
             }
         }
     }
@@ -1434,6 +1447,10 @@ impl Collector {
             } else {
                 n.color = Color::White;
                 if let Some(snapshot) = &mut work.white {
+                    if let Some(edges) = snapshot.scanned(k) {
+                        work.stack.extend_from_slice(edges);
+                        continue;
+                    }
                     let (edges, keep) = snapshot.trace(&self.graph, k, reachable);
                     work.stack.extend_from_slice(edges);
                     if !keep && !snapshot.within_budget(&self.graph) {
@@ -1820,11 +1837,13 @@ impl Vm<'_> {
             extra: Vec::new(),
         };
         crate::builtins::classobj::prune_maps();
-        let mut work = Traversal {
-            strong: (!crate::builtins::classobj::has_registered_maps())
-                .then(|| StrongEdges::new(root_count)),
-            ..Traversal::default()
-        };
+        let mut work = Traversal::default();
+        let edges = StrongEdges::new(root_count);
+        if crate::builtins::classobj::has_registered_maps() {
+            work.white = Some(edges);
+        } else {
+            work.strong = Some(edges);
+        }
         // our own handles are not references from the heap (a carried
         // object may also hold its ZObj from the previous pass: dropped above)
         for k in 0..root_count {
@@ -1838,10 +1857,10 @@ impl Vm<'_> {
         if let Some(snapshot) = &work.strong {
             c.scan_snapshot(snapshot, &mut work.stack);
         } else {
-            // The ordered scan already visits each prospective white node.
-            // Save its stable edges for collection and release. A node can
-            // still turn black before the scan finishes.
-            work.white = Some(StrongEdges::new(root_count));
+            // If the grey pass exceeded its edge budget, try again for
+            // just the white subgraph.
+            work.white
+                .get_or_insert_with(|| StrongEdges::new(root_count));
             for k in 0..root_count {
                 c.scan(k, &mut work);
             }
