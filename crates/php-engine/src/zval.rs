@@ -225,10 +225,9 @@ impl ZStr {
         if right.is_empty() {
             return left.clone();
         }
-        let valid = left.is_valid_utf8() & right.is_valid_utf8();
         Self::from_template(
             StringHandle::concat_handles(&left.0, &right.0),
-            valid,
+            left.is_valid_utf8() && right.is_valid_utf8(),
             false,
         )
     }
@@ -249,7 +248,7 @@ impl ZStr {
         if self.is_empty() {
             *self = suffix.clone();
         } else if !suffix.is_empty() {
-            let valid = self.is_valid_utf8() & suffix.is_valid_utf8();
+            let valid = self.is_valid_utf8() && suffix.is_valid_utf8();
             self.0.append_handle(&suffix.0);
             self.0.set_metadata(u8::from(valid));
         }
@@ -583,7 +582,7 @@ impl Zval {
         Zval::Str(ZStr::empty())
     }
     pub fn new_arr() -> Zval {
-        Zval::Arr(ArrayHandle::new_empty())
+        Zval::Arr(ArrayHandle::new(ZArray::new()))
     }
     pub fn arr(a: ZArray) -> Zval {
         Zval::Arr(ArrayHandle::new(a))

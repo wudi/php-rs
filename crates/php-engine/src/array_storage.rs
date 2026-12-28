@@ -162,10 +162,10 @@ impl ArraySlot<crate::array::Key> {
     /// Unpromoted buckets have no shared key version to retire.
     #[inline(always)]
     pub(crate) fn release_inline_key(self) {
-        match self.0 {
-            Repr::Inline(crate::array::Key::Str(text)) => drop(text),
-            Repr::Inline(crate::array::Key::Int(_)) => {}
-            _ => unreachable!("expected an unpromoted array key"),
+        if self.counted_string_key().is_some() {
+            drop(self);
+        } else {
+            std::mem::forget(self);
         }
     }
 
@@ -302,7 +302,6 @@ impl ArraySlot<crate::zval::Zval> {
         // off the path that hands an inline child to the traversal cursor.
         match self.0 {
             Repr::Inline(Zval::Arr(child)) => return Some(child),
-            Repr::Inline(Zval::Obj(object)) => drop(object),
             Repr::Inline(Zval::Str(text)) => drop(text),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),

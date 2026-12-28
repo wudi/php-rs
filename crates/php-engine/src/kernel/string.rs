@@ -180,9 +180,9 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
         match len {
             65.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
             0 => {}
-            1 => *dst = src[0],
-            2..=3 => {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 2);
+            1..=3 => {
+                *dst = src[0];
+                *dst.add(len / 2) = src[len / 2];
                 *dst.add(len - 1) = src[len - 1];
             }
             4..=7 => {
@@ -483,14 +483,12 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        left.concat_with_capacity(right.as_bytes(), 0, Some(right))
-    }
-
-    // Fresh concatenation and detached append need the same two copies.
-    // Keep allocation and both span dispatches out of in-place append.
-    #[inline(never)]
-    fn concat_with_capacity(&self, suffix: &[u8], capacity: usize, owner: Option<&Self>) -> Self {
-        Self::alloc_with_spans(self.as_bytes(), suffix, capacity, self.concat_source(owner))
+        Self::alloc_with_spans(
+            left.as_bytes(),
+            right.as_bytes(),
+            0,
+            left.concat_source(Some(right)),
+        )
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -704,7 +702,12 @@ impl StringHandle {
         if let Err(capacity) = self.prepare_in_place(new_len, exact) {
             // Initialize both spans before releasing the old owner. The
             // suffix may borrow another view of the same string.
-            *self = self.concat_with_capacity(suffix, capacity, owner);
+            *self = Self::alloc_with_spans(
+                self.as_bytes(),
+                suffix,
+                capacity,
+                self.concat_source(owner),
+            );
             return;
         }
         if let Some(owner) = self.exclusive_buffer() {
