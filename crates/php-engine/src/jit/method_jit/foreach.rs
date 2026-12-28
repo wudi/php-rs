@@ -38,15 +38,27 @@ impl Pair {
     }
 }
 
+// Keep the cursor's native tuple intact. The emitter reads its fields by
+// offset and installs the value before committing the key assignment.
+type Entry = (Zval, Zval);
+
+#[repr(usize)]
+enum Step {
+    Checked = 0,
+    Fetched = 1,
+    End = 2,
+    Retry = 3,
+}
+
 /// A framed array or SPL cursor owns its storage. Only borrow it for one
 /// callback-free step, so mutations between iterations remain visible.
-/// Status 2 never advances. Status 3 commits but keeps the leaf guard.
+/// Both success statuses transfer the entry, and Retry never advances.
 extern "C" fn next_pair(
     vm: &mut Vm<'_>,
     fi: usize,
     iter: u32,
-    out: &mut std::mem::MaybeUninit<[Zval; 2]>,
-) -> usize {
+    out: &mut std::mem::MaybeUninit<Entry>,
+) -> Step {
     use crate::vm::iter::FeIter;
 
     let Some((id, cursor)) = vm.frames[fi]
@@ -54,38 +66,44 @@ extern "C" fn next_pair(
         .as_deref_mut()
         .and_then(|c| c.iters.last_mut())
     else {
-        return 2;
+        return Step::Retry;
     };
     if *id != iter {
-        return 2;
+        return Step::Retry;
     }
-    let (key, value) = match cursor {
+    match cursor {
         FeIter::SplArr {
             obj,
             first,
             by_ref: false,
             ..
         } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
-            Some(Some(entry)) => entry,
-            Some(None) => return 1,
-            None => return 2,
+            Some(Some(entry)) => {
+                let (_, value) = out.write(entry);
+                // Only SPL returns reference wrappers. Keep the ordinary
+                // object pair in its output storage across the leaf check.
+                if let Zval::Ref(reference) = value {
+                    *value = reference.get();
+                }
+            }
+            Some(None) => return Step::End,
+            None => return Step::Retry,
         },
         FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, true) else {
-                return 1;
+                return Step::End;
             };
             *pos = next;
-            (key, value)
+            out.write((key, value));
         }
-        _ => return 2,
-    };
-    out.write([value.unref(), key]);
+        _ => return Step::Retry,
+    }
     #[cfg(test)]
     OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
     if crate::jit::abi::leaf_context_available(vm) {
-        0
+        Step::Checked
     } else {
-        3
+        Step::Fetched
     }
 }
 
@@ -123,16 +141,20 @@ impl Pair {
         a.b_cond(Cond::Ls, slow);
 
         // No outgoing argument packet is live at a framed FE_FETCH_R.
-        const _: () = assert!(size_of::<[Zval; 2]>() <= 40);
+        const _: () = {
+            assert!(size_of::<Entry>() <= 40);
+            assert!(align_of::<Entry>() <= 8 && OFF_ARGV.is_multiple_of(8));
+        };
+        const KEY: i32 = OFF_ARGV as i32 + std::mem::offset_of!(Entry, 0) as i32;
+        const VALUE: i32 = OFF_ARGV as i32 + std::mem::offset_of!(Entry, 1) as i32;
+        let no_entry = a.label();
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
         a.mov_imm64(ARG2, iter as u64);
         a.add_imm(ARG3, SP, OFF_ARGV as u16);
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
-        a.cmp_imm(RET0, 1);
-        a.b_cond(Cond::Eq, end);
-        a.cmp_imm(RET0, 2);
-        a.b_cond(Cond::Eq, slow);
+        a.cmp_imm(RET0, Step::End as u16);
+        a.b_cond(Cond::Hs, no_entry);
         a.mov(MJ_SCR5, RET0);
 
         // Reload the count because the fetched value may be the same object.
@@ -140,9 +162,9 @@ impl Pair {
         a.ldr(MJ_SCR0, MJ_SCR1, 0);
         a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
         a.str(MJ_SCR0, MJ_SCR1, 0);
-        a.ldp(RET0, RET1, SP, OFF_ARGV as i32);
+        a.ldp(RET0, RET1, SP, VALUE);
         a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-        a.ldp(RET0, RET1, SP, OFF_ARGV as i32 + 16);
+        a.ldp(RET0, RET1, SP, KEY);
         let assign = a.label();
         emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
         a.stp_slot(RET0, RET1, MJ_SLOTS, self.cv, MJ_SCR3);
@@ -151,6 +173,10 @@ impl Pair {
         a.bind(assign);
         a.stp_slot(RET0, RET1, MJ_SLOTS, self.tmp, MJ_SCR3);
         a.b(self.assign);
+        a.bind(no_entry);
+        // The comparison above also distinguishes exhaustion from retry.
+        a.b_cond(Cond::Eq, end);
+        a.b(slow);
         a.bind(ordinary);
     }
 }
@@ -408,6 +434,31 @@ mod tests {
     use crate::zval::{ZRef, Zval};
 
     #[test]
+    fn a_cursor_miss_preserves_position_and_a_leaf_miss_commits_once() {
+        use crate::array::ZArray;
+        use crate::vm::{Frame, iter::FeIter};
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.find_function(b"strlen").unwrap(), None);
+        let arr = ArrayHandle::new(ZArray::from_list(vec![Zval::Ref(ZRef::new(Zval::Long(
+            42,
+        )))]));
+        frame
+            .cold_mut()
+            .iters
+            .push((7, FeIter::Arr { arr, pos: 0 }));
+        vm.frames.push(frame);
+        vm.error_handler_call = true;
+        let mut out = std::mem::MaybeUninit::uninit();
+        assert!(matches!(next_pair(&mut vm, 0, 8, &mut out), Step::Retry));
+        assert!(matches!(next_pair(&mut vm, 0, 7, &mut out), Step::Fetched));
+        // SAFETY: Fetched transfers one initialized key and value to the caller.
+        let pair = unsafe { out.assume_init_read() };
+        assert!(matches!(pair, (Zval::Long(0), Zval::Long(42))));
+        assert!(matches!(next_pair(&mut vm, 0, 7, &mut out), Step::End));
+    }
+
+    #[test]
     fn framed_object_pairs_commit_once_before_key_aliases_and_leaf_misses() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -436,7 +487,7 @@ mod tests {
             }
             $a = new Row('a');
             $b = new Row('b');
-            $items = ['k' => $a, 3 => $a, 9 => $b];
+            $items = ['k' => $a, 3 => &$a, 9 => $b];
             $it = new ArrayIterator($items);
             for ($i=0; $i<160; ++$i) $v = collectPairs($it, $alias, false);
             echo $v, collectPairs($items, $alias, true), $alias;

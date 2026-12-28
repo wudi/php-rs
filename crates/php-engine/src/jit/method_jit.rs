@@ -41,7 +41,9 @@ mod constants;
 mod constructors;
 mod declared_write;
 mod dispatch;
+mod exits;
 mod foreach;
+mod frame;
 mod framed;
 mod guarded_read;
 mod identity;
@@ -49,6 +51,7 @@ mod iteration;
 mod leaf;
 mod nested_calls;
 mod packed_list;
+mod prologue;
 mod properties;
 mod property_dim;
 mod request;
@@ -75,6 +78,11 @@ use calls::emit_virtual_user_call;
 use closures::{capture_run, closure_send};
 use constants::{cached_lexical_default, resolve_folded_class_const, resolve_folded_global_const};
 use constructors::{initializer_plan, jit_new_property_list, property_list_initializer};
+use exits::{
+    ReturnOperand, SlowSite, bind_fused_interior, emit_inline_return_operand, make_dtor_exit,
+    make_slow,
+};
+use frame::*;
 use framed::{
     emit_framed_handler, emit_framed_result, emit_op_slow, framed_handler, positional_run,
 };
@@ -128,15 +136,13 @@ use super::abi::{
     jit_append_string_tmp, jit_array_count, jit_array_key_exists, jit_array_pop_this_prop,
     jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_static_prop,
     jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
-    jit_called_scope, jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj,
-    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_exec_op_slow, jit_fetch_class_name, jit_fetch_constant,
-    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
-    jit_func_num_args, jit_instanceof_ce, jit_instanceof_dynamic, jit_isset_dim,
-    jit_new_initialized_obj, jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
-    jit_reference_matches, jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op,
-    jit_send_positional_framed, jit_step_ref_long, jit_type_check_slow, jit_unset_dim,
-    jit_unset_obj_dim_pic,
+    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_concat_zvals,
+    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_exec_op_slow,
+    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_func_num_args, jit_instanceof_ce, jit_instanceof_dynamic,
+    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_note_obj_possible_root,
+    jit_note_overflow_at, jit_reference_matches, jit_rope_op, jit_send_positional_framed,
+    jit_step_ref_long, jit_type_check_slow, jit_unset_dim, jit_unset_obj_dim_pic,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -303,43 +309,6 @@ pub(crate) struct CompiledFrameless {
     _pinned_names: Box<[Box<crate::zval::ZStr>]>,
 }
 
-// Stack layout above saved callee-saved registers.
-const OFF_FI_OR_DEPTH: u32 = MJ_SAVE_BYTES; // Framed: fi; Frameless: packed call info
-const OFF_OUT_RET: u32 = MJ_SAVE_BYTES + 8;
-const OFF_LITS: u32 = MJ_SAVE_BYTES + 16;
-const OFF_SCRATCH_ZVAL: u32 = MJ_SAVE_BYTES + 24; // 16 bytes
-const OFF_ARGV: u32 = MJ_SAVE_BYTES + 40; // 5 * 8 = 40 bytes
-// Before reserving child slots, a builtin or property initializer can
-// use these eight words for argument pointers. The resolved target has
-// already been copied out, and no property lookup spans a call.
-const OFF_ARG_PTRS: u32 = MJ_SAVE_BYTES + 80;
-const OFF_CALL_TARGET: u32 = OFF_ARG_PTRS; // Method or closure lookup result
-const OFF_CV_OBJ: u32 = MJ_SAVE_BYTES + 112;
-const OFF_CV_PROPS: u32 = MJ_SAVE_BYTES + 120;
-const OFF_SAVED_SP: u32 = MJ_SAVE_BYTES + 128;
-const OFF_CALLEE_SLOTS: u32 = MJ_SAVE_BYTES + 136;
-const OFF_CALLEE_THIS: u32 = MJ_SAVE_BYTES + 144;
-const OFF_CALLEE_ENTRY: u32 = MJ_SAVE_BYTES + 152;
-// Builtins borrow at most five pointers. The child's stack reservation
-// starts only after argument evaluation, so its two words are free here.
-const OFF_INT_ARG: u32 = OFF_SAVED_SP;
-const _: () = assert!(OFF_ARG_PTRS + 5 * 8 <= OFF_INT_ARG && OFF_INT_ARG + 16 <= OFF_CALLEE_THIS);
-const OFF_STACK_HDR: u32 = MJ_SAVE_BYTES + 160;
-const OFF_PREV_CLOSURE: u32 = MJ_SAVE_BYTES + 168;
-const _: () = assert!(OFF_ARG_PTRS + 8 * 8 <= OFF_CALLEE_THIS);
-const MAX_INLINE_FE_ITERS: usize = 4;
-const FE_ITER_STRIDE: u32 = 32;
-const OFF_FE_ITERS: u32 = MJ_SAVE_BYTES + 176; // 4 * 32 = 128 bytes
-const OFF_CALLED_SCOPE: u32 = MJ_SAVE_BYTES + 304;
-const OFF_PARENT_MAT_PKT: u32 = MJ_SAVE_BYTES + 312; // 40 bytes (MaterializePacket for shadow link)
-const OFF_FL_LINK: u32 = MJ_SAVE_BYTES + 352; // 48 bytes (FramelessLink: 6 words)
-const FRAME_RAW_END: u32 = MJ_SAVE_BYTES + 400;
-const _: () = {
-    assert!(OFF_CALL_TARGET + size_of::<super::abi::ClosureCallTarget>() as u32 <= OFF_CV_OBJ);
-    assert!(OFF_PARENT_MAT_PKT + size_of::<super::abi::MaterializePacket>() as u32 <= OFF_FL_LINK);
-    assert!(OFF_FL_LINK + size_of::<super::abi::FramelessLink>() as u32 <= FRAME_RAW_END);
-};
-
 const BLOCKED_OBJ_FLAGS: u32 =
     oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
 
@@ -385,47 +354,6 @@ impl ScalarOps<'_> {
             self.exit_interp,
             self.exit_frame_done,
         );
-    }
-}
-
-struct SlowSite {
-    label: Label,
-    ip: usize,
-    action: SlowAction,
-}
-
-enum SlowAction {
-    Execute { expected_next: usize },
-    Resume,
-    Exit,
-}
-
-impl SlowSite {
-    fn resume(label: Label, ip: usize) -> Self {
-        Self {
-            label,
-            ip,
-            action: SlowAction::Resume,
-        }
-    }
-}
-
-/// Fused instructions fall through to the next body. Framed execution can
-/// resume at an interior opcode, so give it an out-of-line interpreter entry.
-/// Frameless code has no dispatch table and only needs the labels bound.
-fn bind_fused_interior(
-    a: &mut Assembler,
-    mode: EmitMode,
-    sites: &mut Vec<SlowSite>,
-    labels: &[Label],
-    interior: std::ops::Range<usize>,
-) {
-    for ip in interior {
-        if mode.is_frameless() {
-            a.bind(labels[ip]);
-        } else {
-            sites.push(SlowSite::resume(labels[ip], ip));
-        }
     }
 }
 
@@ -839,7 +767,6 @@ fn emit_method_code(
     let mut pinned_consts: Vec<Zval> = Vec::new();
     let mut pinned_names: Vec<Box<crate::zval::ZStr>> = Vec::new();
     let mut a = Assembler::new();
-    let frame_size = align_frame_size(FRAME_RAW_END);
 
     let op_labels: Vec<Label> = (0..oa.ops.len()).map(|_| a.label()).collect();
     let mut slow_sites: Vec<SlowSite> = Vec::new();
@@ -853,256 +780,30 @@ fn emit_method_code(
     let lbl_exit_frame_done = a.label();
     let mut returns = returns::ReturnExits::new(&mut a, mode, oa);
     let lbl_resume_parent = a.label();
-    let lbl_exit_return_no_cleanup = a.label();
-    let lbl_exit_frame_done_no_cleanup = a.label();
-
     let has_native_calls = !virtual_user_calls.is_empty()
         || virtual_builtins
             .values()
             .any(|v| v.nested_user_call.is_some());
 
-    let needs_header =
-        has_native_calls || inlined_leaf_calls.values().any(|leaf| leaf.max_slots != 0);
-    // The stack allocator aligns each segment to its 256 KiB size.
-    const SEGMENT_MASK: u64 = !(256 * 1024 - 1);
-
-    // ---- Prologue ----------------------------------------------------------
-    a.emit_func_prologue(frame_size);
-    match mode {
-        EmitMode::Framed => {
-            // (vm, fi_and_start_ip, slots, this_obj, timeout, out_ret)
-            a.mov(MJ_VM, ARG0);
-            // Capture arguments before decoding the packed index. On x86-64
-            // the scratch registers used below alias the slots and receiver.
-            a.mov(MJ_SLOTS, ARG2);
-            a.mov(MJ_THIS, ARG3);
-            a.mov(MJ_TIMEOUT, ARG4);
-            store_out_ret(&mut a, ARG5);
-            // The saved stack position is dead until the first child call.
-            // Keep the resume IP there across any prologue helpers.
-            let fi = MJ_FI.unwrap_or(MJ_SCR1);
-            a.and_mask(fi, ARG1, u32::MAX as u64, MJ_SCR0);
-            if MJ_FI.is_none() {
-                a.str(fi, SP, OFF_FI_OR_DEPTH);
-            }
-            let start = MJ_SAVED_SP.unwrap_or(MJ_SCR2);
-            a.lsr_imm(start, ARG1, 32);
-            if MJ_SAVED_SP.is_none() {
-                a.str(start, SP, OFF_SAVED_SP);
-            }
-            store_lits(&mut a, oa.literals.as_ptr() as u64);
-            if needs_header {
-                let heap = a.label();
-                let ready = a.label();
-                a.ldrb(
-                    MJ_SCR0,
-                    ARG5,
-                    std::mem::offset_of!(FramedReturn, stack_backed) as u32,
-                );
-                a.cbz_w(MJ_SCR0, heap);
-                a.and_mask(RET0, MJ_SLOTS, SEGMENT_MASK, RET0);
-                a.b(ready);
-                a.bind(heap);
-                if has_native_calls {
-                    a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
-                } else {
-                    // Do not initialize a segment just for a speculative getter.
-                    a.mov_imm64(RET0, 0);
-                }
-                a.bind(ready);
-                store_stack_header(&mut a, RET0);
-            }
-            if virtual_user_calls
-                .values()
-                .any(VirtualUserCall::needs_called_scope)
-                || virtual_builtins.values().any(|v| {
-                    v.nested_user_call
-                        .as_deref()
-                        .is_some_and(VirtualUserCall::needs_called_scope)
-                })
-                || oa.ops.iter().any(|op| {
-                    op.code == Opcode::InstanceOf
-                        && op.op2.is_unused()
-                        && (op.ext & 0xff) == fetch_class::STATIC
-                })
-            {
-                a.mov(ARG0, MJ_VM);
-                load_fi_or_depth(&mut a, ARG1);
-                a.call_abs(CALL_TMP, jit_called_scope as *const () as usize);
-                a.str(RET0, SP, OFF_CALLED_SCOPE);
-            }
-        }
-        EmitMode::Frameless {
-            meta_ptr,
-            num_fe_iters,
-            ..
-        } => {
-            // (vm, slots, this_obj, timeout, call_info, out_ret)
-            a.mov(MJ_VM, ARG0);
-            a.mov(MJ_SLOTS, ARG1);
-            a.mov(MJ_THIS, ARG2);
-            a.mov(MJ_TIMEOUT, ARG3);
-            store_fi_or_depth(&mut a, ARG4);
-            store_out_ret(&mut a, ARG5);
-            store_lits(&mut a, oa.literals.as_ptr() as u64);
-            if needs_header {
-                // A zero-slot child at capacity starts one past the segment.
-                // The preceding byte is always inside it, even at sp == 0.
-                let inside = if oa.num_slots == 0 {
-                    a.sub_imm(MJ_SCR1, MJ_SLOTS, 1);
-                    MJ_SCR1
-                } else {
-                    MJ_SLOTS
-                };
-                a.and_mask(MJ_SCR0, inside, SEGMENT_MASK, MJ_SCR0);
-                store_stack_header(&mut a, MJ_SCR0);
-            }
-            if has_native_calls {
-                // These fields describe this activation, including the closure
-                // that entered it. Only prev and call_ip vary between children.
-                let zero = a.store_operand(MJ_SCR2, 0);
-                let closure = if func.is_closure() {
-                    a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_ACTIVE_CLOSURE_OFFSET);
-                    MJ_SCR1
-                } else {
-                    zero
-                };
-                // Materialization always exits through the no-cleanup epilogue.
-                a.stp(closure, zero, SP, (OFF_FL_LINK + 32) as i32);
-                a.mov_imm64(MJ_SCR1, meta_ptr as u64);
-                a.add_imm(MJ_SCR2, SP, OFF_PARENT_MAT_PKT as u16);
-                a.stp(MJ_SCR1, MJ_SCR2, SP, (OFF_FL_LINK + 8) as i32);
-                emit_materialize_packet(&mut a, num_fe_iters);
-            }
-            // Zero active on-stack `JitFeIter` slots (`arr_ptr = 0, pos = 0, packed_ptr = 0, packed_len = 0`).
-            if num_fe_iters > 0 {
-                let zero = a.store_operand(MJ_SCR0, 0);
-                for k in 0..num_fe_iters {
-                    let off = (OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE) as i32;
-                    a.stp(zero, zero, SP, off);
-                    a.stp(zero, zero, SP, off + 16);
-                }
-            }
-        }
+    prologue::Entry {
+        func,
+        oa,
+        scope_id,
+        expected_this_ce,
+        mode,
+        has_native_calls,
+        needs_header: has_native_calls
+            || inlined_leaf_calls.values().any(|leaf| leaf.max_slots != 0),
+        needs_called_scope: virtual_user_calls
+            .values()
+            .any(VirtualUserCall::needs_called_scope)
+            || virtual_builtins.values().any(|v| {
+                v.nested_user_call
+                    .as_deref()
+                    .is_some_and(VirtualUserCall::needs_called_scope)
+            }),
     }
-
-    // Inlined getters guard and load their own receiver's storage. Only
-    // direct property operations and paths need the caller's table.
-    if (scope_id.is_some() || expected_this_ce.is_some())
-        && oa.ops.iter().any(|op| {
-            op.op1.is_unused()
-                && matches!(
-                    op.code,
-                    Opcode::FetchObjR
-                        | Opcode::FetchObjIs
-                        | Opcode::AssignObj
-                        | Opcode::AssignObjOp
-                        | Opcode::PreIncObj
-                        | Opcode::PostIncObj
-                        | Opcode::PreDecObj
-                        | Opcode::PostDecObj
-                        | Opcode::IssetIsEmptyPropObj
-                        | Opcode::PathBegin
-                )
-        })
-    {
-        let lbl_no_this_props = a.label();
-        let lbl_this_props_done = a.label();
-        a.mov_imm64(MJ_THIS_PROPS, 0);
-        a.cbz(MJ_THIS, lbl_no_this_props);
-        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
-        if let Some(sid) = scope_id {
-            let scope_has_internal =
-                crate::class::query_class_by_id(sid, |ce| ce.has_internal_property_handlers)
-                    .unwrap_or(true);
-            if !scope_has_internal {
-                // A setter-only backing slot permits direct reads but not
-                // writes. An override that adds a getter invalidates those
-                // reads just as it would for a plain parent property.
-                let safe_subclass_ce = expected_this_ce.filter(|&eid| {
-                    eid != sid
-                        && crate::class::query_class_by_id(sid, |parent_ce| {
-                            crate::class::query_class_by_id(eid, |child_ce| {
-                                !child_ce.has_internal_property_handlers
-                                    && parent_ce.slots.iter().all(|p| {
-                                        p.hooks[0].is_some()
-                                            || p.is_virtual()
-                                            || child_ce.slots.get(p.slot as usize).is_some_and(
-                                                |cp| {
-                                                    cp.name == p.name
-                                                        && cp.hooks[0].is_none()
-                                                        && (p.hooks[1].is_some()
-                                                            || cp.hooks[1].is_none())
-                                                        && !cp.is_virtual()
-                                                },
-                                            )
-                                    })
-                            })
-                            .unwrap_or(false)
-                        })
-                        .unwrap_or(false)
-                });
-                let lbl_ce_ok = a.label();
-                a.ldr_w(MJ_SCR2, MJ_SCR0, abi.ce_rc_id_off);
-                a.cmp_u32(MJ_SCR2, sid, MJ_SCR1);
-                a.b_cond(Cond::Eq, lbl_ce_ok);
-                if let Some(sub_id) = safe_subclass_ce {
-                    a.cmp_u32(MJ_SCR2, sub_id, MJ_SCR1);
-                    a.b_cond(Cond::Eq, lbl_ce_ok);
-                }
-                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
-                a.mov_imm64(MJ_SCR1, cflags::NONPLAIN_PROPS as u64);
-                a.tst_w(MJ_SCR0, MJ_SCR1);
-                a.b_cond(Cond::Ne, lbl_no_this_props);
-                a.bind(lbl_ce_ok);
-            } else {
-                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
-                a.mov_imm64(MJ_SCR1, cflags::NONPLAIN_PROPS as u64);
-                a.tst_w(MJ_SCR0, MJ_SCR1);
-                a.b_cond(Cond::Ne, lbl_no_this_props);
-            }
-        } else if let Some(ce_id) = expected_this_ce {
-            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.cmp_u32(MJ_SCR0, ce_id, MJ_SCR1);
-            a.b_cond(Cond::Ne, lbl_no_this_props);
-        }
-        a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
-        a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, lbl_no_this_props);
-        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_props_borrow_off);
-        a.cbnz(MJ_SCR0, lbl_no_this_props);
-        a.ldrb(MJ_SCR0, MJ_THIS, abi.zobj_props_tag_off);
-        let lbl_heap_props = a.label();
-        a.cmp_w_imm(MJ_SCR0, 5);
-        a.b_cond(Cond::Eq, lbl_heap_props);
-        a.cbz_w(MJ_SCR0, lbl_no_this_props);
-        a.add_imm(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_inline_off as u16);
-        a.b(lbl_this_props_done);
-        a.bind(lbl_heap_props);
-        a.ldr(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_ptr_off);
-        a.bind(lbl_this_props_done);
-        a.bind(lbl_no_this_props);
-    } else {
-        a.mov_imm64(MJ_THIS_PROPS, 0);
-    }
-
-    // A fully supplied positional prefix frequently resumes after RECV.
-    // Match the actual IP before bypassing the indirect dispatch table.
-    // Holes, missing defaults and other resume points keep their own IP.
-    if !mode.is_frameless() {
-        if let Some(start) = MJ_SAVED_SP {
-            a.mov(RET0, start);
-        } else {
-            a.ldr(RET0, SP, OFF_SAVED_SP);
-        }
-        let prepared = func.positional_entry(u32::MAX) as usize;
-        if (1..4096).contains(&prepared) && prepared < op_labels.len() {
-            a.cmp_imm(RET0, prepared as u16);
-            a.b_cond(Cond::Eq, op_labels[prepared]);
-        }
-        a.cbnz(RET0, lbl_dispatch_ip);
-    }
+    .emit(&mut a, &op_labels, lbl_dispatch_ip);
 
     // ---- Main Bytecode Lowering Loop ---------------------------------------
     let ops = &oa.ops;
@@ -4571,162 +4272,16 @@ fn emit_method_code(
         }
     }
 
-    // Fallthrough past end of ops
-    #[cfg(feature = "jit-profile")]
-    a.region("return", None);
-    if mode.is_frameless() {
-        load_out_ret(&mut a, MJ_SCR3);
-        a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
-        a.b(returns.full());
-    } else {
-        a.mov_imm64(RET0, ops.len() as u64);
-        a.b(lbl_exit_interp);
+    exits::Epilogue {
+        mode,
+        has_native_calls,
+        framed_meta_ptr,
+        lbl_dispatch_ip,
+        lbl_exit_interp,
+        lbl_exit_frame_done,
+        lbl_resume_parent,
     }
-
-    // ---- Out-of-line Slow-Path Stubs ---------------------------------------
-    let mut resume = None;
-    for site in &slow_sites {
-        a.bind(site.label);
-        #[cfg(feature = "jit-profile")]
-        a.region("slow", Some(site.ip));
-        if mode.is_frameless() {
-            a.mov_imm64(ARG2, site.ip as u64);
-            a.b(lbl_dispatch_ip);
-            continue;
-        }
-        if matches!(site.action, SlowAction::Exit) {
-            a.mov_imm64(RET0, site.ip as u64);
-            a.b(lbl_exit_interp);
-            continue;
-        }
-        let (handler, next) = if let Some(handler) = framed_handler(ops, site.ip) {
-            handler
-        } else if let SlowAction::Execute { expected_next } = site.action {
-            (jit_exec_op_slow as *const () as usize, expected_next)
-        } else {
-            // Only interpreter re-entry reaches a fused interior. Share a
-            // generic bridge and dispatch its actual next IP through the table.
-            a.mov_imm64(ARG2, site.ip as u64);
-            let label = *resume.get_or_insert_with(|| a.label());
-            a.b(label);
-            continue;
-        };
-        emit_framed_handler(
-            &mut a,
-            handler,
-            site.ip,
-            next,
-            &op_labels,
-            lbl_dispatch_ip,
-            lbl_exit_interp,
-            lbl_exit_frame_done,
-        );
-    }
-    if let Some(label) = resume {
-        a.bind(label);
-        #[cfg(feature = "jit-profile")]
-        a.region("slow", None);
-        a.mov(ARG0, MJ_VM);
-        load_fi_or_depth(&mut a, ARG1);
-        a.call_abs(CALL_TMP, jit_exec_op_slow as *const () as usize);
-        a.cbz(RET1, lbl_dispatch_ip);
-        a.cmp_imm(RET1, 2);
-        a.b_cond(Cond::Eq, lbl_exit_frame_done);
-        a.b(lbl_exit_interp);
-    }
-
-    // Every materialized parent has the same shadow-link layout. Keep
-    // child release and recovery out of the individual call sequences.
-    a.bind(lbl_resume_parent);
-    if mode.is_frameless() && has_native_calls {
-        #[cfg(feature = "jit-profile")]
-        a.region("slow", None);
-        // The child status is still live on a direct edge. Deferred
-        // recovery reloads it after the intervening cleanup.
-        a.mov(ARG1, RET0);
-        a.mov(ARG0, MJ_VM);
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-        a.add_imm(ARG3, SP, OFF_FL_LINK as u16);
-        a.ldr(ARG4, SP, OFF_CALLEE_SLOTS);
-        a.ldr(ARG5, SP, OFF_ARGV);
-        a.call_abs(
-            CALL_TMP,
-            jit_resume_materialized_parent as *const () as usize,
-        );
-        a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
-        a.cmp(RET0, MJ_SCR1);
-        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
-        a.b(lbl_exit_frame_done_no_cleanup);
-    }
-
-    // A framed dispatch receives the next IP in RET0. Frameless exits
-    // supply the exact resume IP in ARG2 and share one materialization
-    // packet builder. Keep ARG2 live until the bridge call on both ABIs.
-    a.bind(lbl_dispatch_ip);
-    if let EmitMode::Frameless {
-        meta_ptr,
-        num_fe_iters,
-        ..
-    } = mode
-    {
-        #[cfg(feature = "jit-profile")]
-        a.region("slow", None);
-        if !has_native_calls {
-            emit_materialize_packet(&mut a, num_fe_iters);
-        }
-        a.mov(ARG0, MJ_VM);
-        a.mov_imm64(ARG1, meta_ptr as u64);
-        a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
-        a.call_abs(CALL_TMP, jit_frameless_materialize as *const () as usize);
-        a.mov_imm64(MJ_SCR3, METHOD_EXIT_RETURN as u64);
-        a.cmp(RET0, MJ_SCR3);
-        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
-        a.b(lbl_exit_frame_done_no_cleanup);
-    } else {
-        #[cfg(feature = "jit-profile")]
-        a.region("dispatch", None);
-        a.mov_imm64(MJ_SCR3, framed_meta_ptr as u64);
-        a.ldr(MJ_SCR1, MJ_SCR3, 16);
-        a.cmp(RET0, MJ_SCR1);
-        a.b_cond(Cond::Hs, lbl_exit_interp);
-        a.ldr(MJ_SCR4, MJ_SCR3, 8);
-        a.ldr_w_indexed(MJ_SCR4, MJ_SCR4, RET0);
-        a.ldr(MJ_SCR1, MJ_SCR3, 0);
-        a.add(MJ_SCR1, MJ_SCR1, MJ_SCR4);
-        a.br(MJ_SCR1);
-    }
-
-    // ---- Exit Epilogues ----------------------------------------------------
-    #[cfg(feature = "jit-profile")]
-    a.region("return", None);
-    returns.emit(&mut a, mode, stubs)?;
-    a.bind(lbl_exit_return_no_cleanup);
-    #[cfg(feature = "jit-profile")]
-    a.region("return", None);
-    a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
-    // Interpreter exits already carry the resume IP in RET0.
-    a.bind(lbl_exit_interp);
-    a.mov(RET1, MJ_TIMEOUT);
-    a.emit_func_epilogue(frame_size);
-
-    a.bind(lbl_exit_frame_done);
-    #[cfg(feature = "jit-profile")]
-    a.region("unwind", None);
-    if let EmitMode::Frameless {
-        num_slots,
-        num_fe_iters,
-        ..
-    } = mode
-    {
-        stubs::release_iterators(&mut a, num_fe_iters);
-        a.mov(ARG0, MJ_VM);
-        a.mov(ARG1, MJ_SLOTS);
-        a.mov_imm64(ARG2, num_slots as u64);
-        a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
-    }
-    a.bind(lbl_exit_frame_done_no_cleanup);
-    a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
-    a.b(lbl_exit_interp);
+    .emit(&mut a, ops, &op_labels, &slow_sites, returns, stubs)?;
 
     #[cfg(feature = "jit-profile")]
     {
@@ -4801,232 +4356,6 @@ pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
         && func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
             == 0
         && func.accepts_positional_values(func.required as usize)
-}
-
-// ============================================================================
-// Portable Frame / Operand / Property / Type Emitters
-// ============================================================================
-
-/// Load the late-bound class ID into MJ_SCR3 using the same precedence
-/// as frame materialization. The declaring scope remains lexical.
-fn emit_called_class(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    mode: EmitMode,
-    scope: Option<ClassId>,
-    slow: Label,
-) {
-    if !mode.is_frameless() {
-        a.ldr(MJ_SCR3, SP, OFF_CALLED_SCOPE);
-        a.cbz(MJ_SCR3, slow);
-        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
-        return;
-    }
-    let no_receiver = a.label();
-    let done = a.label();
-    a.cbz(MJ_THIS, no_receiver);
-    a.ldr(MJ_SCR3, MJ_THIS, abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR3, MJ_SCR3, abi.ce_rc_id_off);
-    a.b(done);
-    a.bind(no_receiver);
-    load_fi_or_depth(a, MJ_SCR3);
-    a.lsr_imm(MJ_SCR3, MJ_SCR3, 48);
-    a.mov_imm64(MJ_SCR0, (super::abi::INHERITED_STATIC >> 48) as u64);
-    a.tst_w(MJ_SCR3, MJ_SCR0);
-    let inherited = a.label();
-    a.b_cond(Cond::Ne, inherited);
-    if let Some(id) = scope {
-        a.mov_imm64(MJ_SCR3, id as u64);
-        a.b(done);
-    } else {
-        a.b(slow);
-    }
-    a.bind(inherited);
-    a.and_mask(
-        MJ_SCR3,
-        MJ_SCR3,
-        super::abi::CALL_CONTEXT_MASK as u64,
-        MJ_SCR0,
-    );
-    a.bind(done);
-}
-
-fn emit_materialize_packet(a: &mut Assembler, num_fe_iters: usize) {
-    a.stp(MJ_SLOTS, MJ_THIS, SP, OFF_PARENT_MAT_PKT as i32);
-    let iters = if num_fe_iters > 0 {
-        a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
-        MJ_SCR0
-    } else {
-        a.store_operand(MJ_SCR0, 0)
-    };
-    a.str(iters, SP, OFF_PARENT_MAT_PKT + 16);
-    if let (Some(out), Some(info)) = (MJ_OUT_RET, MJ_FI) {
-        a.stp(out, info, SP, (OFF_PARENT_MAT_PKT + 24) as i32);
-    } else {
-        load_out_ret(a, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
-        load_fi_or_depth(a, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
-    }
-}
-
-// AArch64 already saves two more registers in the method prologue.
-// Keep the segment base for the activation and the old stack position
-// from reservation to pop. Other targets use the existing spill slots.
-fn store_stack_header(a: &mut Assembler, src: Reg) {
-    if let Some(reg) = MJ_STACK_HDR {
-        a.mov(reg, src);
-    } else {
-        a.str(src, SP, OFF_STACK_HDR);
-    }
-}
-
-fn stack_header(a: &mut Assembler, scratch: Reg) -> Reg {
-    MJ_STACK_HDR.unwrap_or_else(|| {
-        a.ldr(scratch, SP, OFF_STACK_HDR);
-        scratch
-    })
-}
-
-fn store_fi_or_depth(a: &mut Assembler, src: Reg) {
-    if let Some(r) = MJ_FI {
-        a.mov(r, src);
-    } else {
-        a.str(src, SP, OFF_FI_OR_DEPTH);
-    }
-}
-
-fn load_fi_or_depth(a: &mut Assembler, dst: Reg) {
-    if let Some(r) = MJ_FI {
-        a.mov(dst, r);
-    } else {
-        a.ldr(dst, SP, OFF_FI_OR_DEPTH);
-    }
-}
-
-fn store_out_ret(a: &mut Assembler, src: Reg) {
-    if let Some(r) = MJ_OUT_RET {
-        a.mov(r, src);
-    } else {
-        a.str(src, SP, OFF_OUT_RET);
-    }
-}
-
-fn load_out_ret(a: &mut Assembler, dst: Reg) {
-    if let Some(r) = MJ_OUT_RET {
-        a.mov(dst, r);
-    } else {
-        a.ldr(dst, SP, OFF_OUT_RET);
-    }
-}
-
-fn store_lits(a: &mut Assembler, address: u64) {
-    let dst = MJ_LITS.unwrap_or(MJ_SCR0);
-    a.mov_imm64(dst, address);
-    if MJ_LITS.is_none() {
-        a.str(dst, SP, OFF_LITS);
-    }
-}
-
-fn load_lits(a: &mut Assembler, dst: Reg) {
-    if let Some(r) = MJ_LITS {
-        a.mov(dst, r);
-    } else {
-        a.ldr(dst, SP, OFF_LITS);
-    }
-}
-
-fn make_slow(
-    a: &mut Assembler,
-    slow_sites: &mut Vec<SlowSite>,
-    ip: usize,
-    expected_next: usize,
-) -> Label {
-    let label = a.label();
-    slow_sites.push(SlowSite {
-        label,
-        ip,
-        action: SlowAction::Execute { expected_next },
-    });
-    label
-}
-
-fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: usize) -> Label {
-    let label = a.label();
-    slow_sites.push(SlowSite {
-        label,
-        ip: next_ip,
-        action: SlowAction::Exit,
-    });
-    label
-}
-
-enum ReturnOperand {
-    Plain(Operand, Option<u32>),
-    Verified(Operand, Option<u32>),
-}
-
-fn emit_inline_return_operand(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    literals: &[Zval],
-    source: ReturnOperand,
-    slow: Label,
-    lbl_stub_clone: Label,
-    lbl_exit_return: Label,
-) {
-    let (op, verified, untouched) = match source {
-        ReturnOperand::Plain(op, untouched) => (op, false, untouched),
-        ReturnOperand::Verified(op, untouched) => (op, true, untouched),
-    };
-    match op {
-        Operand::Const(ci)
-            if is_inline_literal_copyable(&literals[ci as usize])
-                || matches!(literals[ci as usize], Zval::Arr(_)) =>
-        {
-            emit_read_owned_value(a, abi, literals, op, RET0, RET1, lbl_stub_clone);
-        }
-        Operand::Tmp(i) | Operand::Cv(i) => {
-            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
-            let cv = matches!(op, Operand::Cv(_));
-            if cv || !verified {
-                a.uxtb(MJ_SCR3, RET0);
-                if !verified {
-                    emit_guard_return_tag(a, abi, None, slow);
-                }
-            }
-            // A fused VerifyReturnType has already rejected Undef and Ref.
-            // CV ownership still depends on the runtime tag.
-            if cv {
-                let clone = a.label();
-                let store = a.label();
-                let move_mask = abi.scalar_tag_mask | 0xFFFFu32;
-                a.branch_tag(MJ_SCR3, move_mask, MJ_SCR4, OutsideMask(clone));
-                emit_store_undef(a, abi, MJ_SLOTS, i);
-                a.b(store);
-                a.bind(clone);
-                a.bl(lbl_stub_clone);
-                a.bind(store);
-            } else {
-                emit_store_undef(a, abi, MJ_SLOTS, i);
-            }
-        }
-        _ => {
-            a.b(slow);
-            return;
-        }
-    }
-    load_out_ret(a, MJ_SCR3);
-    a.stp(RET0, RET1, MJ_SCR3, 0);
-    if let Some(untouched) = untouched {
-        a.mov_imm64(MJ_SCR0, untouched as u64);
-        a.str_w(
-            MJ_SCR0,
-            MJ_SCR3,
-            std::mem::offset_of!(FramedReturn, untouched) as u32,
-        );
-    }
-    a.b(lbl_exit_return);
 }
 
 #[cfg(test)]

@@ -59,6 +59,22 @@ pub(super) fn emit_virtual_builtin_call(
     {
         guard_output(a, abi, dst, assign, slow_init);
     }
+    if vcall.byte_table.is_some() {
+        // Constant sends can use separate slots, reuse the result, or
+        // follow a consumed input in the same slot. The latter two already
+        // have ownership guards. Never elide the release of a live owner.
+        for op in &ops[vcall.init_ip + 1..vcall.do_ip] {
+            if op.code == super::Opcode::FetchClassConstant
+                && let Operand::Tmp(t) = op.result
+                && op.result != do_op.result
+                && !vcall.args.contains(&VirtualArg::Op(op.result))
+            {
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+                a.b_cond(Cond::Ne, slow_init);
+            }
+        }
+    }
     for &arg in &vcall.args {
         if let VirtualArg::Defaulted { cv, tmp, .. } = arg {
             // Skipping a TMP write must not skip the release of a live owner.

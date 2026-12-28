@@ -192,24 +192,11 @@ pub(super) fn analyze_virtual_builtin_calls(
                 builtin,
                 FastBuiltin::Strtr | FastBuiltin::Strpbrk | FastBuiltin::StrReplace
             )
-            && let Some((end, input, table)) =
-                constant_byte_table(oa, scope_id, &func, builtin, i, jump_targets, pinned_tables)
+            && let Some(call) =
+                constant_byte_table(vm, oa, scope_id, &func, i, jump_targets, pinned_tables)
         {
-            out.insert(
-                i,
-                VirtualBuiltinCall {
-                    init_ip: i,
-                    do_ip: end,
-                    dispatch: BuiltinDispatch::Fast(builtin),
-                    args: vec![VirtualArg::Op(input)],
-                    preg_matches_cv: None,
-                    byte_table: Some(table),
-                    produced_tmps: Vec::new(),
-                    inter_ops: Vec::new(),
-                    nested_user_call: None,
-                },
-            );
-            i = end + 1;
+            i = call.do_ip + 1;
+            out.insert(call.init_ip, call);
             continue;
         }
 

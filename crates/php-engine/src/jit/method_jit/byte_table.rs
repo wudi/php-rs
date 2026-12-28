@@ -1,9 +1,9 @@
 //! Compile immutable string arguments into request-local lookup tables.
 
 use super::{
-    ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, ClassId, FastBuiltin, FuncRef, Label, MJ_VM,
-    OFF_SCRATCH_ZVAL, OpArray, Opcode, Operand, PinnedTables, RET0, SP, VirtualArg, Vm, Zval,
-    emit_varg_ptr, fetch_class,
+    ARG0, ARG1, ARG2, ARG3, Assembler, BuiltinDispatch, CALL_TMP, ClassId, FastBuiltin, FuncRef,
+    Label, MJ_VM, OFF_SCRATCH_ZVAL, OpArray, Opcode, Operand, PinnedTables, RET0, SP, VirtualArg,
+    VirtualBuiltinCall, VirtualInterOp, Vm, Zval, emit_varg_ptr, fetch_class, nested_builtin,
 };
 use crate::array::{ArrayHandle, Key};
 use crate::jit::abi;
@@ -74,46 +74,88 @@ extern "C" fn translate_map<const LEAF: bool>(
 /// it for the next constant and the final result. Read each constant at its
 /// send site, before the ordinary virtual-call analysis requires distinct TMPs.
 pub(super) fn constant_byte_table(
+    vm: &Vm<'_>,
     oa: &OpArray,
     scope: Option<ClassId>,
     func: &FuncRef,
-    builtin: FastBuiltin,
     init: usize,
     targets: &[bool],
     tables: &mut PinnedTables,
-) -> Option<(usize, Operand, ByteTable)> {
+) -> Option<VirtualBuiltinCall> {
+    let builtin = func.fast_builtin()?;
     let ops = &oa.ops;
     let input_at = |ip: usize| {
         let send = ops.get(ip)?;
         (matches!(
             send.code,
             Opcode::SendVar | Opcode::SendVarEx | Opcode::SendVal
-        ) && matches!(send.op1, Operand::Cv(_) | Operand::Const(_))
-            && send.op2.is_unused())
+        ) && matches!(
+            send.op1,
+            Operand::Cv(_) | Operand::Const(_) | Operand::Tmp(_)
+        ) && send.op2.is_unused())
         .then_some(send.op1)
     };
+    // A nested call produces its input inside the span. Only replay a
+    // resolved, by-value substring with plain reads if translation misses.
+    let mut input_ip = init + 1;
+    let mut produced_tmps = Vec::new();
+    let mut inter_ops = Vec::new();
+    if builtin == FastBuiltin::Strtr
+        && matches!(
+            ops.get(input_ip)?.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+    {
+        let (end, FastBuiltin::Substr, args) = nested_builtin(
+            vm,
+            oa,
+            scope,
+            None,
+            targets,
+            input_ip,
+            (input_ip + 5).min(ops.len()),
+        )?
+        else {
+            return None;
+        };
+        let Operand::Tmp(dst_tmp) = ops[end].result else {
+            return None;
+        };
+        input_ip = end + 1;
+        if ops[end].ext & crate::compile::stmt::RESULT_UNUSED != 0
+            || input_at(input_ip)? != Operand::Tmp(dst_tmp)
+            || !args
+                .iter()
+                .all(|arg| matches!(arg, VirtualArg::Op(Operand::Cv(_) | Operand::Const(_))))
+        {
+            return None;
+        }
+        produced_tmps.push(dst_tmp);
+        inter_ops.push(VirtualInterOp::NestedBuiltin {
+            builtin: FastBuiltin::Substr,
+            args,
+            dst_tmp,
+        });
+    }
     // str_replace takes its subject after both constant arguments.
-    let mut ip = if builtin == FastBuiltin::StrReplace {
-        init + 1
-    } else {
-        init + 2
-    };
-    let mut temp = None;
+    let mut ip = input_ip + usize::from(builtin != FastBuiltin::StrReplace);
     let mut next_literal = || {
         let op = ops.get(ip)?;
         let value = if op.code == Opcode::FetchClassConstant
             && op.jmp != 0
-            && op.op1.is_unused()
-            && op.ext & 0xff == fetch_class::SELF
             && matches!(op.result, Operand::Tmp(_))
-            && temp.is_none_or(|previous| previous == op.result)
         {
-            // Only a successful, scope-checked lookup is eligible. Unresolved,
-            // deprecated and late-bound constants retain normal evaluation.
-            let value = oa
-                .class_constant_cache
-                .get_const_value(op.jmp, scope?, scope)?;
-            temp = Some(op.result);
+            // Named cache slots belong to one literal class and constant.
+            // Both cache lookups enforce the visibility scope recorded by
+            // the VM. A dynamic class or late static binding must replay.
+            let cache = &oa.class_constant_cache;
+            let value = match op.op1 {
+                Operand::Unused if op.ext & 0xff == fetch_class::SELF => {
+                    cache.get_const_value(op.jmp, scope?, scope)?
+                }
+                Operand::Const(_) => cache.get_named_const_value(op.jmp, scope)?,
+                _ => return None,
+            };
             ip += 1;
             if ops.get(ip)?.op1 != op.result {
                 return None;
@@ -205,16 +247,14 @@ pub(super) fn constant_byte_table(
         ip += 1;
         subject
     } else {
-        input_at(init + 1)?
+        input_at(input_ip)?
     };
     // Require DO_FCALL immediately after the last argument. In particular,
     // a fourth str_replace argument needs a write to the count variable.
     let call = ops.get(ip)?;
-    // The result guard also protects the elided temporary, if any.
     if call.code != Opcode::DoFcall
         || !matches!(call.result, Operand::Tmp(_))
         || call.ext & crate::compile::stmt::RESULT_UNUSED != 0
-        || temp.is_some_and(|t| t != call.result)
         || targets[init + 1..=ip].contains(&true)
     {
         return None;
@@ -237,13 +277,82 @@ pub(super) fn constant_byte_table(
         (FastBuiltin::StrReplace, _) => ByteTable::ReplaceMiss(tables.pin(table)),
         _ => unreachable!(),
     };
-    Some((ip, input, plan))
+    Some(VirtualBuiltinCall {
+        init_ip: init,
+        do_ip: ip,
+        dispatch: BuiltinDispatch::Fast(builtin),
+        args: vec![VirtualArg::Op(input)],
+        preg_matches_cv: None,
+        byte_table: Some(plan),
+        produced_tmps,
+        inter_ops,
+        nested_user_call: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jit::method_jit::{analyze_virtual_builtin_calls, collect_jump_targets};
+
+    #[test]
+    fn translation_plans_follow_constant_sends_and_replay_substrings() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(vm.run_direct(r#"
+            class Alphabet {
+                const FROM = 'ABB';
+                const TO = 'xyz';
+                static function direct($s) { return strtr($s, self::FROM, self::TO); }
+                static function nested($s) { return strtr(substr($s, 1), Alphabet::FROM, Alphabet::TO); }
+                static function late($s) { return strtr($s, static::FROM, self::TO); }
+            }
+            class Other extends Alphabet { const FROM = 'BA'; }
+            for ($i = 0; $i < 180; ++$i) {
+                $a = Alphabet::direct('BA');
+                $b = Alphabet::nested('-AB');
+                $c = Alphabet::late('AB');
+            }
+            echo $a, $b, $c, Other::late('AB');
+            try { Alphabet::nested([]); } catch (TypeError $e) { echo 'type'; }
+        "#), 0);
+        assert_eq!(vm.take_output(), b"zxxzxzyxtype");
+        let ce = vm.find_class_noload(b"alphabet").unwrap();
+        for name in ["direct", "nested", "late"] {
+            let oa = ce.methods[name.as_bytes()].op_array().unwrap();
+            let mut tables = PinnedTables::default();
+            let calls = analyze_virtual_builtin_calls(
+                &vm,
+                oa,
+                Some(ce.id),
+                None,
+                &Default::default(),
+                &collect_jump_targets(oa),
+                &mut tables,
+                &mut Vec::new(),
+            );
+            let translation = calls
+                .values()
+                .find(|call| matches!(call.byte_table, Some(ByteTable::Translate(_))));
+            assert_eq!(translation.is_some(), name != "late", "{name}");
+            if name == "nested" {
+                let call = translation.unwrap();
+                let [
+                    VirtualInterOp::NestedBuiltin {
+                        builtin: FastBuiltin::Substr,
+                        dst_tmp,
+                        ..
+                    },
+                ] = call.inter_ops.as_slice()
+                else {
+                    panic!("substring must feed the table");
+                };
+                assert_eq!(call.produced_tmps, [*dst_tmp]);
+                assert!(call.args == [VirtualArg::Op(Operand::Tmp(*dst_tmp))]);
+            }
+        }
+    }
 
     #[test]
     fn only_immutable_byte_maps_skip_rule_collection() {
