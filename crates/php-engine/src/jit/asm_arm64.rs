@@ -1139,8 +1139,12 @@ impl Assembler {
 
     /// Emit function/method prologue saving FP/LR and X19..X28.
     pub(crate) fn emit_func_prologue(&mut self, frame_size: u32) {
-        self.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-        self.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        if frame_size <= 512 {
+            self.stp_pre(Reg::Fp, Reg::Lr, Reg::SpZr, -(frame_size as i32));
+        } else {
+            self.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+            self.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        }
         self.mov_sp(Reg::Fp, Reg::SpZr);
         self.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
         self.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
@@ -1156,8 +1160,12 @@ impl Assembler {
         self.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
         self.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
         self.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-        self.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-        self.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        if frame_size <= 504 {
+            self.ldp_post(Reg::Fp, Reg::Lr, Reg::SpZr, frame_size as i32);
+        } else {
+            self.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+            self.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        }
         self.ret();
     }
 

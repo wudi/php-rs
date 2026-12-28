@@ -967,8 +967,7 @@ fn emit_method_code(
             if MJ_SAVED_SP.is_none() {
                 a.str(start, SP, OFF_SAVED_SP);
             }
-            a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
-            store_lits(&mut a, MJ_SCR0);
+            store_lits(&mut a, oa.literals.as_ptr() as u64);
             if needs_header {
                 let heap = a.label();
                 let ready = a.label();
@@ -1022,8 +1021,7 @@ fn emit_method_code(
             a.mov(MJ_TIMEOUT, ARG3);
             store_fi_or_depth(&mut a, ARG4);
             store_out_ret(&mut a, ARG5);
-            a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
-            store_lits(&mut a, MJ_SCR0);
+            store_lits(&mut a, oa.literals.as_ptr() as u64);
             if needs_header {
                 // A zero-slot child at capacity starts one past the segment.
                 // The preceding byte is always inside it, even at sp == 0.
@@ -5888,23 +5886,27 @@ fn emit_method_code(
             a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
             a.bind(lbl_fe_skip);
         }
-        // Retire shared owners inline before handing any complex suffix to the VM.
-        emit_frameless_slot_cleanup(
-            &mut a,
-            abi,
-            num_slots,
-            lbl_stub_drop,
-            lbl_exit_frame_done_no_cleanup,
-        );
-        // Only returns that stayed native reduce the side-exit score.
-        #[cfg(feature = "jit-profile")]
-        a.region("return", None);
-        let offset = std::mem::offset_of!(FramelessMeta, exit_score) as u32;
-        a.mov_imm64(MJ_SCR3, meta_ptr as u64);
-        a.ldr_w(MJ_SCR0, MJ_SCR3, offset);
-        a.cbz_w(MJ_SCR0, lbl_exit_return_no_cleanup);
-        a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
-        a.str_w(MJ_SCR0, MJ_SCR3, offset);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // The last child has returned. Reuse its saved stack position
+            // for the metadata across any releases in the common epilogue.
+            let stubs = method_stubs(vm, true)?;
+            a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
+            a.mov_imm64(Reg::X28, meta_ptr as u64);
+            a.tail_call_abs(stubs.frameless_return?);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            emit_frameless_slot_cleanup(
+                &mut a,
+                abi,
+                Some(num_slots),
+                lbl_stub_drop,
+                lbl_exit_frame_done_no_cleanup,
+            );
+            a.mov_imm64(MJ_SCR3, meta_ptr as u64);
+            emit_return_score(&mut a, MJ_SCR3, lbl_exit_return_no_cleanup);
+        }
     }
     a.bind(lbl_exit_return_no_cleanup);
     #[cfg(feature = "jit-profile")]
@@ -5972,6 +5974,7 @@ pub(super) struct MethodStubs {
     release: usize,
     truth: [usize; 2],
     method_lookup: usize,
+    frameless_return: Option<usize>,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -6030,9 +6033,30 @@ fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> 
     a.mov_imm64(MJ_SCR2, 0);
     a.mov_imm64(MJ_SCR1, 0);
     a.ret();
+    let mut entries = vec![retain, release, borrowed, consumed, lookup];
+    if frameless {
+        // Tail entry with the original method frame and saved FP/LR intact.
+        // The VM owns complex suffixes, including destructor exceptions.
+        let cleanup = a.label();
+        entries.push(cleanup);
+        a.bind(cleanup);
+        let failed = a.label();
+        let success = a.label();
+        let finish = a.label();
+        emit_frameless_slot_cleanup(&mut a, abi, None, release, failed);
+        emit_return_score(&mut a, Reg::X28, success);
+        a.bind(success);
+        a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
+        a.b(finish);
+        a.bind(failed);
+        a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
+        a.bind(finish);
+        a.mov(RET1, MJ_TIMEOUT);
+        a.emit_func_epilogue(align_frame_size(FRAME_RAW_END));
+    }
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
-    let (code, offsets) = a.finish_with_labels(&[retain, release, borrowed, consumed, lookup])?;
+    let (code, offsets) = a.finish_with_labels(&entries)?;
     let (base, _size) = emit_code(code)?;
     #[cfg(feature = "jit-profile")]
     map.publish_stubs(
@@ -6050,6 +6074,7 @@ fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> 
         release: addr(1),
         truth: [addr(2), addr(3)],
         method_lookup: addr(4),
+        frameless_return: frameless.then(|| addr(5)),
     }))
 }
 
@@ -6142,22 +6167,33 @@ fn emit_refcount_stubs(
     }
 }
 
+/// Only a return that stayed native reduces the side-exit score.
+fn emit_return_score(a: &mut Assembler, meta: Reg, done: Label) {
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
+    let offset = std::mem::offset_of!(FramelessMeta, exit_score) as u32;
+    a.ldr_w(MJ_SCR0, meta, offset);
+    a.cbz_w(MJ_SCR0, done);
+    a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
+    a.str_w(MJ_SCR0, meta, offset);
+}
+
 /// Reset frameless slots in order. Leave any suffix requiring GC or
 /// destructors intact for the VM, including the first unhandled owner.
 fn emit_frameless_slot_cleanup(
     a: &mut Assembler,
     abi: &ZvalAbi,
-    num_slots: u32,
+    num_slots: Option<u32>,
     lbl_stub_drop: Label,
     lbl_dtor_exc: Label,
 ) {
-    if num_slots == 0 {
+    if num_slots == Some(0) {
         return;
     }
     #[cfg(feature = "jit-profile")]
     a.region("cleanup", None);
     a.mov(MJ_THIS, MJ_SLOTS);
-    a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
+
     let lbl_loop = a.label();
     let lbl_next = a.label();
     let lbl_write_undef = a.label();
@@ -6169,9 +6205,21 @@ fn emit_frameless_slot_cleanup(
     // Keep the entire first mixed group in the forward pass so owners and
     // the destructor fallback still see slots in their original order.
     const GROUP: u32 = 8;
-    if num_slots >= GROUP {
+    if let Some(count) = num_slots {
+        a.mov_imm64(MJ_THIS_PROPS, count as u64);
+    } else {
+        // The shared tail receives the live length in MJ_THIS_PROPS.
+        a.cbz(MJ_THIS_PROPS, lbl_done);
+        a.cmp_imm(MJ_THIS_PROPS, GROUP as u16);
+        a.b_cond(Cond::Lo, lbl_loop);
+    }
+    if num_slots.is_none_or(|n| n >= GROUP) {
         let trim = a.label();
-        a.slot_addr(MJ_SCR1, MJ_SLOTS, num_slots);
+        if let Some(count) = num_slots {
+            a.slot_addr(MJ_SCR1, MJ_SLOTS, count);
+        } else {
+            a.add_lsl(MJ_SCR1, MJ_SLOTS, MJ_THIS_PROPS, 4);
+        }
         a.bind(trim);
         a.sub_imm(MJ_SCR1, MJ_SCR1, (GROUP * 16) as u16);
         #[cfg(feature = "jit-profile")]
@@ -6184,11 +6232,13 @@ fn emit_frameless_slot_cleanup(
         #[cfg(feature = "jit-profile")]
         a.span(start, "guard");
         a.sub_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, GROUP as u16);
-        if num_slots >= 2 * GROUP {
+        if num_slots.is_none_or(|n| n >= 2 * GROUP) {
             a.cmp_imm(MJ_THIS_PROPS, GROUP as u16);
             a.b_cond(Cond::Hs, trim);
         }
-        if num_slots.is_multiple_of(GROUP) {
+        if num_slots.is_none() {
+            a.cbz(MJ_THIS_PROPS, lbl_done);
+        } else if num_slots.is_some_and(|n| n.is_multiple_of(GROUP)) {
             a.b(lbl_done);
         }
     }
@@ -12228,6 +12278,16 @@ fn emit_virtual_user_call(
     let lbl_post_call = a.label();
     let lbl_arm_ready = a.label();
 
+    // With a single fixed target both ABIs evaluate the same replayable
+    // arguments. Check the receiver first, then prepare the sends once
+    // before loading the live entry. Nested calls have their own commit
+    // point and a secondary resolver can change the argument layout.
+    let shared_sends = allow_framed_direct
+        && ucall.nested_user_call.is_none()
+        && ucall.megamorphic_method.is_none()
+        && ucall.arms.len() == 1
+        && ucall.arms[0].short_call.is_some();
+
     // On AArch64 a plain send sequence makes no calls between target
     // selection and BLR. Keep the publication load in X16 and the slot
     // count in SCR2 through the argument guards. Still save the count for
@@ -12238,7 +12298,7 @@ fn emit_virtual_user_call(
         && !is_dynamic_closure
         && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. })
         && ucall.nested_user_call.is_none()
-        && ucall.inter_ops.is_empty()
+        && (ucall.inter_ops.is_empty() || shared_sends)
         && ucall.builtin_leaf.is_none()
         && ucall.array_predicate.is_none()
         && ucall.args.iter().all(|arg| match arg {
@@ -12295,6 +12355,7 @@ fn emit_virtual_user_call(
     // the receiver in its final ABI register. Only the lookup and general
     // framed packet need a spill. A short bridge uses the caller's owner.
     let live_receiver = register_call
+        && ucall.inter_ops.is_empty()
         && matches!(
             ucall.receiver,
             UserCallReceiver::This | UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_)
@@ -12304,6 +12365,11 @@ fn emit_virtual_user_call(
                 .arms
                 .first()
                 .is_some_and(|arm| arm.short_call.is_some()));
+    let select_arm = |a: &mut Assembler, arm: UserCallArm| {
+        if !shared_sends {
+            emit_arm_entry(a, arm);
+        }
+    };
     let mut late_lookup = None;
     let emit_method_miss =
         |a: &mut Assembler, pinned_tables: &mut PinnedTables, lbl_mega_or_slow| {
@@ -12567,7 +12633,7 @@ fn emit_virtual_user_call(
                 a.mov_imm64(MJ_SCR0, 0);
                 a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             }
-            emit_arm_entry(a, arm);
+            select_arm(a, arm);
         }
         UserCallReceiver::This | UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_) => {
             let receiver =
@@ -12599,7 +12665,7 @@ fn emit_virtual_user_call(
                     let next = (idx + 1 < ucall.arms.len()).then(|| a.label());
                     a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                     a.b_cond(Cond::Ne, next.or(miss).unwrap_or(slow_init));
-                    emit_arm_entry(a, *arm);
+                    select_arm(a, *arm);
                     if let Some(next) = next {
                         a.b(lbl_arm_ready);
                         a.bind(next);
@@ -12728,10 +12794,39 @@ fn emit_virtual_user_call(
         }
         UserCallReceiver::NewObject { .. } => {
             let arm = ucall.arms[0];
-            emit_arm_entry(a, arm);
+            select_arm(a, arm);
         }
     }
     a.bind(lbl_arm_ready);
+    let lbl_abort_post_closure = if is_dynamic_closure {
+        a.label()
+    } else {
+        committed_miss.unwrap_or(lbl_abort)
+    };
+
+    let prepare_sends =
+        |a: &mut Assembler, pinned_consts: &mut Vec<Zval>, pinned_tables: &mut PinnedTables| {
+            emit_virtual_inter_ops(
+                a,
+                abi,
+                vm,
+                literals,
+                &ucall.inter_ops,
+                lbl_abort_post_closure,
+                pinned_consts,
+                pinned_tables,
+                lbl_stub_clone,
+                lbl_stub_drop,
+            );
+            for &arg in &ucall.args {
+                emit_guard_user_arg(a, abi, literals, arg, lbl_abort_post_closure);
+            }
+        };
+    if shared_sends {
+        prepare_sends(a, pinned_consts, pinned_tables);
+        emit_arm_entry(a, ucall.arms[0]);
+    }
+
     // Save `alloc_slots` into `OFF_ARGV` (and `callee_num_slots` / `callee_num_params` when surplus args are possible).
     if may_have_extra {
         a.and_mask(MJ_SCR0, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR3); // callee_num_slots
@@ -12750,29 +12845,8 @@ fn emit_virtual_user_call(
         a.str(MJ_SCR2, SP, OFF_ARGV);
     }
 
-    let lbl_abort_post_closure = if is_dynamic_closure {
-        a.label()
-    } else {
-        committed_miss.unwrap_or(lbl_abort)
-    };
-
-    // Execute any pure intermediate ops (producing `produced_tmps`) BEFORE checking args & bumping VmStack!
-    emit_virtual_inter_ops(
-        a,
-        abi,
-        vm,
-        literals,
-        &ucall.inter_ops,
-        lbl_abort_post_closure,
-        pinned_consts,
-        pinned_tables,
-        lbl_stub_clone,
-        lbl_stub_drop,
-    );
-
-    // Guard every positional argument is a plain defined non-ref value BEFORE bumping VmStack!
-    for &arg in &ucall.args {
-        emit_guard_user_arg(a, abi, literals, arg, lbl_abort_post_closure);
+    if !shared_sends {
+        prepare_sends(a, pinned_consts, pinned_tables);
     }
 
     // A resolved function or static method can expose its entire return
@@ -13211,20 +13285,8 @@ fn emit_virtual_user_call(
         if let Some(lbl_fd) = lbl_framed_direct {
             a.bind(lbl_fd);
             if ucall.nested_user_call.is_none() {
-                emit_virtual_inter_ops(
-                    a,
-                    abi,
-                    vm,
-                    literals,
-                    &ucall.inter_ops,
-                    lbl_abort,
-                    pinned_consts,
-                    pinned_tables,
-                    lbl_stub_clone,
-                    lbl_stub_drop,
-                );
-                for &arg in &ucall.args {
-                    emit_guard_user_arg(a, abi, literals, arg, lbl_abort);
+                if !shared_sends {
+                    prepare_sends(a, pinned_consts, pinned_tables);
                 }
                 if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
                     a.mov_imm64(ARG0, ce_ptr as u64);
@@ -13917,11 +13979,11 @@ fn load_out_ret(a: &mut Assembler, dst: Reg) {
     }
 }
 
-fn store_lits(a: &mut Assembler, src: Reg) {
-    if let Some(r) = MJ_LITS {
-        a.mov(r, src);
-    } else {
-        a.str(src, SP, OFF_LITS);
+fn store_lits(a: &mut Assembler, address: u64) {
+    let dst = MJ_LITS.unwrap_or(MJ_SCR0);
+    a.mov_imm64(dst, address);
+    if MJ_LITS.is_none() {
+        a.str(dst, SP, OFF_LITS);
     }
 }
 

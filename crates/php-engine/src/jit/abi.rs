@@ -5400,13 +5400,34 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     if *id != iter_tmp {
         return 2;
     }
-    let (key, value) = match iter {
+    // Keep the returned pair in its original storage. In particular, moving
+    // the nested SPL Option through a common (key, value) result splits the
+    // two tagged values into partial-word copies on AArch64.
+    let mut commit = |key: &mut Zval, value: &mut Zval| {
+        // Destructuring keeps the original element. Only CV assignment
+        // strips a reference, before displacing the previous owner.
+        if !dst_is_tmp && let Zval::Ref(reference) = value {
+            *value = reference.get();
+        }
+        std::mem::swap(&mut frame.slots[dst as usize], value);
+        // No callback has run since can_release_slot. A displaced object
+        // is still buffered and shared. Release it before assigning the key.
+        match std::mem::take(value) {
+            Zval::Obj(obj) => obj.drop_borrow(),
+            old => drop(old),
+        }
+        if keyed {
+            std::mem::swap(&mut frame.slots[key_slot as usize], key);
+        }
+    };
+    match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
-            let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
+            let mut fetched = arr.next_valid_entry(*pos, keyed);
+            let Some((next, key, value)) = &mut fetched else {
                 return 1;
             };
-            *pos = next;
-            (key, value)
+            *pos = *next;
+            commit(key, value);
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -5417,7 +5438,8 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) else {
+            let mut fetched = crate::builtins::spl_array::try_fetch_array(obj, first, keyed);
+            let Some(entry) = &mut fetched else {
                 // Reentrant iteration needs fresh destination lookups after
                 // callbacks. It cannot participate in a fused assignment.
                 if INITIAL || BIND_KEY || dst_is_tmp {
@@ -5433,24 +5455,9 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 }
                 return 1;
             };
-            (key, value)
+            commit(key, value);
         }
         _ => return 2,
-    };
-    // As in store_foreach_value, keep the original element for
-    // destructuring and dereference only on assignment to a CV.
-    let value = if dst_is_tmp { value } else { value.unref() };
-    // No callback has run since can_release_slot. A displaced object is
-    // already buffered and shared, so releasing the handle cannot add a
-    // root. Commit the value before the key, just like ordinary assignment.
-    let old = std::mem::replace(&mut frame.slots[dst as usize], value);
-    if let Zval::Obj(obj) = old {
-        obj.drop_borrow();
-    } else {
-        drop(old);
-    }
-    if keyed {
-        frame.slots[key_slot as usize] = key;
     }
     0
 }
