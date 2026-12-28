@@ -324,15 +324,16 @@ pub(super) unsafe extern "C" fn jit_store(
         || !plan.accepts(value)
         || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
         || vm.const_expr_loc.is_some()
-        || (plan.hook
-            && vm
-                .frames
-                .iter()
-                .rev()
-                .take(8)
-                .any(|f| f.func.hook.is_some()))
     {
         return 0;
+    }
+    if plan.hook {
+        // Bound the suffix once so each iteration only tests for a hook.
+        let frames = &vm.frames;
+        let recent = &frames[frames.len().saturating_sub(8)..];
+        if recent.iter().rev().any(|f| f.func.hook.is_some()) {
+            return 0;
+        }
     }
     if let Some((slot, expected)) = plan.condition
         && !matches!(receiver.ce.statics[slot].try_borrow().as_deref(), Ok(Zval::Bool(b)) if *b == expected)

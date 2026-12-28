@@ -3653,12 +3653,10 @@ unsafe fn run_direct_frame(
         && vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
         && let Some(fast_fn) = jit.fast_method_entry(scope_id)
     {
-        // Only the two empty sentinels can reach this path. Carry one
-        // bit across native entry instead of keeping a saved owner live.
+        // Both empty sentinels can be replaced without a drop. Keep a
+        // single native entry sequence and carry only the original tag.
         let restore_null = matches!(vm.nested_ret, Zval::Null);
-        if restore_null {
-            std::mem::forget(std::mem::take(&mut vm.nested_ret));
-        }
+        std::mem::forget(std::mem::take(&mut vm.nested_ret));
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -4719,49 +4717,48 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         }
         return 0;
     }
-    if argc == 1 && func.name.as_bytes() == b"microtime" {
-        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, 1) };
-        if let Zval::Bool(true) = raw_args[0] {
+    let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+    // Only inspect the function name for shapes with an exact shortcut.
+    match raw_args {
+        [Zval::Bool(true)] if func.name.as_bytes() == b"microtime" => {
             let d = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
             unsafe { out.write(Zval::Double(d.as_secs_f64())) };
             return 1;
         }
-    }
-    if argc == 2 && (func.name.as_bytes() == b"min" || func.name.as_bytes() == b"max") {
-        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, 2) };
-        if let (Zval::Long(a), Zval::Long(b)) = (raw_args[0], raw_args[1]) {
-            let r = if func.name.as_bytes() == b"min" {
-                (*a).min(*b)
-            } else {
-                (*a).max(*b)
+        [Zval::Long(a), Zval::Long(b)] => {
+            let result = match func.name.as_bytes() {
+                b"min" => Some((*a).min(*b)),
+                b"max" => Some((*a).max(*b)),
+                _ => None,
             };
-            unsafe { out.write(Zval::Long(r)) };
-            return 1;
+            if let Some(r) = result {
+                unsafe { out.write(Zval::Long(r)) };
+                return 1;
+            }
         }
+        _ => {}
     }
-    if let Some(fb) = func.fast_builtin() {
-        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
-        if !raw_args
+    if let Some(fb) = func.fast_builtin()
+        && !raw_args
             .iter()
             .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
-            && let Some(r) = vm.eval_fast_fused_builtin(fb, raw_args)
+        && let Some(r) = vm.eval_fast_fused_builtin(fb, raw_args)
+    {
+        if vm.exception.is_some()
+            || vm.exiting
+            || vm.bailout
+            || vm.abandoning
+            || vm.delayed_oom.is_some()
+            || crate::mem::overflow_pending()
+            || crate::builtins::pcntl::interrupt_pending()
         {
-            if vm.exception.is_some()
-                || vm.exiting
-                || vm.bailout
-                || vm.abandoning
-                || vm.delayed_oom.is_some()
-                || crate::mem::overflow_pending()
-                || crate::builtins::pcntl::interrupt_pending()
-            {
-                drop(r);
-                return 2;
-            }
-            unsafe { out.write(r) };
-            return 1;
+            drop(r);
+            return 2;
         }
+        unsafe { out.write(r) };
+        return 1;
     }
     let Some(h) = func.builtin_handler() else {
         if must_complete {
@@ -4775,7 +4772,6 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         }
         return 0;
     }
-    let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
     for (v, p) in raw_args.iter().zip(&func.params) {
         if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
             if must_complete {
