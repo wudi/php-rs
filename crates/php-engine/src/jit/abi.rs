@@ -4161,9 +4161,69 @@ pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot:
     ))
 }
 
-/// An omitted leaf cannot hide frame growth, a stack limit or an interrupt.
-/// Keep the checks on the live VM. The timer and signal flags have no
-/// public layout that a native code generator could safely address.
+/// The signal handler can only post an interrupt after pcntl sets up
+/// asynchronous delivery. Check the current request's pcntl slot in native
+/// code. While requests overlap, or after a request with pcntl state has
+/// ended, only the process-wide atomics in the Rust check are authoritative.
+/// The high bit is sticky, the remaining bits count live requests.
+#[cfg(target_arch = "aarch64")]
+pub(super) static SIGNAL_GUARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct SignalScope;
+
+#[cfg(target_arch = "aarch64")]
+impl SignalScope {
+    pub(crate) fn enter() -> Self {
+        SIGNAL_GUARD.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+
+    pub(crate) fn disable() {
+        SIGNAL_GUARD.fetch_or(1 << (usize::BITS - 1), std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for SignalScope {
+    fn drop(&mut self) {
+        SIGNAL_GUARD.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Compare an empty stack with a nonempty one. Only the length and
+/// capacity are zero in the empty header. Never probe uninitialized slots.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn frame_offsets(frames: &crate::vm::FrameStack) -> Option<(u32, u32)> {
+    use crate::vm::FrameStack;
+    static OFFSETS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    if let Some(offsets) = OFFSETS.get() {
+        return Some(*offsets);
+    }
+    if frames.is_empty() || frames.len() >= frames.capacity() || size_of::<FrameStack>() != 32 {
+        return None;
+    }
+    let words = |stack: &FrameStack| {
+        // SAFETY: OwnedVec contains only KernelVec. Its pointer, two
+        // usize fields, two flag bytes and six-byte allocation ticket
+        // occupy all 32 bytes, including in a new, unallocated stack.
+        unsafe { std::ptr::from_ref(stack).cast::<[usize; 4]>().read() }
+    };
+    let empty = words(&FrameStack::new());
+    let live = words(frames);
+    if empty.iter().filter(|&&v| v == 0).count() != 2 || !live.contains(&frames.as_ptr().addr()) {
+        return None;
+    }
+    let find = |v| {
+        (0..4)
+            .find(|&i| empty[i] == 0 && live[i] == v)
+            .map(|i| i as u32 * 8)
+    };
+    let offsets = (find(frames.len())?, find(frames.capacity())?);
+    Some(*OFFSETS.get_or_init(|| offsets))
+}
+
 #[inline(always)]
 pub(super) fn leaf_context_available(vm: &Vm<'_>) -> bool {
     #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
@@ -4176,7 +4236,12 @@ pub(super) fn leaf_context_available(vm: &Vm<'_>) -> bool {
 }
 
 pub(super) extern "C" fn jit_leaf_context(vm: &Vm<'_>) -> usize {
-    usize::from(leaf_context_available(vm))
+    let available = leaf_context_available(vm);
+    #[cfg(target_arch = "aarch64")]
+    if available {
+        vm.timer.needs_check.set(false);
+    }
+    usize::from(available)
 }
 
 pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize {

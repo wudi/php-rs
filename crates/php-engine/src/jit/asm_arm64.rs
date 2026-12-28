@@ -761,6 +761,11 @@ impl Assembler {
         self.emit(0xf940_0000 | ((offset / 8) << 10) | (rn.code() << 5) | rt.code());
     }
 
+    /// `LDAR Xt, [Xn]` (acquire load of an aligned atomic word).
+    pub(crate) fn ldar(&mut self, rt: Reg, rn: Reg) {
+        self.emit(0xc8df_fc00 | (rn.code() << 5) | rt.code());
+    }
+
     /// `STR Xt, [Xn, #off]` (unsigned offset, multiple of 8, up to 32760).
     pub(crate) fn str(&mut self, rt: Reg, rn: Reg, offset: u32) {
         debug_assert!(offset.is_multiple_of(8) && offset < 32768);

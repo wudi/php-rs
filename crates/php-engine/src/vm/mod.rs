@@ -504,6 +504,35 @@ pub type RecordedError = (i64, Vec<u8>, ZStr, u32);
 /// Contiguous VM frames with capacity accounted by their owner.
 pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 
+#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+pub(crate) const JIT_MAX_FRAMES: usize = calls::MAX_FRAMES;
+
+/// The timer is disarmed at construction. Any mutable access may arm it,
+/// so require a fresh check before omitting another frame.
+#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[derive(Default)]
+pub struct RequestTimer {
+    inner: crate::timer::ExecutionTimer,
+    pub(crate) needs_check: Cell<bool>,
+}
+
+#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+impl std::ops::Deref for RequestTimer {
+    type Target = crate::timer::ExecutionTimer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+impl std::ops::DerefMut for RequestTimer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.needs_check.set(true);
+        &mut self.inner
+    }
+}
+
 /// The active execution wrapper for a PHP request.
 pub struct Vm<'stack> {
     state: Option<Box<VmState>>,
@@ -525,6 +554,8 @@ pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 /// Request-owned data. Its address does not depend on the execution wrapper.
 pub struct VmState {
     pub(crate) request_identity: u64,
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    _signal_scope: crate::jit::abi::SignalScope,
     pub(crate) abandoning: bool,
     pub(crate) gc_scratch: crate::vm::gc::GcScratch,
     pub frames: FrameStack,
@@ -708,7 +739,10 @@ pub struct VmState {
     pub precision: i32,
     pub serialize_precision: i32,
     /// `EG(timeout_seconds)`/`EG(hard_timeout)` and the running deadline
+    #[cfg(not(all(not(target_os = "wasi"), target_arch = "aarch64")))]
     pub timer: crate::timer::ExecutionTimer,
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    pub timer: RequestTimer,
     pub main_file: ZStr,
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
@@ -1089,6 +1123,10 @@ impl Drop for Vm<'_> {
             }
         }
         let _invalidate = Invalidate(state.request_identity);
+        #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+        if state.ext.pcntl.is_some() {
+            crate::jit::abi::SignalScope::disable();
+        }
         let _persistent = crate::mem::pause();
         crate::compiled_cache::flush_local_hits();
         crate::metrics::record_vm_finish(crate::mem::peak_usage());
@@ -1177,6 +1215,8 @@ impl Vm<'_> {
             .expect("VM identity space exhausted");
         let state = VmState {
             request_identity,
+            #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+            _signal_scope: crate::jit::abi::SignalScope::enter(),
             abandoning: false,
             gc_scratch: Default::default(),
             frames: FrameStack::new(),

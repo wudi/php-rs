@@ -1614,7 +1614,7 @@ fn emit_method_code(
             let checked = checked_leaf
                 .take()
                 .and_then(|(at, label)| (at == ip).then_some(label));
-            emit_leaf_guard(&mut a, leaf.max_slots, slow, checked);
+            emit_leaf_guard(&mut a, vm, leaf.max_slots, slow, checked);
             if let Some(dst) = dst {
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
             }
@@ -7643,10 +7643,123 @@ fn emit_leaf_capacity(a: &mut Assembler, slots: u32, miss: Label) {
     }
 }
 
-fn emit_leaf_guard(a: &mut Assembler, slots: u32, miss: Label, checked: Option<Label>) {
-    a.mov(ARG0, MJ_VM);
+/// Guard the same live state as leaf_context_available. The VM owns the
+/// boxed state, including its frame vector header, across fiber transfers.
+#[cfg(target_arch = "aarch64")]
+fn emit_leaf_context(
+    a: &mut Assembler,
+    vm: &Vm<'_>,
+    signals: &std::sync::atomic::AtomicUsize,
+    ready: Label,
+    check: Label,
+) {
+    use crate::vm::VmState;
+    use std::mem::offset_of;
+    let Some((len, cap)) = super::abi::frame_offsets(&vm.frames) else {
+        return;
+    };
+    if !vm.timer.armed() {
+        vm.timer.needs_check.set(false);
+    }
+    // The string flags have 16 valid values. Verify at compile time that
+    // None uses an unused tag in the file field. Reading any padding
+    // here would fail constant evaluation.
+    const OOM_TAG: usize = offset_of!(crate::mem::DelayedOom, file);
+    const OOM_NONE: u8 = {
+        use crate::mem::DelayedOom;
+        assert!(size_of::<Option<DelayedOom>>() == size_of::<DelayedOom>());
+        let none = &None::<DelayedOom>;
+        // SAFETY: const evaluation checks initialization and bounds.
+        let tag = unsafe { std::ptr::from_ref(none).cast::<u8>().add(OOM_TAG).read() };
+        assert!(tag >= 16);
+        tag
+    };
+    const {
+        // The other optional fields are Box pointers with a guaranteed
+        // null representation. Verify the object handle and Arc as well.
+        const fn null_word<T>() -> bool {
+            assert!(size_of::<Option<T>>() == size_of::<usize>());
+            // SAFETY: const evaluation rejects uninitialized bytes.
+            unsafe {
+                std::ptr::from_ref(&std::mem::ManuallyDrop::new(None::<T>))
+                    .cast::<usize>()
+                    .read()
+                    == 0
+            }
+        }
+        assert!(null_word::<ZObj>());
+        assert!(null_word::<std::sync::Arc<crate::sandbox::SandboxPolicy>>());
+        #[cfg(feature = "ext-parallel")]
+        assert!(null_word::<std::sync::Arc<std::sync::atomic::AtomicBool>>());
+        assert!(size_of::<VmState>() <= 32768);
+    }
+    let base = std::ptr::from_ref::<VmState>(vm).addr();
+    a.mov_imm64(MJ_SCR0, base as u64);
+    let byte = |a: &mut Assembler, off: usize| {
+        if off < 4096 {
+            a.ldrb(MJ_SCR1, MJ_SCR0, off as u32);
+        } else {
+            a.mov_imm64(MJ_SCR1, (base + off) as u64);
+            a.ldrb(MJ_SCR1, MJ_SCR1, 0);
+        }
+    };
+    for off in [
+        offset_of!(VmState, exception),
+        offset_of!(VmState, sandbox),
+        offset_of!(VmState, ext.pcntl),
+        #[cfg(feature = "ext-parallel")]
+        offset_of!(VmState, parallel_interrupt),
+        #[cfg(feature = "ext-pcov")]
+        offset_of!(VmState, ext.pcov),
+        #[cfg(feature = "ext-xdebug")]
+        offset_of!(VmState, ext.xdebug),
+    ] {
+        a.ldr(MJ_SCR1, MJ_SCR0, off as u32);
+        a.cbnz(MJ_SCR1, check);
+    }
+    for off in [
+        offset_of!(VmState, exc_handler_call),
+        offset_of!(VmState, error_handler_call),
+        offset_of!(VmState, timer.needs_check),
+    ] {
+        byte(a, off);
+        a.cbnz_w(MJ_SCR1, check);
+    }
+    byte(a, offset_of!(VmState, delayed_oom) + OOM_TAG);
+    a.cmp_w_imm(MJ_SCR1, OOM_NONE.into());
+    a.b_cond(Cond::Ne, check);
+    let frames = offset_of!(VmState, frames) as u32;
+    a.ldr(MJ_SCR1, MJ_SCR0, frames + len);
+    a.ldr(MJ_SCR2, MJ_SCR0, frames + cap);
+    a.cmp(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Hs, check);
+    a.mov_imm64(MJ_SCR2, crate::vm::JIT_MAX_FRAMES as u64);
+    a.cmp(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Hs, check);
+    a.ldr(MJ_SCR1, MJ_SCR0, offset_of!(VmState, stack_limit) as u32);
+    // Near the limit keep the VM's own stack-position measurement.
+    a.sub_imm(MJ_SCR2, SP, 2048);
+    a.cmp(MJ_SCR2, MJ_SCR1);
+    a.b_cond(Cond::Ls, check);
+    a.mov_imm64(MJ_SCR0, vm.safepoint.as_ptr() as u64);
+    a.ldrb(MJ_SCR1, MJ_SCR0, 0);
+    a.cbnz_w(MJ_SCR1, check);
+    a.mov_imm64(MJ_SCR0, signals.as_ptr() as u64);
+    a.ldar(MJ_SCR1, MJ_SCR0);
+    a.cmp_imm(MJ_SCR1, 1);
+    a.b_cond(Cond::Eq, ready);
+}
+
+fn emit_leaf_guard(
+    a: &mut Assembler,
+    _vm: &Vm<'_>,
+    slots: u32,
+    miss: Label,
+    checked: Option<Label>,
+) {
     if slots > 128 {
         debug_assert!(checked.is_none());
+        a.mov(ARG0, MJ_VM);
         a.mov_imm64(ARG1, slots as u64);
         a.call_abs(
             CALL_TMP,
@@ -7654,11 +7767,17 @@ fn emit_leaf_guard(a: &mut Assembler, slots: u32, miss: Label, checked: Option<L
         );
         a.cbz(RET0, miss);
     } else {
+        let ready = checked.unwrap_or_else(|| a.label());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let check = a.label();
+            emit_leaf_context(a, _vm, &super::abi::SIGNAL_GUARD, ready, check);
+            a.bind(check);
+        }
+        a.mov(ARG0, MJ_VM);
         a.call_abs(CALL_TMP, super::abi::jit_leaf_context as *const () as usize);
         a.cbz(RET0, miss);
-        if let Some(entry) = checked {
-            a.bind(entry);
-        }
+        a.bind(ready);
         emit_leaf_capacity(a, slots, miss);
     }
 }
@@ -10115,9 +10234,125 @@ fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
     }
 }
 
+/// Integer division, single-byte ordinals and unchanged trims need no
+/// allocation or conversion. Keep the argument registers intact until
+/// every guard succeeds so the borrowed builtin can handle other inputs.
+#[cfg(target_arch = "aarch64")]
+fn emit_scalar_builtin(
+    a: &mut Assembler,
+    vm: &Vm<'_>,
+    builtin: FastBuiltin,
+    args: &[VirtualArg],
+    literals: &[Zval],
+    clone: Label,
+) -> Option<Label> {
+    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+    let trim = match (builtin, args) {
+        (FastBuiltin::Ord, [_]) | (FastBuiltin::Intdiv, [_, _]) => None,
+        (
+            FastBuiltin::Trim | FastBuiltin::Ltrim | FastBuiltin::Rtrim,
+            [_, VirtualArg::Op(Operand::Const(i))],
+        ) => {
+            let Zval::Str(chars) = literals.get(*i as usize)? else {
+                return None;
+            };
+            let [byte] = chars.as_bytes() else {
+                return None;
+            };
+            if *byte == b'.' {
+                return None;
+            }
+            Some(*byte)
+        }
+        _ => return None,
+    };
+    let abi = ZvalAbi::get();
+    let fallback = a.label();
+    let done = a.label();
+    a.mov_imm64(MJ_SCR0, std::ptr::from_ref(&vm.sandbox) as u64);
+    a.ldr(MJ_SCR1, MJ_SCR0, 0);
+    a.cbnz(MJ_SCR1, fallback);
+    a.mov_imm64(MJ_SCR0, vm.timer.needs_check.as_ptr() as u64);
+    a.ldrb(MJ_SCR1, MJ_SCR0, 0);
+    a.cbnz_w(MJ_SCR1, fallback);
+    if builtin != FastBuiltin::Intdiv {
+        a.ldrb(MJ_SCR0, ARG3, 0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
+        a.b_cond(Cond::Hs, fallback);
+        a.ldr(MJ_SCR1, ARG3, 8);
+        a.ldr_w(
+            MJ_SCR2,
+            MJ_SCR1,
+            std::mem::offset_of!(PhpStringHeader, len) as u32,
+        );
+        a.ldrb(
+            MJ_SCR0,
+            MJ_SCR1,
+            std::mem::offset_of!(PhpStringHeader, bin) as u32,
+        );
+        a.cmp_w_imm(MJ_SCR0, BUFFER_BIN.into());
+        a.b_cond(Cond::Eq, fallback);
+        if let Some(byte) = trim {
+            // A one-byte character list cannot form a range. A nonempty
+            // string with neither requested edge matching retains its
+            // original allocation. Only clone after the last guard.
+            a.cbz_w(MJ_SCR2, fallback);
+            if builtin != FastBuiltin::Rtrim {
+                a.ldrb(MJ_SCR0, MJ_SCR1, HEADER_SIZE as u32);
+                a.cmp_w_imm(MJ_SCR0, byte.into());
+                a.b_cond(Cond::Eq, fallback);
+            }
+            if builtin != FastBuiltin::Ltrim {
+                a.add(MJ_SCR1, MJ_SCR1, MJ_SCR2);
+                a.ldrb(MJ_SCR0, MJ_SCR1, HEADER_SIZE as u32 - 1);
+                a.cmp_w_imm(MJ_SCR0, byte.into());
+                a.b_cond(Cond::Eq, fallback);
+            }
+            a.mov_imm64(MJ_SCR0, vm.safepoint.as_ptr() as u64);
+            a.ldrb(MJ_SCR0, MJ_SCR0, 0);
+            a.cbnz_w(MJ_SCR0, fallback);
+            a.ldp(RET0, RET1, ARG3, 0);
+            a.bl(clone);
+            a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
+            a.b(done);
+            a.bind(fallback);
+            return Some(done);
+        }
+        a.cmp_w_imm(MJ_SCR2, 1);
+        a.b_cond(Cond::Ne, fallback);
+        a.ldrb(MJ_SCR2, MJ_SCR1, HEADER_SIZE as u32);
+    } else {
+        for arg in [ARG3, ARG4] {
+            a.ldrb(MJ_SCR0, arg, 0);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_long.into());
+            a.b_cond(Cond::Ne, fallback);
+        }
+        a.ldr(MJ_SCR0, ARG3, 8);
+        a.ldr(MJ_SCR1, ARG4, 8);
+        a.cbz(MJ_SCR1, fallback);
+        // Delegate -1 as well, since MIN / -1 raises ArithmeticError.
+        a.add_imm(MJ_SCR2, MJ_SCR1, 1);
+        a.cbz(MJ_SCR2, fallback);
+        a.sdiv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+    }
+    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+    a.stp(MJ_SCR0, MJ_SCR2, SP, OFF_SCRATCH_ZVAL as i32);
+    a.b(done);
+    a.bind(fallback);
+    Some(done)
+}
+
 /// Top-level and nested calls share the same borrowed argument layout.
 /// Callers guard property access and keep all inputs live through the call.
-fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg], abort: Label) {
+fn emit_fast_builtin(
+    a: &mut Assembler,
+    _vm: &Vm<'_>,
+    _literals: &[Zval],
+    _clone: Label,
+    builtin: FastBuiltin,
+    args: &[VirtualArg],
+    abort: Label,
+) {
     debug_assert!((1..=5).contains(&args.len()));
     let projected = args.iter().enumerate().find_map(|(index, arg)| match arg {
         VirtualArg::ThisDim { key, .. } => Some((index, *key)),
@@ -10133,11 +10368,17 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
         for (&arg, reg) in args.iter().zip([ARG3, ARG4, ARG5]) {
             emit_varg_ptr(a, arg, reg);
         }
+        #[cfg(target_arch = "aarch64")]
+        let done = emit_scalar_builtin(a, _vm, builtin, args, _literals, _clone);
         a.mov(ARG0, MJ_VM);
         a.mov_imm64(ARG1, (builtin as u8) as u64);
         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, abort);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(done) = done {
+            a.bind(done);
+        }
         return;
     }
     for (idx, &arg) in args.iter().enumerate() {
@@ -10257,7 +10498,7 @@ fn emit_virtual_inter_ops(
                 a.bind(done);
             }
             VirtualInterOp::Leaf(leaf, dst) => {
-                emit_leaf_guard(a, leaf.max_slots, lbl_abort, None);
+                emit_leaf_guard(a, vm, leaf.max_slots, lbl_abort, None);
                 emit_inlined_leaf_call::<true>(
                     a,
                     abi,
@@ -10545,7 +10786,7 @@ fn emit_virtual_inter_ops(
                     );
                 }
                 emit_final_arithmetic(a, abi, literals, args, lbl_abort);
-                emit_fast_builtin(a, *builtin, args, lbl_abort);
+                emit_fast_builtin(a, vm, literals, lbl_stub_clone, *builtin, args, lbl_abort);
                 if replace {
                     emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, *dst_tmp, lbl_stub_drop);
                 }
@@ -11062,7 +11303,15 @@ fn emit_virtual_builtin_call(
             unreachable!()
         };
         let resume = make_slow(a, slow_sites, inner.do_ip + 1, vcall.do_ip + 1);
-        emit_fast_builtin(a, builtin, &vcall.args, resume);
+        emit_fast_builtin(
+            a,
+            vm,
+            literals,
+            lbl_stub_clone,
+            builtin,
+            &vcall.args,
+            resume,
+        );
         let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
         a.load_scratch(RET0, RET1);
         if arg == dst {
@@ -11130,7 +11379,15 @@ fn emit_virtual_builtin_call(
                 .iter()
                 .any(|arg| matches!(arg, VirtualArg::ThisDim { .. }))
             {
-                emit_fast_builtin(a, builtin, &vcall.args, lbl_abort);
+                emit_fast_builtin(
+                    a,
+                    vm,
+                    literals,
+                    lbl_stub_clone,
+                    builtin,
+                    &vcall.args,
+                    lbl_abort,
+                );
             } else if let Some(table) = vcall.byte_table {
                 emit_byte_table::<false>(a, builtin, table, vcall.args[0], lbl_abort);
             } else if let Some(matches_cv) = vcall.preg_matches_cv {
@@ -11313,7 +11570,15 @@ fn emit_virtual_builtin_call(
                 a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
                 a.cbz(RET0, lbl_abort);
             } else {
-                emit_fast_builtin(a, builtin, &vcall.args, lbl_abort);
+                emit_fast_builtin(
+                    a,
+                    vm,
+                    literals,
+                    lbl_stub_clone,
+                    builtin,
+                    &vcall.args,
+                    lbl_abort,
+                );
             }
         }
     }
@@ -15972,6 +16237,87 @@ fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn native_leaf_guard_reads_live_request_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let func = vm.find_function(b"strlen").unwrap();
+        let frame = || crate::vm::Frame::new(func.clone(), None);
+        vm.frames.reserve_exact(2);
+        vm.frames.push(frame());
+        // Other tests can run requests concurrently. Isolate the process
+        // guard while exercising the exact emitted loads and branches.
+        let signals = AtomicUsize::new(1);
+        let mut a = Assembler::new();
+        let ready = a.label();
+        let check = a.label();
+        emit_leaf_context(&mut a, &vm, &signals, ready, check);
+        a.bind(check);
+        a.mov_imm64(RET0, 0);
+        a.ret();
+        a.bind(ready);
+        a.mov_imm64(RET0, 1);
+        a.ret();
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the stub only uses caller-saved registers and returns
+        // one word. The VM, code lease and atomic outlive every invocation.
+        let run: extern "C" fn() -> usize = unsafe { std::mem::transmute(entry) };
+        assert_eq!(run(), 1);
+        signals.store(2, Ordering::Release);
+        assert_eq!(run(), 0);
+        signals.store(1, Ordering::Release);
+        vm.ext.pcntl_mut();
+        assert_eq!(run(), 0);
+        vm.ext.pcntl = None;
+        vm.sandbox = Some(Default::default());
+        assert_eq!(run(), 0);
+        vm.sandbox = None;
+        vm.stack_limit = usize::MAX;
+        assert_eq!(run(), 0);
+        vm.stack_limit = 0;
+        vm.exc_handler_call = true;
+        assert_eq!(run(), 0);
+        vm.exc_handler_call = false;
+        vm.error_handler_call = true;
+        assert_eq!(run(), 0);
+        vm.error_handler_call = false;
+        vm.exception = Some(ZObj::new_unregistered_for_probe(
+            vm.find_class_noload(b"stdclass").unwrap(),
+            vec![],
+        ));
+        assert_eq!(run(), 0);
+        vm.exception = None;
+        vm.delayed_oom = Some(crate::mem::DelayedOom {
+            tried: 1,
+            limit: 1,
+            file: crate::zval::ZStr::empty(),
+            line: 1,
+        });
+        assert_eq!(run(), 0);
+        vm.delayed_oom = None;
+        for bit in [crate::safepoint::DTORS, crate::safepoint::OVERFLOW] {
+            vm.safepoint.set(bit);
+            assert_eq!(run(), 0);
+            vm.safepoint.set(0);
+        }
+        assert_eq!(run(), 1);
+        vm.timer.set_timeout(60);
+        assert_eq!(run(), 0);
+        assert_eq!(super::super::abi::jit_leaf_context(&vm), 0);
+        vm.timer.set_timeout(0);
+        assert_eq!(run(), 0);
+        assert_eq!(super::super::abi::jit_leaf_context(&vm), 1);
+        assert_eq!(run(), 1);
+        while vm.frames.len() < vm.frames.capacity() {
+            vm.frames.push(frame());
+        }
+        assert_eq!(run(), 0);
+        vm.frames.reserve_exact(4);
+        assert_eq!(run(), 1);
+    }
 
     #[test]
     fn packed_property_arguments_preserve_values_and_fallbacks() {
