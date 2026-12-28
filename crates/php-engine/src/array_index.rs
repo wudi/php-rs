@@ -26,7 +26,7 @@ pub(super) struct HashIndex {
     used: u32,
 }
 
-/// Valid only until the next mutation of this index.
+/// The slot is valid until the next mutation. The tag survives compaction.
 pub(super) struct Vacancy {
     // Both the probe capacity and the stored hash tag fit in 32 bits.
     // Carry the occupancy change through COW along with the position.
@@ -186,11 +186,11 @@ impl HashIndex {
     }
 
     #[inline]
-    pub(super) fn insert_vacant(&mut self, vacant: Vacancy, value: u32) {
-        // Growth replaces the slots. Apply the usual threshold even when
-        // the vacancy itself was a tombstone.
+    pub(super) fn insert_probed(&mut self, vacant: Vacancy, value: u32, compacted: bool) {
+        // Compaction and growth invalidate the slot. Both can reuse the
+        // low 32 bits of the original hash for the new probe.
         let hash = u64::from(vacant.tag);
-        if self.needs_rehash() {
+        if compacted || self.needs_rehash() {
             self.insert_unique(hash, value);
             return;
         }
@@ -437,7 +437,7 @@ mod tests {
             let vacant = source.find_or_vacant(tag, |_| false).unwrap_err();
             assert_eq!(vacant.empty, tag != hash);
             let mut copy = source.duplicate(true);
-            copy.insert_vacant(vacant, 6);
+            copy.insert_probed(vacant, 6, false);
             assert_eq!(copy.slot_count(), 16);
             assert_eq!(copy.find(tag, |&pos| pos == 6), Some(6));
             assert_eq!(source.find(tag, |&pos| pos == 6), None);
@@ -457,11 +457,11 @@ mod tests {
         assert_eq!(index.find_or_vacant(hash, |pos| pos == 4).ok(), Some(4));
         let vacancy = index.find_or_vacant(hash, |_| false).unwrap_err();
         assert_eq!(vacancy.slot, 0);
-        index.insert_vacant(vacancy, 5);
+        index.insert_probed(vacancy, 5, false);
         assert_eq!((index.live, index.used), (5, 5));
         for pos in 6..8 {
             let vacancy = index.find_or_vacant(hash, |_| false).unwrap_err();
-            index.insert_vacant(vacancy, pos);
+            index.insert_probed(vacancy, pos, false);
         }
         assert_eq!(index.slot_count(), 16);
         assert_eq!((index.live, index.used), (7, 7));

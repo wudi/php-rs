@@ -139,20 +139,46 @@ impl ArrayStorage {
         }
     }
 
+    /// Moving the body out of line is permanent, even after the last
+    /// writable location expires. Only the table may still own the cell.
+    #[inline]
+    fn local_cell(&self) -> Option<&RefCell<ArrayBody>> {
+        let Some(cell) = self.shared.get() else {
+            return Some(&self.inline);
+        };
+        if Rc::strong_count(cell) != 1 {
+            return None;
+        }
+        match Rc::weak_count(cell) {
+            0 => Some(cell),
+            1 => {
+                // Bucket tokens hold weak links to the storage, which in
+                // turn keeps one weak link to the body. Discount that link
+                // only if the storage is private and no token survives.
+                let body = cell.try_borrow().ok()?;
+                let storage = body.bucket_storage.as_ref()?;
+                if Rc::strong_count(storage) != 1 || Rc::weak_count(storage) != 0 {
+                    return None;
+                }
+                let source = storage.source.try_borrow().ok()?;
+                (source.as_ref()?.as_ptr() == Rc::as_ptr(cell)).then_some(cell)
+            }
+            _ => None,
+        }
+    }
+
     /// Destruction may run while another owner is editing this table.
     /// Treat a busy or externally writable body as potentially nested.
     #[inline]
     pub(super) fn is_leaf(&self) -> bool {
-        self.inline_without(ArrayBody::MAY_HAVE_NESTED_ARR)
+        self.local_without(ArrayBody::MAY_HAVE_NESTED_ARR)
     }
 
     #[inline]
-    fn inline_without(&self, flags: u8) -> bool {
-        self.shared.get().is_none()
-            && self
-                .inline
-                .try_borrow()
-                .is_ok_and(|body| !body.has_flag(flags))
+    fn local_without(&self, flags: u8) -> bool {
+        self.local_cell()
+            .and_then(|cell| cell.try_borrow().ok())
+            .is_some_and(|body| !body.has_flag(flags))
     }
 
     pub(super) fn borrow_mut(&self) -> RefMut<'_, ArrayBody> {
@@ -523,7 +549,7 @@ impl ZArray {
     #[inline]
     pub(crate) fn has_only_scalars(&self) -> bool {
         self.body
-            .inline_without(ArrayBody::MAY_HAVE_COMPLEX_VAL | ArrayBody::HAS_PROMOTED_SLOT)
+            .local_without(ArrayBody::MAY_HAVE_COMPLEX_VAL | ArrayBody::HAS_PROMOTED_SLOT)
     }
 
     scalar_queries! {
@@ -842,11 +868,8 @@ impl ZArray {
     pub(crate) fn jit_packed_slice_ptr(
         &self,
     ) -> Option<(*mut crate::array_storage::ArraySlot<Zval>, usize)> {
-        if self.body.shared.get().is_some() {
-            return None;
-        }
-        let mut body = self.body.inline.try_borrow_mut().ok()?;
-        if body.storage_flags.get() & 1 != 0 {
+        let mut body = self.body.local_cell()?.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 || body.has_flag(ArrayBody::NATIVE_ALIAS) {
             return None;
         }
         let ArrayData::Packed(slots) = &mut body.data else {
@@ -860,7 +883,9 @@ impl ZArray {
     }
 
     /// Expose a read-only raw `ArraySlot<Zval>` slice pointer for a JIT
-    /// `foreach` (by-value) loop whose iterator owns an `ArrayHandle` clone.
+    /// `foreach` (by-value) loop. The iterator retains the handle even when
+    /// it consumes a temporary. Other PHP owners must separate before a
+    /// write, so only escaped locations and native aliases can bypass COW.
     /// Returns `(data_ptr, len, is_hash)`:
     /// - `is_hash == false`: `Packed`, stride = 16 bytes (`<< 4`), `data_ptr = &slots[0]`
     /// - `is_hash == true`: `Hash`, stride = 32 bytes (`<< 5`), `data_ptr = &buckets[0].val`
@@ -870,10 +895,7 @@ impl ZArray {
     ))]
     #[inline]
     pub(crate) fn jit_fe_read_slice_ptr(&self) -> Option<(*const u8, usize, bool)> {
-        if self.body.shared.get().is_some() {
-            return None;
-        }
-        let body = self.body.inline.try_borrow().ok()?;
+        let body = self.body.local_cell()?.try_borrow().ok()?;
         if body.has_flag(ArrayBody::NATIVE_ALIAS) {
             return None;
         }
@@ -896,7 +918,7 @@ impl ZArray {
     }
 
     /// Expose the raw `ArraySlot<Zval>` pointer for an existing string-keyed
-    /// bucket in inline storage (for loop-invariant dynamic property overwrites).
+    /// bucket in private storage (for loop-invariant dynamic property overwrites).
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -906,11 +928,8 @@ impl ZArray {
         &mut self,
         name: &ZStr,
     ) -> Option<*mut crate::array_storage::ArraySlot<Zval>> {
-        if self.body.shared.get().is_some() {
-            return None;
-        }
-        let mut body = self.body.inline.try_borrow_mut().ok()?;
-        if body.storage_flags.get() & 1 != 0 {
+        let mut body = self.body.local_cell()?.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 || body.has_flag(ArrayBody::NATIVE_ALIAS) {
             return None;
         }
         let pos = body.find_zstr_pos(name)?;
@@ -981,10 +1000,13 @@ impl ZArray {
     ))]
     #[inline]
     pub(crate) fn try_reinsert_zstr(&mut self, key: &ZStr) -> Option<Zval> {
-        if self.body.shared.get().is_some() {
-            return None;
-        }
-        let body = self.body.inline.get_mut();
+        let mut shared;
+        let body = if self.body.shared.get().is_some() {
+            shared = self.body.local_cell()?.try_borrow_mut().ok()?;
+            &mut *shared
+        } else {
+            self.body.inline.get_mut()
+        };
         if body
             .has_flag(ArrayBody::NATIVE_ALIAS | ArrayBody::HAS_PROMOTED_SLOT | ArrayBody::IMMUTABLE)
         {
@@ -1047,14 +1069,15 @@ impl ZArray {
                 shared = cell.borrow_mut();
                 &mut *shared
             } else {
-                let body = self.body.inline.get_mut();
-                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
-                body
+                self.body.inline.get_mut()
             };
             let pos = match body.probe_string_write(key) {
                 Ok(pos) => pos,
                 Err(vacant) => {
                     let v = val();
+                    if v.is_ref() {
+                        body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+                    }
                     body.insert_probed(Key::Str(key.clone()), v, vacant);
                     return true;
                 }
@@ -1071,6 +1094,11 @@ impl ZArray {
             let value = val();
             let flags = ArrayBody::value_flags(&value);
             let old = slot.displace(value);
+            // Neither a rejected write nor a known non-reference can
+            // invalidate a negative scan. No mutable slot escapes here.
+            if flags & ArrayBody::MAY_HAVE_DIRECT_REFS != 0 {
+                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+            }
             body.set_flag(flags);
             old
         };
@@ -2114,6 +2142,126 @@ mod scalar_tests {
     use crate::zval::ZRef;
 
     #[test]
+    fn escaped_leaf_requires_private_storage_and_an_available_borrow() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::from_list(vec![Zval::Long(1)]);
+        let token = table.escaping_bucket_token(0);
+        let second = token.clone();
+        drop(token);
+        assert!(!table.body.is_leaf());
+        assert!(!table.has_only_scalars());
+        drop(second);
+        let cell = table.body.shared.get().unwrap();
+        assert_eq!(Rc::weak_count(cell), 1);
+        assert!(table.has_only_scalars());
+        let other = cell.clone();
+        assert!(!table.body.is_leaf());
+        drop(other);
+        let weak = Rc::downgrade(cell);
+        assert!(!table.body.is_leaf());
+        drop(weak);
+        let edit = cell.borrow_mut();
+        assert!(!table.body.is_leaf());
+        drop(edit);
+        assert!(table.body.is_leaf());
+        table.push(Zval::new_arr());
+        assert!(!table.body.is_leaf());
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn foreach_views_survive_separation_after_the_last_location_expires() {
+        let _request = crate::RequestGuard::begin();
+        for hash in [false, true] {
+            let reference = ZRef::new(Zval::Long(1));
+            let mut table = ZArray::from_list(vec![Zval::Ref(reference.clone()), Zval::Long(2)]);
+            if hash {
+                table.make_hash();
+            }
+            let mut owner = crate::array::ArrayHandle::new(table);
+            let token = owner.escaping_bucket_token(0);
+            assert!(owner.jit_fe_read_slice_ptr().is_none());
+            assert!(owner.jit_packed_slice_ptr().is_none());
+            drop(token);
+            let view = owner.jit_fe_read_slice_ptr().unwrap();
+            assert_eq!((view.1, view.2), (2, hash));
+            assert_eq!(owner.jit_packed_slice_ptr().is_some(), !hash);
+            let snapshot = owner.clone();
+            let writer = crate::array::ArrayHandle::make_mut(&mut owner);
+            writer.remove(&Key::Int(1));
+            for n in 0..32 {
+                writer.push(Zval::Long(n));
+            }
+            drop(reference.set(Zval::Long(9)));
+            assert_eq!(snapshot.jit_fe_read_slice_ptr(), Some(view));
+            assert!(matches!(
+                snapshot.next_valid_entry(0, false),
+                Some((1, _, Zval::Long(9)))
+            ));
+            assert!(matches!(
+                snapshot.get_int(1).as_deref(),
+                Some(Zval::Long(2))
+            ));
+            let alias = snapshot.native_alias();
+            assert!(alias.jit_fe_read_slice_ptr().is_none());
+            assert!(alias.jit_packed_slice_ptr().is_none());
+        }
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn retired_bucket_allocation_no_longer_blocks_views() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::from_list(vec![Zval::Long(1)]);
+        let retired = table.escaping_bucket_token(0);
+        for n in 1..=8 {
+            table.push(Zval::Long(n));
+        }
+        assert_eq!(Rc::weak_count(table.body.shared.get().unwrap()), 0);
+        assert!(retired.query(|_| ()).is_none());
+        assert_eq!(table.jit_packed_slice_ptr().unwrap().1, 9);
+        let cell = table.body.shared.get().unwrap();
+        let weak = Rc::downgrade(cell);
+        assert!(table.jit_fe_read_slice_ptr().is_none());
+        drop(weak);
+        let edit = cell.borrow_mut();
+        assert!(table.jit_fe_read_slice_ptr().is_none());
+        drop(edit);
+        assert_eq!(table.jit_fe_read_slice_ptr().unwrap().1, 9);
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_writes_invalidate_negative_scans_only_for_references() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"field");
+        for replace in [false, true] {
+            let mut table = ZArray::new();
+            table.for_each_direct_ref(|_| unreachable!());
+            if replace {
+                assert!(table.try_set_zstr_releasable(&key, || Zval::Long(1), |_| true));
+                assert!(!table.try_set_zstr_releasable(&key, || panic!(), |_| false));
+                assert!(table.try_set_zstr_releasable(&key, || Zval::Null, |_| true));
+                assert!(table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+            }
+            let r = ZRef::new(Zval::Long(2));
+            assert!(table.try_set_zstr_releasable(&key, || Zval::Ref(r.clone()), |_| true));
+            let mut seen = false;
+            table.for_each_direct_ref(|found| seen = ZRef::ptr_eq(&r, found));
+            assert!(seen);
+        }
+    }
+
+    #[test]
     fn dense_hash_cursor_preserves_a_read_past_the_end_and_clamps_an_advance() {
         let mut table = ZArray::new();
         table.set(Key::from("field"), Zval::Long(1));
@@ -2222,6 +2370,11 @@ mod scalar_tests {
                 ("last".into(), Zval::Bool(true)),
             ],
         );
+        let token = table.escaping_bucket_token(1);
+        assert!(table.jit_string_bucket_ptr(&new).is_none());
+        assert!(table.try_reinsert_zstr(&new).is_none());
+        drop(token);
+        assert!(table.jit_string_bucket_ptr(&new).is_some());
         assert!(table.try_reinsert_zstr(&"last".into()).is_none());
         assert!(table.try_reinsert_zstr(&"ref".into()).is_none());
         assert!(matches!(

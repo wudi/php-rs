@@ -162,8 +162,9 @@ impl ArraySlot<crate::array::Key> {
     /// Unpromoted buckets have no shared key version to retire.
     #[inline(always)]
     pub(crate) fn release_inline_key(self) {
-        if self.counted_string_key().is_some() {
-            drop(self);
+        debug_assert!(self.is_inline_key());
+        if let Repr::Inline(crate::array::Key::Str(text)) = self.0 {
+            drop(text);
         } else {
             std::mem::forget(self);
         }
@@ -259,36 +260,35 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
-    /// Select the value owner before releasing the key. Only the handle
-    /// needs to survive a final key release, and unwinding still drops it.
+    /// Keep the key alive through the value release, including on unwind.
     #[inline(always)]
     pub(crate) fn release_with_key(self, key: ArraySlot<crate::array::Key>) {
         use crate::zval::Zval;
         match self.0 {
             Repr::Inline(Zval::Obj(object)) => {
-                key.release_inline_key();
-                drop(object);
+                // An unbuffered owner still has to notify the collector.
+                // Check each occurrence, since the last one can be final.
+                if object.is_buffered_and_shared() {
+                    object.drop_borrow();
+                } else {
+                    drop(object);
+                }
             }
-            Repr::Inline(Zval::Str(text)) => {
-                key.release_inline_key();
-                drop(text);
-            }
+            Repr::Inline(Zval::Str(text)) => drop(text),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
             )
             | Repr::Hole => {
-                // Nothing needs to survive the potentially final key release.
                 std::mem::forget(self);
-                key.release_inline_key();
             }
-            _ => self.release_other_leaf(key),
+            _ => self.release_other_leaf(),
         }
+        key.release_inline_key();
     }
 
     // Keep resource and indirect-property drop glue outside the bucket loop.
     #[inline(never)]
-    fn release_other_leaf(self, key: ArraySlot<crate::array::Key>) {
-        key.release_inline_key();
+    fn release_other_leaf(self) {
         drop(self);
     }
 

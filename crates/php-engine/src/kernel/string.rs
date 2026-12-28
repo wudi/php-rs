@@ -180,10 +180,10 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
         match len {
             65.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
             0 => {}
-            1..=3 => {
-                *dst = src[0];
-                *dst.add(len / 2) = src[len / 2];
-                *dst.add(len - 1) = src[len - 1];
+            1 => *dst = src[0],
+            2..=3 => {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 2);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 2), dst.add(len - 2), 2);
             }
             4..=7 => {
                 ptr::copy_nonoverlapping(src.as_ptr(), dst, 4);
@@ -642,8 +642,14 @@ impl StringHandle {
     #[inline]
     fn prepare_in_place(&mut self, min_cap: usize, exact: bool) -> Result<(), usize> {
         let h = self.header();
+        let unique = !self.is_immortal() && h.rc.get() == 1;
+        // An exact detach never needs the source allocation's capacity
+        // (stored before the header for large strings).
+        if exact && !unique {
+            return Err(min_cap);
+        }
         let capacity = self.inline_capacity();
-        if !self.is_immortal() && h.rc.get() == 1 && (h.bin == BUFFER_BIN || capacity >= min_cap) {
+        if unique && (h.bin == BUFFER_BIN || capacity >= min_cap) {
             h.invalidate_content();
             self.flags = StringViewFlags::Plain;
             return Ok(());

@@ -552,8 +552,8 @@ impl ArrayBody {
     // Keep the allocation and partial-copy unwind guards off the empty path.
     #[inline(never)]
     fn copy_nonempty(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
-        let no_refs =
-            self.has_flag(Self::NO_DIRECT_REFS) || !self.has_flag(Self::MAY_HAVE_DIRECT_REFS);
+        let no_refs = self.flags.get() & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
+            != Self::MAY_HAVE_DIRECT_REFS;
         let data = match &self.data {
             ArrayData::Packed(slots) => {
                 if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
@@ -579,11 +579,11 @@ impl ArrayBody {
                 // replacing holes at the tail. Keep PHP's capacity intact.
                 let used = buckets.len();
                 let holes = used - self.n_live as usize;
-                let capacity = if holes == 0 && !inserting {
-                    used
+                let capacity = if holes == 0 {
+                    used + usize::from(inserting && used < self.bucket_capacity())
                 } else {
                     used + holes
-                        .clamp(usize::from(inserting), 8)
+                        .min(8)
                         .min(self.bucket_capacity().saturating_sub(used))
                 };
                 let copy = if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
@@ -708,6 +708,11 @@ impl Default for ZArray {
 impl Drop for ArrayBody {
     fn drop(&mut self) {
         self.bucket_storage = None;
+        // Escaped bodies leave an empty placeholder. Iterative descent
+        // also moves the whole bucket buffer out before dropping its shell.
+        if self.data.len() == 0 {
+            return;
+        }
         if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
             match &mut self.data {
                 ArrayData::Packed(slots) => slots.clear_scalars_no_drop(),
@@ -725,6 +730,14 @@ impl Drop for ArrayBody {
         }
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
+            ArrayData::Hash(buckets, _) if plain => {
+                // Walk in bucket order, retaining the remaining owners on
+                // unwind. No object, resource or read version can occur here.
+                for Bucket { key, val } in std::mem::take(buckets) {
+                    val.release_plain();
+                    key.release_inline_key();
+                }
+            }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
                 for slot in &mut *slots {
@@ -760,7 +773,6 @@ impl ArrayBody {
         // final release actually needs iterative descent.
         let promoted = self.has_flag(Self::HAS_PROMOTED_SLOT);
         match &mut self.data {
-            ArrayData::Packed(slots) if slots.is_empty() => {}
             ArrayData::Packed(slots) => {
                 let mut rest = std::mem::take(slots).into_iter();
                 if let Some(child) = DropIter::next_packed(&mut rest) {
@@ -1679,24 +1691,8 @@ impl ArrayBody {
         key: &ZStr,
     ) -> Result<u32, index::Vacancy> {
         let hash = key.array_hash();
-        // Probe tags alone, including past tombstones. Only a matching
-        // tag needs a bucket load. A false match must restart at home to
-        // recover the first tombstone if the complete key is absent.
-        let pos = index.find_or_vacant(hash, |_| true)?;
-        if Self::matches_string_key(&buckets[pos as usize], key, hash) {
-            Ok(pos)
-        } else {
-            Self::probe_tag_collision(buckets, index, key, hash)
-        }
-    }
-
-    #[cold]
-    fn probe_tag_collision(
-        buckets: &[Bucket],
-        index: &HashIndex,
-        key: &ZStr,
-        hash: u64,
-    ) -> Result<u32, index::Vacancy> {
+        // Keep the first vacancy even when a later tag collides. Only
+        // matching tags require a key comparison.
         index.find_or_vacant(hash, |p| {
             Self::matches_string_key(&buckets[p as usize], key, hash)
         })
@@ -1715,12 +1711,10 @@ impl ArrayBody {
     fn insert_string_at(&mut self, name: ZStr, value: Zval, slot: index::Vacancy) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
         self.note_val(&value);
-        if self.maybe_compact() {
-            let hash = name.array_hash();
-            return self
-                .append_hash_bucket(Key::Str(name), value, |ix, pos| ix.insert_unique(hash, pos));
-        }
-        self.append_hash_bucket(Key::Str(name), value, |ix, pos| ix.insert_vacant(slot, pos))
+        let compacted = self.maybe_compact();
+        self.append_hash_bucket(Key::Str(name), value, |ix, pos| {
+            ix.insert_probed(slot, pos, compacted)
+        })
     }
 
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
