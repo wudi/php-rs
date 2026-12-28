@@ -15,7 +15,7 @@ use crate::class::ClassEntry;
 use crate::compile::expr::{
     SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_THIS, SEND_USER, SEND_VAL_EX,
 };
-use crate::func::{Func, FuncBody, FuncRef, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand, fetch_class};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -108,6 +108,12 @@ enum BuiltinPlan {
     ReplacePair,
     MatchAll,
     LiteralReplace,
+}
+
+enum BuiltinDispatch {
+    Return(Zval),
+    Callback(CallbackPlan),
+    Frame(Option<usize>),
 }
 
 enum ArrayCallbackEntry {
@@ -204,11 +210,9 @@ impl PositionalBuiltin {
     /// Inspect the handler once, without reading through references or
     /// retaining any inputs. A plan is usable only after validation.
     #[inline]
-    fn builtin_plan(&self) -> Option<BuiltinPlan> {
+    fn builtin_plan(&self, handler: BuiltinFn) -> Option<BuiltinPlan> {
         use crate::builtins::{array, pcre, string};
-        use crate::func::BuiltinFn;
 
-        let handler = self.func.builtin_handler()?;
         let option = |i: usize| {
             self.args
                 .get(i)
@@ -2144,7 +2148,7 @@ impl Vm<'_> {
         };
         let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
         if !oa.auto_globals.is_empty()
-            || !plain_arguments(&self.frames[fi], ctor, sends)
+            || (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
         {
             return None;
@@ -2187,15 +2191,15 @@ impl Vm<'_> {
                 self.set(fi, op.result, Zval::Obj(o));
                 // `pass_function`: no constructor still evaluates the
                 // arguments. Zero arguments skip straight past DO_FCALL.
-                let next_is_call = self.frames[fi].oa.as_ref().is_some_and(|oa| {
-                    oa.ops
-                        .get(ip + 1)
-                        .is_some_and(|o| o.code == Opcode::DoFcall)
-                });
+                let next_is_call = cursor
+                    .ops
+                    .get(ip + 1)
+                    .is_some_and(|o| o.code == Opcode::DoFcall);
                 if next_is_call {
                     self.frames[fi].ip = op.jmp;
                 } else {
-                    self.push_call(fi, Call::new(pass_func()));
+                    let pass = pass_func();
+                    self.push_call_with(fi, || Call::new(pass));
                 }
             }
             Some(ctor) => {
@@ -2235,29 +2239,35 @@ impl Vm<'_> {
                     let scope = ctor
                         .scope
                         .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce)));
-                    let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
-                    frame.num_args = len - 1;
-                    frame.ip = frame.func.positional_entry(frame.num_args);
-                    frame.this = Some(o);
-                    frame.called_scope = Some(ce);
-                    frame.flags |= fflags::CTOR;
-                    frame.ret_op = call.result;
-                    frame.call_line = call.line;
-                    if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-                        frame.flags |= fflags::RESULT_UNUSED;
-                    }
                     self.frames[fi].ip = end as u32 + 1;
                     cursor.op = call;
                     cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    self.frames.push(frame);
+                    self.frames.push_with(|| {
+                        let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
+                        frame.num_args = len - 1;
+                        if frame.num_args != 0 {
+                            frame.ip = frame.func.positional_entry(frame.num_args);
+                        }
+                        frame.this = Some(o);
+                        frame.called_scope = Some(ce);
+                        frame.flags |= fflags::CTOR;
+                        frame.ret_op = call.result;
+                        frame.call_line = call.line;
+                        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                            frame.flags |= fflags::RESULT_UNUSED;
+                        }
+                        frame
+                    });
                     return;
                 }
-                let mut c = Call::new(ctor);
-                c.this = Some(o);
-                c.called_scope = Some(ce);
-                c.is_ctor = true;
-                self.push_call(fi, c);
+                self.push_call_with(fi, || {
+                    let mut call = Call::new(ctor);
+                    call.this = Some(o);
+                    call.called_scope = Some(ce);
+                    call.is_ctor = true;
+                    call
+                });
             }
         }
     }
@@ -3152,72 +3162,28 @@ impl Vm<'_> {
         true
     }
 
+    /// Ordinary handlers need only the checked prefix and their SEND buffer.
+    /// Keep callback snapshots and direct-result cleanup off this stack.
     #[inline(never)]
     fn dispatch_positional_builtin(&mut self, fi: usize, op: &Op, mut call: PositionalBuiltin) {
+        let handler = call.func.builtin_handler().unwrap();
         let n = call.args.len();
-        let plan = call.builtin_plan();
-        let callback = match plan {
-            Some(BuiltinPlan::Callback(callback)) => Some(callback),
-            _ => None,
+        let checked = if let Some(plan) = call.builtin_plan(handler) {
+            match self.check_builtin_plan(&call, plan) {
+                BuiltinDispatch::Return(value) => {
+                    return self.finish_direct_builtin(fi, op, call, value);
+                }
+                BuiltinDispatch::Callback(callback) => {
+                    return self.enter_positional_callback(fi, op, call, callback);
+                }
+                BuiltinDispatch::Frame(checked) => checked,
+            }
+        } else {
+            PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut None)
         };
-        let mut method = None;
-        let checked = match callback.and_then(|p| call.array_callback_entry(p)) {
-            Some(ArrayCallbackEntry::Framed) => {
-                self.enter_positional_builtin(fi, op, call, Some(2), callback);
-                return;
-            }
-            Some(ArrayCallbackEntry::TryTransform) => Some(2),
-            None => PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut method),
-        };
-        if let Some(plan) = plan
-            && checked == Some(n)
-            && let Some(value) = self.checked_builtin_result(&call, method.take(), plan)
-        {
-            // Retire unused results before arguments. A scalar result may
-            // also have allocated an output array.
-            let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-            let value = (self.safepoint.get() & crate::safepoint::OVERFLOW == 0)
-                .then_some(value)
-                .map(|v| if unused { Zval::Undef } else { v });
-            if crate::args::clear_builtin_values(&mut call.args) {
-                call.args.clamp_frame_len(0);
-                drop(call);
-            } else {
-                super::gc::suppress_roots(|| drop(call));
-            }
-            if let Some(value) = value {
-                self.set(fi, op.result, value);
-            } else {
-                self.set(fi, op.result, Zval::Undef);
-                self.memory_overflow();
-                self.report_oom_now();
-            }
-            return;
-        }
-        // Coercion can reenter PHP and change later arguments.
-        drop(method);
-        let callback = callback.filter(|_| checked == Some(n));
-        self.enter_positional_builtin(fi, op, call, checked, callback);
-    }
 
-    // Keep the frame initializer off the stack of calls that finish directly.
-    #[inline(never)]
-    fn enter_positional_builtin(
-        &mut self,
-        fi: usize,
-        op: &Op,
-        mut call: PositionalBuiltin,
-        checked: Option<usize>,
-        callback: Option<CallbackPlan>,
-    ) {
-        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        let n = call.args.len();
-        let inputs = callback.map(|plan| plan.snapshot(&call.args));
-        let deferred_defaults =
-            callback.is_none() && checked.is_some() && !call.fill_reserved_defaults();
-        let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
-        let idx = self.frames.len();
-        self.frames.push_with(init);
+        let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+        let idx = self.push_positional_frame(fi, op, call, n);
         if deferred_defaults {
             Self::fill_builtin_defaults(&mut self.frames[idx]);
         }
@@ -3225,12 +3191,99 @@ impl Vm<'_> {
             self.frames.pop();
             return;
         }
+        let result = self.invoke_builtin_handler(idx, handler);
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
+    }
+
+    /// The resolved method is needed only for a direct transform. Release
+    /// it before a framed conversion can reenter PHP and change arguments.
+    #[inline(never)]
+    fn check_builtin_plan(&self, call: &PositionalBuiltin, plan: BuiltinPlan) -> BuiltinDispatch {
+        let mut method = None;
+        let checked = if let BuiltinPlan::Callback(callback) = plan
+            && let Some(entry) = call.array_callback_entry(callback)
+        {
+            match entry {
+                ArrayCallbackEntry::Framed => return BuiltinDispatch::Callback(callback),
+                ArrayCallbackEntry::TryTransform => Some(2),
+            }
+        } else {
+            PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut method)
+        };
+        if checked == Some(call.args.len()) {
+            if let Some(value) = self.checked_builtin_result(call, method, plan) {
+                return BuiltinDispatch::Return(value);
+            }
+            if let BuiltinPlan::Callback(callback) = plan {
+                return BuiltinDispatch::Callback(callback);
+            }
+        }
+        BuiltinDispatch::Frame(checked)
+    }
+
+    #[inline(never)]
+    fn finish_direct_builtin(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        mut call: PositionalBuiltin,
+        value: Zval,
+    ) {
+        // Retire unused results before arguments. A scalar result may
+        // also have allocated an output array.
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        let value = (self.safepoint.get() & crate::safepoint::OVERFLOW == 0)
+            .then_some(value)
+            .map(|v| if unused { Zval::Undef } else { v });
+        if crate::args::clear_builtin_values(&mut call.args) {
+            call.args.clamp_frame_len(0);
+            drop(call);
+        } else {
+            super::gc::suppress_roots(|| drop(call));
+        }
+        if let Some(value) = value {
+            self.set(fi, op.result, value);
+        } else {
+            self.set(fi, op.result, Zval::Undef);
+            self.memory_overflow();
+            self.report_oom_now();
+        }
+    }
+
+    #[inline(always)]
+    fn push_positional_frame(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        call: PositionalBuiltin,
+        n: usize,
+    ) -> usize {
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        let init =
+            self.builtin_frame_init(fi, call.func, call.args, call.dynamic, (op.line, unused), n);
+        let idx = self.frames.len();
+        self.frames.push_with(init);
+        idx
+    }
+
+    #[inline(never)]
+    fn enter_positional_callback(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        call: PositionalBuiltin,
+        callback: CallbackPlan,
+    ) {
+        let n = call.args.len();
+        let inputs = callback.snapshot(&call.args);
+        let idx = self.push_positional_frame(fi, op, call, n);
         let result = match inputs {
-            Some(CallbackInputs::Map(values)) => crate::builtins::array::map_single(self, values),
-            Some(CallbackInputs::Filter(values, mode)) => {
+            CallbackInputs::Map(values) => crate::builtins::array::map_single(self, values),
+            CallbackInputs::Filter(values, mode) => {
                 crate::builtins::array::filter_values(self, values, mode)
             }
-            Some(CallbackInputs::Replace(values, limit, flags)) => {
+            CallbackInputs::Replace(values, limit, flags) => {
                 // Only the optional count is writable. Read its live slot
                 // after the last callback, including on exceptional return.
                 let count = (n > 4).then(|| self.frames[idx].args.share());
@@ -3242,8 +3295,8 @@ impl Vm<'_> {
                     count.as_ref(),
                 )
             }
-            None => self.invoke_builtin_handler(idx),
         };
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
     }
 
@@ -3789,12 +3842,15 @@ impl Vm<'_> {
             None
         };
         let n = call.args.len();
-        let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
+        let line = self.frames.get(fi).map_or(0, Frame::line);
+        let init =
+            self.builtin_frame_init(fi, call.func, call.args, call.dynamic, (line, unused), n);
         let idx = self.frames.len();
         let exc_handler = std::mem::take(&mut self.exc_handler_call);
         let error_handler = std::mem::take(&mut self.error_handler_call);
         self.frames.push_with(|| {
             let mut frame = init();
+            frame.scope = frame.func.scope.map(crate::class::class_by_id);
             if exc_handler {
                 frame.flags |= fflags::EXC_HANDLER;
             }
@@ -3846,7 +3902,7 @@ impl Vm<'_> {
                 return None;
             }
         }
-        let result = self.invoke_builtin_handler(idx);
+        let result = self.invoke_builtin_handler(idx, func.builtin_handler().unwrap());
         self.finish_builtin_frame(
             fi,
             idx,
@@ -3866,7 +3922,7 @@ impl Vm<'_> {
         func: FuncRef,
         args: crate::value_buffer::ValueBuffer,
         dynamic: bool,
-        unused: bool,
+        (call_line, unused): (u32, bool),
         supplied: usize,
     ) -> impl FnOnce() -> Frame + use<> {
         // Only the immediate caller's declare(strict_types) applies.
@@ -3874,7 +3930,6 @@ impl Vm<'_> {
         let strict = caller
             .and_then(|f| f.oa.as_ref())
             .is_some_and(|o| o.strict_types);
-        let call_line = caller.map_or(0, Frame::line);
         let mut flags = fflags::INTERNAL;
         if dynamic {
             flags |= fflags::DYNAMIC;
@@ -3896,7 +3951,13 @@ impl Vm<'_> {
             args.into()
         };
         move || {
-            let mut frame = Frame::with_slots(func, None, crate::value_buffer::ValueBuffer::new());
+            // Bound calls install their scope alongside the receiver.
+            let mut frame = Frame::with_slots_and_scope(
+                func,
+                None,
+                crate::value_buffer::ValueBuffer::new(),
+                None,
+            );
             frame.flags = flags;
             frame.num_args = num_args;
             frame.args = args;
@@ -3915,10 +3976,8 @@ impl Vm<'_> {
     }
 
     #[inline]
-    fn invoke_builtin_handler(&mut self, idx: usize) -> Zval {
-        let frame = &mut self.frames[idx];
-        let handler = frame.func.builtin_handler().unwrap();
-        let mut args = frame.args.share();
+    fn invoke_builtin_handler(&mut self, idx: usize, handler: BuiltinFn) -> Zval {
+        let mut args = self.frames[idx].args.share();
         handler(self, &mut args)
     }
 
@@ -4319,7 +4378,8 @@ impl Vm<'_> {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
         let required = func.required as usize;
-        let n = self.frames[idx].args.len();
+        // The frame records the supplied count before any defaults are appended.
+        let n = self.frames[idx].num_args as usize;
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
@@ -4340,41 +4400,30 @@ impl Vm<'_> {
                 (required, nparams)
             }
         };
-        if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
-            if n < min_args {
-                let exact = !variadic && min_args == max_args;
-                if bundled {
-                    #[cfg(feature = "ext-intl")]
-                    crate::builtins::intl::zpp_failed(self, func);
-                }
-                self.throw_error(
-                    "ArgumentCountError",
-                    format!(
-                        "{}() expects {} {min_args} argument{}, {n} given",
-                        fname(),
-                        if exact { "exactly" } else { "at least" },
-                        if min_args == 1 { "" } else { "s" }
-                    ),
-                );
-                return false;
+        if func.flags & acc::USER_ARG_INFO == 0
+            && !own_zpp
+            && (n < min_args || (!variadic && n > max_args))
+        {
+            let (bound, count) = if !variadic && min_args == max_args {
+                ("exactly", min_args)
+            } else if n < min_args {
+                ("at least", min_args)
+            } else {
+                ("at most", max_args)
+            };
+            if bundled {
+                #[cfg(feature = "ext-intl")]
+                crate::builtins::intl::zpp_failed(self, func);
             }
-            if !variadic && n > max_args {
-                let exact = min_args == max_args;
-                if bundled {
-                    #[cfg(feature = "ext-intl")]
-                    crate::builtins::intl::zpp_failed(self, func);
-                }
-                self.throw_error(
-                    "ArgumentCountError",
-                    format!(
-                        "{}() expects {} {max_args} argument{}, {n} given",
-                        fname(),
-                        if exact { "exactly" } else { "at most" },
-                        if max_args == 1 { "" } else { "s" }
-                    ),
-                );
-                return false;
-            }
+            self.throw_error(
+                "ArgumentCountError",
+                format!(
+                    "{}() expects {bound} {count} argument{}, {n} given",
+                    fname(),
+                    if count == 1 { "" } else { "s" }
+                ),
+            );
+            return false;
         }
         // named-arg gaps + defaults past the passed args: a defaulted param
         // beyond args.len() must be filled too (vm callers of
@@ -4418,6 +4467,9 @@ impl Vm<'_> {
                 }
             }
         }
+        if n == 0 && named.is_none() {
+            return true;
+        }
         // A hole can run a default expression and invalidate earlier type
         // checks. Only reuse the prefix when all supplied slots were defined.
         let supplied = n.min(nparams);
@@ -4432,7 +4484,28 @@ impl Vm<'_> {
                     0,
                 )
             };
-        for (i, p) in func.params.iter().enumerate().take(supplied).skip(defined) {
+        if (defined < supplied || named.is_some())
+            && !self.prepare_builtin_named(func, idx, defined..supplied, named, bundled)
+        {
+            return false;
+        }
+        own_zpp || checked == n || self.coerce_builtin_args(func, idx, checked..n, strict, bundled)
+    }
+
+    // Only named arguments can leave gaps or supply undeclared names.
+    // A gap can evaluate PHP, so read each remaining slot again in order.
+    #[inline(never)]
+    fn prepare_builtin_named(
+        &mut self,
+        func: &FuncRef,
+        idx: usize,
+        remaining: std::ops::Range<usize>,
+        named: Option<&ZArray>,
+        bundled: bool,
+    ) -> bool {
+        let fname = || super::errors::func_display_name(func);
+        for i in remaining {
+            let p = &func.params[i];
             if !self.frames[idx].args.is_defined(i) {
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
@@ -4491,7 +4564,7 @@ impl Vm<'_> {
                 }
             }
         }
-        own_zpp || checked == n || self.coerce_builtin_args(func, idx, checked..n, strict, bundled)
+        true
     }
 
     /// Framed parsers still need to find named holes after appending defaults.

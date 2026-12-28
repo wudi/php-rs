@@ -132,6 +132,11 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
             .unwrap_or(Zval::Bool(false))
     }
 
+    fn contains(array: &ZArray, found: impl Fn(&Zval) -> bool) -> Zval {
+        let hit = array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
+        Zval::Bool(hit.is_err())
+    }
+
     fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
         let found = |value: &Zval| match value {
             Zval::Ref(r) => matches_reference(r, &matches),
@@ -140,18 +145,22 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         if builtin == FastBuiltin::ArraySearch {
             return find_key(array, found);
         }
-        let hit = array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
-        Zval::Bool(hit.is_err())
+        contains(array, found)
     }
 
     match needle {
         Zval::Str(text) => {
-            // Resolve buffered versus inline needle storage once per search.
-            let bytes = text.as_bytes();
-            Some(scan(array, builtin, |value| {
-                matches!(value, Zval::Str(s) if ZStr::ptr_eq(s, text)
-                    || (s.len() == bytes.len() && s.as_bytes() == bytes))
-            }))
+            // For scalar tables a string miss cannot hide a reference.
+            // Check lengths before loading either string's byte storage.
+            let len = text.len();
+            let matches = |value: &Zval| {
+                matches!(value, Zval::Str(s) if s.len() == len &&
+                    (ZStr::ptr_eq(s, text) || s.as_bytes() == text.as_bytes()))
+            };
+            if builtin == FastBuiltin::InArray && array.has_only_scalars() {
+                return Some(contains(array, matches));
+            }
+            Some(scan(array, builtin, matches))
         }
         Zval::Long(n) => {
             let n = *n;
@@ -2991,12 +3000,16 @@ impl Vm<'_> {
             Operand::Const(i) => Some(&literals[i as usize]),
             _ => None,
         };
-        // Most resolved calls have one or two positional arguments. Pass
-        // their exact slices so short queries need no general scratch array.
+        // Pass exact slices for short queries, including strict searches,
+        // without initializing the general scratch array.
         let value = match sends {
             [send] => argument(send).and_then(|v| self.eval_fast_fused_builtin(builtin, &[v])),
             [first, second] => match (argument(first), argument(second)) {
                 (Some(a), Some(b)) => self.eval_fast_fused_builtin(builtin, &[a, b]),
+                _ => None,
+            },
+            [first, second, third] => match (argument(first), argument(second), argument(third)) {
+                (Some(a), Some(b), Some(c)) => self.eval_fast_fused_builtin(builtin, &[a, b, c]),
                 _ => None,
             },
             _ => {
