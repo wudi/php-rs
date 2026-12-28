@@ -3329,6 +3329,10 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
             (a.first_chunk::<16>() == b.first_chunk::<16>())
                 & (a.last_chunk::<16>() == b.last_chunk::<16>())
         }
+        33..=48 => {
+            (a.first_chunk::<32>() == b.first_chunk::<32>())
+                & (a.last_chunk::<16>() == b.last_chunk::<16>())
+        }
         _ => a == b,
     }
 }

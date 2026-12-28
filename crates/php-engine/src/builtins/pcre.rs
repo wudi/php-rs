@@ -179,51 +179,65 @@ impl ByteClass {
         if self.limits.get() != limits || self.lengths.get() & (1 << subject.len()) == 0 {
             return false;
         }
-        if (8..=16).contains(&subject.len())
-            && self.examples[subject.len() - 8].get() == subject_ends(subject)
-        {
-            return true;
-        }
-        if subject.len() > 16 {
-            return self.long_blocks(subject).all(|(saved, block)| {
-                let diff = u128::from_le_bytes(saved.get()) ^ u128::from_le_bytes(*block);
-                if diff == 0 {
+        match subject.len() {
+            0..=7 => self.known_bytes(subject),
+            8..=16 => {
+                let example = &self.examples[subject.len() - 8];
+                let ends = subject_ends(subject);
+                if example.get() == ends {
                     return true;
                 }
-                if !self.known_changes(diff, block) {
+                if !self.known_bytes(subject) {
                     return false;
                 }
-                saved.set(*block);
+                example.set(ends);
                 true
-            });
+            }
+            _ => self.check_blocks(subject, |saved, block| {
+                if saved.get() == *block {
+                    return true;
+                }
+                self.update_block(saved, block)
+            }),
         }
-        self.known_bytes(subject)
     }
 
-    // Unchanged ends already have a membership proof. Bound the new
-    // check to the differing span, including for an overlapping tail.
+    // A changed block is uncommon. Check just the differing span of each
+    // word, leaving the unchanged blocks on the comparison-only path.
+    #[inline(never)]
+    fn update_block(&self, saved: &Cell<[u8; 16]>, block: &[u8; 16]) -> bool {
+        let previous = saved.get();
+        let old = previous.as_chunks::<8>().0;
+        let new = block.as_chunks::<8>().0;
+        for (a, b) in old.iter().zip(new) {
+            let diff = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+            if diff != 0 {
+                let first = diff.trailing_zeros() as usize / 8;
+                let end = b.len() - diff.leading_zeros() as usize / 8;
+                if !self.known_bytes(&b[first..end]) {
+                    return false;
+                }
+            }
+        }
+        saved.set(*block);
+        true
+    }
+
+    // Cover 17..63 bytes with two to four full blocks. Only the tail
+    // overlaps. Each block is a proof on its own even if a later one fails.
     #[inline]
-    fn known_changes(&self, diff: u128, block: &[u8; 16]) -> bool {
-        if diff as u8 != 0 && diff >> 120 != 0 {
-            return self.known_bytes(block);
-        }
-        let first = diff.trailing_zeros() as usize / 8;
-        let end = block.len() - diff.leading_zeros() as usize / 8;
-        self.known_bytes(&block[first..end])
-    }
-
-    // Cover the tail with an overlapping full block. Each block is a
-    // membership proof on its own, even if a later block fails.
-    fn long_blocks<'a>(
-        &'a self,
-        subject: &'a [u8],
-    ) -> impl Iterator<Item = (&'a Cell<[u8; 16]>, &'a [u8; 16])> {
+    fn check_blocks(
+        &self,
+        subject: &[u8],
+        check: impl Fn(&Cell<[u8; 16]>, &[u8; 16]) -> bool,
+    ) -> bool {
         debug_assert!((17..64).contains(&subject.len()));
-        let last = (subject.len() - 1) / 16;
-        let prefix = subject[..last * 16].as_chunks::<16>().0;
-        self.blocks[last - 1]
-            .iter()
-            .zip(prefix.iter().chain(subject.last_chunk()))
+        let [first, second, third, tail] = &self.blocks[(subject.len() - 17) / 16];
+        let (prefix, _) = subject.as_chunks::<16>();
+        check(first, &prefix[0])
+            && (subject.len() <= 32 || check(second, &prefix[1]))
+            && (subject.len() <= 48 || check(third, &prefix[2]))
+            && check(tail, subject.last_chunk().unwrap())
     }
 
     #[inline]
@@ -249,9 +263,10 @@ impl ByteClass {
         if (8..=16).contains(&subject.len()) {
             self.examples[subject.len() - 8].set(subject_ends(subject));
         } else if subject.len() > 16 {
-            for (saved, block) in self.long_blocks(subject) {
+            self.check_blocks(subject, |saved, block| {
                 saved.set(*block);
-            }
+                true
+            });
         }
         self.lengths.set(self.lengths.get() | (1 << subject.len()));
     }
@@ -425,8 +440,10 @@ struct MatchState {
     next_way: [u8; MATCH_SETS],
     subjects: Box<[[u8; CACHED_SUBJECT]]>,
     mctx: *mut pcre2_match_context_8,
-    // None is the initialized default context, including its JIT stack.
-    applied_limits: Option<MatchLimits>,
+    // Search keys follow the live INI settings even when a cached result
+    // lets us defer configuring the native context.
+    limits: Option<MatchLimits>,
+    context_dirty: bool,
     limit_epoch: u8,
     jit_stack: *mut pcre2_jit_stack_8,
 }
@@ -484,7 +501,8 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                         vec![[0; CACHED_SUBJECT]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
-                    applied_limits: None,
+                    limits: None,
+                    context_dirty: false,
                     limit_epoch: 0,
                     jit_stack,
                 },
@@ -540,7 +558,10 @@ fn ini_jit_value(v: &ZStr) -> bool {
 
 /// The match context with the current INI limits applied.
 fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
-    with_g(|g| apply_match_limits(vm, &mut g.matches))
+    with_g(|g| {
+        g.matches.select_limits(vm);
+        g.matches.context()
+    })
 }
 
 const DEFAULT_LIMITS: MatchLimits = (1_000_000, 100_000, !cfg!(target_os = "wasi"));
@@ -549,50 +570,58 @@ const BACKTRACK_LIMIT: &[u8] = b"pcre.backtrack_limit";
 const RECURSION_LIMIT: &[u8] = b"pcre.recursion_limit";
 const JIT: &[u8] = b"pcre.jit";
 
-/// Check live keys even when ini_set or ini_restore preserved the table size.
-/// Keep decoding and comparing the override tuple off the default path.
-#[inline(always)]
-fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8 {
-    if !vm.ini.is_empty()
-        && (vm.ini.capacity() > 14
+impl MatchState {
+    /// The VM exposes a mutable INI map. Even when its size is unchanged,
+    /// ini_set or ini_restore can replace a key or change its value.
+    #[inline]
+    fn select_limits(&mut self, vm: &Vm) {
+        let has_candidate = vm.ini.capacity() > 14
             || vm.ini.keys().any(|key| {
                 let n = key.len();
                 n == BACKTRACK_LIMIT.len()
                     || n == RECURSION_LIMIT.len()
                     || (!cfg!(target_os = "wasi") && n == JIT.len())
-            }))
-    {
-        sync_overrides(vm, g);
-    } else if g.applied_limits.is_some() {
-        // A thread can move between VMs as well as restore the last override.
-        update_match_limits(g, None);
+            });
+        if has_candidate || self.limits.is_some() {
+            self.sync_limits(vm, has_candidate);
+        }
     }
-    g.mctx
-}
 
-#[inline(never)]
-fn sync_overrides(vm: &Vm, g: &mut MatchState) {
-    let limits = (
-        ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
-        ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
-        ini_jit(vm),
-    );
-    let overrides = (limits != DEFAULT_LIMITS).then_some(limits);
-    if g.applied_limits != overrides {
-        update_match_limits(g, overrides);
+    #[inline(never)]
+    fn sync_limits(&mut self, vm: &Vm, has_candidate: bool) {
+        let limits = has_candidate
+            .then(|| {
+                (
+                    ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
+                    ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
+                    ini_jit(vm),
+                )
+            })
+            .filter(|limits| *limits != DEFAULT_LIMITS);
+        if self.limits == limits {
+            return;
+        }
+        // Even a miss can become a limit error. Retire old keys before
+        // their epoch can recur, independently of native context updates.
+        self.limit_epoch = self.limit_epoch.wrapping_add(1);
+        if self.limit_epoch == 0 {
+            self.short_matches.fill_with(Default::default);
+        }
+        self.limits = limits;
+        self.context_dirty = true;
     }
-}
 
-#[inline(never)]
-fn update_match_limits(g: &mut MatchState, overrides: Option<MatchLimits>) {
-    // Even a miss can become a limit error. Invalidate the search keys
-    // together and retire old entries before their epoch can recur.
-    g.limit_epoch = g.limit_epoch.wrapping_add(1);
-    if g.limit_epoch == 0 {
-        g.short_matches.fill_with(Default::default);
+    fn context(&mut self) -> *mut pcre2_match_context_8 {
+        if self.context_dirty {
+            configure_context(
+                self.mctx,
+                self.jit_stack,
+                self.limits.unwrap_or(DEFAULT_LIMITS),
+            );
+            self.context_dirty = false;
+        }
+        self.mctx
     }
-    configure_context(g.mctx, g.jit_stack, overrides.unwrap_or(DEFAULT_LIMITS));
-    g.applied_limits = overrides;
 }
 
 fn configure_context(
@@ -1168,7 +1197,8 @@ impl PatternCache {
         if len == 0 {
             return None;
         }
-        let slot = len ^ usize::from(regex[len / 2]) ^ (usize::from(regex[len / 3]) << 4);
+        // Retain five low bits from the second byte in the 64-set index.
+        let slot = len ^ usize::from(regex[len / 2]) ^ (usize::from(regex[len / 3]) << 1);
         let recent = &mut self.recent[slot % self.recent.len()];
         if !recent[0]
             .as_ref()
@@ -1218,7 +1248,7 @@ fn with_cached_pattern<R>(
         }
         let g = state.globals.as_mut()?;
         let pce = g.patterns.lookup(regex)?;
-        apply_match_limits(vm, &mut g.matches);
+        g.matches.select_limits(vm);
         use_pattern(&mut g.matches, pce)
     })
 }
@@ -1273,7 +1303,7 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
                 }
                 _ => None,
             };
-            let mut matcher = Matcher::with_context(pce, subject, g.mctx);
+            let mut matcher = Matcher::with_context(pce, subject, g.context());
             let mut end = 0;
             let mut marked = false;
             loop {
@@ -1476,7 +1506,7 @@ impl MatchState {
         class: Option<&ByteClass>,
         index: Option<MatchSlot>,
     ) -> Option<bool> {
-        let mut matcher = Matcher::with_context(pce, subject, self.mctx);
+        let mut matcher = Matcher::with_context(pce, subject, self.context());
         let rc = matcher.first(0, options);
         if rc <= 0 && rc != PCRE2_ERROR_NOMATCH {
             return None;
@@ -1503,7 +1533,7 @@ impl MatchState {
                 predicate = ShortResult::Captures(hit);
             }
             if let Some(class) = class {
-                class.remember(subject, self.applied_limits);
+                class.remember(subject, self.limits);
                 return Some(true);
             }
         }
@@ -1540,7 +1570,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         // Keep default-limit predicates out of the shared capture cache. Only
         // publish a result after any anchored nonempty retry has succeeded.
         let matched = if let [byte] = subject
-            && g.applied_limits.is_none()
+            && g.limits.is_none()
         {
             let table = pce.byte_predicates.get_or_init(|| {
                 let _metadata = crate::mem::pause();
@@ -1559,7 +1589,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
                 .byte_class
                 .as_deref()
                 .filter(|_| subject.len() < u64::BITS as usize);
-            if class.is_some_and(|c| c.accepts(subject, g.applied_limits)) {
+            if class.is_some_and(|c| c.accepts(subject, g.limits)) {
                 return Some(Zval::Long(1));
             }
             g.test_pattern::<false>(pce, subject, options(), class)?
@@ -1590,7 +1620,11 @@ pub(crate) fn fast_preg_match_matches(
         };
         let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize);
         let cached = cached.map(|r| r.for_captures(pce));
-        Some((pce.clone(), g.mctx, options, index, cached))
+        let context = match cached {
+            Some(ShortResult::Miss | ShortResult::Captures(_)) => None,
+            _ => Some(g.context()),
+        };
+        Some((pce.clone(), context, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
     // predicate hit without offsets still needs a real capture match.
@@ -1614,7 +1648,7 @@ pub(crate) fn fast_preg_match_matches(
         }
         _ => {}
     }
-    let mut m = Matcher::with_context(&pce, subject, context);
+    let mut m = Matcher::with_context(&pce, subject, context?);
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
@@ -1658,10 +1692,10 @@ impl<'a> Matcher<'a> {
     ) -> (Self, i32, Option<ShortCaptures>) {
         with_g(|g| {
             let g = &mut g.matches;
-            let context = apply_match_limits(vm, g);
+            g.select_limits(vm);
             let (index, first) = g.probe_match(pce, subject, options, start);
             let first = first.map(|r| r.for_captures(pce));
-            let mut matcher = Self::with_context(pce, subject, context);
+            let mut matcher = Self::with_context(pce, subject, g.context());
             match first {
                 Some(ShortResult::Miss) => return (matcher, PCRE2_ERROR_NOMATCH, None),
                 Some(ShortResult::Captures(hit)) => {
