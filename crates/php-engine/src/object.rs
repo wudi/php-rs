@@ -1043,22 +1043,27 @@ impl ZObject {
     #[inline]
     fn release_final_slots(&mut self) {
         let props = self.props.get_mut();
-        // Retire small inline tables locally. Wide tables can release every
-        // owner in one pass without probing for a non-reentrant prefix.
-        let first = match props {
-            ObjectProps::Empty => return,
-            ObjectProps::Heap(_) => 0,
-            _ => crate::kernel::vec::reset_property_prefix(props),
-        };
-        if first < props.len() {
-            Self::release_slot_owners(&self.ce, &mut props[first..], first);
+        if matches!(props, ObjectProps::Empty) {
+            return;
         }
+        Self::release_slots(&self.ce, props);
         std::mem::take(props).discard_cleared();
     }
 
     pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
-        Self::release_slot_owners(&self.ce, &mut props, 0);
+        Self::release_slots(&self.ce, &mut props);
         props.discard_cleared();
+    }
+
+    /// Release non-reentrant owners directly, including wide property tables.
+    /// Only the suffix needs guarded cleanup. Keep the original slot indices
+    /// for typed references after the prefix.
+    #[inline]
+    fn release_slots(ce: &ClassEntry, slots: &mut [Zval]) {
+        let first = crate::kernel::vec::reset_property_prefix(slots);
+        if first < slots.len() {
+            Self::release_slot_owners(ce, &mut slots[first..], first);
+        }
     }
 
     fn release_slot_owners(ce: &ClassEntry, slots: &mut [Zval], first: usize) {

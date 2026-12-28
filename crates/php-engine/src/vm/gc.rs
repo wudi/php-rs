@@ -630,6 +630,17 @@ impl WeakNode {
         }
     }
 
+    fn trial_node(&self) -> Node {
+        Node {
+            rc: self.strong_count(),
+            kind: self.kind(),
+            color: Color::Black,
+            hold: usize::MAX,
+            extra_root: false,
+            has_incoming: false,
+        }
+    }
+
     fn upgrade(&self) -> Option<StrongNode> {
         match self {
             Self::Obj(value) => value.upgrade().map(StrongNode::Obj),
@@ -1215,6 +1226,18 @@ struct Traversal {
 }
 
 impl Collector {
+    /// Root discovery registered a dense prefix with one temporary hold per
+    /// node. Seed it in order before tracers can discover any sparse children.
+    fn seed_roots(&mut self) {
+        let entries = &self.graph.registry.get_mut().entries;
+        debug_assert!(self.nodes.is_empty());
+        self.nodes.extend(entries.iter().map(|entry| {
+            let mut node = entry.as_ref().expect("registered GC root").trial_node();
+            node.rc -= 1;
+            Some(node)
+        }));
+    }
+
     #[inline]
     fn get(&self, k: Key) -> Option<&Node> {
         self.nodes.get(k)?.as_ref()
@@ -1228,14 +1251,7 @@ impl Collector {
         self.nodes[k].get_or_insert_with(|| {
             let registry = self.graph.registry.borrow();
             let handle = registry.entries[k].as_ref().expect("registered GC node");
-            Node {
-                rc: handle.strong_count(),
-                kind: handle.kind(),
-                color: Color::Black,
-                hold: usize::MAX,
-                extra_root: false,
-                has_incoming: false,
-            }
+            handle.trial_node()
         })
     }
 
@@ -1844,11 +1860,7 @@ impl Vm<'_> {
         } else {
             work.strong = Some(edges);
         }
-        // our own handles are not references from the heap (a carried
-        // object may also hold its ZObj from the previous pass: dropped above)
-        for k in 0..root_count {
-            c.node(k).rc -= 1;
-        }
+        c.seed_roots();
         for k in 0..root_count {
             if c.nodes[k].as_ref().unwrap().color != Color::Grey {
                 c.mark_grey(k, &mut work);
@@ -1943,6 +1955,11 @@ impl Vm<'_> {
                 && crate::builtins::classobj::has_weak_entry(&o)
             {
                 weak_alive.push(o);
+            } else {
+                // This hold came from root discovery. A non-final release
+                // cannot add a root during collection. A final one still
+                // has to run normal object destruction.
+                o.drop_borrow();
             }
         }
         let mut zombies: Option<Vec<ZObj>> = None;

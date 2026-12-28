@@ -298,9 +298,9 @@ pub(super) fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
     mask & super::typecheck::plain_type_mask(value) != 0
 }
 
-/// A backing store may skip coercion only on a direct type match.
+/// A declared slot may skip coercion only on a direct type match.
 /// Aliases, inheritance and relative names go through verify_type.
-fn accepts_backing_value(info: &PropInfo, value: &Zval) -> bool {
+fn accepts_declared_value(info: &PropInfo, value: &Zval) -> bool {
     if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return false;
     }
@@ -1276,7 +1276,7 @@ impl Vm<'_> {
                     || !FuncRef::ptr_eq(&frame.func, setter)
                     || info.is_readonly()
                     || info.is_virtual()
-                    || !accepts_backing_value(info, &rhs)
+                    || !accepts_declared_value(info, &rhs)
                 {
                     return Err(rhs);
                 }
@@ -1455,7 +1455,7 @@ impl Vm<'_> {
         if let Some(r) = crate::builtins::classes::write_property_hook(self, o, name, &v) {
             return r;
         }
-        let ce = o.ce().clone();
+        let ce = o.ce();
         // For an initialized proxy whose real instance's __set guard is set,
         // we are inside a recursive call from it: forward directly so it is
         // not re-entered (GH-21478).
@@ -1466,7 +1466,7 @@ impl Vm<'_> {
             return self.write_property_scoped(&inst, name, v, scope, strict);
         }
         let silent = ce.magic.set.is_some();
-        match self.prop_lookup_inner(&ce, name, scope, silent) {
+        match self.prop_lookup_inner(ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
                 let cur_undef = o.props.borrow()[i].is_undef();
                 // an uninitialized lazy slot behaves like an unset one for
@@ -1503,10 +1503,11 @@ impl Vm<'_> {
                     let inst = crate::builtins::lazy::init_lazy(self, o)?;
                     return self.forward_lazy_write(&inst, name, v, scope, strict, true);
                 }
-                if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
+                if !self.check_write_visibility(&info, ce, name, scope, o, i)? {
                     return None;
                 }
                 let v = match &info.ty {
+                    Some(_) if accepts_declared_value(&info, &v) => v,
                     Some(t) => {
                         // `std_write_property` ADDREFs across type
                         // verification so `__toString()` cannot free the object
@@ -1541,6 +1542,16 @@ impl Vm<'_> {
                 o.clear_slot_flag(i, SLOT_UNSET | SLOT_REINIT);
                 if crate::builtins::lazy::is_lazy_uninit(o) {
                     o.clear_slot_flag(i, crate::object::SLOT_LAZY);
+                }
+                // A plain slot with no displaced callback can commit under
+                // one borrow. Keep aliases and native validation on the
+                // ordinary assignment path, including its old-value lifetime.
+                if !ce.has_internal_handlers && !v.is_ref() {
+                    let mut props = o.props.borrow_mut();
+                    if super::execute::slot_is_safe_overwrite(&props[i]) {
+                        props[i] = v.clone();
+                        return Some(v);
+                    }
                 }
                 // xsl_objects_write_property_with_validation: validate *after*
                 // the typed slot coerced the value, then put the old one back
@@ -1606,7 +1617,7 @@ impl Vm<'_> {
                     )?;
                     return Some(v);
                 }
-                self.bad_property_access(&info, &ce, name);
+                self.bad_property_access(&info, ce, name);
                 None
             }
         }
@@ -1688,13 +1699,13 @@ impl Vm<'_> {
         o: &ZObj,
         slot: usize,
     ) -> Option<bool> {
-        let decl = crate::class::class_by_id(info.ce);
         if info.is_readonly() {
             let sf = o.slot_flag(slot);
             let reinit = sf & SLOT_REINIT != 0;
             let initialized =
                 (!o.props.borrow()[slot].is_undef() || sf & SLOT_RO_INIT != 0) && !reinit;
             if initialized {
+                let decl = crate::class::class_by_id(info.ce);
                 self.plain_error(format!(
                     "Cannot modify readonly property {}::${}",
                     decl.name.c_str(),
@@ -1702,11 +1713,6 @@ impl Vm<'_> {
                 ));
                 return Some(false);
             }
-            if !Self::has_set_access(info, scope) {
-                self.asymmetric_visibility_error(info, "modify", scope);
-                return Some(false);
-            }
-            return Some(true);
         }
         if !Self::has_set_access(info, scope) {
             self.asymmetric_visibility_error(info, "modify", scope);
