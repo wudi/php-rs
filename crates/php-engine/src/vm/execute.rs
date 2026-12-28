@@ -2435,7 +2435,7 @@ impl Vm<'_> {
                                 return;
                             }
                             if flags & fflags::CTOR != 0 {
-                                let used = oa.num_slots as usize;
+                                let used = (oa.num_slots - output.untouched) as usize;
                                 drop(val);
                                 self.pop_or_recycle_frame_used(fi, used);
                                 if self.safepoint.get() & crate::safepoint::DTORS != 0 {
@@ -3085,7 +3085,7 @@ impl Vm<'_> {
                                     && *id == iter
                                     && ArrayHandle::strong_count(arr) > 1 =>
                             {
-                                cold.iters.pop();
+                                cold.iters.drop_last();
                                 write_slot_fast(&mut slots[iter as usize], Zval::Undef);
                                 ip += 1;
                                 continue;
@@ -6007,7 +6007,7 @@ impl Vm<'_> {
         }
         for t in live {
             if let Some(cold) = self.frames[fi].cold.as_deref_mut() {
-                cold.iters.retain(|(s, _)| *s != t);
+                cold.remove_iter(t);
             }
             self.frames[fi].slots[t as usize] = Zval::Undef;
         }
@@ -6042,7 +6042,7 @@ impl Vm<'_> {
         }
         for t in live {
             if let Some(cold) = self.frames[fi].cold.as_deref_mut() {
-                cold.iters.retain(|(s, _)| *s != t);
+                cold.remove_iter(t);
             }
             self.frames[fi].slots[t as usize] = Zval::Undef;
         }
@@ -7254,7 +7254,7 @@ impl Vm<'_> {
             FeFree => {
                 if let Operand::Tmp(t) = op.op1 {
                     if let Some(cold) = self.frames[fi].cold.as_deref_mut() {
-                        cold.iters.retain(|(s, _)| *s != t);
+                        cold.remove_iter(t);
                     }
                     self.frames[fi].slots[t as usize] = Zval::Undef;
                 }
@@ -8110,7 +8110,18 @@ impl Vm<'_> {
         class: &crate::class::ClassEntry,
         name: &[u8],
     ) -> Option<Zval> {
-        let (index, _, constant) = class.consts.get_full(name)?;
+        // Late static calls can cycle through more classes than the site
+        // holds. An inherited or overridden declaration often keeps its
+        // ordinal. Treat it only as a hint in the new class, checking both
+        // the key and the declaration before publishing a value.
+        let hint = oa
+            .class_constant_cache
+            .get_named(site)
+            .and_then(|(_, index)| {
+                let (key, constant) = class.consts.get_index(index)?;
+                (key.as_bytes() == name).then_some((index, key, constant))
+            });
+        let (index, _, constant) = hint.or_else(|| class.consts.get_full(name))?;
         if class.is_trait()
             || !constant.attrs.is_empty()
             || !Self::direct_constant_access(scope, constant)

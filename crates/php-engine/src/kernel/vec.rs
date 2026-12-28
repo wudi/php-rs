@@ -919,15 +919,24 @@ macro_rules! take_slot_owner {
 /// to the unwind guard. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    // After skipping whole groups at most three undefined slots remain.
-    // Peel those directly instead of starting a second reverse scan.
+    let owners = reset_stack_prefix(slots);
+    if !owners.is_empty() {
+        reset_stack_owners(owners);
+    }
+}
+
+/// Return the range requiring guarded cleanup. Neither the cleared prefix
+/// nor the untouched suffix can own a value when this returns.
+#[inline(always)]
+fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
     let mut live = match slots {
-        [prefix @ .., Zval::Undef] => match skip_undef_groups(prefix) {
-            [rest @ .., Zval::Undef, Zval::Undef, Zval::Undef] => rest,
-            [rest @ .., Zval::Undef, Zval::Undef] => rest,
-            [rest @ .., Zval::Undef] => rest,
-            rest => rest,
-        },
+        [prefix @ .., Zval::Undef] => {
+            let mut tail = skip_undef_groups(prefix);
+            while let [rest @ .., Zval::Undef] = tail {
+                tail = rest;
+            }
+            tail
+        }
         _ => slots,
     };
     while let Some(slot) = live.first_mut() {
@@ -961,9 +970,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
         unsafe { ptr::write(slot, Zval::Undef) };
         live = &mut live[1..];
     }
-    if !live.is_empty() {
-        reset_stack_owners(live);
-    }
+    live
 }
 
 /// Start at the first owner and guard the entire remaining suffix. Aliases
@@ -1106,11 +1113,20 @@ unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags:
         unsafe { release_partial_stack_frame(ptr, 0, len, cap) };
         return;
     }
-    let _guard = StackFreeGuard { ptr, cap };
-    if len != 0 {
-        // SAFETY: an untouched tail is already Undef, even after clamping.
-        reset_stack_values(unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) });
+    // SAFETY: an untouched tail is already Undef, even after clamping.
+    let live = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+    let owners = reset_stack_prefix(live);
+    let reservation = StackFreeGuard { ptr, cap };
+    if !owners.is_empty() {
+        release_stack_owners(owners, reservation);
     }
+}
+
+/// Transfer the reservation with the live suffix. Only this path needs
+/// to preserve the stack address and capacity across destructor calls.
+#[inline(never)]
+fn release_stack_owners(owners: &mut [Zval], _reservation: StackFreeGuard) {
+    reset_slot_owners::<true>(owners, |_, _| {});
 }
 
 impl<T> Drop for KernelVec<T> {

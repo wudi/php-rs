@@ -191,11 +191,28 @@ impl Drop for FeIter {
     }
 }
 
+impl super::FrameCold {
+    /// The common single loop can retire its cursor in place. Nested
+    /// loops and reentry must preserve the order of all other cursors.
+    #[inline]
+    pub(super) fn remove_iter(&mut self, slot: u32) {
+        match &*self.iters {
+            [] => {}
+            [(id, _)] => {
+                if *id == slot {
+                    self.iters.drop_last();
+                }
+            }
+            _ => self.iters.retain(|(id, _)| *id != slot),
+        }
+    }
+}
+
 impl Vm<'_> {
     fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
-        let iters = &mut self.frame_cold_mut(fi).iters;
-        iters.retain(|(s, _)| *s != slot);
-        iters.push((slot, it));
+        let cold = self.frame_cold_mut(fi);
+        cold.remove_iter(slot);
+        cold.iters.push((slot, it));
     }
 
     pub(crate) fn op_fe_reset(&mut self, fi: usize, op: &Op) {

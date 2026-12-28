@@ -85,43 +85,51 @@ impl Drop for Chunk {
     }
 }
 
+/// Keep the free-list head and its live count together. Reusing a slot
+/// touches one bin, without a counter dependency between unrelated bins.
+/// Only thread retirement needs the total across all size classes.
+#[derive(Clone, Copy)]
+struct Bin {
+    free: *mut FreeSlot,
+    live: usize,
+}
+
 struct RequestHeap {
-    free_slots: [*mut FreeSlot; NUM_BINS],
+    bins: [Bin; NUM_BINS],
     bump_cur: [*mut u8; NUM_BINS],
     bump_end: [*mut u8; NUM_BINS],
     chunks: Vec<Chunk>,
-    /// Only the last outstanding slot matters for chunk retirement. Counting
-    /// slots avoids loading a bin size on reuse and free. PHP byte charges
-    /// belong to the individual allocation tickets.
-    live_slots: usize,
 }
 
 impl RequestHeap {
     const fn new() -> Self {
         Self {
-            free_slots: [ptr::null_mut(); NUM_BINS],
+            bins: [Bin {
+                free: ptr::null_mut(),
+                live: 0,
+            }; NUM_BINS],
             bump_cur: [ptr::null_mut(); NUM_BINS],
             bump_end: [ptr::null_mut(); NUM_BINS],
             chunks: Vec::new(),
-            live_slots: 0,
         }
     }
 
     #[inline(always)]
     unsafe fn try_alloc_bin(&mut self, bin: usize) -> *mut u8 {
-        let slot = self.free_slots[bin];
+        let head = &mut self.bins[bin];
+        let slot = head.free;
         if !slot.is_null() {
             unsafe {
-                self.free_slots[bin] = (*slot).next;
+                head.free = (*slot).next;
             }
-            self.live_slots += 1;
+            head.live += 1;
             return slot.cast();
         }
         let cur = self.bump_cur[bin];
         if cur < self.bump_end[bin] {
             let slot_size = BIN_SIZES[bin];
             self.bump_cur[bin] = unsafe { cur.add(slot_size) };
-            self.live_slots += 1;
+            head.live += 1;
             return cur;
         }
         ptr::null_mut()
@@ -139,7 +147,7 @@ impl RequestHeap {
         // eagerly touching and linking every page in the slab up front.
         self.bump_cur[bin] = unsafe { base.add(slot_size) };
         self.bump_end[bin] = unsafe { base.add(need) };
-        self.live_slots += 1;
+        self.bins[bin].live += 1;
         (base, new_chunk_bytes)
     }
 
@@ -187,12 +195,13 @@ impl RequestHeap {
 
     #[inline(always)]
     unsafe fn free_bin(&mut self, ptr: *mut u8, bin: usize) {
+        let head = &mut self.bins[bin];
         let slot = ptr as *mut FreeSlot;
         unsafe {
-            (*slot).next = self.free_slots[bin];
+            (*slot).next = head.free;
         }
-        self.free_slots[bin] = slot;
-        self.live_slots -= 1;
+        head.free = slot;
+        head.live -= 1;
     }
 }
 
@@ -202,7 +211,8 @@ impl Drop for RequestHeap {
         // A TLS cache can be initialized before the heap and then acquire
         // slab-backed values. Its destructor still needs their headers and
         // payloads after the heap's destructor runs.
-        if self.live_slots != 0 {
+        let live_slots = self.bins.iter().map(|bin| bin.live).sum();
+        if live_slots != 0 {
             for chunk in &self.chunks {
                 unsafe {
                     (*(chunk.ptr.as_ptr() as *mut ChunkHeader)).heap = ptr::null_mut();
@@ -210,7 +220,7 @@ impl Drop for RequestHeap {
             }
             RETIRED_CHUNKS.set(Some(RetiredChunks {
                 chunks: ManuallyDrop::new(std::mem::take(&mut self.chunks)),
-                live_slots: self.live_slots,
+                live_slots,
             }));
         }
     }
