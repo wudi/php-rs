@@ -907,31 +907,36 @@ macro_rules! take_slot_owner {
 /// to the unwind guard. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    let live = match slots {
-        [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
-        _ => slots,
+    // The last group can contain both arguments and unused temporaries.
+    // Exclude the entire untouched suffix from both cleanup loops.
+    let Some(last) = slots.iter().rposition(|slot| !slot.is_undef()) else {
+        return;
     };
-    for (index, slot) in live.iter_mut().enumerate() {
-        match slot {
-            Zval::Str(text) if text.counted().is_none() || text.rc_count() > 1 => {
-                drop(take_slot_owner!(slot, text));
+    let mut live = &mut slots[..=last];
+    while let Some(slot) = live.first_mut() {
+        if let Zval::Str(text) = slot {
+            if text.counted().is_some() && text.rc_count() == 1 {
+                break;
             }
-            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                drop(take_slot_owner!(slot, array));
-            }
-            Zval::Obj(object) if object.is_buffered_and_shared() => {
-                take_slot_owner!(slot, object).drop_borrow();
-            }
-            Zval::Undef => {}
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                // SAFETY: scalar slots carry no owned resources.
-                unsafe { ptr::write(slot, Zval::Undef) };
-            }
-            _ => {
-                reset_stack_owners(&mut live[index..]);
-                return;
-            }
+            drop(take_slot_owner!(slot, text));
+        } else if scalar_slot(slot) {
+            // SAFETY: scalar slots carry no owned resources.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        } else if let Zval::Arr(array) = slot
+            && crate::array::ArrayHandle::strong_count(array) > 1
+        {
+            drop(take_slot_owner!(slot, array));
+        } else if let Zval::Obj(object) = slot
+            && object.is_buffered_and_shared()
+        {
+            take_slot_owner!(slot, object).drop_borrow();
+        } else {
+            break;
         }
+        live = &mut live[1..];
+    }
+    if !live.is_empty() {
+        reset_stack_owners(live);
     }
 }
 

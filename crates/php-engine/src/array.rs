@@ -2132,19 +2132,24 @@ impl ArrayBody {
         }
         None
     }
-    #[inline]
+    #[inline(always)]
     pub fn query_entry_at<R>(&self, p: usize, query: impl FnOnce(&Key, &Zval) -> R) -> Option<R> {
-        match &self.data {
+        // Resolve promoted values once and feed both storage kinds through
+        // one projection, even when the caller clones both key and value.
+        let packed_key;
+        let (key, value) = match &self.data {
             ArrayData::Packed(slots) => {
-                let slot = slots.get(p).filter(|s| !s.is_undef())?;
-                let key = Key::Int(p as i64);
-                Some(query(&key, slot))
+                let value = slots.get(p)?.live_value()?;
+                packed_key = Key::Int(p as i64);
+                (&packed_key, value)
             }
             ArrayData::Hash(buckets, _) => {
-                let b = buckets.get(p).filter(|b| !b.val.is_undef())?;
-                Some(query(&b.key, &b.val))
+                let bucket = buckets.get(p)?;
+                let value = bucket.val.live_value()?;
+                (&*bucket.key, value)
             }
-        }
+        };
+        Some(query(key, value))
     }
     #[inline]
     pub fn update_entry_at<R>(

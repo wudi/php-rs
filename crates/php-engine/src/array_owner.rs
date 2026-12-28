@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 use super::ZArray;
 use crate::kernel::boxed::KernelBox;
-use crate::kernel::rc::{ChargedRc, KernelRc, KernelWeak, SlabCharged};
+use crate::kernel::rc::{ChargedRc, KernelRc, KernelWeak, RcSlot, SlabCharged};
 use crate::kernel::vec::IndexHeap;
 use crate::mem::{self, HeapAccounting};
 
@@ -84,13 +84,49 @@ pub struct WeakArray(KernelWeak<ArrayData<SHARED_REQUEST>>);
 
 pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 
+/// Charge before building buckets, but reserve the physical slot only once
+/// the table is ready. An unwind before publication refunds the ticket.
+struct PendingHeader {
+    allocation: ArrayHeader<SHARED_REQUEST>,
+    #[cfg(test)]
+    observation: mem::SlabObservation,
+}
+
+impl PendingHeader {
+    #[inline(always)]
+    fn charge(heap: &HeapAccounting) -> Self {
+        Self {
+            #[cfg(test)]
+            observation: mem::SlabObservation::new(SHARED_REQUEST, true),
+            allocation: ArrayHeader::charge(heap),
+        }
+    }
+
+    #[inline(always)]
+    fn publish(self, slot: RcSlot<ArrayData<SHARED_REQUEST>>, table: ZArray) -> ArrayHandle {
+        let owner = slot.write(ArrayData {
+            table,
+            allocation: self.allocation,
+        });
+        #[cfg(test)]
+        self.observation.attach(KernelRc::as_ptr(&owner) as usize);
+        ArrayHandle(ChargedRc::new(owner))
+    }
+}
+
 impl ArrayHandle {
     #[inline]
     pub fn new(mut table: ZArray) -> Self {
         // Reuse the packed slots' or probe buffer's worker for both
         // the header charge and the physical Rc slot.
         let heap = table.body.index_heap().unwrap_or_else(IndexHeap::current);
-        Self::new_on(heap.accounting(), || table)
+        // Leave an already-built descriptor in its incoming storage until
+        // both fallible operations finish. Capturing it in a builder moves
+        // the entire table into successive unwind guards.
+        let heap = heap.accounting();
+        let header = PendingHeader::charge(heap);
+        let slot = KernelRc::reserve_on(Some(heap));
+        header.publish(slot, table)
     }
 
     #[inline]
@@ -109,15 +145,10 @@ impl ArrayHandle {
 
     #[inline(always)]
     fn new_on(heap: &HeapAccounting, build: impl FnOnce() -> ZArray) -> Self {
-        #[cfg(test)]
-        let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
-        let allocation = ArrayHeader::charge(heap);
+        let header = PendingHeader::charge(heap);
         let table = build();
         let slot = KernelRc::reserve_on(Some(heap));
-        let owner = slot.write(ArrayData { table, allocation });
-        #[cfg(test)]
-        observation.attach(KernelRc::as_ptr(&owner) as usize);
-        Self(ChargedRc::new(owner))
+        header.publish(slot, table)
     }
     #[inline]
     pub fn make_mut(owner: &mut Self) -> &mut ZArray {
