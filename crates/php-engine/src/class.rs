@@ -247,6 +247,8 @@ pub(crate) enum DefaultKind {
     Pending,
     /// A copy hint only. A later request can replace the table.
     Inert,
+    /// Only array handles need a retain in the evaluated table.
+    Arrays,
     General,
 }
 
@@ -274,6 +276,18 @@ impl DefaultKind {
         } else {
             Self::Pending
         }
+    }
+
+    pub(crate) fn evaluated(values: &[Zval]) -> Self {
+        let mut kind = Self::Inert;
+        for value in values {
+            if matches!(value, Zval::Arr(_)) {
+                kind = Self::Arrays;
+            } else if !Self::is_inert(value) {
+                return Self::General;
+            }
+        }
+        kind
     }
 
     #[inline(always)]

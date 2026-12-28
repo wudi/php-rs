@@ -310,6 +310,17 @@ fn copy_inert_default(value: &Zval) -> Zval {
     }
 }
 
+// Array literals share their storage until a write. As with inert defaults,
+// classify the current slot before using the cached table hint.
+#[inline(always)]
+fn copy_array_default(value: &Zval) -> Zval {
+    if let Zval::Arr(_) = value {
+        clone_slot(value)
+    } else {
+        copy_inert_default(value)
+    }
+}
+
 #[cold]
 fn copy_replaced_default(value: &Zval) -> Zval {
     copy_property::<false>(value)
@@ -354,20 +365,13 @@ impl ObjectProps {
         }
         let defaults = ce.defaults.borrow();
         if kind == DefaultKind::Pending {
-            kind = if defaults.iter().all(DefaultKind::is_inert) {
-                DefaultKind::Inert
-            } else {
-                DefaultKind::General
-            };
+            kind = DefaultKind::evaluated(&defaults);
             ce.default_kind.set(kind);
         }
-        if kind == DefaultKind::Inert {
-            Self::map_heap(&defaults, copy_inert_default)
-        } else {
-            // Counted strings and arrays still need a retain, even for
-            // empty literals. Keep those two operations in the loop and
-            // leave uncommon owners and type sources to retain_default.
-            Self::map_slice(&defaults, clone_default_slot)
+        match kind {
+            DefaultKind::Inert => Self::map_heap(&defaults, copy_inert_default),
+            DefaultKind::Arrays => Self::map_heap(&defaults, copy_array_default),
+            _ => Self::map_slice(&defaults, clone_default_slot),
         }
     }
 
@@ -833,12 +837,20 @@ impl Store {
         self.insert_uncached_handle(owner)
     }
 
+    // Refill both inline slots in LIFO order. They are checked for stale
+    // entries by insert_handle, just like individually released handles.
+    #[inline]
+    fn refill_free_head(&mut self) {
+        self.free_head = [self.free.pop().unwrap_or(0), self.free.pop().unwrap_or(0)];
+    }
+
     // Keep spill lookup and table growth off the inline reuse path.
     #[inline(never)]
     fn insert_uncached_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
         while let Some(handle) = self.free.pop() {
             if let Some(slot @ None) = self.objects.get_mut(handle as usize) {
                 *slot = owner;
+                self.refill_free_head();
                 return handle;
             }
         }
@@ -880,35 +892,35 @@ struct ObjectState {
 }
 
 impl ObjectState {
-    /// Continue past shared children using the parent's active store.
-    /// The kernel prefix already consumed every buffered, shared owner.
-    /// Leave final releases and threshold overflow to normal drop glue.
+    /// The kernel stops before a new root or a potentially final release.
+    /// Consume adjacent shared children here without restarting the prefix
+    /// scan for each one. A preceding slot may own the very same child.
     #[inline]
-    fn release_property_prefix(&self, slots: &mut [Zval]) -> usize {
-        let mut first = 0;
-        loop {
-            first += crate::kernel::vec::reset_property_prefix(&mut slots[first..]);
-            let Some(Zval::Obj(child)) = slots.get(first) else {
-                break;
-            };
-            if child.refcount() == 1 {
+    fn release_property_prefix(&self, mut slots: &mut [Zval]) -> usize {
+        let len = slots.len();
+        while !slots.is_empty() {
+            let consumed = crate::kernel::vec::reset_property_prefix(slots);
+            slots = &mut slots[consumed..];
+            if !matches!(slots.first(), Some(Zval::Obj(_))) {
                 break;
             }
-            debug_assert_eq!(child.gc_idx.get(), 0);
-            if child.flags() & oflags::FREE_CALLED == 0
-                && self.roots.borrow_mut().buffer_object(child.rc())
-            {
-                break;
+            while let [Zval::Obj(child), ..] = slots {
+                if child.refcount() == 1
+                    || (child.gc_idx.get() == 0
+                        && child.flags() & oflags::FREE_CALLED == 0
+                        && self.roots.borrow_mut().buffer_object(child.rc()))
+                {
+                    // The ordinary drop path also handles threshold overflow.
+                    return len - slots.len();
+                }
+                let Zval::Obj(child) = std::mem::take(&mut slots[0]) else {
+                    unreachable!()
+                };
+                child.drop_borrow();
+                slots = &mut slots[1..];
             }
-            // No callback occurred since checking the count. The slot's
-            // root notification has already been handled above.
-            let Zval::Obj(child) = std::mem::take(&mut slots[first]) else {
-                unreachable!()
-            };
-            child.drop_borrow();
-            first += 1;
         }
-        first
+        len - slots.len()
     }
 
     /// Keep the handle reserved and both borrows clear during nested drops.
@@ -1525,8 +1537,17 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
                 return;
             }
             let reuse = !s.no_reuse;
+            // Append the batch directly. Rotate the inline pair only once
+            // at each boundary instead of spilling one older handle per object.
             if reuse {
-                s.free.reserve(order.len());
+                s.free.reserve(order.len() + 2);
+                let [head, older] = std::mem::take(&mut s.free_head);
+                if older != 0 {
+                    s.free.push(older);
+                }
+                if head != 0 {
+                    s.free.push(head);
+                }
             }
             for obj in order {
                 let h = obj.handle;
@@ -1536,10 +1557,13 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
                 {
                     *slot = None;
                     if reuse {
-                        s.push_free(h);
+                        s.free.push(h);
                     }
                     obj.flags.set(obj.flags.get() | oflags::HANDLE_RELEASED);
                 }
+            }
+            if reuse {
+                s.refill_free_head();
             }
         }
     });
@@ -1830,7 +1854,9 @@ mod tests {
             Zval::empty_str(),
             Zval::new_arr(),
         ]);
+        ce.default_kind.set(DefaultKind::Pending);
         let copy = ObjectProps::from_defaults(&ce);
+        assert!(ce.default_kind.get() == DefaultKind::Arrays);
         assert!(
             matches!(&copy[..], [Zval::Undef, Zval::Null, Zval::Bool(false),
             Zval::Long(42), Zval::Double(1.5), Zval::Str(s), Zval::Arr(_)] if s.is_empty())

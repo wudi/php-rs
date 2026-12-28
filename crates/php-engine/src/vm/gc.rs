@@ -623,6 +623,32 @@ enum Color {
     Done,
 }
 
+impl Color {
+    #[inline]
+    fn take_white(&mut self) -> bool {
+        if *self != Self::White {
+            return false;
+        }
+        *self = Self::Dead;
+        true
+    }
+}
+
+/// gc_collect_white marks siblings before descending. The first white
+/// child is a tail call, the rest go onto the LIFO stack in slot order.
+/// Marking at discovery also keeps repeated edges off the stack.
+#[inline]
+fn next_white<K: Copy>(
+    children: &[K],
+    stack: &mut Vec<K>,
+    mut take: impl FnMut(K) -> bool,
+) -> Option<K> {
+    let mut white = children.iter().copied().filter(|&child| take(child));
+    let first = white.next()?;
+    stack.extend(white);
+    Some(first)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum NodeKind {
     Obj,
@@ -653,6 +679,17 @@ impl Node {
             extra_root: false,
             has_incoming: false,
         }
+    }
+
+    /// The collector owns one hold. Read the remaining incoming count on
+    /// the first release, after root holds and callbacks have gone away.
+    #[inline]
+    fn release_edge(&mut self, graph: &Graph, key: Key) -> bool {
+        if self.rc == 0 {
+            self.rc = graph.strong_count(key) - 1;
+        }
+        self.rc -= 1;
+        self.rc <= 0
     }
 }
 
@@ -1389,7 +1426,9 @@ impl Collector {
         let stack = &mut work.stack;
         stack.push(root);
         while let Some(k) = stack.pop() {
-            let n = self.node(k);
+            // Roots are seeded before the walk. Both ordinary and map
+            // edges initialize their target before pushing it.
+            let n = self.nodes[k].as_mut().unwrap();
             if n.color == Color::Grey {
                 continue;
             }
@@ -1618,6 +1657,36 @@ impl Collector {
         }
     }
 
+    /// A complete snapshot has a dense node table and keeps every child live
+    /// through its parent. Skip repeated roots and back edges without a weak
+    /// lookup or another call to the sparse node builder.
+    fn collect_snapshot(
+        &mut self,
+        starts: &[Key],
+        garbage: &mut Vec<Key>,
+        snapshot: &StrongEdges,
+        stack: &mut Vec<Key>,
+    ) -> usize {
+        let mut count = 0;
+        for &root in starts {
+            if !self.nodes[root].as_mut().unwrap().color.take_white() {
+                continue;
+            }
+            let mut next = Some(root);
+            while let Some(key) = next {
+                let node = self.nodes[key].as_mut().unwrap();
+                node.rc = 0;
+                count += usize::from(node.kind != NodeKind::Ref);
+                garbage.push(key);
+                next = next_white(snapshot.get(key), stack, |child| {
+                    self.nodes[child].as_mut().unwrap().color.take_white()
+                })
+                .or_else(|| stack.pop());
+            }
+        }
+        count
+    }
+
     /// Returns the number of garbage objects and arrays (references are
     /// not counted, like PHP).
     fn collect_white(&mut self, root: Key, garbage: &mut Vec<Key>, work: &mut Traversal) -> usize {
@@ -1625,9 +1694,7 @@ impl Collector {
         let mut count = 0;
         stack.push(root);
         while let Some(k) = stack.pop() {
-            // In a complete snapshot every node is held by a root or a
-            // stable parent edge until trial deletion finishes.
-            if work.strong.is_none() && self.graph.strong_count(k) == 0 {
+            if self.graph.strong_count(k) == 0 {
                 // A native trace can have visited a temporary that was not
                 // retained. Expired handles are not collectable heap nodes.
                 self.node(k).color = Color::Black;
@@ -1645,9 +1712,7 @@ impl Collector {
                 count += 1;
             }
             garbage.push(k);
-            if let Some(snapshot) = &work.strong {
-                stack.extend(snapshot.get(k).iter().rev().copied());
-            } else if let Some(snapshot) = &mut work.white {
+            if let Some(snapshot) = &mut work.white {
                 if let Some(edges) = snapshot.scanned(k) {
                     stack.extend(edges.iter().rev().copied());
                     continue;
@@ -1673,10 +1738,8 @@ impl Collector {
         object_count: usize,
         work: &mut Traversal,
     ) -> Vec<usize> {
-        // With frozen edges this walk only ranks object holds. Dropping the
-        // sole hold in place already releases it before arrays and references.
-        if object_count <= 1 && work.strong.is_some() {
-            return Vec::new();
+        if let Some(snapshot) = &work.strong {
+            return self.snapshot_release_order(starts, garbage, object_count, snapshot);
         }
         // A garbage root is destroyed when the collector reaches its slot.
         // A child is destroyed inline only on the last incoming release.
@@ -1705,30 +1768,61 @@ impl Collector {
                 if node.color != Color::Dead {
                     continue;
                 }
-                if edge {
-                    if node.rc == 0 {
-                        // The collector owns exactly one hold per remaining
-                        // garbage node. All other references are heap edges.
-                        node.rc = self.graph.strong_count(key) - 1;
-                    }
-                    node.rc -= 1;
-                    if node.rc > 0 {
-                        continue;
-                    }
+                if edge && !node.release_edge(&self.graph, key) {
+                    continue;
                 }
                 node.color = Color::Done;
                 if node.kind == NodeKind::Obj {
                     stack.push(Release::Finish(node.hold));
                 }
-                if let Some(snapshot) = &work.strong {
-                    stack.extend(snapshot.get(key).iter().rev().copied().map(Release::Edge));
-                } else {
-                    destroy_children(&self.graph, key, &mut work.edges);
-                    stack.extend(work.edges.drain(..).rev().map(Release::Edge));
-                }
+                destroy_children(&self.graph, key, &mut work.edges);
+                stack.extend(work.edges.drain(..).rev().map(Release::Edge));
             }
         }
         release_order
+    }
+
+    /// A frozen child list can be consumed in place. Suspend only the
+    /// parents we descend from, without copying or tagging each edge.
+    fn snapshot_release_order(
+        &mut self,
+        starts: &[Key],
+        garbage: &[Key],
+        object_count: usize,
+        snapshot: &StrongEdges,
+    ) -> Vec<usize> {
+        if object_count <= 1 {
+            return Vec::new();
+        }
+        let mut order = Vec::with_capacity(object_count);
+        let mut stack = Vec::new();
+        for &root in starts.iter().chain(garbage) {
+            let node = self.nodes[root].as_mut().unwrap();
+            if node.color != Color::Dead {
+                continue;
+            }
+            node.color = Color::Done;
+            stack.push((root, snapshot.get(root).iter()));
+            while let Some((parent, children)) = stack.last_mut() {
+                if let Some(&child) = children.next() {
+                    let node = self.nodes[child].as_mut().unwrap();
+                    if node.color == Color::Dead && node.release_edge(&self.graph, child) {
+                        node.color = Color::Done;
+                        stack.push((child, snapshot.get(child).iter()));
+                    }
+                } else {
+                    let node = self.nodes[*parent].as_ref().unwrap();
+                    if node.kind == NodeKind::Obj {
+                        order.push(node.hold);
+                    }
+                    stack.pop();
+                }
+            }
+            if order.len() == object_count {
+                break;
+            }
+        }
+        order
     }
 }
 
@@ -2046,8 +2140,12 @@ impl Vm<'_> {
         if work.strong.is_none() && work.white.is_none() && !starts.is_empty() {
             work.white = Some(StrongEdges::new(starts.len()));
         }
-        for &k in &starts {
-            count += c.collect_white(k, &mut garbage, &mut work);
+        if let Some(snapshot) = &work.strong {
+            count = c.collect_snapshot(&starts, &mut garbage, snapshot, &mut work.stack);
+        } else {
+            for &k in &starts {
+                count += c.collect_white(k, &mut garbage, &mut work);
+            }
         }
         // Release ordering only follows Dead nodes. A temporary root left
         // as the sole owner by a tracer can run cleanup when its hold drops.
@@ -2544,25 +2642,20 @@ impl Vm<'_> {
 
         // Phase 4: collect_white.
         for &start in starts.iter() {
-            if nodes[start as usize].color != Color::White {
+            if !nodes[start as usize].color.take_white() {
                 continue;
             }
-            stack.push(start);
-            while let Some(ku) = stack.pop() {
-                let k = ku as usize;
-                if nodes[k].color != Color::White {
-                    continue;
-                }
-                nodes[k].color = Color::Dead;
-                nodes[k].rc = 0;
+            let mut next = Some(start);
+            while let Some(ku) = next {
+                let node = &mut nodes[ku as usize];
+                node.rc = 0;
                 garbage.push(ku);
-                let s = nodes[k].edge_start as usize;
-                let e = s + nodes[k].edge_len as usize;
-                for &cku in edges[s..e].iter().rev() {
-                    if nodes[cku as usize].color == Color::White {
-                        stack.push(cku);
-                    }
-                }
+                let s = node.edge_start as usize;
+                let e = s + node.edge_len as usize;
+                next = next_white(&edges[s..e], stack, |child| {
+                    nodes[child as usize].color.take_white()
+                })
+                .or_else(|| stack.pop());
             }
         }
 
