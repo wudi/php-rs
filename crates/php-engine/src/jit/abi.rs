@@ -2187,17 +2187,7 @@ fn run_pending_entry(
         Some(super::MethodRunOutcome::Returned(output)) => {
             #[cfg(test)]
             super::TEST_PENDING_FRAMES.set(super::TEST_PENDING_FRAMES.get() + 1);
-            if vm.frames[fi].flags & crate::vm::fflags::CTOR != 0 {
-                // Match the VM's compiled constructor return. NEW already
-                // holds the result and owns failed-construction cleanup.
-                drop(output.value);
-                vm.pop_or_recycle_frame_used(fi, oa.num_slots as usize);
-                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-                    vm.run_dtors_safe();
-                }
-            } else {
-                vm.leave_frame(fi, output.value);
-            }
+            finish_pending_return(vm, fi, oa, output);
         }
         Some(super::MethodRunOutcome::ResumeAt(ip)) if vm.frames.len() > fi => {
             vm.frames[fi].ip = ip as u32;
@@ -2205,6 +2195,35 @@ fn run_pending_entry(
         _ => {}
     }
     vm.depth -= 1;
+}
+
+#[inline]
+fn finish_pending_return(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    oa: &OpArray,
+    output: super::method_jit::FramedReturn,
+) {
+    let frame = &vm.frames[fi];
+    let used = (oa.num_slots - output.untouched) as usize;
+    if frame.flags & crate::vm::fflags::CTOR != 0 {
+        // NEW already holds the result and owns failed-construction cleanup.
+        drop(output.value);
+        vm.pop_or_recycle_frame_used(fi, used);
+    } else if let Operand::Tmp(dst) = frame.ret_op {
+        // A pending DO_FCALL returns to the preceding frame. Retire
+        // only the live prefix, then publish the result before dtors.
+        debug_assert_eq!(frame.flags & crate::vm::fflags::NESTED, 0);
+        vm.pop_or_recycle_frame_used(fi, used);
+        vm.frames[fi - 1].slots[dst as usize] = output.value;
+    } else {
+        // An unused return may run a destructor with the callee visible.
+        vm.leave_frame(fi, output.value);
+        return;
+    }
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+    }
 }
 
 /// Direct `Opcode::DoFcall` for Framed Method JIT, bypassing `jit_exec_op_slow`
@@ -2245,29 +2264,37 @@ fn dispatch_framed_call(
             .last()
             .is_some_and(|call| call.func.builtin_handler().is_some());
     let prepared = !builtin && enter_prepared_method(vm, fi, op);
-    let user = prepared || (!builtin && vm.try_fast_do_fcall_user(fi, op));
-    if !user {
+    let entered_user = !builtin && !prepared && vm.try_fast_do_fcall_user(fi, op);
+    if !prepared && !entered_user {
         vm.op_do_fcall(fi, op);
     }
+    if vm.frames.len() == depth {
+        return usize::from(vm.jit_has_pending_events());
+    }
+    finish_pending_child(vm, depth, entered_user)
+}
+
+/// Keep child entry and interpreter resumption off the stack of calls
+/// that finish synchronously, including callback-backed builtins.
+#[inline(never)]
+fn finish_pending_child(vm: &mut Vm<'_>, depth: usize, entered_user: bool) -> usize {
+    if vm.frames.len() < depth || vm.depth >= 24 {
+        return 2;
+    }
+    if entered_user && vm.frames.len() == depth + 1 {
+        run_pending_frame(vm, depth);
+    }
     if vm.frames.len() > depth {
-        if vm.depth >= 24 {
-            return 2;
-        }
-        if user && !prepared && vm.frames.len() == depth + 1 {
-            run_pending_frame(vm, depth);
-        }
-        if vm.frames.len() > depth {
-            vm.execute(depth);
-        }
-        if vm.frames.len() != depth {
-            return 2;
-        }
-        if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-            vm.run_dtors_safe();
-        }
+        vm.execute(depth);
     }
     if vm.frames.len() != depth {
         return 2;
+    }
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+        if vm.frames.len() != depth {
+            return 2;
+        }
     }
     usize::from(vm.jit_has_pending_events())
 }
@@ -2344,25 +2371,34 @@ pub(super) struct ClosureTail {
 }
 
 impl ClosureTail {
-    fn argument(&self, vm: &Vm<'_>, fi: usize, index: usize) -> Option<Zval> {
-        let frame = &vm.frames[fi];
+    /// The closure SEND has already committed. Keep the same pending call
+    /// for a plain CV and only borrow the VM again for a unary transform.
+    /// Return whether the final SEND needs an allocation event check.
+    #[inline]
+    fn send(&self, vm: &mut Vm<'_>, fi: usize) -> Option<bool> {
+        let frame = &mut vm.frames[fi];
+        let call = frame.calls.last_mut()?;
         let value = &frame.slots[self.cv as usize];
-        if frame.calls.last()?.func.arg_by_ref(index)
+        if call.func.arg_by_ref(call.args.len())
             || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
         {
             return None;
         }
-        if let Some((builtin, tmp)) = self.transform {
-            if vm.sandbox.is_some()
-                || !frame.slots[tmp as usize].is_undef()
-                || !crate::mem::has_reference_headroom()
-            {
-                return None;
-            }
-            vm.eval_fast_fused_builtin(builtin, &[value])
-        } else {
-            Some(crate::kernel::vec::clone_slot(value))
+        let Some((builtin, tmp)) = self.transform else {
+            let grow = call.args.len() == call.args.capacity();
+            call.args.push(crate::kernel::vec::clone_slot(value));
+            return Some(grow);
+        };
+        if !frame.slots[tmp as usize].is_undef()
+            || vm.sandbox.is_some()
+            || !crate::mem::has_reference_headroom()
+        {
+            return None;
         }
+        let value = &vm.frames[fi].slots[self.cv as usize];
+        let result = vm.eval_fast_fused_builtin(builtin, &[value])?;
+        vm.frames[fi].calls.last_mut().unwrap().args.push(result);
+        Some(true)
     }
 }
 
@@ -2452,30 +2488,35 @@ pub(super) extern "C" fn jit_send_closure(
     }
     let send = ip + 1 + site.captures.len();
     let call = frame.calls.last_mut().unwrap();
-    // Captures only retain handles. As in a positional run, a SEND into
-    // existing capacity cannot allocate or call PHP.
-    let grow = call.args.len() == call.args.capacity();
-    call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
+    // A pinned builtin always starts with this SEND. Fill the first slot
+    // before publishing the buffer, using Call::reserve_builtin_args' size.
+    // A VM stack reservation cannot charge the request or invoke PHP.
+    if let Some(target) = &site.target
+        && let Some(mut values) =
+            crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
+    {
+        debug_assert_eq!(call.args.capacity(), 0);
+        values.push(Zval::Obj(closure));
+        call.args = crate::value_buffer::ValueBuffer::from_values(values);
+    } else {
+        let grow = call.args.len() == call.args.capacity();
+        call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
+        if grow && vm.jit_has_pending_events() {
+            return finish_committed_op(vm, fi, send);
+        }
+    }
     #[cfg(test)]
     super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
-    if grow && vm.jit_has_pending_events() {
-        return finish_committed_op(vm, fi, send);
-    }
     if let Some((call_ip, call)) = &site.invoke {
         if let Some(tail) = &site.tail {
             // The closure is already owned by the pending call. A guard
             // failure resumes at the following argument, never at DECLARE.
-            let Some(value) = tail.argument(vm, fi, site.argument + 1) else {
+            let Some(may_allocate) = tail.send(vm, fi) else {
                 return SlowOpResult {
                     next_ip: send + 1,
                     status: 0,
                 };
             };
-            // The closure already reserved the argument buffer. A plain
-            // local sent into spare capacity only retains its value.
-            let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
-            let may_allocate = tail.transform.is_some() || args.len() == args.capacity();
-            args.push(value);
             #[cfg(test)]
             super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
             if may_allocate && vm.jit_has_pending_events() {
@@ -3569,11 +3610,21 @@ unsafe fn run_direct_frame(
     out: *mut Zval,
 ) -> usize {
     let child_fi = fi + 1;
-    let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
     let jit = oa.jit();
-    let value = if vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
+    // Native returns use their own packet. Leave an empty interpreter
+    // result in place, even across nested compiled calls.
+    let value = if vm.nested_ret.is_null()
+        && vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
         && let Some(fast_fn) = jit.fast_method_entry(scope_id)
     {
+        // A new VM starts with Null. Preserve that sentinel for its
+        // caller, but keep Undef as the child's interpreter result.
+        let saved_nested = if matches!(vm.nested_ret, Zval::Null) {
+            vm.nested_ret = Zval::Undef;
+            Zval::Null
+        } else {
+            Zval::Undef
+        };
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -3584,7 +3635,7 @@ unsafe fn run_direct_frame(
         );
         direct_frame_result(vm, child_fi, oa, saved_nested, outcome)
     } else {
-        run_direct_fallback(vm, child_fi, oa, entry, saved_nested)
+        run_direct_fallback(vm, child_fi, oa, entry)
     };
     unsafe { finish_direct_call(vm, fi, out, value) }
 }
@@ -3597,8 +3648,8 @@ fn run_direct_fallback(
     child_fi: usize,
     oa: &crate::opcode::OpArrayRef,
     entry: u32,
-    saved_nested: Zval,
 ) -> Zval {
+    let saved_nested = std::mem::take(&mut vm.nested_ret);
     let mut countdown = crate::timer::POLL_INTERVAL;
     let outcome = oa
         .jit()
@@ -3627,9 +3678,8 @@ fn direct_frame_result(
             }
             // The native result already owns its value. Restore the caller
             // after reentrant destructors and only drop a live VM result.
-            match std::mem::replace(&mut vm.nested_ret, saved_nested) {
-                empty @ (Zval::Undef | Zval::Null) => std::mem::forget(empty),
-                other => drop(other),
+            if !saved_nested.is_undef() || !vm.nested_ret.is_undef() {
+                drop(std::mem::replace(&mut vm.nested_ret, saved_nested));
             }
             return value;
         }
