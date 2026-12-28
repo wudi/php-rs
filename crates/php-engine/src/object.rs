@@ -326,10 +326,22 @@ impl ObjectProps {
         }
     }
 
+    /// An existing table already selects inline or heap storage. Keep
+    /// that choice when copying it instead of decoding its length again.
+    #[inline]
+    fn map_values(&self, copy: impl Fn(&Zval) -> Zval) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::One([a]) => Self::from_one(copy(a)),
+            Self::Two([a, b]) => Self::from_two(copy(a), copy(b)),
+            Self::Heap(values) => Self::Heap(OwnedVec::from_exact_iter(values.iter().map(copy))),
+        }
+    }
+
     #[inline]
     pub(crate) fn copy_values(&self) -> Self {
         // A lazy initialization snapshot belongs to the same instance.
-        Self::map_slice(self, clone_slot)
+        self.map_values(clone_slot)
     }
 
     #[cfg(test)]
@@ -1148,10 +1160,16 @@ impl ZObj {
     /// while filling the destination. No property borrow crosses allocation
     /// of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = ObjectProps::map_slice(&self.props.borrow(), |value| {
-            let copy = Vm::separate_clone_prop(value);
-            Self::mark_shared_source(&copy);
-            copy
+        let props = self.props.borrow().map_values(|value| {
+            // Only reference wrappers need separation and a source check.
+            // Other owners, including object handles, copy directly.
+            if let Zval::Ref(_) = value {
+                let copy = Vm::separate_clone_prop(value);
+                Self::mark_shared_source(&copy);
+                copy
+            } else {
+                clone_slot(value)
+            }
         });
         Self::allocate(self.ce.clone(), props, extra)
     }

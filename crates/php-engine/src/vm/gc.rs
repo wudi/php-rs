@@ -1322,22 +1322,43 @@ impl Collector {
         }
     }
 
+    /// A complete snapshot has no conditional edges. After trial deletion,
+    /// positive counts identify all external owners, including non-roots.
+    /// Follow only their live subgraphs. White traversal and release still
+    /// start in compacted buffer order, with fresh counts for release.
+    fn scan_snapshot(&mut self, snapshot: &StrongEdges, stack: &mut Vec<Key>) {
+        for (key, node) in self.nodes.iter_mut().enumerate() {
+            let node = node.as_mut().expect("complete strong graph");
+            debug_assert!(node.color == Color::Grey);
+            if node.rc > 0 {
+                node.color = Color::Black;
+                stack.push(key);
+            } else {
+                node.color = Color::White;
+            }
+        }
+        while let Some(key) = stack.pop() {
+            for &child in snapshot.get(key) {
+                let node = self.nodes[child].as_mut().unwrap();
+                if node.color == Color::White {
+                    node.color = Color::Black;
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
     fn scan_black(&mut self, root: Key, work: &mut Traversal) {
         let stack = &mut work.black;
         stack.push(root);
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
-            let edges = if let Some(snapshot) = &work.strong {
-                snapshot.get(k)
-            } else {
-                if let Some(links) = self.graph.weak_links(k) {
-                    self.scan_black_weak(k, links, stack);
-                }
-                work.edges.clear();
-                children(&self.graph, k, &mut work.edges);
-                &work.edges
-            };
-            for &c in edges {
+            if let Some(links) = self.graph.weak_links(k) {
+                self.scan_black_weak(k, links, stack);
+            }
+            work.edges.clear();
+            children(&self.graph, k, &mut work.edges);
+            for &c in &work.edges {
                 let cn = self.node(c);
                 cn.rc += 1;
                 if cn.color != Color::Black {
@@ -1359,11 +1380,7 @@ impl Collector {
                 self.scan_black(k, work);
             } else {
                 n.color = Color::White;
-                if let Some(snapshot) = &work.strong {
-                    work.stack.extend_from_slice(snapshot.get(k));
-                } else {
-                    reachable(&self.graph, k, &mut work.stack);
-                }
+                reachable(&self.graph, k, &mut work.stack);
             }
         }
     }
@@ -1749,17 +1766,23 @@ impl Vm<'_> {
             c.node(k).rc -= 1;
         }
         for k in 0..root_count {
-            c.mark_grey(k, &mut work);
+            if c.nodes[k].as_ref().unwrap().color != Color::Grey {
+                c.mark_grey(k, &mut work);
+            }
         }
-        for k in 0..root_count {
-            c.scan(k, &mut work);
-        }
-        // maps or keys that were grey on the other side of a WeakMap entry
-        let mut i = 0;
-        while i < c.extra.len() {
-            let k = c.extra[i];
-            i += 1;
-            c.scan(k, &mut work);
+        if let Some(snapshot) = &work.strong {
+            c.scan_snapshot(snapshot, &mut work.stack);
+        } else {
+            for k in 0..root_count {
+                c.scan(k, &mut work);
+            }
+            // Maps or keys that were grey on the other side of a WeakMap entry.
+            let mut i = 0;
+            while i < c.extra.len() {
+                let k = c.extra[i];
+                i += 1;
+                c.scan(k, &mut work);
+            }
         }
         work.edges.clear();
         let mut count = 0;
@@ -1970,7 +1993,17 @@ impl Vm<'_> {
         } else {
             Vec::new()
         };
-        let mut held_objs: Vec<_> = held_objs.into_iter().map(Some).collect();
+        // Mark the entire batch before releasing any edge. A drop within
+        // the batch then skips root notification, while a surviving child
+        // can enter the next root buffer. ACTIVE still prevents recursion.
+        let mut held_objs: Vec<_> = held_objs
+            .into_iter()
+            .map(|o| {
+                o.set_flag(oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+                Some(o)
+            })
+            .collect();
+        set_flag(GC_FLAG_COLLECTING, false);
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
         let free_start = hrtime();
@@ -1985,8 +2018,6 @@ impl Vm<'_> {
             match node.kind {
                 NodeKind::Obj => {
                     let o = held_objs[index].as_ref().unwrap();
-                    o.flags
-                        .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
                     let props = std::mem::take(&mut *o.props.borrow_mut());
                     o.release_declared_properties(props);
                     let dynamic = o.dyn_props.borrow_mut().take();
@@ -2035,7 +2066,6 @@ impl Vm<'_> {
         drop(held_arrays);
         drop(held_refs);
         crate::object::set_no_dtors(false);
-        set_flag(GC_FLAG_COLLECTING, false);
         // re-buffer surviving keys now that refcount drops are roots again
         drop(weak_alive);
         let free_ns = hrtime().saturating_sub(free_start);
@@ -2415,8 +2445,7 @@ impl Vm<'_> {
         }
 
         // Phase 6: dismantle garbage properties and batch-release handles.
-        // Mark `FREE_CALLED | DESTRUCTOR_CALLED` on ALL garbage objects FIRST so
-        // dismantling `props` skips `ZObj::drop -> note_possible_root()` TLS calls!
+        // As in the mixed pass, only surviving children can become roots.
         let free_start = hrtime();
         crate::object::set_no_dtors(true);
         for &ku in garbage.iter() {
@@ -2424,6 +2453,7 @@ impl Vm<'_> {
             o.flags
                 .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
         }
+        set_flag(GC_FLAG_COLLECTING, false);
         for &ku in garbage.iter() {
             let o = objs[ku as usize].as_ref().unwrap();
             let props = std::mem::take(&mut *o.props.borrow_mut());
@@ -2451,7 +2481,6 @@ impl Vm<'_> {
         }
         objs.clear();
         crate::object::set_no_dtors(false);
-        set_flag(GC_FLAG_COLLECTING, false);
         let free_ns = hrtime().saturating_sub(free_start);
         STATS.with(|s| {
             let mut s = s.borrow_mut();
