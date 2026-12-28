@@ -7,7 +7,7 @@
 //! module is the PHP-side object model on top of it.
 
 use crate::args::Arguments as CallArgs;
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -195,7 +195,7 @@ fn strtotime(s: &[u8]) -> Option<(TimeBox, *mut tl::timelib_error_container)> {
 
 /// `get_timezone_info()`: the default timezone as a tzinfo.
 fn default_tz(vm: &Vm) -> *mut tl::timelib_tzinfo {
-    parse_tzfile(&default_timezone(vm), None)
+    parse_tzfile(&vm.ext.date_timezone, None)
 }
 
 fn default_timezone(vm: &Vm) -> Vec<u8> {
@@ -651,47 +651,68 @@ fn append_two_digits(out: &mut Vec<u8>, value: i64) {
     }
 }
 
+fn append_offset(out: &mut Vec<u8>, offset: i64, colon: bool) {
+    out.push(if offset < 0 { b'-' } else { b'+' });
+    append_two_digits(out, (offset / 3600).abs());
+    if colon {
+        out.push(b':');
+    }
+    append_two_digits(out, ((offset % 3600) / 60).abs());
+}
+
+// Unlike Y, the compound formats count a negative year's sign in the width.
+fn append_padded(out: &mut Vec<u8>, value: i64, width: usize) {
+    let mut buf = itoa::Buffer::new();
+    let digits = buf.format(value.unsigned_abs()).as_bytes();
+    if value < 0 {
+        out.push(b'-');
+    }
+    let padding = width.saturating_sub(digits.len() + usize::from(value < 0));
+    out.extend_from_slice(&b"000000"[..padding]);
+    out.extend_from_slice(digits);
+}
+
 /// `date_format()` from php_date.c.
 pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> Vec<u8> {
     if fmt.is_empty() {
         return Vec::new();
     }
-    let off = if localtime {
-        format_offset(t)
-    } else {
-        // The UTC branches emit their own literal zone names.
-        Offset {
-            offset: 0,
-            is_dst: false,
-            abbr: Vec::new(),
+    // Many formats need neither a timezone lookup nor a weekday. Escaped
+    // tokens should not trigger either computation.
+    let off = LazyCell::new(|| {
+        if localtime {
+            format_offset(t)
+        } else {
+            Offset {
+                offset: 0,
+                is_dst: false,
+                abbr: Vec::new(),
+            }
         }
-    };
+    });
     let (y, mo, d, h, mi, s) = (t.y, t.m, t.d, t.h, t.i, t.s);
-    let dow = unsafe { tl::timelib_day_of_week(y, mo, d) };
-    let mut out = Vec::new();
+    let dow = LazyCell::new(|| unsafe { tl::timelib_day_of_week(y, mo, d) });
+    let mut out = Vec::with_capacity(fmt.len().max(32));
     let mut i = 0;
     let (mut isoweek, mut isoyear) = (0i64, 0i64);
     let mut week_set = false;
     while i < fmt.len() {
         let c = fmt[i];
-        let off_sign = if off.offset < 0 { '-' } else { '+' };
-        let off_h = (off.offset / 3600).abs();
-        let off_m = ((off.offset % 3600) / 60).abs();
         match c {
             b'd' => append_two_digits(&mut out, d),
-            b'D' => out.extend_from_slice(DAY_SHORT[dow as usize].as_bytes()),
-            b'j' => out.extend_from_slice(d.to_string().as_bytes()),
-            b'l' => out.extend_from_slice(DAY_FULL[dow as usize].as_bytes()),
+            b'D' => out.extend_from_slice(DAY_SHORT[*dow as usize].as_bytes()),
+            b'j' => out.extend_from_slice(itoa::Buffer::new().format(d).as_bytes()),
+            b'l' => out.extend_from_slice(DAY_FULL[*dow as usize].as_bytes()),
             b'S' => out.extend_from_slice(english_suffix(d).as_bytes()),
-            b'w' => out.extend_from_slice(dow.to_string().as_bytes()),
+            b'w' => out.extend_from_slice(itoa::Buffer::new().format(*dow).as_bytes()),
             b'N' => out.extend_from_slice(
-                unsafe { tl::timelib_iso_day_of_week(y, mo, d) }
-                    .to_string()
+                itoa::Buffer::new()
+                    .format(unsafe { tl::timelib_iso_day_of_week(y, mo, d) })
                     .as_bytes(),
             ),
             b'z' => out.extend_from_slice(
-                unsafe { tl::timelib_day_of_year(y, mo, d) }
-                    .to_string()
+                itoa::Buffer::new()
+                    .format(unsafe { tl::timelib_day_of_year(y, mo, d) })
                     .as_bytes(),
             ),
             b'W' => {
@@ -706,15 +727,15 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                     unsafe { tl::timelib_isoweek_from_date(y, mo, d, &mut isoweek, &mut isoyear) };
                     week_set = true;
                 }
-                out.extend_from_slice(isoyear.to_string().as_bytes());
+                out.extend_from_slice(itoa::Buffer::new().format(isoyear).as_bytes());
             }
             b'F' => out.extend_from_slice(MON_FULL[(mo - 1) as usize].as_bytes()),
             b'm' => append_two_digits(&mut out, mo),
             b'M' => out.extend_from_slice(MON_SHORT[(mo - 1) as usize].as_bytes()),
-            b'n' => out.extend_from_slice(mo.to_string().as_bytes()),
+            b'n' => out.extend_from_slice(itoa::Buffer::new().format(mo).as_bytes()),
             b't' => out.extend_from_slice(
-                unsafe { tl::timelib_days_in_month(y, mo) }
-                    .to_string()
+                itoa::Buffer::new()
+                    .format(unsafe { tl::timelib_days_in_month(y, mo) })
                     .as_bytes(),
             ),
             b'L' => {
@@ -741,44 +762,30 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
             b'A' => out.extend_from_slice(if h >= 12 { b"PM" } else { b"AM" }),
             b'B' => {
                 let sse = t.sse;
-                let mut retval = (sse - (sse - ((sse % 86400) + 3600))) * 10;
+                let mut retval = ((sse % 86400) + 3600) * 10;
                 if retval < 0 {
                     retval += 864000;
                 }
                 let retval = (retval / 864) % 1000;
-                out.extend_from_slice(format!("{retval:03}").as_bytes());
+                append_padded(&mut out, retval, 3);
             }
             b'g' => out.extend_from_slice(
-                (if h % 12 != 0 { h % 12 } else { 12 })
-                    .to_string()
+                itoa::Buffer::new()
+                    .format(if h % 12 != 0 { h % 12 } else { 12 })
                     .as_bytes(),
             ),
-            b'G' => out.extend_from_slice(h.to_string().as_bytes()),
+            b'G' => out.extend_from_slice(itoa::Buffer::new().format(h).as_bytes()),
             b'h' => append_two_digits(&mut out, if h % 12 != 0 { h % 12 } else { 12 }),
             b'H' => append_two_digits(&mut out, h),
             b'i' => append_two_digits(&mut out, mi),
             b's' => append_two_digits(&mut out, s),
-            b'u' => out.extend_from_slice(format!("{:06}", t.us).as_bytes()),
-            b'v' => out.extend_from_slice(format!("{:03}", t.us / 1000).as_bytes()),
+            b'u' => append_padded(&mut out, t.us, 6),
+            b'v' => append_padded(&mut out, t.us / 1000, 3),
             b'I' => out.push(if localtime && off.is_dst { b'1' } else { b'0' }),
-            b'p' => {
-                if !localtime || off.abbr == b"UTC" || off.abbr == b"Z" || off.abbr == b"GMT+0000" {
-                    out.push(b'Z');
-                    i += 1;
-                    continue;
-                }
-                out.extend_from_slice(format!("{off_sign}{off_h:02}:{off_m:02}").as_bytes());
+            b'p' if !localtime || matches!(off.abbr.as_slice(), b"UTC" | b"Z" | b"GMT+0000") => {
+                out.push(b'Z');
             }
-            b'P' | b'O' => {
-                let colon = if c == b'P' { ":" } else { "" };
-                if localtime {
-                    out.extend_from_slice(
-                        format!("{off_sign}{off_h:02}{colon}{off_m:02}").as_bytes(),
-                    );
-                } else {
-                    out.extend_from_slice(format!("+00{colon}00").as_bytes());
-                }
-            }
+            b'p' | b'P' | b'O' => append_offset(&mut out, off.offset, c != b'O'),
             b'T' => {
                 if localtime {
                     out.extend_from_slice(&off.abbr)
@@ -799,37 +806,40 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                     }
                 }
             }
-            b'Z' => out.extend_from_slice(
-                (if localtime { off.offset } else { 0 })
-                    .to_string()
-                    .as_bytes(),
-            ),
-            b'c' => out.extend_from_slice(
-                format!(
-                    "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}{}{:02}:{:02}",
-                    if localtime { off_sign } else { '+' },
-                    if localtime { off_h } else { 0 },
-                    if localtime { off_m } else { 0 }
-                )
-                .as_bytes(),
-            ),
-            b'r' => out.extend_from_slice(
-                format!(
-                    "{:>3}, {d:02} {} {y:04} {h:02}:{mi:02}:{s:02} {}{:02}{:02}",
-                    DAY_SHORT[dow as usize],
-                    MON_SHORT[(mo - 1) as usize],
-                    if localtime { off_sign } else { '+' },
-                    if localtime { off_h } else { 0 },
-                    if localtime { off_m } else { 0 }
-                )
-                .as_bytes(),
-            ),
-            b'U' => out.extend_from_slice(t.sse.to_string().as_bytes()),
-            b'\\' => {
-                if i + 1 < fmt.len() {
-                    i += 1;
-                    out.push(fmt[i]);
+            b'Z' => out.extend_from_slice(itoa::Buffer::new().format(off.offset).as_bytes()),
+            b'c' | b'r' => {
+                if c == b'c' {
+                    append_padded(&mut out, y, 4);
+                    out.push(b'-');
+                    append_two_digits(&mut out, mo);
+                    out.push(b'-');
+                    append_two_digits(&mut out, d);
+                    out.push(b'T');
+                } else {
+                    out.extend_from_slice(DAY_SHORT[*dow as usize].as_bytes());
+                    out.extend_from_slice(b", ");
+                    append_two_digits(&mut out, d);
+                    out.push(b' ');
+                    out.extend_from_slice(MON_SHORT[(mo - 1) as usize].as_bytes());
+                    out.push(b' ');
+                    append_padded(&mut out, y, 4);
+                    out.push(b' ');
                 }
+                append_two_digits(&mut out, h);
+                out.push(b':');
+                append_two_digits(&mut out, mi);
+                out.push(b':');
+                append_two_digits(&mut out, s);
+                if c == b'r' {
+                    out.push(b' ');
+                }
+                append_offset(&mut out, off.offset, c == b'c');
+            }
+            b'U' => out.extend_from_slice(itoa::Buffer::new().format(t.sse).as_bytes()),
+            b'\\' => {
+                // A trailing escape copies the format string's terminating NUL.
+                i += 1;
+                out.push(fmt.get(i).copied().unwrap_or(0));
             }
             other => out.push(other),
         }
@@ -1749,18 +1759,24 @@ fn date_format_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
-    let fmt = vm
-        .to_zstr(&arg(args, 0))
-        .map(|s| s.as_bytes().to_vec())
-        .unwrap_or_default();
-    check_date_init(vm, &o);
+    let fmt = vm.to_zstr(&arg(args, 0)).unwrap_or_default();
+    format_date_object(vm, &o, &fmt)
+}
+
+fn format_date_object(vm: &mut Vm, o: &ZObj, fmt: &[u8]) -> Zval {
+    check_date_init(vm, o);
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(t) = time_of(&o) else {
-        return Zval::Null;
-    };
-    Zval::Str(ZStr::new(date_format(&fmt, t.t(), t.t().is_localtime != 0)))
+    // Argument conversion is complete. Formatting cannot reenter PHP, so
+    // the object can lend its timelib state without cloning it.
+    let bytes = o.native(|data: &mut DateData| {
+        let t = data.time.as_ref()?.t();
+        Some(date_format(fmt, t, t.is_localtime != 0))
+    });
+    bytes
+        .flatten()
+        .map_or(Zval::Null, |out| Zval::Str(ZStr::new(out)))
 }
 
 fn date_get_timestamp(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -4022,6 +4038,22 @@ fn gmdate_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_impl(vm, args, true)
 }
 
+// date() and gmdate() have second precision. Keep the last short result
+// as bytes only, so each call still returns an independent PHP string.
+// TZ_CACHE owns a stable zone per name for the thread's lifetime. None is
+// gmdate(), whose zone tokens differ even from date() in the UTC zone.
+struct TimestampFormat {
+    second: i64,
+    zone: Option<*mut tl::timelib_tzinfo>,
+    format_len: usize,
+    len: usize,
+    bytes: [u8; 128],
+}
+
+thread_local! {
+    static LAST_TIMESTAMP: RefCell<Option<TimestampFormat>> = const { RefCell::new(None) };
+}
+
 fn date_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
     let fmt = match vm.to_zstr(&arg(args, 0)) {
         Some(s) => s,
@@ -4032,15 +4064,41 @@ fn date_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
     } else {
         now_secs()
     };
-    let mut t = TimeBox::new();
-    if gmt {
-        unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
-    } else {
-        t.m().tz_info = default_tz(vm);
-        t.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
-        unsafe { tl::timelib_unixtime2local(t.0, ts) };
-    }
-    Zval::Str(ZStr::new(date_format(&fmt, t.t(), !gmt)))
+    let zone = (!gmt).then(|| default_tz(vm));
+    LAST_TIMESTAMP.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some(hit) = last.as_ref()
+            && hit.second == ts
+            && hit.zone == zone
+            && hit.bytes[..hit.format_len] == *fmt.as_bytes()
+        {
+            return Zval::Str(ZStr::from_slice(&hit.bytes[hit.format_len..hit.len]));
+        }
+
+        let out = if let Some(tz) = zone {
+            let mut t = TimeBox::new();
+            t.m().tz_info = tz;
+            t.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
+            unsafe { tl::timelib_unixtime2local(t.0, ts) };
+            date_format(&fmt, t.t(), true)
+        } else {
+            format_gmt(&fmt, ts)
+        };
+        let len = fmt.len() + out.len();
+        if len <= 128 {
+            let mut bytes = [0; 128];
+            bytes[..fmt.len()].copy_from_slice(&fmt);
+            bytes[fmt.len()..len].copy_from_slice(&out);
+            *last = Some(TimestampFormat {
+                second: ts,
+                zone,
+                format_len: fmt.len(),
+                len,
+                bytes,
+            });
+        }
+        Zval::Str(ZStr::new(out))
+    })
 }
 
 /// `php_format_date(fmt, ts, 0)`: format a Unix timestamp as UTC.
@@ -5019,18 +5077,8 @@ fn date_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    let fmt = vm
-        .to_zstr(&arg(args, 1))
-        .map(|s| s.as_bytes().to_vec())
-        .unwrap_or_default();
-    check_date_init(vm, &o);
-    if vm.exception.is_some() {
-        return Zval::Null;
-    }
-    let Some(t) = time_of(&o) else {
-        return Zval::Null;
-    };
-    Zval::Str(ZStr::new(date_format(&fmt, t.t(), t.t().is_localtime != 0)))
+    let fmt = vm.to_zstr(&arg(args, 1)).unwrap_or_default();
+    format_date_object(vm, &o, &fmt)
 }
 
 fn date_timestamp_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {

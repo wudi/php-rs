@@ -1351,8 +1351,48 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
             Zval::Ref(r) => r.borrow().as_zstr().cloned(),
             _ => None,
         })?,
+        2 => pieces.query_nth_value(0, |left| {
+            let Zval::Str(left) = left else { return None };
+            pieces.query_nth_value(1, |right| {
+                let Zval::Str(right) = right else { return None };
+                let len = left
+                    .len()
+                    .checked_add(glue.len())?
+                    .checked_add(right.len())?;
+                if len == 0 || !crate::mem::has_string_result_headroom(len) {
+                    return implode_measured(glue, pieces, len);
+                }
+                Some(join_pair(left, glue, right, len))
+            })?
+        })?,
         n => implode_many(glue, pieces, n),
     }
+}
+
+// Borrow both live buckets through the join. With room for the separator
+// and the shorter side, the longer one goes straight to the result storage.
+fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
+    if glue.is_empty() {
+        return ZStr::concat_bytes(left, right, false);
+    }
+    let mut scratch = [0; 64];
+    let short = left.len().min(right.len());
+    if short + glue.len() <= scratch.len() {
+        let span = &mut scratch[..short + glue.len()];
+        if left.len() <= right.len() {
+            span[..short].copy_from_slice(left);
+            span[short..].copy_from_slice(glue);
+            return ZStr::concat_bytes(span, right, false);
+        }
+        span[..glue.len()].copy_from_slice(glue);
+        span[glue.len()..].copy_from_slice(right);
+        return ZStr::concat_bytes(left, span, false);
+    }
+    let mut out = ZStr::with_capacity(len);
+    out.extend_from_slice(left);
+    out.extend_from_slice(glue);
+    out.extend_from_slice(right);
+    out
 }
 
 /// Measure the live buckets in order. The length also acts as the write
