@@ -281,7 +281,7 @@ pub(super) fn analyze_virtual_builtin_calls(
                 }
                 Opcode::InitMethodCall
                     if let Some(leaf) = inlined_leaf_calls.get(&p)
-                        && !leaf.has_fallback_body()
+                        && !leaf.needs_call_fallback()
                         && leaf.do_ip < max_end
                         && let Operand::Tmp(dst) = ops[leaf.do_ip].result
                         && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0

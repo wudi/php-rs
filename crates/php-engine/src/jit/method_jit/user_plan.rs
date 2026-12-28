@@ -121,7 +121,8 @@ pub(super) fn analyze_virtual_user_calls(
         }
         if let Some(leaf) = inlined_leaf_calls.get(&i)
             && (leaf.do_ip + 1 >= ops.len()
-                || (!matches!(leaf.receiver, UserCallReceiver::Cv(_)) && !leaf.has_fallback_body()))
+                || (!matches!(leaf.receiver, UserCallReceiver::Cv(_))
+                    && !leaf.needs_call_fallback()))
         {
             i = leaf.do_ip + 1;
             continue;
@@ -946,7 +947,7 @@ impl ArgumentPlanner<'_, '_> {
                 }
                 Opcode::InitMethodCall
                     if let Some(leaf) = inlined_leaf_calls.get(&p)
-                        && !leaf.has_fallback_body()
+                        && !leaf.needs_call_fallback()
                         && leaf.do_ip < max_end
                         && let Operand::Tmp(dst) = ops[leaf.do_ip].result
                         && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0

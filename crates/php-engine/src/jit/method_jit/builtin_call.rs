@@ -51,7 +51,7 @@ pub(super) fn emit_virtual_builtin_call(
         a.label()
     };
 
-    let assign = Assignment::after(ops, vcall.do_ip);
+    let assign = Assignment::after(ops, literals, vcall.do_ip);
     if !result_unused
         && let Operand::Tmp(dst) = do_op.result
         && !vcall.args.contains(&VirtualArg::Op(do_op.result))

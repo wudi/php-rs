@@ -31,6 +31,8 @@ mod builtins;
 mod byte_table;
 mod call_result;
 mod calls;
+mod closures;
+mod constructors;
 mod declared_write;
 mod dispatch;
 mod foreach;
@@ -43,6 +45,7 @@ mod property_dim;
 mod request;
 mod returns;
 mod stubs;
+mod type_guards;
 mod user_plan;
 
 use arguments::{
@@ -57,6 +60,8 @@ use builtin_plan::{analyze_virtual_builtin_calls, nested_builtin};
 use builtins::{emit_builtin_inputs, emit_fast_builtin, emit_final_arithmetic, emit_split_first};
 use byte_table::ByteTable;
 use calls::emit_virtual_user_call;
+use closures::{capture_run, closure_send};
+use constructors::{initializer_plan, jit_new_property_list, property_list_initializer};
 use foreach::{
     Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator, fe_key_assignment,
 };
@@ -78,6 +83,12 @@ use properties::{
 use property_dim::{emit_coalesced_offset, emit_property_offset};
 pub(super) use stubs::MethodStubs;
 use stubs::method_stubs;
+use type_guards::TagBranch::{InMask, OutsideMask};
+use type_guards::{
+    emit_guard_loaded_type, emit_guard_return_tag, emit_guard_static_return,
+    emit_guard_typed_operand, emit_subtype_check, resolve_single_type_class_id,
+    type_decl_fast_tag_mask, type_mask_to_tag_mask, typecheck_fast_tag_mask,
+};
 use user_plan::{analyze_virtual_user_calls, lexical_constructor};
 
 use super::setter::Setter;
@@ -97,11 +108,11 @@ use super::abi::{
     jit_fe_free_framed, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
     jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
     jit_frameless_materialize, jit_func_num_args, jit_init_array, jit_instanceof_ce,
-    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at, jit_reference_matches,
+    jit_instanceof_dynamic, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
+    jit_note_obj_possible_root, jit_note_overflow_at, jit_reference_matches,
     jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_type_check_slow,
-    jit_unset_dim, jit_unset_obj_dim_pic,
+    jit_send_positional_framed, jit_step_ref_long, jit_type_check_slow, jit_unset_dim,
+    jit_unset_obj_dim_pic,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -1440,7 +1451,7 @@ fn emit_method_code(
                 .take()
                 .and_then(|(at, label)| (at == ip).then_some(label));
             emit_leaf_guard(&mut a, vm, leaf.max_slots, slow, checked);
-            let result = leaf.guard_result(&mut a, abi, ops, dst, slow);
+            let result = leaf.guard_result(&mut a, abi, oa, dst, slow);
             emit_inlined_leaf_call::<false>(
                 &mut a,
                 abi,
@@ -2604,8 +2615,8 @@ fn emit_method_code(
                         abi,
                         oa,
                         ip,
-                        MJ_THIS_PROPS,
-                        prop_slot as u32,
+                        (MJ_THIS_PROPS, prop_slot as u32),
+                        scope_id,
                         &op_labels,
                     );
                     property_dim::emit(&mut a, abi, oa, scope_id, ip, prop_slot, &op_labels);
@@ -2647,8 +2658,8 @@ fn emit_method_code(
                             abi,
                             oa,
                             ip,
-                            MJ_SCR5,
-                            prop_slot as u32,
+                            (MJ_SCR5, prop_slot as u32),
+                            None,
                             &op_labels,
                         );
                         a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
@@ -5767,314 +5778,8 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
     jump_targets
 }
 
-/// Captures have consecutive static indices. Require consecutive local
-/// destinations too, so a single range can be filled without aliasing.
-/// Ordinary static initializers and independent entries end the run.
-fn capture_run(
-    oa: &OpArray,
-    ip: usize,
-    cv: u32,
-    start: usize,
-    targets: &[bool],
-) -> Option<(usize, u64)> {
-    use crate::compile::stmt::{STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK};
-    let mut count = 0;
-    let mut references = 0;
-    for op in oa.ops[ip..].iter().take(u64::BITS as usize) {
-        if op.code != Opcode::BindStatic
-            || (count != 0 && targets[ip + count])
-            || op.op1 != Operand::Cv(cv + count as u32)
-            || op.ext & !(STATIC_IDX_MASK | STATIC_BIND_REF | STATIC_BIND_IMPLICIT) != 0
-            || (op.ext & STATIC_IDX_MASK) as usize != start + count
-            || !oa.statics.get(start + count)?.bound
-        {
-            break;
-        }
-        if op.ext & STATIC_BIND_REF != 0 {
-            references |= 1 << count;
-        }
-        count += 1;
-    }
-    (count >= 2).then_some((count, references))
-}
-
 /// Optional receiver guard, selected declaration and user bytecode.
 type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
-
-/// Prove that the entire constructor just copies each required argument
-/// into the corresponding declared slot. No conversions, hooks, default-value
-/// destruction or observable PHP calls may be skipped.
-fn simple_param_kind(ty: Option<&TypeDecl>) -> Option<u8> {
-    let Some(t) = ty else {
-        return Some(0);
-    };
-    if !t.classes.is_empty() {
-        return None;
-    }
-    match t.mask {
-        mask::LONG => Some(1),
-        mask::BOOL => Some(2),
-        mask::DOUBLE => Some(3),
-        mask::STRING => Some(4),
-        _ => None,
-    }
-}
-
-fn initializer_plan(ce: &Rc<ClassEntry>) -> Option<InitPropsPlan> {
-    initializer_plan_with(ce, simple_param_kind)
-}
-
-fn initializer_plan_with(
-    ce: &Rc<ClassEntry>,
-    param_kind: fn(Option<&TypeDecl>) -> Option<u8>,
-) -> Option<InitPropsPlan> {
-    let ctor = ce.magic.ctor.as_ref()?;
-    let FuncBody::User(oa) = &ctor.body else {
-        return None;
-    };
-    let n = ctor.params.len();
-    if !(1..=8).contains(&n)
-        || !ce.plain_instantiation
-        || !ce.defaults_ready.get()
-        || !ce.statics_ready.get()
-        || ce.flags & (cflags::DEPRECATED | cflags::NONPLAIN_PROPS | cflags::READONLY) != 0
-        || ce.magic.dtor.is_some()
-        || ce.slots.len() < n
-        || ce.slots.len() > 16
-        || !ce.defaults.try_borrow().ok()?.iter().all(|v| {
-            matches!(
-                v,
-                Zval::Undef
-                    | Zval::Null
-                    | Zval::Bool(_)
-                    | Zval::Long(_)
-                    | Zval::Double(_)
-                    | Zval::Str(_)
-            )
-        })
-        || ctor.scope != Some(ce.id)
-        || ctor.visibility() != acc::PUBLIC
-        || ctor.hook.is_some()
-        || ctor.ret_type.is_some()
-        || !is_frameless_eligible(ctor, oa)
-        || oa.ops.len() != 3 * n + 1
-    {
-        return None;
-    }
-    let mut slots = [0u8; 8];
-    let mut kinds = [0u8; 8];
-    for (i, param) in ctor.params.iter().enumerate() {
-        let recv = &oa.ops[i];
-        let assign = &oa.ops[n + 2 * i];
-        let data = &oa.ops[n + 2 * i + 1];
-        let (Operand::Const(pos), Operand::Const(name)) = (recv.op1, assign.op2) else {
-            return None;
-        };
-        let Zval::Str(name) = oa.literals.get(name as usize)? else {
-            return None;
-        };
-        let prop = ce.props.get(name)?;
-        let kind = param_kind(param.ty.as_ref())?;
-        if param.default.is_some()
-            || param.by_ref
-            || recv.code != Opcode::Recv
-            || recv.result != Operand::Cv(i as u32)
-            || !matches!(oa.literals.get(pos as usize)?, Zval::Long(k) if *k == i as i64 + 1)
-            || assign.code != Opcode::AssignObj
-            || !assign.op1.is_unused()
-            || !assign.result.is_unused()
-            || assign.ext != 0
-            || data.code != Opcode::OpData
-            || data.op1 != recv.result
-            || prop.slot as usize >= ce.slots.len()
-            || (prop.ty.is_some() && prop.ty != param.ty)
-            || (prop.ce != ce.id && prop.visibility() != acc::PUBLIC)
-            || prop.is_static()
-            || prop.is_readonly()
-            || prop.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET | acc::DEPRECATED) != 0
-            || prop.has_hooks()
-            || prop.is_virtual()
-        {
-            return None;
-        }
-        slots[i] = prop.slot as u8;
-        kinds[i] = kind;
-    }
-    let ret = oa.ops.last()?;
-    let ce_ptr = Rc::as_ptr(ce) as usize;
-    match (ret.code, ret.op1) {
-        (Opcode::Return, Operand::Unused) => Some(InitPropsPlan {
-            ce_ptr,
-            arity: n as u8,
-            slots,
-            kinds,
-        }),
-        (Opcode::Return, Operand::Const(k))
-            if matches!(oa.literals.get(k as usize)?, Zval::Null) =>
-        {
-            Some(InitPropsPlan {
-                ce_ptr,
-                arity: n as u8,
-                slots,
-                kinds,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// A single array argument built from consecutive declared property reads.
-/// No user code can observe the intermediate array or the constructor frame.
-struct PropertyListInitializer {
-    source: ClassId,
-    class: ClassId,
-    slot: usize,
-    frame_slots: usize,
-    reads: Box<[usize]>,
-}
-
-fn property_list_initializer(
-    oa: &OpArray,
-    scope: Option<ClassId>,
-    ip: usize,
-    targets: &[bool],
-) -> Option<(PropertyListInitializer, u32, usize)> {
-    let new = &oa.ops[ip];
-    let (Operand::Const(_), Operand::Tmp(dst)) = (new.op1, new.result) else {
-        return None;
-    };
-    let next = new.jmp as usize;
-    let [pairs @ .., send, call] = oa.ops.get(ip + 1..next)? else {
-        return None;
-    };
-    let (pairs, []) = pairs.as_chunks::<2>() else {
-        return None;
-    };
-    if next >= oa.ops.len()
-        || !(1..=8).contains(&pairs.len())
-        || targets[ip + 1..next].contains(&true)
-        || send.code != Opcode::SendVal
-        || send.ext & crate::compile::expr::SEND_ARGS != 1
-        || !send.op2.is_unused()
-        || call.code != Opcode::DoFcall
-        || !call.result.is_unused()
-    {
-        return None;
-    }
-    let Operand::Tmp(array) = send.op1 else {
-        return None;
-    };
-    if array == dst {
-        return None;
-    }
-    let ce = oa.cached_class(ip)?;
-    let ctor = ce.magic.ctor.as_ref()?;
-    if ctor.params.len() != 1 {
-        return None;
-    }
-    let plan = initializer_plan_with(&ce, |ty| {
-        ty.is_none_or(|t| t.classes.is_empty() && t.mask == mask::ARRAY)
-            .then_some(0)
-    })?;
-    let source = scope?;
-    let reads = crate::class::query_class_by_id(source, |owner| {
-        if owner.flags & cflags::NONPLAIN_PROPS != 0 || owner.has_internal_property_handlers {
-            return None;
-        }
-        let mut reads = Vec::with_capacity(pairs.len());
-        for (i, [fetch, add]) in pairs.iter().enumerate() {
-            let (Operand::Const(name), Operand::Tmp(tmp)) = (fetch.op2, fetch.result) else {
-                return None;
-            };
-            let Zval::Str(name) = oa.literals.get(name as usize)? else {
-                return None;
-            };
-            let info = owner.props.get(name)?;
-            let expected = if i == 0 {
-                Opcode::InitArray
-            } else {
-                Opcode::AddArrayElement
-            };
-            if fetch.code != Opcode::FetchObjR
-                || !fetch.op1.is_unused()
-                || tmp == array
-                || tmp == dst
-                || info.ce != source
-                || info.is_static()
-                || info.is_virtual()
-                || info.has_hooks()
-                || info.flags & acc::DEPRECATED != 0
-                || add.code != expected
-                || add.ext != 0
-                || add.op1 != fetch.result
-                || !add.op2.is_unused()
-                || add.result != send.op1
-            {
-                return None;
-            }
-            reads.push(info.slot as usize);
-        }
-        Some(reads.into_boxed_slice())
-    })??;
-    Some((
-        PropertyListInitializer {
-            source,
-            class: ce.id,
-            slot: plan.slots[0] as usize,
-            frame_slots: ctor.op_array()?.num_slots as usize,
-            reads,
-        },
-        dst,
-        next,
-    ))
-}
-
-extern "C" fn jit_new_property_list(
-    vm: &Vm<'_>,
-    this: &ZObject,
-    plan: &PropertyListInitializer,
-    out: &mut Zval,
-) -> usize {
-    if this.ce.id != plan.source
-        || this.flags.get() & BLOCKED_OBJ_FLAGS != 0
-        || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
-        || vm.abandoning
-        || !crate::mem::has_reference_headroom()
-    {
-        return 0;
-    }
-    let Ok(props) = this.props.try_borrow() else {
-        return 0;
-    };
-    for &slot in &plan.reads {
-        if this.slot_flag(slot) != 0
-            || !matches!(
-                props.get(slot),
-                Some(Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_))
-            )
-        {
-            return 0;
-        }
-    }
-    // Allocate in opcode order. A growing object store can consume the
-    // initial headroom. Recheck before INIT_ARRAY, whose packed storage
-    // and header need at most one small-allocation chunk and one slab.
-    let _infallible = crate::mem::infallible();
-    let object = ZObj::from_defaults_owned(crate::class::class_by_id(plan.class));
-    if crate::mem::overflow_pending() || !crate::mem::has_reference_headroom() {
-        return 0;
-    }
-    // Like INIT_ARRAY followed by up to seven appends, this allocates
-    // exactly one minimum-sized packed buffer before the array header.
-    let list =
-        crate::array::ZArray::from_exact_values(plan.reads.iter().map(|&slot| props[slot].clone()));
-    object.props.borrow_mut()[plan.slot] = Zval::arr(list);
-    // The array contains no collectable values. Only the extra constructor
-    // receiver would enqueue a possible root on return.
-    object.note_possible_root();
-    *out = Zval::Obj(object);
-    1 + usize::from(vm.safepoint.get() != 0)
-}
 
 #[allow(clippy::too_many_arguments)]
 /// Check whether a user function/method is eligible for `jit_call_user_framed_direct`.
@@ -6611,143 +6316,6 @@ fn array_prefix(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<(u32, usize
     (count >= 2 && (keyed || count >= capacity)).then_some((dst, end, keyed))
 }
 
-fn closure_tail(
-    vm: &Vm<'_>,
-    oa: &OpArray,
-    targets: &[bool],
-    start: usize,
-    argno: usize,
-) -> Option<(usize, super::abi::ClosureTail)> {
-    use crate::compile::expr::SEND_ARGS;
-    let ops = &oa.ops;
-    let first = ops.get(start)?;
-    let (send_ip, cv, transform) = match first.code {
-        Opcode::SendVarEx | Opcode::SendVar => {
-            let Operand::Cv(cv) = first.op1 else {
-                return None;
-            };
-            (start, cv, None)
-        }
-        Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
-            let (end, builtin, args) = nested_builtin(
-                vm,
-                oa,
-                None,
-                None,
-                targets,
-                start,
-                (start + 3).min(ops.len()),
-            )?;
-            let [VirtualArg::Op(Operand::Cv(cv))] = args.as_slice() else {
-                return None;
-            };
-            let Operand::Tmp(tmp) = ops[end].result else {
-                return None;
-            };
-            if ops.get(end + 1)?.op1 != Operand::Tmp(tmp) {
-                return None;
-            }
-            (end + 1, *cv, Some((builtin, tmp)))
-        }
-        _ => return None,
-    };
-    let send = &ops[send_ip];
-    let call_ip = send_ip + 1;
-    if !matches!(
-        send.code,
-        Opcode::SendVarEx | Opcode::SendVar | Opcode::SendVal
-    ) || !send.op2.is_unused()
-        || (send.ext & SEND_ARGS) as usize != argno
-        || ops.get(call_ip)?.code != Opcode::DoFcall
-        || targets[start..=call_ip].contains(&true)
-    {
-        return None;
-    }
-    Some((call_ip, super::abi::ClosureTail { cv, transform }))
-}
-
-/// Merge a closure declaration, its value captures and its positional
-/// SEND. An interior entry must still execute the original instructions.
-fn closure_send(
-    vm: &Vm<'_>,
-    oa: &OpArray,
-    ip: usize,
-    targets: &[bool],
-) -> Option<super::abi::ClosureSend> {
-    use crate::compile::expr::{BIND_REF, SEND_ARGS};
-    let ops = &oa.ops;
-    let init = match ops[ip].code {
-        Opcode::InitFcallByName | Opcode::InitNsFcallByName
-            if ops[ip].ext == 0 && ops[ip].jmp == 0 =>
-        {
-            true
-        }
-        Opcode::DeclareLambdaFunction => false,
-        _ => return None,
-    };
-    let declaration = ip + usize::from(init);
-    let decl = ops.get(declaration)?;
-    let (Opcode::DeclareLambdaFunction, Operand::Tmp(tmp)) = (decl.code, decl.result) else {
-        return None;
-    };
-    let func = oa.funcs.get(decl.ext as usize)?;
-    let body = func.op_array()?;
-    // A static initializer could consult the VM before the first capture.
-    if body.statics.iter().any(|s| !s.bound) {
-        return None;
-    }
-    let mut captures = Vec::new();
-    let mut p = declaration + 1;
-    while let Some(bind) = ops.get(p).filter(|op| op.code == Opcode::BindLexical) {
-        let Operand::Cv(src) = bind.op2 else {
-            return None;
-        };
-        let index = (bind.ext >> 2) as usize;
-        if bind.op1 != decl.result
-            || bind.ext & BIND_REF != 0
-            || index >= body.statics.len()
-            || captures.iter().any(|&(_, dst)| dst == index)
-        {
-            return None;
-        }
-        captures.push((src as usize, index));
-        p += 1;
-    }
-    let send = ops.get(p)?;
-    if send.code != Opcode::SendVal
-        || send.op1 != decl.result
-        || !send.op2.is_unused()
-        || targets[ip + 1..=p].contains(&true)
-    {
-        return None;
-    }
-    let argument = (send.ext & SEND_ARGS).checked_sub(1)? as usize;
-    let (call_ip, tail) = match closure_tail(vm, oa, targets, p + 1, argument + 2) {
-        Some((ip, tail)) => (ip, Some(tail)),
-        None => (p + 1, None),
-    };
-    let invoke = ops
-        .get(call_ip)
-        .filter(|next| next.code == Opcode::DoFcall && !targets[call_ip])
-        .map(|op| (call_ip, op.clone()));
-    Some(super::abi::ClosureSend {
-        init,
-        // A resolved global function is stable for the request. Keep
-        // user functions weak to avoid a cycle through their op array.
-        target: init
-            .then(|| oa.cached_function(ip))
-            .flatten()
-            .filter(|f| matches!(f.body, FuncBody::Builtin(_))),
-        declaration,
-        func: func.clone(),
-        tmp: tmp as usize,
-        captures: captures.into_boxed_slice(),
-        argument,
-        invoke,
-        tail,
-    })
-}
-
 /// Recognize a private literal, optionally followed by a property read
 /// supplying the other operand. Do not cross an incoming control-flow edge.
 fn fresh_array_lhs(ops: &[Op], ip: usize, targets: &[bool]) -> bool {
@@ -7205,237 +6773,6 @@ impl PackedList {
     }
 }
 
-fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {
-    let mut m = 0u32;
-    if ty.mask & mask::NULL != 0 {
-        m |= 1u32 << abi.tag_null;
-    }
-    if ty.mask & (mask::FALSE | mask::TRUE) == (mask::FALSE | mask::TRUE) {
-        m |= 1u32 << abi.tag_bool;
-    }
-    if ty.mask & mask::LONG != 0 {
-        m |= 1u32 << abi.tag_long;
-    }
-    if ty.mask & mask::DOUBLE != 0 {
-        m |= 1u32 << abi.tag_double;
-    }
-    if ty.mask & mask::STRING != 0 {
-        m |= 0xFFFFu32;
-    }
-    if ty.mask & (mask::ARRAY | mask::ITERABLE) != 0 {
-        m |= 1u32 << abi.tag_arr;
-    }
-    if ty.mask & mask::OBJECT != 0 {
-        m |= 1u32 << abi.tag_obj;
-    }
-    m
-}
-
-fn resolve_single_type_class_id(
-    vm: &Vm<'_>,
-    scope_id: Option<ClassId>,
-    ty: &TypeDecl,
-) -> Option<ClassId> {
-    if ty.classes.is_empty() && ty.mask & mask::ITERABLE != 0 {
-        return vm.classes.get(b"traversable".as_slice()).map(|c| c.id);
-    }
-    if ty.classes.len() != 1 {
-        return None;
-    }
-    match &ty.classes[0] {
-        crate::types::TypeClass::Name(cname) => {
-            let b = cname.as_bytes();
-            if b.eq_ignore_ascii_case(b"self") {
-                scope_id
-            } else if b.eq_ignore_ascii_case(b"static") {
-                None
-            } else {
-                let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                vm.classes
-                    .get(trimmed.to_ascii_lowercase().as_slice())
-                    .map(|c| c.id)
-            }
-        }
-        _ => None,
-    }
-}
-
-/// The exact-class comparison has already loaded the receiver's class ID.
-/// Both ways must miss before we walk the ancestry and replace the older line.
-fn emit_subtype_check(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    payload: Reg,
-    class: Reg,
-    target: ClassId,
-    pinned_tables: &mut PinnedTables,
-) {
-    use super::abi::{SubtypeCache, SubtypeLine, SubtypeSet};
-    let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) else {
-        a.mov(ARG0, payload);
-        a.mov_imm64(ARG1, target as u64);
-        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
-        return;
-    };
-    let cache = SubtypeCache::default();
-    let mask = cache.len() - 1;
-    debug_assert!(cache.len().is_power_of_two());
-    const { assert!(size_of::<SubtypeLine>() == 16 && size_of::<SubtypeSet>() == 32) };
-    let table = pinned_tables.pin(cache);
-    let done = a.label();
-    a.and_mask(MJ_SCR3, class, mask as u64, MJ_SCR5);
-    a.mov_imm64(RET0, table as u64);
-    a.add_lsl(MJ_SCR5, RET0, MJ_SCR3, 5);
-    for way in 0..2 {
-        a.ldp_slot(MJ_SCR3, RET0, MJ_SCR5, way, MJ_SCR0);
-        a.cmp(MJ_SCR3, class);
-        a.b_cond(Cond::Eq, done);
-    }
-    // RET1 can alias ARG2. Capture the payload before passing the cache line.
-    a.add_imm(ARG0, payload, abi.zobj_rc_delta as u16);
-    a.mov_imm64(ARG1, target as u64);
-    a.mov(ARG2, MJ_SCR5);
-    let check = if interface {
-        super::abi::jit_subtype::<true> as *const ()
-    } else {
-        super::abi::jit_subtype::<false> as *const ()
-    };
-    a.call_abs(CALL_TMP, check as usize);
-    a.bind(done);
-}
-
-/// MJ_SCR0 holds the tag of MJ_SLOTS[slot_idx]. Both the fast mask
-/// and the object path reject Undef and Ref, including missing arguments.
-fn emit_guard_loaded_type(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    slot_idx: u32,
-    ty: &TypeDecl,
-    (cached_ce, decl_ce): (u32, Option<ClassId>),
-    slow: Label,
-    pinned_tables: &mut PinnedTables,
-) {
-    #[cfg(feature = "jit-profile")]
-    let start = a.byte_offset();
-    let tag_mask = type_decl_fast_tag_mask(abi, ty);
-    let check_callable = ty.mask & mask::CALLABLE != 0;
-    if cached_ce == 0 && decl_ce.is_none() && !check_callable {
-        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, OutsideMask(slow));
-    } else {
-        let lbl_ok = a.label();
-        if tag_mask != 0 {
-            a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_ok));
-        }
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, slow);
-        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
-        if cached_ce != 0 || decl_ce.is_some() {
-            a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-            a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-            if cached_ce != 0 {
-                a.cmp_u32(MJ_SCR2, cached_ce, MJ_SCR3);
-                a.b_cond(Cond::Eq, lbl_ok);
-            }
-            if let Some(dce) = decl_ce {
-                if cached_ce == 0 || dce != cached_ce {
-                    a.cmp_u32(MJ_SCR2, dce, MJ_SCR3);
-                    a.b_cond(Cond::Eq, lbl_ok);
-                }
-                emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, dce, pinned_tables);
-                a.cbnz(RET0, lbl_ok);
-            }
-        }
-        if check_callable {
-            a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
-            a.add_imm(ARG0, ARG0, abi.zobj_rc_delta as u16);
-            a.call_abs(CALL_TMP, jit_is_callable_obj as *const () as usize);
-            a.cbnz(RET0, lbl_ok);
-        }
-        a.b(slow);
-        a.bind(lbl_ok);
-    }
-    #[cfg(feature = "jit-profile")]
-    a.span(start, "guard");
-}
-
-fn emit_guard_static_return(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    mode: EmitMode,
-    slot: u32,
-    ty: &TypeDecl,
-    slow: Label,
-) {
-    #[cfg(feature = "jit-profile")]
-    let start = a.byte_offset();
-    let ok = a.label();
-    let plain = type_decl_fast_tag_mask(abi, ty);
-    if plain != 0 || mode.is_frameless() {
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
-        if plain != 0 {
-            a.branch_tag(MJ_SCR0, plain, MJ_SCR1, InMask(ok));
-        }
-    }
-    if mode.is_frameless() {
-        // An ordinary instance activation materializes with the receiver's
-        // runtime class. Exact equality proves the return type. A different
-        // class may still be a subclass, so leave that decision to the VM.
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, slow);
-        a.cbz(MJ_THIS, slow);
-        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot, MJ_SCR3);
-        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-        a.ldr(MJ_SCR1, MJ_THIS, abi.zobj_ce_off);
-        a.cmp(MJ_SCR2, MJ_SCR1);
-        a.b_cond(Cond::Ne, slow);
-    } else {
-        a.mov(ARG0, MJ_VM);
-        load_fi_or_depth(a, ARG1);
-        a.mov_imm64(ARG2, slot as u64);
-        a.call_abs(CALL_TMP, jit_static_return_matches as *const () as usize);
-        a.cbz(RET0, slow);
-    }
-    a.bind(ok);
-    #[cfg(feature = "jit-profile")]
-    a.span(start, "guard");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_guard_typed_operand(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    literals: &[Zval],
-    op: Operand,
-    ty: &TypeDecl,
-    (cached_ce, decl_ce): (u32, Option<ClassId>),
-    slow: Label,
-    pinned_tables: &mut PinnedTables,
-) {
-    match op {
-        Operand::Cv(i) | Operand::Tmp(i) => {
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
-            emit_guard_loaded_type(a, abi, i, ty, (cached_ce, decl_ce), slow, pinned_tables);
-        }
-        Operand::Const(ci) => {
-            let v = &literals[ci as usize];
-            let ok = match v {
-                Zval::Null => ty.mask & mask::NULL != 0,
-                Zval::Bool(false) => ty.mask & mask::FALSE != 0,
-                Zval::Bool(true) => ty.mask & mask::TRUE != 0,
-                Zval::Long(_) => ty.mask & mask::LONG != 0,
-                Zval::Double(_) => ty.mask & mask::DOUBLE != 0,
-                Zval::Str(_) => ty.mask & mask::STRING != 0,
-                Zval::Arr(_) => ty.mask & mask::ARRAY != 0,
-                _ => false,
-            };
-            if !ok {
-                a.b(slow);
-            }
-        }
-        _ => a.b(slow),
-    }
-}
-
 enum ReturnOperand {
     Plain(Operand, Option<u32>),
     Verified(Operand, Option<u32>),
@@ -7530,77 +6867,6 @@ fn emit_load_const_cloned(
             debug_assert!(dst0 == RET0 && dst1 == RET1);
             a.bl(lbl_stub_clone);
         }
-    }
-}
-
-enum TagBranch {
-    InMask(Label),
-    OutsideMask(Label),
-}
-use TagBranch::{InMask, OutsideMask};
-
-impl Assembler {
-    /// Test a Zval tag against a compile-time mask. Preserve the tag for
-    /// subsequent class and ownership checks. Only scratch may be overwritten.
-    fn branch_tag(&mut self, tag: Reg, mask: u32, scratch: Reg, branch: TagBranch) {
-        debug_assert!(tag != scratch);
-        let first = mask.trailing_zeros();
-        let width = mask.count_ones();
-        // Plain values commonly fill a prefix of the tag space except for
-        // Undef. Compare both bounds without loading and shifting a bitmap.
-        if width > 1 && first == 0 && width + 1 == 32 - mask.leading_zeros() {
-            let (inside, target) = match branch {
-                InMask(target) => (true, target),
-                OutsideMask(target) => (false, target),
-            };
-            self.branch_tag_except(
-                tag,
-                (width + 1) as u16,
-                mask.trailing_ones(),
-                inside,
-                target,
-            );
-            return;
-        }
-        let cond = if width == 1 {
-            self.cmp_w_imm(tag, first as u16);
-            Cond::Eq
-        } else if width > 0 && first + width == 32 - mask.leading_zeros() {
-            // For a contiguous run, unsigned (tag - first) < width also
-            // rejects tags below first by underflow. Derive bounds from
-            // the probed ABI rather than assuming any particular tag order.
-            let offset = if first == 0 {
-                tag
-            } else {
-                self.sub_imm(scratch, tag, first as u16);
-                scratch
-            };
-            self.cmp_w_imm(offset, width as u16);
-            Cond::Lo
-        } else {
-            self.mov_imm64(scratch, mask as u64);
-            match branch {
-                InMask(target) => self.test_bit_nonzero(scratch, tag, target),
-                OutsideMask(target) => self.test_bit_zero(scratch, tag, target),
-            }
-            return;
-        };
-        match branch {
-            InMask(target) => self.b_cond(cond, target),
-            OutsideMask(target) => self.b_cond(cond.invert(), target),
-        }
-    }
-}
-
-// A declared return mask only contains defined, non-reference tags.
-fn emit_guard_return_tag(a: &mut Assembler, abi: &ZvalAbi, required: Option<u32>, slow: Label) {
-    if let Some(mask) = required {
-        a.branch_tag(MJ_SCR3, mask, MJ_SCR4, OutsideMask(slow));
-    } else {
-        a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-        a.b_cond(Cond::Eq, slow);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-        a.b_cond(Cond::Eq, slow);
     }
 }
 
@@ -8030,65 +7296,6 @@ fn emit_slot_truth_branch(
     a.b(lbl_false);
 }
 
-fn typecheck_fast_tag_mask(abi: &ZvalAbi, ext: u32) -> Option<u32> {
-    let bool_bits = ext & (mask::FALSE | mask::TRUE);
-    if bool_bits != 0 && bool_bits != (mask::FALSE | mask::TRUE) {
-        return None;
-    }
-    let mut m = 0u32;
-    if ext & mask::NULL != 0 {
-        m |= 1u32 << abi.tag_null;
-    }
-    if bool_bits != 0 {
-        m |= 1u32 << abi.tag_bool;
-    }
-    if ext & mask::LONG != 0 {
-        m |= 1u32 << abi.tag_long;
-    }
-    if ext & mask::DOUBLE != 0 {
-        m |= 1u32 << abi.tag_double;
-    }
-    if ext & mask::STRING != 0 {
-        m |= 0xFFFFu32;
-    }
-    if ext & mask::ARRAY != 0 {
-        m |= 1u32 << abi.tag_arr;
-    }
-    if ext & mask::OBJECT != 0 {
-        m |= 1u32 << abi.tag_obj;
-    }
-    Some(m)
-}
-
-fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
-    if ty_mask == 0 {
-        return 0;
-    }
-    let mut m = 0u32;
-    if ty_mask & mask::NULL != 0 {
-        m |= 1u32 << abi.tag_null;
-    }
-    if ty_mask & (mask::FALSE | mask::TRUE) == (mask::FALSE | mask::TRUE) {
-        m |= 1u32 << abi.tag_bool;
-    }
-    if ty_mask & mask::LONG != 0 {
-        m |= 1u32 << abi.tag_long;
-    }
-    if ty_mask & mask::DOUBLE != 0 {
-        m |= 1u32 << abi.tag_double;
-    }
-    if ty_mask & mask::STRING != 0 {
-        m |= 0xFFFFu32;
-    }
-    if ty_mask & mask::ARRAY != 0 {
-        m |= 1u32 << abi.tag_arr;
-    }
-    if ty_mask & mask::OBJECT != 0 {
-        m |= 1u32 << abi.tag_obj;
-    }
-    m
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8164,53 +7371,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn packed_property_arguments_preserve_values_and_fallbacks() {
-        let _request = crate::RequestGuard::begin();
-        let mut vm = Vm::new();
-        vm.capture_output();
-        assert_eq!(
-            vm.run_direct(
-                r#"
-            class Values {
-                public function __construct(public array $items) {}
-            }
-            class Source {
-                public string $label = "left";
-                public mixed $item = 42;
-                function values() { return new Values([$this->label, $this->item, $this->label]); }
-            }
-            class Child extends Source {
-                public string $label { get { echo "get:"; return "right"; } }
-            }
-            $s = new Source;
-            for ($i = 0; $i < 256; ++$i) $v = $s->values();
-            echo implode(',', $v->items), ':';
-            $alias = &$s->item;
-            $alias = 7;
-            $v = $s->values();
-            $alias = 9;
-            echo $v->items[1], ':', $s->values()->items[1], ':';
-            $alias = new stdClass;
-            echo (int)($s->values()->items[1] === $alias), ':';
-            echo implode(',', (new Child)->values()->items), ':';
-            unset($s->label);
-            try { $s->values(); } catch (Error $e) { echo "uninitialized"; }
-        "#
-            ),
-            0
-        );
-        assert_eq!(
-            vm.take_output(),
-            b"left,42,left:7:9:1:get:get:right,42,right:uninitialized"
-        );
-        let source = &vm.classes[b"source".as_slice()];
-        let oa = source.methods[b"values".as_slice()].op_array().unwrap();
-        let (plan, _, _) =
-            property_list_initializer(oa, Some(source.id), 0, &collect_jump_targets(oa)).unwrap();
-        assert_eq!(&*plan.reads, &[0, 1, 0]);
     }
 
     #[cfg(feature = "ext-mbstring")]

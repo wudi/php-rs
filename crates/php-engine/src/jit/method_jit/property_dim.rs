@@ -2,7 +2,7 @@
 //! operation. The normal opcodes remain available at every resume point.
 
 use super::array_dim::{emit_string_offset, integer_offset_candidate};
-use super::guarded_read::{Membership, same_key};
+use super::guarded_read::{Membership, same_key, ternary_result};
 use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3,
     MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, OFF_CV_PROPS, RET0, Reg, SP, ZvalAbi,
@@ -10,6 +10,7 @@ use super::{
     emit_store_undef, jit_fetch_dim_r, jit_isset_dim,
 };
 use crate::array::{ArrayHandle, numeric_key};
+use crate::class::ClassId;
 use crate::jit::abi::jit_guarded_dim;
 use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
 use crate::zval::Zval;
@@ -261,6 +262,7 @@ pub(super) fn emit(
 
 #[cfg(test)]
 thread_local! {
+    static MAPPED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_ASSIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -287,6 +289,68 @@ extern "C" fn replace_key<const ISSET: bool>(container: &Zval, key: &mut Zval) -
     1
 }
 
+/// After replacing the key, failure of the second read must resume at
+/// that read, never at the initial probe. An undefined offset, for example,
+/// may run a warning handler that observes the updated local.
+const MAPPED_HIT: usize = 3;
+
+extern "C" fn replace_and_read<const ISSET: bool>(
+    container: &Zval,
+    key: &mut Zval,
+    source: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> usize {
+    let status = replace_key::<ISSET>(container, key);
+    if status == 1
+        && let Zval::Arr(array) = source
+        && let Some(Some(value)) = array.read_dimension(key)
+    {
+        out.write(value);
+        #[cfg(test)]
+        MAPPED_READS.set(MAPPED_READS.get() + 1);
+        return MAPPED_HIT;
+    }
+    status
+}
+
+struct MappedRead {
+    slot: u32,
+    dst: u32,
+    done: Label,
+}
+
+impl MappedRead {
+    /// Reuse only the same two guarded temporaries. Both property reads
+    /// must use the plain property table proven by the method prologue.
+    fn analyze(oa: &OpArray, scope: Option<ClassId>, ip: usize, labels: &[Label]) -> Option<Self> {
+        let [first, read, assign, prop, fetch, ..] = oa.ops.get(ip..)? else {
+            return None;
+        };
+        let Operand::Tmp(dst) = fetch.result else {
+            return None;
+        };
+        if !first.op1.is_unused()
+            || prop.code != Opcode::FetchObjR
+            || !prop.op1.is_unused()
+            || prop.result != first.result
+            || fetch.code != Opcode::FetchDimR
+            || fetch.ext != 0
+            || fetch.op1 != prop.result
+            || fetch.op2 != assign.op1
+            || fetch.result != read.result
+            || fetch.result == prop.result
+        {
+            return None;
+        }
+        let slot = super::declared_this_prop_slot(scope, prop.op2, &oa.literals)?;
+        Some(Self {
+            slot: slot as u32,
+            dst,
+            done: *labels.get(ip + 5)?,
+        })
+    }
+}
+
 /// Identify the true edge of a property membership test. Only boolean
 /// conversions may separate the probe and the branch. In particular a
 /// negated test can jump over arbitrary code on the *other* edge.
@@ -295,13 +359,14 @@ struct PropertyProbe {
     isset: bool,
     // None forwards the value directly to the key CV.
     value: Option<u32>,
+    mapped: Option<MappedRead>,
     unused: Vec<u32>,
     hit: Label,
     missing: Label,
 }
 
 impl PropertyProbe {
-    fn analyze(oa: &OpArray, ip: usize, labels: &[Label]) -> Option<Self> {
+    fn analyze(oa: &OpArray, scope: Option<ClassId>, ip: usize, labels: &[Label]) -> Option<Self> {
         let ops = &oa.ops;
         let prop = &ops[ip];
         if !matches!(prop.op2, Operand::Const(_)) {
@@ -345,8 +410,15 @@ impl PropertyProbe {
                     && assign.op2 == fetch.result
                     && assign.result.is_unused()
             });
+        let mapped = if replace && again.result == prop.result {
+            MappedRead::analyze(oa, scope, read, labels)
+        } else {
+            None
+        };
+        let ternary = ternary_result(ops, read + 1);
         // Straight-line isset on $this already has a short-circuit lowering.
-        if !replace
+        if ternary.is_none()
+            && !replace
             && isset
             && prop.op1.is_unused()
             && read == at + 1
@@ -363,12 +435,17 @@ impl PropertyProbe {
                 unused.push(tmp);
             }
         }
+        let (value, hit) = ternary.unwrap_or((value, read + 2 + usize::from(replace)));
+        if ternary.is_some() && Operand::Tmp(value) != prop.result && !unused.contains(&value) {
+            unused.push(value);
+        }
         Some(Self {
             key,
             isset,
             value: (!replace).then_some(value),
+            mapped,
             unused,
-            hit: *labels.get(read + 2 + usize::from(replace))?,
+            hit: *labels.get(hit)?,
             missing: *labels.get(missing)?,
         })
     }
@@ -391,6 +468,14 @@ impl PropertyProbe {
             } else {
                 jit_guarded_dim::<false> as *const ()
             }
+        } else if let Some(read) = &self.mapped {
+            a.slot_addr(ARG2, base, read.slot);
+            a.slot_addr(ARG3, MJ_SLOTS, read.dst);
+            if self.isset {
+                replace_and_read::<true> as *const ()
+            } else {
+                replace_and_read::<false> as *const ()
+            }
         } else if self.isset {
             replace_key::<true> as *const ()
         } else {
@@ -403,6 +488,10 @@ impl PropertyProbe {
         a.cbz(RET0, fallback);
         if Some(tmp) != self.value {
             emit_store_undef(a, abi, MJ_SLOTS, tmp);
+        }
+        if let Some(read) = &self.mapped {
+            a.cmp_imm(RET0, MAPPED_HIT as u16);
+            a.b_cond(Cond::Eq, read.done);
         }
         a.cmp_imm(RET0, 1);
         a.b_cond(Cond::Eq, self.hit);
@@ -485,8 +574,8 @@ pub(super) fn emit_property_offset(
     abi: &ZvalAbi,
     oa: &OpArray,
     ip: usize,
-    base: Reg,
-    slot: u32,
+    (base, slot): (Reg, u32),
+    scope: Option<ClassId>,
     labels: &[Label],
 ) {
     let [read, dim, _, ..] = &oa.ops[ip..] else {
@@ -495,7 +584,7 @@ pub(super) fn emit_property_offset(
     let (Operand::Tmp(tmp), Operand::Tmp(dst)) = (read.result, dim.result) else {
         return;
     };
-    if let Some(probe) = PropertyProbe::analyze(oa, ip, labels) {
+    if let Some(probe) = PropertyProbe::analyze(oa, scope, ip, labels) {
         probe.emit(a, abi, base, slot, tmp);
         return;
     }
@@ -581,6 +670,40 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"b:missing:missing");
         assert!(KEY_ASSIGNMENTS.get() - before > 100);
+    }
+
+    #[test]
+    fn mapped_read_commits_the_key_before_resuming_a_failed_second_lookup() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = MAPPED_READS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Index {
+                public array $keys = ['a' => 'b', 'x' => 'unknown'];
+                public array $data = ['b' => 'ok'];
+                function lookup($k) {
+                    if (!isset($this->keys[$k])) return 'missing';
+                    $k = $this->keys[$k];
+                    return $this->data[$k];
+                }
+            }
+            $map = new Index;
+            for ($i = 0; $i < 150; $i++) $s = $map->lookup('a');
+            echo $s, ':', $map->lookup('absent'), ':';
+            set_error_handler(function ($n, $message) { echo $message; });
+            $map->lookup('x');
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            br#"ok:missing:Undefined array key "unknown""#
+        );
+        assert!(MAPPED_READS.get() - before > 100);
     }
 
     #[test]

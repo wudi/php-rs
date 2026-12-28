@@ -6,9 +6,9 @@ use super::{
     InMask, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_VM,
     OFF_SCRATCH_ZVAL, Op, OpArray, OpArrayRef, Opcode, Operand, OutsideMask, PinnedTables, RET0,
     RET1, SP, SlowSite, UserCallReceiver, Vm, Zval, ZvalAbi, acc, dispatch::InstanceTargets,
-    emit_guard_return_tag, emit_retain_plain, emit_subtype_check, jit_note_obj_possible_root,
-    oflags, plain_tag_mask, request::leaf_context_stub, resolve_single_type_class_id, stack_header,
-    type_decl_fast_tag_mask,
+    emit_guard_return_tag, emit_retain_plain, emit_store_undef, emit_subtype_check,
+    jit_note_obj_possible_root, oflags, plain_tag_mask, request::leaf_context_stub,
+    resolve_single_type_class_id, stack_header, type_decl_fast_tag_mask,
 };
 use crate::jit::abi;
 
@@ -45,15 +45,17 @@ pub(super) struct InlinedLeafCall {
 }
 
 impl InlinedLeafCall {
-    /// A cache miss can run the rest of the method. Keep the ordinary
-    /// nested call plan so its caller need not replay earlier arguments.
-    pub(super) fn has_fallback_body(&self) -> bool {
-        self.arms.iter().any(|arm| {
-            matches!(
-                arm.body,
-                InlinedLeafBody::ThisPropRead { non_null: true, .. }
-            )
-        })
+    /// A temporary receiver must be retired exactly once. Never consume
+    /// it during speculative argument evaluation, which may be replayed.
+    /// A conditional getter also needs the original call on its cold edge.
+    pub(super) fn needs_call_fallback(&self) -> bool {
+        matches!(self.receiver, UserCallReceiver::Tmp(_))
+            || self.arms.iter().any(|arm| {
+                matches!(
+                    arm.body,
+                    InlinedLeafBody::ThisPropRead { non_null: true, .. }
+                )
+            })
     }
 }
 
@@ -266,7 +268,7 @@ pub(super) fn analyze_inlined_leaf_calls(
                 let recv = match op.op1 {
                     Operand::Unused => UserCallReceiver::This,
                     Operand::Cv(cv) => UserCallReceiver::Cv(cv),
-                    // A temporary receiver must retire at a real return.
+                    Operand::Tmp(tmp) if op.op1 != do_op.result => UserCallReceiver::Tmp(tmp),
                     _ => {
                         i += 1;
                         continue;
@@ -429,11 +431,19 @@ pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             a.cbz(MJ_THIS, slow_init);
             a.mov(MJ_SCR1, MJ_THIS);
         }
-        UserCallReceiver::Cv(obj_cv) => {
+        UserCallReceiver::Cv(obj_cv) | UserCallReceiver::Tmp(obj_cv) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
             a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
             a.b_cond(Cond::Ne, slow_init);
             a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, obj_cv, MJ_SCR3);
+            if matches!(leaf.receiver, UserCallReceiver::Tmp(_)) {
+                debug_assert!(!SPECULATIVE);
+                // A final release can run a destructor before the caller
+                // receives the result. Keep that edge in the ordinary call.
+                a.ldr(MJ_SCR2, MJ_SCR1, 0);
+                a.cmp_imm(MJ_SCR2, 1);
+                a.b_cond(Cond::Ls, slow_init);
+            }
             a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_rc_delta as u16);
             if SPECULATIVE {
                 // An aborted argument must not publish a new GC root.
@@ -575,10 +585,10 @@ pub(super) struct LeafResult {
 }
 
 impl InlinedLeafCall {
-    fn assignment(&self, ops: &[Op]) -> Option<Assignment> {
+    fn assignment(&self, oa: &OpArray) -> Option<Assignment> {
         // A mixed getter may produce a resource. Only omit the result
         // guard if every successful arm already proved a plain value.
-        Assignment::after(ops, self.do_ip).filter(|_| self.returns_plain())
+        Assignment::after(&oa.ops, &oa.literals, self.do_ip).filter(|_| self.returns_plain())
     }
 
     pub(super) fn returns_plain(&self) -> bool {
@@ -598,11 +608,11 @@ impl InlinedLeafCall {
         &self,
         a: &mut Assembler,
         abi: &ZvalAbi,
-        ops: &[Op],
+        oa: &OpArray,
         tmp: Option<u32>,
         miss: Label,
     ) -> LeafResult {
-        let assign = self.assignment(ops);
+        let assign = self.assignment(oa);
         if let Some(slot) = tmp {
             guard_output(a, abi, slot, assign, miss);
         }
@@ -629,11 +639,19 @@ impl LeafResult {
         {
             a.stp_slot(RET0, RET1, MJ_SLOTS, tmp, MJ_SCR3);
         }
-        if let UserCallReceiver::Cv(cv) = self.receiver {
+        if let UserCallReceiver::Cv(cv) | UserCallReceiver::Tmp(cv) = self.receiver {
             // No PHP code runs between the receiver guard and this read.
             // Keep the return pair live even where ARG0 aliases RET0.
             let rooted = a.label();
             a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, cv, MJ_SCR3);
+            if matches!(self.receiver, UserCallReceiver::Tmp(_)) {
+                // The return pair now owns its copy, even for a self link.
+                // Reload the count after that retain. SCR2 can alias RET1.
+                a.ldr(MJ_SCR4, MJ_SCR1, 0);
+                a.sub_imm(MJ_SCR4, MJ_SCR4, 1);
+                a.str(MJ_SCR4, MJ_SCR1, 0);
+                emit_store_undef(a, abi, MJ_SLOTS, cv);
+            }
             a.ldr_w(MJ_SCR3, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
             a.cbnz_w(MJ_SCR3, rooted);
             a.ldr_w(MJ_SCR3, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_flags_off);
@@ -691,6 +709,53 @@ mod tests {
     }
 
     #[test]
+    fn chained_getters_retire_shared_receivers_after_retaining_the_result() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Link {
+                public Link $next;
+                function next(): Link { return $this->next; }
+            }
+            function follow($a) {
+                $result = $a->next->next();
+                return $result;
+            }
+            $a = new Link;
+            $a->next = $a;
+            for ($i = 0; $i < 200; ++$i) $b = follow($a);
+            echo (int)($b === $a);
+            $other = new Link;
+            $a->next = $other;
+            $other->next = $a;
+            echo (int)(follow($a) === $a);
+            $weak = WeakReference::create($other);
+            unset($a->next, $other);
+            echo (int)($weak->get() === null);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"111");
+        let oa = vm.functions[b"follow".as_slice()].op_array().unwrap();
+        let leaves = analyze_inlined_leaf_calls(
+            &vm,
+            oa,
+            None,
+            None,
+            &collect_jump_targets(oa),
+            &mut Vec::new(),
+        );
+        let leaf = leaves.values().next().unwrap();
+        assert!(matches!(leaf.receiver, UserCallReceiver::Tmp(_)));
+        assert!(leaf.needs_call_fallback());
+        assert!(leaf.assignment(oa).is_some());
+    }
+
+    #[test]
     fn typed_getters_can_feed_assignments_after_keyed_fetches() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -732,7 +797,7 @@ mod tests {
         );
         assert_eq!(leaves.len(), 2);
         for leaf in leaves.values() {
-            assert_eq!(leaf.assignment(&oa.ops).is_some(), leaf.returns_plain());
+            assert_eq!(leaf.assignment(oa).is_some(), leaf.returns_plain());
         }
         assert_eq!(
             leaves.values().filter(|leaf| leaf.returns_plain()).count(),

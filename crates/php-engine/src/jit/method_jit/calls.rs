@@ -432,7 +432,7 @@ pub(super) fn emit_virtual_user_call(
     }
     // A temporary receiver has its own post-call retirement edge.
     // Nested calls must publish into their enclosing argument packet.
-    let assign = Assignment::after(ops, ucall.do_ip).filter(|_| {
+    let assign = Assignment::after(ops, literals, ucall.do_ip).filter(|_| {
         override_slow_init.is_none()
             && !matches!(
                 ucall.receiver,
