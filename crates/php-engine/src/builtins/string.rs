@@ -213,10 +213,13 @@ enum Flow {
 }
 
 pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
+    parse_url_parts(s, memchr::memchr(b':', s))
+}
+
+fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;
-    let colon = memchr::memchr(b':', s);
     let mut sp;
     let flow;
     if let Some(e) = colon.filter(|&e| e != 0) {
@@ -368,20 +371,25 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     Some(ret)
 }
 
+// Split before replacing control bytes. A '?' in the fragment is literal,
+// and an empty input has a path while a leading '?' or '#' omits it.
+fn split_url_path(input: &[u8]) -> [Option<&[u8]>; 3] {
+    let Some(end) = memchr::memchr2(b'?', b'#', input) else {
+        return [Some(input), None, None];
+    };
+    let path = (end != 0).then_some(&input[..end]);
+    let rest = &input[end + 1..];
+    if input[end] == b'#' {
+        [path, None, Some(rest)]
+    } else if let Some(i) = memchr::memchr(b'#', rest) {
+        [path, Some(&rest[..i]), Some(&rest[i + 1..])]
+    } else {
+        [path, Some(rest), None]
+    }
+}
+
 fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
-    let ue = s.len();
-    let mut e = ue;
-    if let Some(p) = memchr::memchr(b'#', &s[sp..e]).map(|i| sp + i) {
-        ret.fragment = Some(ctrl_strip(&s[p + 1..e]));
-        e = p;
-    }
-    if let Some(p) = memchr::memchr(b'?', &s[sp..e]).map(|i| sp + i) {
-        ret.query = Some(ctrl_strip(&s[p + 1..e]));
-        e = p;
-    }
-    if sp < e || sp == ue {
-        ret.path = Some(ctrl_strip(&s[sp..e]));
-    }
+    [ret.path, ret.query, ret.fragment] = split_url_path(&s[sp..]).map(|v| v.map(ctrl_strip));
 }
 
 fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -407,12 +415,31 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 // Parse before checking the component. A malformed URL returns false even
 // when the component would otherwise require a diagnostic.
 fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
-    let Some(r) = url_parse(url) else {
-        return Some(Zval::Bool(false));
-    };
     let text = |v: Cow<'_, [u8]>| match v {
         Cow::Borrowed(bytes) => Zval::Str(ZStr::from_slice(bytes)),
         Cow::Owned(bytes) => zs(bytes),
+    };
+    let colon = memchr::memchr(b':', url);
+    // Without a scheme, port or authority, publish just the path fields.
+    // Component queries need to sanitize only the requested field.
+    if colon.is_none() && !url.starts_with(b"//") {
+        let parts = split_url_path(url);
+        let value = |bytes| text(ctrl_strip(bytes));
+        return match key {
+            0..=4 => Some(Zval::Null),
+            5..=7 => Some(parts[key as usize - 5].map_or(Zval::Null, value)),
+            8.. => None,
+            _ => {
+                let names = [b"path".as_slice(), b"query", b"fragment"];
+                let entries = names.into_iter().zip(parts).filter_map(|(name, part)| {
+                    part.map(|bytes| (ZStr::from_slice(name), value(bytes)))
+                });
+                Some(Zval::arr(ZArray::from_unique_str_keys(3, entries)))
+            }
+        };
+    }
+    let Some(r) = parse_url_parts(url, colon) else {
+        return Some(Zval::Bool(false));
     };
     let port = |p: u16| Zval::Long(i64::from(p));
     if key > -1 {
@@ -1326,26 +1353,43 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
         }
         _ => {}
     }
-    // Collect a small join during the length pass. Once the result no
-    // longer fits, finish measuring and use the ordinary exact allocation.
+    // Stage only the prefix, including its trailing separator. The final
+    // string can be copied straight from the last live bucket, even when
+    // that piece by itself is larger than the scratch buffer.
     let mut len = glue.len().checked_mul(n - 1)?;
-    let mut short = [0u8; 128];
+    let mut prefix = [0u8; 128];
     let mut written = 0;
-    let mut separator: &[u8] = &[];
+    let mut remaining = n;
+    let mut joined = None;
     pieces
         .try_for_each_entry(|_, value| {
             let Zval::Str(s) = value else { return Err(()) };
             len = len.checked_add(s.len()).ok_or(())?;
-            if len <= short.len() {
-                let start = written + separator.len();
-                short[written..start].copy_from_slice(separator);
-                written = start + s.len();
-                short[start..written].copy_from_slice(s);
-                separator = glue;
+            remaining -= 1;
+            if remaining == 0 {
+                if written == len - s.len()
+                    && len != 0
+                    && crate::mem::has_string_result_headroom(len)
+                {
+                    joined = Some(ZStr::concat_bytes(&prefix[..written], s, false));
+                }
+            } else if len <= prefix.len() {
+                let end = written + s.len();
+                prefix[written..end].copy_from_slice(s);
+                written = end + glue.len();
+                match glue.as_bytes() {
+                    [] => {}
+                    [byte] => prefix[end] = *byte,
+                    [a, b] => [prefix[end], prefix[end + 1]] = [*a, *b],
+                    bytes => prefix[end..written].copy_from_slice(bytes),
+                }
             }
             Ok(())
         })
         .ok()?;
+    if joined.is_some() {
+        return joined;
+    }
     if !crate::mem::has_string_result_headroom(len) {
         // Repeated glue can dwarf the input. Preflight PHP's exact request
         // before a growing buffer can trip the limit at a different size.
@@ -1354,10 +1398,6 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
             return Some(ZStr::interned_empty());
         }
         return None;
-    }
-    if len != 0 && len <= short.len() {
-        debug_assert_eq!(written, len);
-        return Some(ZStr::from_slice(&short[..len]));
     }
     let mut out = ZStr::with_capacity(len);
     let mut first = true;
