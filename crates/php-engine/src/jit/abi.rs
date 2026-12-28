@@ -2945,11 +2945,15 @@ pub(crate) unsafe extern "C" fn jit_strtr_3arg(
 
 /// The compiled method owns the immutable table. A failed type check or
 /// allocation leaves the output untouched for ordinary argument processing.
-pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool>(
+pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool, const LEAF: bool>(
     input: *const Zval,
     table: *const [u8; 256],
     out: *mut Zval,
+    vm: &Vm<'_>,
 ) -> usize {
+    if LEAF && !leaf_context_available(vm) {
+        return 0;
+    }
     let Zval::Str(s) = (unsafe { &*input }) else {
         return 0;
     };
@@ -2972,17 +2976,19 @@ pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool>(
 
 /// The search and replacement arguments are constant arrays of strings
 /// or a string replacement. A possible match needs the full ordered loop.
-pub(crate) extern "C" fn jit_replace_miss(
+pub(crate) extern "C" fn jit_replace_miss<const LEAF: bool>(
     input: &Zval,
     starts: &[u8; 256],
     out: &mut std::mem::MaybeUninit<Zval>,
     vm: &Vm<'_>,
 ) -> usize {
     let Zval::Str(s) = input else { return 0 };
-    if !vm.can_enter_direct_call()
-        || !vm.can_omit_prefix_frame()
-        || s.iter().any(|&b| starts[b as usize] != 0)
-    {
+    let allowed = if LEAF {
+        leaf_context_available(vm)
+    } else {
+        vm.can_enter_direct_call() && vm.can_omit_prefix_frame()
+    };
+    if !allowed || s.iter().any(|&b| starts[b as usize] != 0) {
         return 0;
     }
     out.write(Zval::Str(if s.is_empty() {
@@ -4156,12 +4162,21 @@ pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot:
 }
 
 /// An omitted leaf cannot hide frame growth, a stack limit or an interrupt.
+/// Keep the checks on the live VM. The timer and signal flags have no
+/// public layout that a native code generator could safely address.
+#[inline(always)]
+pub(super) fn leaf_context_available(vm: &Vm<'_>) -> bool {
+    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+    if !vm.can_skip_dispatch_for_coverage() {
+        return false;
+    }
+    vm.can_enter_direct_call()
+        && vm.frames.len() < vm.frames.capacity()
+        && vm.can_omit_prefix_frame()
+}
+
 pub(super) extern "C" fn jit_leaf_context(vm: &Vm<'_>) -> usize {
-    usize::from(
-        vm.can_enter_direct_call()
-            && vm.frames.len() < vm.frames.capacity()
-            && vm.can_omit_prefix_frame(),
-    )
+    usize::from(leaf_context_available(vm))
 }
 
 pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize {
@@ -4195,31 +4210,22 @@ pub(super) extern "C" fn jit_nested_entry(vm: &Vm<'_>, func: &crate::func::FuncR
     entry
 }
 
-/// A relative instance call owns its receiver on materialization. The
-/// caller keeps it alive on a native return, and an existing GC entry
-/// makes the omitted non-final release a no-op for the collector.
+/// A forwarded constructor releases a temporary clone of $this at INIT.
+/// The emitter has already checked ancestry and observed an unbuffered
+/// receiver. A full buffer could queue an owning overflow entry twice if a
+/// later argument guard replayed INIT, so leave that transition to the VM.
 ///
-/// Safety: the receiver must be the live object of a ZObj owned by the
-/// calling activation, as required by jit_note_obj_possible_root.
-pub(super) unsafe extern "C" fn jit_forwarded_receiver<const CONSTRUCTOR: bool>(
-    obj: &ZObject,
-    scope: ClassId,
-) -> usize {
-    if obj.ce.id != scope && !obj.ce.instance_of_id(scope) {
+/// # Safety
+/// The caller keeps the receiver alive through this call.
+pub(super) unsafe extern "C" fn jit_root_forwarded_ctor(obj: &ZObject) -> usize {
+    if obj.flags.get() & oflags::FREE_CALLED != 0 {
         return 0;
     }
-    if CONSTRUCTOR && obj.gc_idx.get() == 0 && obj.flags.get() & oflags::FREE_CALLED == 0 {
-        // A full buffer queues an owning overflow entry. Replaying INIT
-        // after that would queue it twice. Leave that transition to the VM.
-        let (_, _, threshold, roots) = crate::vm::gc::status();
-        if roots >= threshold.saturating_sub(1) {
-            return 0;
-        }
-        // INIT_STATIC_METHOD_CALL drops a temporary clone of $this after
-        // forwarding a constructor, before any SEND. The caller still owns
-        // the receiver. A forwarded call never owns NEW's failure cleanup.
-        unsafe { jit_note_obj_possible_root(obj) };
+    let (_, _, threshold, roots) = crate::vm::gc::status();
+    if roots >= threshold.saturating_sub(1) {
+        return 0;
     }
+    unsafe { jit_note_obj_possible_root(obj) };
     usize::from(obj.gc_idx.get() != 0)
 }
 
@@ -4249,12 +4255,15 @@ impl Default for SubtypeLine {
     }
 }
 
-pub(super) type SubtypeCache = [std::cell::Cell<SubtypeLine>; 8];
+// Keep the two most recent distinct classes in each set. A hit in
+// either way stays read-only, including for negative instanceof tests.
+pub(super) type SubtypeSet = [std::cell::Cell<SubtypeLine>; 2];
+pub(super) type SubtypeCache = [SubtypeSet; 8];
 
 pub(super) extern "C" fn jit_subtype<const INTERFACE: bool>(
     obj: &ZObject,
     target: ClassId,
-    line: &std::cell::Cell<SubtypeLine>,
+    set: &SubtypeSet,
 ) -> usize {
     let matches = if INTERFACE {
         obj.ce.interfaces.iter().any(|ce| ce.id == target)
@@ -4262,10 +4271,10 @@ pub(super) extern "C" fn jit_subtype<const INTERFACE: bool>(
         std::iter::successors(obj.ce.parent.as_deref(), |ce| ce.parent.as_deref())
             .any(|ce| ce.id == target)
     };
-    line.set(SubtypeLine {
+    set[1].set(set[0].replace(SubtypeLine {
         class: obj.ce.id as usize,
         matches: usize::from(matches),
-    });
+    }));
     usize::from(matches)
 }
 
@@ -5223,17 +5232,21 @@ impl FirstFetch {
 
 /// Fast `FeFetchR` on by-value arrays and native SPL array iterators.
 /// Returns: `0` = fetched next item (continue at `ip + 1`), `1` = exhausted (jump to `op.jmp`),
-/// `2` = miss (run slow path).
-pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
-    vm: *mut Vm<'_>,
+/// `2` = miss (run slow path), `3` = fetched, but keep the next leaf's
+/// ordinary guard. Check only after assignment and any SPL callback.
+pub(crate) extern "C" fn jit_fe_fetch_r<const CHECK_LEAF: bool>(
+    vm: &mut Vm<'_>,
     fi: usize,
     iter_tmp: u32,
     dst: u32,
     key_tmp: u32, // `u32::MAX` if key unused
     dst_is_tmp: usize,
 ) -> usize {
-    let vm = unsafe { &mut *vm };
-    fetch_framed::<false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0)
+    let result = fetch_framed::<false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0);
+    if CHECK_LEAF && result == 0 && !leaf_context_available(vm) {
+        return 3;
+    }
+    result
 }
 
 /// Destructuring a fetched row into locals. Each column records the integer

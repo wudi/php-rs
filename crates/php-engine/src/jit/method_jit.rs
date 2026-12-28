@@ -1181,6 +1181,7 @@ fn emit_method_code(
     let mut list_end = 0;
     let mut deferred_assert = None;
     let mut deferred_test = None;
+    let mut checked_leaf = None;
     // A frameless caller provides only a Zval, with no trailing metadata.
     let return_tail = |ip: usize| (!mode.is_frameless() && ops[ip].jmp != 0).then_some(ops[ip].jmp);
 
@@ -1608,6 +1609,12 @@ fn emit_method_code(
             let next_ip = leaf.do_ip + 1;
             let fallback = virtual_user_calls.contains_key(&ip).then(|| a.label());
             let slow = fallback.unwrap_or_else(|| make_slow(&mut a, &mut slow_sites, ip, next_ip));
+            // Only the matching FETCH edge may bypass the context call.
+            // Leave any other edge unbound so assembly fails closed.
+            let checked = checked_leaf
+                .take()
+                .and_then(|(at, label)| (at == ip).then_some(label));
+            emit_leaf_guard(&mut a, leaf.max_slots, slow, checked);
             if let Some(dst) = dst {
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
             }
@@ -4328,7 +4335,7 @@ fn emit_method_code(
                             let regular = a.label();
                             a.cmp_imm(RET0, 3);
                             a.b_cond(Cond::Ne, regular);
-                            emit_fe_key_assignment(&mut a, abi, ops, ip + 1, &op_labels);
+                            emit_fe_key_assignment(&mut a, abi, ops, ip + 1, &op_labels, None);
                             a.b(op_labels[ip + 2]);
                             a.bind(regular);
                         }
@@ -4375,7 +4382,7 @@ fn emit_method_code(
                                 lbl_stub_clone,
                                 lbl_stub_drop,
                             );
-                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels);
+                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, None);
                         } else {
                             emit_op_slow(
                                 &mut a,
@@ -4423,13 +4430,33 @@ fn emit_method_code(
                             a.mov_imm64(ARG3, dst as u64);
                             a.mov_imm64(ARG4, key_tmp as u64);
                             a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                            a.call_abs(CALL_TMP, jit_fe_fetch_r as *const () as usize);
+                            // A native key transfer only moves a value and can
+                            // release a non-final string. It cannot allocate,
+                            // call PHP or change the stack between the guards.
+                            let next = ip + 1 + usize::from(fe_key_assignment(ops, ip).is_some());
+                            if ops
+                                .get(next)
+                                .is_some_and(|op| op.code == Opcode::InitMethodCall)
+                                && inlined_leaf_calls
+                                    .get(&next)
+                                    .is_some_and(|leaf| leaf.max_slots <= 128)
+                            {
+                                checked_leaf = Some((next, a.label()));
+                                a.call_abs(CALL_TMP, jit_fe_fetch_r::<true> as *const () as usize);
+                                // FETCH committed. A guard miss must never
+                                // fetch the next element a second time.
+                                a.cmp_imm(RET0, 3);
+                                a.b_cond(Cond::Eq, op_labels[ip + 1]);
+                            } else {
+                                a.call_abs(CALL_TMP, jit_fe_fetch_r::<false> as *const () as usize);
+                            }
                         }
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, slow);
                         a.cmp_imm(RET0, 1);
                         a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                        emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels);
+                        let checked = checked_leaf.map(|(_, label)| label);
+                        emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, checked);
                     }
                 } else {
                     emit_op_slow(
@@ -7305,7 +7332,7 @@ extern "C" fn jit_builtin_test(
     input: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    if !matches!(input, Zval::Str(_)) {
+    if !matches!(input, Zval::Str(_)) || !super::abi::leaf_context_available(vm) {
         return 0;
     }
     let mut args = [&Zval::Undef; 5];
@@ -7325,7 +7352,7 @@ extern "C" fn jit_builtin_test(
     1
 }
 
-fn emit_byte_table(
+fn emit_byte_table<const LEAF: bool>(
     a: &mut Assembler,
     builtin: FastBuiltin,
     table: *const [u8; 256],
@@ -7335,13 +7362,11 @@ fn emit_byte_table(
     emit_varg_ptr(a, input, ARG0);
     a.mov_imm64(ARG1, table as u64);
     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+    a.mov(ARG3, MJ_VM);
     let helper = match builtin {
-        FastBuiltin::Strtr => jit_byte_table::<true> as *const (),
-        FastBuiltin::Strpbrk => jit_byte_table::<false> as *const (),
-        FastBuiltin::StrReplace => {
-            a.mov(ARG3, MJ_VM);
-            super::abi::jit_replace_miss as *const ()
-        }
+        FastBuiltin::Strtr => jit_byte_table::<true, LEAF> as *const (),
+        FastBuiltin::Strpbrk => jit_byte_table::<false, LEAF> as *const (),
+        FastBuiltin::StrReplace => super::abi::jit_replace_miss::<LEAF> as *const (),
         _ => unreachable!(),
     };
     a.call_abs(CALL_TMP, helper as usize);
@@ -7606,28 +7631,36 @@ fn analyze_inlined_leaf_calls(
 }
 
 /// Read the live contiguous tail, even inside a loop or after a callback.
-/// The small-frame limit is the same one used by direct frameless calls.
-/// Larger leaves keep the allocator's complete eligibility check.
-fn emit_leaf_guard(a: &mut Assembler, slots: u32, miss: Label) {
+fn emit_leaf_capacity(a: &mut Assembler, slots: u32, miss: Label) {
+    debug_assert!(slots <= 128);
+    if slots != 0 {
+        let hdr = stack_header(a, MJ_SCR0);
+        a.cbz(hdr, miss);
+        a.ldp_slot(MJ_SCR1, MJ_SCR2, hdr, 0, MJ_SCR3);
+        a.add_imm(MJ_SCR1, MJ_SCR1, slots as u16);
+        a.cmp(MJ_SCR1, MJ_SCR2);
+        a.b_cond(Cond::Hi, miss);
+    }
+}
+
+fn emit_leaf_guard(a: &mut Assembler, slots: u32, miss: Label, checked: Option<Label>) {
     a.mov(ARG0, MJ_VM);
     if slots > 128 {
+        debug_assert!(checked.is_none());
         a.mov_imm64(ARG1, slots as u64);
         a.call_abs(
             CALL_TMP,
             super::abi::jit_can_inline_leaf as *const () as usize,
         );
+        a.cbz(RET0, miss);
     } else {
-        if slots != 0 {
-            let hdr = stack_header(a, MJ_SCR0);
-            a.cbz(hdr, miss);
-            a.ldp_slot(MJ_SCR1, MJ_SCR2, hdr, 0, MJ_SCR3);
-            a.add_imm(MJ_SCR1, MJ_SCR1, slots as u16);
-            a.cmp(MJ_SCR1, MJ_SCR2);
-            a.b_cond(Cond::Hi, miss);
-        }
         a.call_abs(CALL_TMP, super::abi::jit_leaf_context as *const () as usize);
+        a.cbz(RET0, miss);
+        if let Some(entry) = checked {
+            a.bind(entry);
+        }
+        emit_leaf_capacity(a, slots, miss);
     }
-    a.cbz(RET0, miss);
 }
 
 /// The destination is already guarded by the caller. A miss in an argument
@@ -7641,7 +7674,6 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
     lbl_stub_clone: Label,
     pinned_tables: &mut PinnedTables,
 ) {
-    emit_leaf_guard(a, leaf.max_slots, slow_init);
     // Load receiver pointer into `SP + OFF_CV_OBJ` (if method call).
     match leaf.receiver {
         UserCallReceiver::None => {}
@@ -10225,6 +10257,7 @@ fn emit_virtual_inter_ops(
                 a.bind(done);
             }
             VirtualInterOp::Leaf(leaf, dst) => {
+                emit_leaf_guard(a, leaf.max_slots, lbl_abort, None);
                 emit_inlined_leaf_call::<true>(
                     a,
                     abi,
@@ -10729,16 +10762,7 @@ fn emit_finish_iterator(a: &mut Assembler, abi: &ZvalAbi, offset: u32, iter: u32
     a.bind(done);
 }
 
-/// Successful array fetches produce an owned integer or string key. Consume
-/// it after the value write, retaining the ordinary Assign entry for aliases,
-/// destructor exits, complex destinations and interpreter re-entry.
-fn emit_fe_key_assignment(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    ops: &[Op],
-    ip: usize,
-    labels: &[Label],
-) {
+fn fe_key_assignment(ops: &[Op], ip: usize) -> Option<(u32, u32)> {
     if let Operand::Tmp(key) = ops[ip].result
         && let Some(assign) = ops.get(ip + 1)
         && ip + 2 < ops.len()
@@ -10748,6 +10772,24 @@ fn emit_fe_key_assignment(
         && let Operand::Cv(dst) = assign.op1
         && assign.op1 != ops[ip].op2
     {
+        Some((key, dst))
+    } else {
+        None
+    }
+}
+
+/// Successful array fetches produce an owned integer or string key. Consume
+/// it after the value write, retaining the ordinary Assign entry for aliases,
+/// destructor exits, complex destinations and interpreter re-entry.
+fn emit_fe_key_assignment(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    ip: usize,
+    labels: &[Label],
+    checked: Option<Label>,
+) {
+    if let Some((key, dst)) = fe_key_assignment(ops, ip) {
         let transfer = a.label();
         a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
         a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(transfer));
@@ -10769,7 +10811,9 @@ fn emit_fe_key_assignment(
         a.ldp_slot(RET0, RET1, MJ_SLOTS, key, MJ_SCR3);
         emit_store_undef(a, abi, MJ_SLOTS, key);
         a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-        a.b(labels[ip + 2]);
+        a.b(checked.unwrap_or(labels[ip + 2]));
+    } else if let Some(entry) = checked {
+        a.b(entry);
     }
 }
 
@@ -11088,7 +11132,7 @@ fn emit_virtual_builtin_call(
             {
                 emit_fast_builtin(a, builtin, &vcall.args, lbl_abort);
             } else if let Some(table) = vcall.byte_table {
-                emit_byte_table(a, builtin, table, vcall.args[0], lbl_abort);
+                emit_byte_table::<false>(a, builtin, table, vcall.args[0], lbl_abort);
             } else if let Some(matches_cv) = vcall.preg_matches_cv {
                 emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_ARGV);
@@ -11936,15 +11980,33 @@ fn emit_virtual_user_call(
             let arm = ucall.arms[0];
             if let UserCallReceiver::Forwarded { scope, constructor } = ucall.receiver {
                 a.cbz(MJ_THIS, slow_init);
-                a.mov(ARG0, MJ_THIS);
-                a.mov_imm64(ARG1, scope as u64);
-                let guard = if constructor {
-                    super::abi::jit_forwarded_receiver::<true> as *const ()
-                } else {
-                    super::abi::jit_forwarded_receiver::<false> as *const ()
-                };
-                a.call_abs(CALL_TMP, guard as usize);
+                // The called class still comes from the live receiver.
+                // Reuse the same ancestry cache as parameter type checks.
+                let compatible = a.label();
+                a.ldr(MJ_SCR2, MJ_THIS, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+                a.mov_imm64(MJ_SCR3, scope as u64);
+                a.cmp_w(MJ_SCR2, MJ_SCR3);
+                a.b_cond(Cond::Eq, compatible);
+                a.sub_imm(MJ_SCR1, MJ_THIS, abi.zobj_rc_delta as u16);
+                emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, scope, pinned_tables);
                 a.cbz(RET0, slow_init);
+                a.bind(compatible);
+                // Root membership can change across calls and collections.
+                a.ldr_w(MJ_SCR1, MJ_THIS, abi.zobj_gc_idx_off);
+                if constructor {
+                    let rooted = a.label();
+                    a.cbnz_w(MJ_SCR1, rooted);
+                    a.mov(ARG0, MJ_THIS);
+                    a.call_abs(
+                        CALL_TMP,
+                        super::abi::jit_root_forwarded_ctor as *const () as usize,
+                    );
+                    a.cbz(RET0, slow_init);
+                    a.bind(rooted);
+                } else {
+                    a.cbz_w(MJ_SCR1, slow_init);
+                }
                 a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
             } else {
                 a.mov_imm64(MJ_SCR0, 0);
@@ -12194,10 +12256,12 @@ fn emit_virtual_user_call(
         a.cmp_imm(MJ_TIMEOUT, 1);
         a.b_cond(Cond::Ls, miss);
         debug_assert_eq!(ucall.arms.len(), 1);
-        emit_leaf_guard(a, ucall.arms[0].callee_num_slots, miss);
+        // BuiltinLeaf requires frameless eligibility (at most 128 slots).
+        // Check the tail here and the live VM inside the operation's bridge.
+        emit_leaf_capacity(a, ucall.arms[0].callee_num_slots, miss);
         match leaf {
             BuiltinLeaf::Table(builtin, table) => {
-                emit_byte_table(a, *builtin, *table, ucall.args[0], miss);
+                emit_byte_table::<true>(a, *builtin, *table, ucall.args[0], miss);
             }
             BuiltinLeaf::Test(plan) => {
                 a.mov(ARG0, MJ_VM);
@@ -14537,7 +14601,7 @@ fn resolve_single_type_class_id(
 }
 
 /// The exact-class comparison has already loaded the receiver's class ID.
-/// A collision always takes the full ancestry check before replacing the line.
+/// Both ways must miss before we walk the ancestry and replace the older line.
 fn emit_subtype_check(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -14546,7 +14610,7 @@ fn emit_subtype_check(
     target: ClassId,
     pinned_tables: &mut PinnedTables,
 ) {
-    use super::abi::{SubtypeCache, SubtypeLine};
+    use super::abi::{SubtypeCache, SubtypeLine, SubtypeSet};
     let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) else {
         a.mov(ARG0, payload);
         a.mov_imm64(ARG1, target as u64);
@@ -14556,15 +14620,23 @@ fn emit_subtype_check(
     let cache = SubtypeCache::default();
     let mask = cache.len() - 1;
     debug_assert!(cache.len().is_power_of_two());
-    const { assert!(size_of::<SubtypeLine>() == 16) };
+    const { assert!(size_of::<SubtypeLine>() == 16 && size_of::<SubtypeSet>() == 32) };
     let table = pinned_tables.pin(cache);
     let done = a.label();
     a.and_mask(MJ_SCR3, class, mask as u64, MJ_SCR5);
     a.mov_imm64(MJ_SCR5, table as u64);
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
-    a.ldp_slot(MJ_SCR3, RET0, MJ_SCR5, 0, MJ_SCR0);
-    a.cmp(MJ_SCR3, class);
-    a.b_cond(Cond::Eq, done);
+    #[cfg(target_arch = "aarch64")]
+    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 5);
+    #[cfg(target_arch = "x86_64")]
+    {
+        a.add(MJ_SCR3, MJ_SCR3, MJ_SCR3);
+        a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
+    }
+    for way in 0..2 {
+        a.ldp_slot(MJ_SCR3, RET0, MJ_SCR5, way, MJ_SCR0);
+        a.cmp(MJ_SCR3, class);
+        a.b_cond(Cond::Eq, done);
+    }
     // RET1 can alias ARG2. Capture the payload before passing the cache line.
     a.add_imm(ARG0, payload, abi.zobj_rc_delta as u16);
     a.mov_imm64(ARG1, target as u64);
