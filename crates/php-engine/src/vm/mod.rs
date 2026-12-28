@@ -127,13 +127,19 @@ pub struct Call {
 }
 
 impl Call {
+    #[inline]
     pub fn new(func: FuncRef) -> Call {
+        Self::with_args(func, crate::value_buffer::ValueBuffer::new())
+    }
+
+    #[inline]
+    pub(crate) fn with_args(func: FuncRef, args: crate::value_buffer::ValueBuffer) -> Call {
         Call {
             func,
             this: None,
             called_scope: None,
             closure: None,
-            args: crate::value_buffer::ValueBuffer::new(),
+            args,
             named: None,
             has_named: false,
             magic_name: None,

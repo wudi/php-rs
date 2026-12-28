@@ -150,10 +150,16 @@ pub fn closure_lexical_line(c: &ZObj) -> u32 {
 }
 
 impl Vm<'_> {
+    #[inline]
     pub fn closure_ce(&mut self) -> Rc<ClassEntry> {
         if let Some(ce) = &self.closure_ce_cache {
             return ce.clone();
         }
+        self.cache_closure_ce()
+    }
+
+    #[cold]
+    fn cache_closure_ce(&mut self) -> Rc<ClassEntry> {
         let ce = self.find_class_noload(b"closure").expect("Closure class");
         self.closure_ce_cache = Some(ce.clone());
         ce
@@ -271,13 +277,25 @@ impl Vm<'_> {
                 return func.statics.clone();
             }
             let slots = &vm.frames[fi].slots;
-            let values = crate::args::ArgumentValues::from_exact_iter(
-                captures
-                    .iter()
-                    .map(|&(src, _)| crate::kernel::vec::clone_slot(&slots[src])),
-            );
-            Statics::new(ValueBuffer::from_values(values))
+            if let &[(src, _)] = captures {
+                let mut values = ValueBuffer::with_capacity(1);
+                values.push(slots[src].clone());
+                return Statics::new(values);
+            }
+            Self::capture_values(slots, captures)
         })
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(never)]
+    fn capture_values(slots: &[Zval], captures: &[(usize, usize)]) -> Statics {
+        let values = crate::args::ArgumentValues::from_exact_iter(
+            captures.iter().map(|&(src, _)| slots[src].clone()),
+        );
+        Statics::new(ValueBuffer::from_values(values))
     }
 
     fn declared_closure(

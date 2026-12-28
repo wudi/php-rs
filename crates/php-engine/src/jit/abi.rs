@@ -1491,7 +1491,12 @@ pub(crate) unsafe extern "C" fn jit_exec_op_slow(
     fi: usize,
     ip: usize,
 ) -> SlowOpResult {
-    let vm = unsafe { &mut *vm };
+    resume_slow_op(unsafe { &mut *vm }, fi, ip)
+}
+
+/// Keep dispatcher setup out of guarded bridges that rarely replay an op.
+#[cold]
+fn resume_slow_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
     SlowOpResult { next_ip, status }
 }
@@ -1668,8 +1673,7 @@ fn cached_pending_call(
 
 pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let Some(init) = cached_pending_call(&mut vm.frames[fi], ip) else {
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
-        return SlowOpResult { next_ip, status };
+        return resume_slow_op(vm, fi, ip);
     };
     vm.push_resolved_call(fi, ip, init);
     if vm.jit_has_pending_events() {
@@ -2051,7 +2055,8 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         || call.args.len() > call.func.num_params()
         || vm.frames.len() == vm.frames.capacity()
         || vm.depth >= 24
-        || !can_push_direct_frame(vm, fi)
+        // dispatch_framed_call already verified that fi is the top frame.
+        || !can_push_direct_frame(vm)
         || !pending_context_allowed(vm)
     {
         return PendingDispatch::User;
@@ -2276,15 +2281,15 @@ pub(super) extern "C" fn jit_do_fcall_framed(
     dispatch_framed_call(vm, fi, ip, op, false)
 }
 
-/// A fused closure send can pin a builtin at compilation. No callback
-/// intervenes between its INIT and DO_FCALL on the successful path.
+/// A fused SEND can identify a builtin while validating the pending
+/// argument list. No callback intervenes before DO_FCALL on a hit.
 #[inline]
 fn dispatch_framed_call(
     vm: &mut Vm<'_>,
     fi: usize,
     ip: usize,
     op: &Op,
-    pinned_builtin: bool,
+    known_builtin: bool,
 ) -> usize {
     let depth = fi + 1;
     if vm.frames.len() != depth {
@@ -2294,7 +2299,7 @@ fn dispatch_framed_call(
     vm.frames[fi].ip = ip as u32 + 1;
     // Classify the pending target once. Only a user body that declined
     // prepared entry needs the VM's positional-call fast path.
-    let dispatch = if pinned_builtin {
+    let dispatch = if known_builtin {
         PendingDispatch::General
     } else {
         enter_prepared_method(vm, fi, op)
@@ -2431,7 +2436,7 @@ impl ClosureTail {
             return None;
         }
         let Some((builtin, tmp)) = self.transform else {
-            return Some(crate::kernel::vec::clone_slot(value));
+            return Some(value.clone());
         };
         if !frame.slots[tmp as usize].is_undef()
             || vm.sandbox.is_some()
@@ -2440,18 +2445,6 @@ impl ClosureTail {
             return None;
         }
         vm.eval_fast_fused_builtin(builtin, &[value])
-    }
-
-    /// A pending call may already own earlier arguments. Report whether
-    /// the last push could grow its buffer, or leave SEND to the VM.
-    #[inline(never)]
-    fn send_pending(&self, vm: &mut Vm<'_>, fi: usize) -> Option<bool> {
-        let pending = vm.frames[fi].calls.last()?;
-        let value = self.argument(vm, fi, &pending.func, pending.args.len())?;
-        let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
-        let grow = args.len() == args.capacity();
-        args.push(value);
-        Some(grow)
     }
 }
 
@@ -2475,15 +2468,25 @@ pub(super) extern "C" fn jit_send_closure(
     site: &ClosureSend,
 ) -> SlowOpResult {
     let ip = site.declaration;
-    let accepts_closure = if let Some(target) = &site.target {
-        // A pinned builtin starts with an empty positional list. Until an
-        // event runs, there is no need to recover and inspect that Call.
+    let builtin = if let Some(target) = &site.target {
+        // Build the pending call with its final SEND reservation. Stack
+        // slots are preinitialized, uncharged and invisible at length zero.
         debug_assert!(site.init);
-        vm.push_resolved_call(fi, ip - 1, || crate::vm::Call::new(target.clone()));
+        vm.push_resolved_call(fi, ip - 1, || {
+            let args =
+                crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
+                    .map(crate::value_buffer::ValueBuffer::from_values)
+                    .unwrap_or_default();
+            crate::vm::Call::with_args(target.clone(), args)
+        });
         if vm.jit_has_pending_events() {
+            release_closure_reservation(vm, fi);
             return finish_committed_op(vm, fi, ip - 1);
         }
-        site.argument == 0 && !target.arg_by_ref(0)
+        if site.argument != 0 || target.arg_by_ref(0) {
+            return resume_closure_declaration(vm, fi, site);
+        }
+        true
     } else {
         if site.init {
             let result = jit_begin_pending(vm, fi, ip - 1);
@@ -2491,19 +2494,23 @@ pub(super) extern "C" fn jit_send_closure(
                 return result;
             }
         }
-        !vm.jit_has_pending_events()
-            && vm.frames[fi].calls.last().is_some_and(|call| {
-                call.magic_name.is_none()
-                    && !call.has_named
-                    && call.args.len() == site.argument
-                    && !call.func.arg_by_ref(site.argument)
-            })
+        let Some(call) = vm.frames[fi].calls.last() else {
+            return resume_closure_declaration(vm, fi, site);
+        };
+        if vm.jit_has_pending_events()
+            || call.magic_name.is_some()
+            || call.has_named
+            || call.args.len() != site.argument
+            || call.func.arg_by_ref(site.argument)
+        {
+            return resume_closure_declaration(vm, fi, site);
+        }
+        matches!(call.func.body, crate::func::FuncBody::Builtin(_))
     };
     let frame = &vm.frames[fi];
     // Reject undefined captures before allocation. The normal bind handler
     // diagnoses explicit captures and can invoke an error handler.
-    if !accepts_closure
-        || !frame.slots[site.tmp].is_undef()
+    if !frame.slots[site.tmp].is_undef()
         || site.captures.len() != site.func.op_array().unwrap().statics.len()
         || site.captures.iter().enumerate().any(|(i, &(src, dst))| {
             i != dst
@@ -2515,8 +2522,7 @@ pub(super) extern "C" fn jit_send_closure(
         || vm.timer.armed()
         || crate::builtins::pcntl::asynchronous_interrupts_enabled()
     {
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
-        return SlowOpResult { next_ip, status };
+        return resume_closure_declaration(vm, fi, site);
     }
 
     let closure = vm.create_closure_for_send(fi, &site.func, &site.captures);
@@ -2524,52 +2530,36 @@ pub(super) extern "C" fn jit_send_closure(
         return finish_closure_declaration(vm, fi, site, closure);
     }
     let send = ip + 1 + site.captures.len();
-    // A pinned builtin starts with an empty argument list. Fill both
-    // slots in one stack reservation and publish it before polling events.
-    // The unary evaluator only borrows the VM and cannot call PHP.
-    let tail = site.tail.as_ref();
-    debug_assert!(tail.is_none() || site.invoke.is_some());
-    let tail_growth = if let Some(target) = &site.target
-        && let Some(mut values) =
-            crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
-    {
-        values.push(Zval::Obj(closure));
-        let growth = if let Some(tail) = tail
-            && let Some(value) = tail.argument(vm, fi, target, 1)
-        {
-            values.push(value);
-            Some(false)
-        } else {
-            None
-        };
-        let call = vm.frames[fi].calls.last_mut().unwrap();
-        // This INIT installed Call::new and neither binding nor the tail
-        // can reenter PHP. Its empty buffer owns no slots or allocation.
-        debug_assert_eq!(call.args.capacity(), 0);
-        let args = crate::value_buffer::ValueBuffer::from_values(values);
-        std::mem::forget(std::mem::replace(&mut call.args, args));
-        growth
+    let state: &mut crate::vm::VmState = vm;
+    let pending = state.frames[fi].calls.last_mut().unwrap();
+    // Both a pinned INIT and an earlier positional SEND normally leave
+    // room here. Only growth needs a separate event boundary.
+    if pending.args.len() < pending.args.capacity() {
+        pending.args.push(Zval::Obj(closure));
     } else {
-        let state: &mut crate::vm::VmState = vm;
-        let call = state.frames[fi].calls.last_mut().unwrap();
-        let grow = call.args.len() == call.args.capacity();
-        call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
-        if grow && vm.jit_has_pending_events() {
+        pending.push_positional(&mut state.slot_pool, Zval::Obj(closure));
+        if vm.jit_has_pending_events() {
             return finish_committed_op(vm, fi, send);
         }
-        tail.and_then(|t| t.send_pending(vm, fi))
-    };
+    }
     #[cfg(test)]
     super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
     if let Some((call_ip, call)) = &site.invoke {
-        if let Some(tail) = tail {
-            // Both paths have published the closure, even on a tail miss.
-            let Some(grew) = tail_growth else {
+        if let Some(tail) = &site.tail {
+            // A rejected tail resumes after the committed closure SEND.
+            let target = site
+                .target
+                .as_ref()
+                .unwrap_or_else(|| &vm.frames[fi].calls.last().unwrap().func);
+            let Some(value) = tail.argument(vm, fi, target, site.argument + 1) else {
                 return SlowOpResult {
                     next_ip: send + 1,
                     status: 0,
                 };
             };
+            let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
+            let grew = args.len() == args.capacity();
+            args.push(value);
             #[cfg(test)]
             super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
             if (grew || tail.transform.is_some()) && vm.jit_has_pending_events() {
@@ -2578,13 +2568,30 @@ pub(super) extern "C" fn jit_send_closure(
         }
         return SlowOpResult {
             next_ip: call_ip + 1,
-            status: dispatch_framed_call(vm, fi, *call_ip, call, site.target.is_some()),
+            status: dispatch_framed_call(vm, fi, *call_ip, call, builtin),
         };
     }
     SlowOpResult {
         next_ip: send + 1,
         status: 0,
     }
+}
+
+/// Before SEND the interpreter expects an empty, unreserved Call. Give
+/// back the speculative stack range before any diagnostic or reentry.
+#[cold]
+fn release_closure_reservation(vm: &mut Vm<'_>, fi: usize) {
+    let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
+    debug_assert!(args.is_empty());
+    *args = Default::default();
+}
+
+#[cold]
+fn resume_closure_declaration(vm: &mut Vm<'_>, fi: usize, site: &ClosureSend) -> SlowOpResult {
+    if site.target.is_some() {
+        release_closure_reservation(vm, fi);
+    }
+    resume_slow_op(vm, fi, site.declaration)
 }
 
 /// An allocation event belongs to DECLARE, before any BIND_LEXICAL.
@@ -2597,6 +2604,9 @@ fn finish_closure_declaration(
     site: &ClosureSend,
     closure: ZObj,
 ) -> SlowOpResult {
+    if site.target.is_some() {
+        release_closure_reservation(vm, fi);
+    }
     if !site.captures.is_empty() {
         Vm::closure_data(&closure, |data| {
             crate::vm::gc::suppress_roots(|| data.statics.borrow_mut().fill(Zval::Undef));
@@ -2703,12 +2713,10 @@ pub(super) unsafe extern "C" fn jit_send_and_call_framed(
     // SAFETY: the emitter supplies the same live operand and flags as a
     // standalone send. Only temporary and by-reference CV sends can write.
     if unsafe { jit_send_positional_framed(vm, fi, src, flags) } == 0 {
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
-        return SlowOpResult { next_ip, status };
+        return resume_slow_op(vm, fi, ip);
     }
     if vm.jit_has_pending_events() {
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
-        return SlowOpResult { next_ip, status };
+        return finish_committed_op(vm, fi, ip);
     }
     SlowOpResult {
         next_ip: ip + 2,
@@ -3318,12 +3326,11 @@ unsafe fn jit_call_user_framed_must_complete(
 }
 
 #[inline(always)]
-fn can_push_direct_frame(vm: &Vm<'_>, fi: usize) -> bool {
+fn can_push_direct_frame(vm: &Vm<'_>) -> bool {
     vm.can_enter_direct_call()
         && !vm.exiting
         && !vm.bailout
         && !vm.abandoning
-        && vm.frames.len() == fi + 1
         && (vm.stack_limit == 0 || crate::vm::stack_position() > vm.stack_limit)
 }
 
@@ -3392,6 +3399,8 @@ fn direct_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuff
     if let Some(mut values) = crate::args::ArgumentValues::try_stack_capacity(count) {
         values.resize_undef(count);
         crate::value_buffer::ValueBuffer::from_values(values)
+    } else if count == 0 {
+        crate::value_buffer::ValueBuffer::new()
     } else {
         direct_heap_slots(vm, count)
     }
@@ -3399,10 +3408,6 @@ fn direct_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuff
 
 #[inline(never)]
 fn direct_heap_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuffer {
-    // A zero-slot callee needs no heap reservation or pool traffic.
-    if count == 0 {
-        return crate::value_buffer::ValueBuffer::new();
-    }
     let mut slots = vm.slot_pool.acquire(count);
     slots.resize_undef(count);
     slots
@@ -3416,7 +3421,7 @@ unsafe fn call_fixed(
     out: *mut Zval,
     args: &[*const Zval],
 ) -> usize {
-    if !can_push_direct_frame(vm, fi) {
+    if vm.frames.len() != fi + 1 || !can_push_direct_frame(vm) {
         return 0;
     }
     // NEW allocates between the last value guard and entry. As on the
@@ -3529,7 +3534,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
     let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
-    if !can_push_direct_frame(vm, fi) {
+    if vm.frames.len() != fi + 1 || !can_push_direct_frame(vm) {
         if must_complete {
             return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
         }
@@ -4823,23 +4828,22 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
     let argc = argc & !BUILTIN_MUST_COMPLETE;
     let vm = unsafe { &mut *vm };
     let func = unsafe { &*func_ptr };
-    if argc == 0 || argc > 5 {
+    let miss = |vm: &mut Vm<'_>| {
         if must_complete {
-            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+            unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) }
+        } else {
+            0
         }
-        return 0;
-    }
-    if vm.sandbox.is_some()
+    };
+    if !(1..=5).contains(&argc)
+        || vm.sandbox.is_some()
         || !vm.error_handlers.is_empty()
         || vm.abandoning
         || vm.delayed_oom.is_some()
         || vm.exception.is_some()
         || (vm.timer.armed() && vm.timer.expired())
     {
-        if must_complete {
-            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-        }
-        return 0;
+        return miss(vm);
     }
     let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
     // Only inspect the function name for shapes with an exact shortcut.
@@ -4870,51 +4874,47 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         .iter()
         .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
     {
-        if must_complete {
-            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-        }
-        return 0;
+        return miss(vm);
     }
-    if let Some(fb) = func.fast_builtin()
-        && let Some(r) = vm.eval_fast_fused_builtin(fb, raw_args)
-    {
-        return unsafe { finish_builtin_direct(vm, r, out) };
+    let result = func
+        .fast_builtin()
+        .and_then(|fb| vm.eval_fast_fused_builtin(fb, raw_args))
+        .or_else(|| direct_builtin_handler(vm, func, raw_args));
+    match result {
+        Some(r) => unsafe { finish_builtin_direct(vm, r, out) },
+        None => miss(vm),
     }
-    let Some(h) = func.builtin_handler() else {
-        if must_complete {
-            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-        }
-        return 0;
-    };
-    if func.is_variadic() || !func.plain_builtin_arity(argc) {
-        if must_complete {
-            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-        }
-        return 0;
+}
+
+/// Keep argument storage and its cleanup off the fast evaluator's stack.
+/// Once the handler runs, even an exceptional result commits the call.
+#[inline(never)]
+fn direct_builtin_handler(
+    vm: &mut Vm<'_>,
+    func: &crate::func::FuncRef,
+    args: &[&Zval],
+) -> Option<Zval> {
+    let handler = func.builtin_handler()?;
+    if func.is_variadic() || !func.plain_builtin_arity(args.len()) {
+        return None;
     }
-    for (v, p) in raw_args.iter().zip(&func.params) {
+    for (v, p) in args.iter().zip(&func.params) {
         if let Some(ty) = &p.ty
             && !ty.accepts_scalar(v.ty())
         {
-            if must_complete {
-                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-            }
-            return 0;
+            return None;
         }
     }
-    let mut call_args = direct_builtin_args(vm, raw_args, &func.params[argc..]);
-    let r = h(vm, &mut call_args);
-    if vm.args_pool.len() < 16 {
-        let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
-        if recycled {
+    let mut call_args = direct_builtin_args(vm, args, &func.params[args.len()..]);
+    let result = handler(vm, &mut call_args);
+    crate::vm::gc::suppress_roots(|| {
+        if vm.args_pool.len() < 16 && call_args.clear_for_pool() {
             vm.args_pool.push(call_args);
         } else {
-            crate::vm::gc::suppress_roots(|| drop(call_args));
+            drop(call_args);
         }
-    } else {
-        crate::vm::gc::suppress_roots(|| drop(call_args));
-    }
-    unsafe { finish_builtin_direct(vm, r, out) }
+    });
+    Some(result)
 }
 
 #[inline]
@@ -5203,6 +5203,17 @@ pub(crate) extern "C" fn jit_fetch_dim_r(
             status => status,
         };
     }
+    fetch_other_dimension(container, key, out, flags)
+}
+
+/// References, string offsets and scalar reads need the VM's query rules.
+#[inline(never)]
+fn fetch_other_dimension(
+    container: &Zval,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    flags: usize,
+) -> usize {
     if flags & 2 != 0 && !matches!(container, Zval::Arr(_)) {
         return 0;
     }
@@ -6042,9 +6053,6 @@ pub(crate) unsafe extern "C" fn jit_bind_static_closure(
     1
 }
 
-/// Build the final property table directly for a proven positional initializer.
-/// A miss (0) leaves the destination and all inputs untouched. A hit (1)
-/// commits the object. If GC scheduled work (2), resume after DO_FCALL.
 /// Compact plan for a simple property-initializing constructor (`__construct`)
 /// that assigns `arity` scalar/string parameters directly into known object slots.
 #[repr(C)]
@@ -6057,6 +6065,9 @@ pub(crate) struct InitPropsPlan {
     pub(crate) kinds: [u8; 8],
 }
 
+/// Build the final property table directly for a proven positional initializer.
+/// A miss (0) leaves the destination and all inputs untouched. A hit (1)
+/// commits the object. If GC scheduled work (2), resume after DO_FCALL.
 ///
 /// # Safety
 /// The caller passes a live request class verified by `initializer_plan`,
@@ -6074,40 +6085,63 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     let plan = unsafe { &*plan_ptr };
     let argc = plan.arity as usize;
     let args = unsafe { std::slice::from_raw_parts(argv, argc) };
-    for i in 0..argc {
-        let ok = match plan.kinds[i] {
-            0 => matches!(
-                args[i],
-                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-            ),
-            1 => matches!(args[i], Zval::Long(_)),
-            2 => matches!(args[i], Zval::Bool(_)),
-            3 => matches!(args[i], Zval::Double(_)),
-            4 => matches!(args[i], Zval::Str(_)),
-            _ => false,
+    // The planner caps the table at 16 slots. Record the last assignment
+    // to each slot while checking the arguments, including overwritten ones.
+    let mut sources = [u8::MAX; 16];
+    for (i, &arg) in args.iter().enumerate() {
+        let kind = match arg {
+            Zval::Null => 0,
+            Zval::Long(_) => 1,
+            Zval::Bool(_) => 2,
+            Zval::Double(_) => 3,
+            Zval::Str(_) => 4,
+            _ => return 0,
         };
-        if !ok {
+        let expected = plan.kinds[i];
+        if expected != 0 && expected != kind {
             return 0;
         }
+        sources[plan.slots[i] as usize] = i as u8;
     }
+    let ptr = plan.ce_ptr as *const crate::class::ClassEntry;
+    let class = unsafe { &*ptr };
+    let slots = &sources[..class.slots.len()];
+    let _infallible = crate::mem::infallible();
+    let props = if slots.len() == argc && !slots.contains(&u8::MAX) {
+        crate::object::ObjectProps::from_exact_iter(slots.iter().map(|&i| args[i as usize].clone()))
+    } else {
+        use crate::class::DefaultKind;
+        // Only unassigned slots need a default. Uniform implicit defaults
+        // are immutable once initialized, even when the table is borrowed.
+        let kind = if class.defaults_ready.get() {
+            class.default_kind
+        } else {
+            DefaultKind::General
+        };
+        let defaults = if kind == DefaultKind::General {
+            let Ok(values) = class.defaults.try_borrow() else {
+                return 0;
+            };
+            Some(values)
+        } else {
+            None
+        };
+        crate::object::ObjectProps::from_exact_iter(slots.iter().enumerate().map(|(slot, &i)| {
+            if i != u8::MAX {
+                args[i as usize].clone()
+            } else if let Some(values) = &defaults {
+                values[slot].clone()
+            } else if kind == DefaultKind::Null {
+                Zval::Null
+            } else {
+                Zval::Undef
+            }
+        }))
+    };
+    // Acquire the object's class owner only after the last fallible guard.
     let ce = unsafe {
-        let ptr = plan.ce_ptr as *const crate::class::ClassEntry;
         std::rc::Rc::increment_strong_count(ptr);
         std::rc::Rc::from_raw(ptr)
-    };
-    let _infallible = crate::mem::infallible();
-    let props = if ce.slots.len() == argc && (0..argc).all(|i| plan.slots[i] as usize == i) {
-        crate::object::ObjectProps::from_exact_iter(args.iter().copied().cloned())
-    } else {
-        let Ok(defaults) = ce.defaults.try_borrow() else {
-            return 0;
-        };
-        let mut props = crate::object::ObjectProps::from_slice(&defaults);
-        drop(defaults);
-        for i in 0..argc {
-            props[plan.slots[i] as usize] = args[i].clone();
-        }
-        props
     };
     let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
