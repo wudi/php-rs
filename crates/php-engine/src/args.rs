@@ -38,7 +38,12 @@ fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
         // a temporary callback need not be moved out and then restored.
         match slot {
             Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {}
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                // Scalar slots have no owner to dispatch through drop glue.
+                std::mem::forget(std::mem::take(slot));
+                continue;
+            }
+            Zval::Str(_) => {}
             Zval::Obj(o) if o.refcount() > 1 => {}
             Zval::Ref(r) if r.refcount() > 1 => {}
             Zval::Arr(a)

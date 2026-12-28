@@ -1665,13 +1665,12 @@ impl Vm<'_> {
         &self,
         fi: usize,
         ctor: &FuncRef,
+        oa: &OpArray,
         receiver: &ZObj,
         sends: &[Op],
     ) -> Option<()> {
         let n = sends.len();
-        let oa = ctor.op_array()?;
-        if n == 0
-            || n != ctor.params.len()
+        if n != ctor.params.len()
             || oa.ops.len() != 3 * n + 1
             || oa.ops.last()?.code != Opcode::Return
             || oa.ops.last()?.ext & crate::opcode::IMPLICIT_RETURN == 0
@@ -1844,9 +1843,8 @@ impl Vm<'_> {
         let FuncBody::User(callee_oa) = &func.body else {
             return false;
         };
-        if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+        if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC) != 0
             || !callee_oa.auto_globals.is_empty()
-            || func.is_variadic()
             || nargs > func.params.len()
         {
             return false;
@@ -1874,7 +1872,7 @@ impl Vm<'_> {
             }
             let recv_is_safe_tmp = match op.op1 {
                 Operand::Tmp(_) => {
-                    recv_ref.ce().magic.dtor.is_none()
+                    ce.magic.dtor.is_none()
                         && recv_ref.flags() & crate::object::oflags::NATIVE_DTOR == 0
                 }
                 _ => true,
@@ -2103,11 +2101,22 @@ impl Vm<'_> {
             self.finish_direct_result(fi, end, call, value);
             return true;
         }
-        if let Some(plan) = func.adjacent_references(nargs) {
-            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()), plan);
-        }
-        if !plain_operands(frame, sends) {
-            return false;
+        // Omitted arguments are handled by RECV in the callee. An empty
+        // SEND list needs no parameter plan, even for reference defaults.
+        if nargs != 0 {
+            if let Some(plan) = func.adjacent_references(nargs) {
+                return self.try_reference_frame(
+                    fi,
+                    ip,
+                    site,
+                    func.clone(),
+                    Some(ce.clone()),
+                    plan,
+                );
+            }
+            if !plain_operands(frame, sends) {
+                return false;
+            }
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
@@ -2135,10 +2144,9 @@ impl Vm<'_> {
         // Everything validated: try frameless JIT, else execute zero-Call direct user frame push.
         let func = func.clone();
         let callee_oa = callee_oa.clone();
-        let ce_rc = ce.clone();
         let scope = func
             .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
+            .map(|sid| self.resolve_scope_ce(fi, sid, Some(ce)));
         let this = Some(if let Operand::Tmp(i) = op.op1 {
             let slot = &mut self.frames[fi].slots[i as usize];
             let Zval::Obj(object) = std::mem::take(slot) else {
@@ -2187,7 +2195,8 @@ impl Vm<'_> {
                 func,
                 oa: callee_oa,
                 scope,
-                called_scope: Some(ce_rc),
+                // Only a materialized frame needs a separate class owner.
+                called_scope: this.as_ref().map(|o| o.ce().clone()),
                 this,
                 closure: None,
             },
@@ -3800,13 +3809,11 @@ impl Vm<'_> {
         });
     }
 
-    /// Both framed and frameless positional dispatch need an ordinary
-    /// global builtin. Nested calls must establish these guards themselves.
+    /// Both callers have excluded named arguments before testing binding
+    /// and handler state. Nested calls must establish these guards too.
     #[inline(always)]
-    pub(super) fn can_dispatch_positional_builtin(&self, call: &Call) -> bool {
-        !call.has_named
-            && call.named.is_none()
-            && call.closure.is_none()
+    pub(super) fn can_dispatch_unnamed_builtin(&self, call: &Call) -> bool {
+        call.closure.is_none()
             && call.this.is_none()
             && !call.is_ctor
             && !self.exc_handler_call
@@ -3819,7 +3826,7 @@ impl Vm<'_> {
 
     #[inline]
     pub(super) fn prepared_builtin_result(&self, call: &Call) -> Option<Zval> {
-        if !self.can_dispatch_positional_builtin(call) {
+        if call.has_named || call.named.is_some() || !self.can_dispatch_unnamed_builtin(call) {
             return None;
         }
         self.prepared_positional_result(call)

@@ -2102,6 +2102,10 @@ impl Vm<'_> {
         cursor: &super::execute::DispatchCursor<'_>,
         ctor: &'a FuncRef,
     ) -> Option<&'a super::OpArrayRef> {
+        // Internal constructors always need their parameter parser.
+        let FuncBody::User(oa) = &ctor.body else {
+            return None;
+        };
         let len = cursor.op.class_call_span();
         if len == 0
             || cursor.timeout_countdown <= len
@@ -2112,16 +2116,17 @@ impl Vm<'_> {
             || self.abandoning
             || self.frames.len() >= MAX_FRAMES
             || ctor.flags
-                & (acc::PRIVATE | acc::PROTECTED | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
+                & (acc::PRIVATE
+                    | acc::PROTECTED
+                    | acc::ABSTRACT
+                    | acc::DEPRECATED
+                    | acc::NODISCARD
+                    | acc::VARIADIC)
                 != 0
-            || ctor.is_variadic()
             || (len - 1) as usize > ctor.params.len()
         {
             return None;
         }
-        let FuncBody::User(oa) = &ctor.body else {
-            return None;
-        };
         let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
         if !oa.auto_globals.is_empty()
             || (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
@@ -2215,7 +2220,11 @@ impl Vm<'_> {
                     cursor.op = call;
                     cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    if self.init_promoted_properties(fi, ctor, &o, sends).is_some() {
+                    if !sends.is_empty()
+                        && self
+                            .init_promoted_properties(fi, ctor, oa, &o, sends)
+                            .is_some()
+                    {
                         return;
                     }
                     // Only a real frame needs its own function and code owners.
@@ -3042,6 +3051,8 @@ impl Vm<'_> {
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         if let FuncBody::Builtin(handler) = call.func.body
             && call.magic_name.is_none()
+            && !call.has_named
+            && call.named.is_none()
             && call.func.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
@@ -3051,14 +3062,10 @@ impl Vm<'_> {
             // method calls, including constructors. Named and magic calls
             // still need the argument checks in do_call.
             if call.func.scope.is_some() {
-                if call.has_named || call.named.is_some() {
-                    self.dispatch_pending_call::<false>(fi, op.result, unused);
-                } else {
-                    self.dispatch_pending_call::<true>(fi, op.result, unused);
-                }
+                self.dispatch_pending_call::<true>(fi, op.result, unused);
                 return;
             }
-            if !self.can_dispatch_positional_builtin(call) {
+            if !self.can_dispatch_unnamed_builtin(call) {
                 self.dispatch_pending_call::<false>(fi, op.result, unused);
                 return;
             }
@@ -3256,10 +3263,20 @@ impl Vm<'_> {
                     BuiltinDispatch::Frame(Some(2))
                 };
             }
-            (Some(BuiltinPlan::Callback(callback)), [_, _])
-                if let Some(entry) = self.array_callback_entry(call, callback) =>
+            (Some(BuiltinPlan::Callback(CallbackPlan::Map)), [Zval::Obj(cb), Zval::Arr(input)])
+                if call.func.plain_builtin_arity(2)
+                    && let Some(entry) = self.map_callback_entry(cb, input) =>
             {
                 return entry;
+            }
+            (
+                Some(BuiltinPlan::Callback(CallbackPlan::Filter(mode))),
+                [Zval::Arr(input), Zval::Obj(cb)]
+                | [Zval::Arr(input), Zval::Obj(cb), Zval::Long(_)],
+            ) if call.func.plain_builtin_arity(call.args.len())
+                && matches!(*cb.extra.borrow(), crate::object::Extra::Closure(_)) =>
+            {
+                return BuiltinDispatch::Filter(input.clone(), cb.clone(), mode);
             }
             // The pattern and subject are exact strings. Only the middle
             // argument needs validation, in the caller's visibility scope.
@@ -3560,37 +3577,18 @@ impl Vm<'_> {
         }
     }
 
-    /// A closure and an array satisfy the complete two-argument signature.
-    /// Inspect the closure once, releasing its borrow before processing rows.
-    fn array_callback_entry(
-        &self,
-        call: &PositionalBuiltin,
-        plan: CallbackPlan,
-    ) -> Option<BuiltinDispatch> {
-        let (callback, input) = match (plan, &*call.args) {
-            (CallbackPlan::Map, [Zval::Obj(cb), Zval::Arr(a)])
-            | (CallbackPlan::Filter(_), [Zval::Arr(a), Zval::Obj(cb)]) => (cb, a),
-            _ => return None,
-        };
-        if !call.func.plain_builtin_arity(2) {
-            return None;
-        }
+    /// Exact map inputs need only closure validation. Release the borrow
+    /// before processing rows or installing a frame for the general handler.
+    #[inline]
+    fn map_callback_entry(&self, callback: &ZObj, input: &ArrayHandle) -> Option<BuiltinDispatch> {
         let builtin = {
             let extra = callback.extra.borrow();
             let crate::object::Extra::Closure(c) = &*extra else {
                 return None;
             };
-            if let CallbackPlan::Filter(mode) = plan {
-                return Some(BuiltinDispatch::Filter(
-                    input.clone(),
-                    callback.clone(),
-                    mode,
-                ));
-            }
             if c.fake
                 || c.magic_name.is_some()
                 || c.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
-                || c.func.op_array().is_none_or(|oa| !oa.statics.is_empty())
             {
                 None
             } else {
@@ -3899,7 +3897,7 @@ impl Vm<'_> {
                     self.error_handler_call = false;
                 }
                 if nested {
-                    return self.execute_nested_frame(|| f);
+                    return self.execute_nested_frame::<false>(|| f);
                 }
                 self.frames.push(f);
                 None
@@ -5569,18 +5567,102 @@ impl Vm<'_> {
     /// Reserve the frame stack entry before constructing a direct callback
     /// or setter. The initializer must not borrow the VM across stack growth.
     #[inline(always)]
-    fn execute_nested_frame(&mut self, init: impl FnOnce() -> Frame) -> Option<Zval> {
+    fn execute_nested_frame<const DIRECT: bool>(
+        &mut self,
+        init: impl FnOnce() -> Frame,
+    ) -> Option<Zval> {
         let base = self.frames.len();
         self.frames.push_with(|| {
             let mut frame = init();
             frame.flags |= fflags::NESTED;
             frame
         });
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if DIRECT && let Some(result) = self.run_nested_method(base) {
+            return self.finish_nested_result(result);
+        }
         self.execute(base);
+        if self.exception.is_none() && (self.exiting || self.bailout) {
+            return None;
+        }
+        let result = std::mem::take(&mut self.nested_ret);
+        self.finish_nested_result(result)
+    }
+
+    /// Fresh instance methods and fixed callbacks have already passed the
+    /// direct user call checks. Keep NESTED for returns through slow opcodes.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn run_nested_method(&mut self, base: usize) -> Option<Zval> {
+        use crate::jit::MethodRunOutcome;
+
+        // Match the native recursion and materialization limits in run_jit_child.
+        if self.depth >= 24
+            || self.jit_materialization_depth >= 12
+            || !self.nested_ret.is_null()
+            || self.const_expr_loc.is_some()
+            || !self.can_omit_direct_call()
+        {
+            return None;
+        }
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
+        let frame = &self.frames[base];
+        let oa = frame.oa.as_ref()?;
+        if oa.is_generator || frame.func.returns_ref() || frame.func.flags & acc::CTOR != 0 {
+            return None;
+        }
+        let entry = oa
+            .jit()
+            .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))?;
+        let start = frame.ip as usize;
+        // A slow opcode can pop the frame while its native code is active.
+        let oa = oa.clone();
+        let saved_nested = std::mem::take(&mut self.nested_ret);
+        let mut countdown = crate::timer::POLL_INTERVAL;
+        self.depth += 1;
+        match oa
+            .jit()
+            .run_compiled_method(self, base, entry, start, &mut countdown)
+        {
+            Some(MethodRunOutcome::Returned(output)) => {
+                self.retire_compiled_frame(base, (oa.num_slots - output.untouched) as usize);
+                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    self.run_dtors_safe();
+                }
+                self.depth -= 1;
+                drop(std::mem::replace(&mut self.nested_ret, saved_nested));
+                return Some(output.value);
+            }
+            Some(MethodRunOutcome::ResumeAt(ip)) if self.frames.len() > base => {
+                self.frames[base].ip = ip as u32;
+                if countdown == 0 {
+                    self.timer_tick_at(true);
+                }
+            }
+            _ => {}
+        }
+        self.depth -= 1;
+        // FrameDone may have delivered into nested_ret or left a child
+        // awaiting exception dispatch. Never replay an already completed call.
+        if self.frames.len() > base {
+            self.execute(base);
+        }
+        Some(std::mem::replace(&mut self.nested_ret, saved_nested))
+    }
+
+    #[inline]
+    fn finish_nested_result(&mut self, result: Zval) -> Option<Zval> {
         if self.exception.is_some() {
             // Most interrupted returns release the result here. A fiber
             // entry owns its result even when a local destructor throws.
-            let result = std::mem::take(&mut self.nested_ret);
             #[cfg(not(target_os = "wasi"))]
             if !result.is_undef()
                 && self
@@ -5591,12 +5673,12 @@ impl Vm<'_> {
                 crate::builtins::fiber::retain_interrupted_result(self, result);
                 return None;
             }
-            drop(result);
-        }
-        if self.exception.is_some() || self.exiting || self.bailout {
             return None;
         }
-        Some(std::mem::take(&mut self.nested_ret))
+        if self.exiting || self.bailout {
+            return None;
+        }
+        Some(result)
     }
 
     /// A wide map row can flow straight into positional slots if sending
@@ -5718,13 +5800,15 @@ impl Vm<'_> {
         use crate::opcode::LeafPlan;
         use crate::zval::Ty;
 
-        let oa = Self::positional_user_body(func, 1)?;
-        if !oa.statics.is_empty() {
-            return None;
-        }
+        // Most callbacks have a general body. Test the cached shape before
+        // consulting the signature or the current builtin binding.
+        let oa = func.op_array()?;
         let LeafPlan::StringUnaryTransform { key, builtin } = oa.leaf_plan() else {
             return None;
         };
+        if !oa.statics.is_empty() || Self::positional_user_body(func, 1).is_none() {
+            return None;
+        }
         match (input, key) {
             (Ty::String, None) => {}
             (Ty::Array, Some(i)) if matches!(oa.literals.get(i as usize), Some(Zval::Long(0))) => {}
@@ -6000,9 +6084,9 @@ impl Vm<'_> {
         if let Some(closure) = closure {
             let mut frame = build();
             self.setup_closure_frame(&mut frame, closure.clone());
-            return self.execute_nested_frame(|| frame);
+            return self.execute_nested_frame::<true>(|| frame);
         }
-        self.execute_nested_frame(build)
+        self.execute_nested_frame::<true>(build)
     }
 
     fn invoke_call_args(
@@ -6283,7 +6367,7 @@ impl Vm<'_> {
             func.prepared_entry(n, &slots)
         };
         let line = self.frames[fi].line();
-        self.execute_nested_frame(|| {
+        self.execute_nested_frame::<true>(|| {
             let mut frame = Frame::with_slots_and_scope(func, Some(oa), slots, scope);
             frame.ip = entry;
             frame.num_args = n;
