@@ -85,16 +85,25 @@ impl Drop for Chunk {
     }
 }
 
-/// Keep the free-list head and its live count together. Reusing a slot
-/// touches one bin, without a counter dependency between unrelated bins.
-/// Only thread retirement needs the total across all size classes.
+// Keep each bin within 16 words. Short bursts reuse pointers without
+// writing links into the returned payloads or updating the issued count.
+const INLINE_SLOTS: usize = 13;
+
+/// The most recent free is in RequestHeap::cached. Below it, pop linked
+/// overflow first, then the inline stack. Only a full stack can overflow.
 #[derive(Clone, Copy)]
 struct Bin {
     free: *mut FreeSlot,
-    live: usize,
+    // Includes all live owners and the unlinked cached and inline slots.
+    issued: usize,
+    len: usize,
+    slots: [*mut u8; INLINE_SLOTS],
 }
 
 struct RequestHeap {
+    // Keep the top pointers together. An immediate free/allocate pair
+    // only touches one pointer, even when the bin has overflowed.
+    cached: [*mut u8; NUM_BINS],
     bins: [Bin; NUM_BINS],
     bump_cur: [*mut u8; NUM_BINS],
     bump_end: [*mut u8; NUM_BINS],
@@ -104,9 +113,12 @@ struct RequestHeap {
 impl RequestHeap {
     const fn new() -> Self {
         Self {
+            cached: [ptr::null_mut(); NUM_BINS],
             bins: [Bin {
                 free: ptr::null_mut(),
-                live: 0,
+                issued: 0,
+                len: 0,
+                slots: [ptr::null_mut(); INLINE_SLOTS],
             }; NUM_BINS],
             bump_cur: [ptr::null_mut(); NUM_BINS],
             bump_end: [ptr::null_mut(); NUM_BINS],
@@ -116,20 +128,29 @@ impl RequestHeap {
 
     #[inline(always)]
     unsafe fn try_alloc_bin(&mut self, bin: usize) -> *mut u8 {
+        let cached = self.cached[bin];
+        if !cached.is_null() {
+            self.cached[bin] = ptr::null_mut();
+            return cached;
+        }
         let head = &mut self.bins[bin];
         let slot = head.free;
         if !slot.is_null() {
             unsafe {
                 head.free = (*slot).next;
             }
-            head.live += 1;
+            head.issued += 1;
             return slot.cast();
+        }
+        if head.len != 0 {
+            head.len -= 1;
+            return head.slots[head.len];
         }
         let cur = self.bump_cur[bin];
         if cur < self.bump_end[bin] {
             let slot_size = BIN_SIZES[bin];
             self.bump_cur[bin] = unsafe { cur.add(slot_size) };
-            head.live += 1;
+            head.issued += 1;
             return cur;
         }
         ptr::null_mut()
@@ -147,7 +168,7 @@ impl RequestHeap {
         // eagerly touching and linking every page in the slab up front.
         self.bump_cur[bin] = unsafe { base.add(slot_size) };
         self.bump_end[bin] = unsafe { base.add(need) };
-        self.bins[bin].live += 1;
+        self.bins[bin].issued += 1;
         (base, new_chunk_bytes)
     }
 
@@ -195,13 +216,22 @@ impl RequestHeap {
 
     #[inline(always)]
     unsafe fn free_bin(&mut self, ptr: *mut u8, bin: usize) {
+        let displaced = std::mem::replace(&mut self.cached[bin], ptr);
+        if displaced.is_null() {
+            return;
+        }
         let head = &mut self.bins[bin];
-        let slot = ptr as *mut FreeSlot;
+        if head.len < INLINE_SLOTS {
+            head.slots[head.len] = displaced;
+            head.len += 1;
+            return;
+        }
+        let slot = displaced.cast::<FreeSlot>();
         unsafe {
             (*slot).next = head.free;
         }
         head.free = slot;
-        head.live -= 1;
+        head.issued -= 1;
     }
 }
 
@@ -211,7 +241,12 @@ impl Drop for RequestHeap {
         // A TLS cache can be initialized before the heap and then acquire
         // slab-backed values. Its destructor still needs their headers and
         // payloads after the heap's destructor runs.
-        let live_slots = self.bins.iter().map(|bin| bin.live).sum();
+        let live_slots = self
+            .bins
+            .iter()
+            .zip(self.cached.iter())
+            .map(|(bin, cached)| bin.issued - bin.len - usize::from(!cached.is_null()))
+            .sum();
         if live_slots != 0 {
             for chunk in &self.chunks {
                 unsafe {
@@ -540,6 +575,36 @@ mod tests {
             assert_eq!(c1, c2);
             free_bytes(p2, b2, c2);
         }
+    }
+
+    #[test]
+    fn cached_slots_spill_and_reuse_in_bin_order() {
+        std::thread::spawn(|| {
+            let mut slots = [NonNull::dangling(); INLINE_SLOTS + 4];
+            // SAFETY: all slots are distinct and acquired from the current
+            // heap. Each round returns every allocation to its original bin.
+            unsafe {
+                let (other, other_bin, other_cap) = alloc_bytes(64);
+                let bin = size_to_bin(48).unwrap();
+                for slot in &mut slots {
+                    *slot = alloc_bytes(48).0;
+                }
+                for &slot in &slots {
+                    free_bytes(slot, bin, 48);
+                }
+                free_bytes(other, other_bin, other_cap);
+                for &expected in slots.iter().rev() {
+                    assert_eq!(alloc_bytes(48).0, expected);
+                }
+                assert_eq!(alloc_bytes(64).0, other);
+                for slot in slots {
+                    free_bytes(slot, bin, 48);
+                }
+                free_bytes(other, other_bin, other_cap);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
