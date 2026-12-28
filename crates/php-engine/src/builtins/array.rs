@@ -145,6 +145,13 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(ZArray::from_list(out));
     }
+    // A dense packed table has implicit keys. Fill the output directly
+    // without reading values or constructing intermediate Keys.
+    if a.is_packed() && a.len() == a.used() {
+        return Zval::arr(ZArray::from_exact_values(
+            (0..a.len()).map(|i| Zval::Long(i as i64)),
+        ));
+    }
     packed_projection(&a, |key, _| key_zval(key))
 }
 
@@ -732,7 +739,9 @@ fn map_bulk_transform(body: &crate::opcode::OpArrayRef) -> bool {
 
 #[inline]
 fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
-    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
+    // Both callers checked the packed length and live count. Read the
+    // single argument directly, before any callback can change the table.
+    let Some(value) = a.query_int(0, Zval::deref) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
     let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
@@ -1013,8 +1022,6 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
             && a.is_list()
-            && a.ip() == 0
-            && a.next_index() == a.len() as i64
             && let Some(Zval::Arr(input)) = vm.frame().args.copy_value(0)
             && ArrayHandle::ptr_eq(&input, &a)
         {
@@ -1026,13 +1033,13 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
     filter_general(vm, &a, &cb, mode, ZArray::new())
 }
 
-/// Defer copying a dense prefix until the first rejected element. An
-/// all-accepted list already has the result's cursor and append index.
+/// A private scalar list stays dense across callbacks. Read by integer
+/// offset and materialize only the accepted prefix on the first rejection.
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
-    let read = |i| {
-        a.query_entry_at(i, |_, v| crate::kernel::vec::clone_slot(v))
+    let read = |i: usize| {
+        a.query_int(i as i64, crate::kernel::vec::clone_slot)
             .expect("dense temporary list")
     };
     for pos in 0..len {
@@ -1052,8 +1059,9 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
             };
         }
     }
-    // A callback may have retained the frame arguments in a backtrace.
-    if ArrayHandle::strong_count(&a) == 2 {
+    // Only a whole-list return needs the original cursor and append
+    // index. A callback may also have retained the input in a backtrace.
+    if ArrayHandle::strong_count(&a) == 2 && a.ip() == 0 && a.next_index() == len as i64 {
         Zval::Arr(a)
     } else {
         Zval::arr(ZArray::from_exact_values((0..len).map(read)))

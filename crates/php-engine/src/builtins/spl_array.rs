@@ -351,7 +351,7 @@ struct Cursor {
     // An untouched iterator has no hash position yet. Bucket zero can be
     // a real position even if that bucket has since been deleted.
     initialized: bool,
-    local: usize,
+    local: Cell<usize>,
     shared: Option<Rc<Cell<usize>>>,
     owner: Weak<Cell<usize>>,
     views: Vec<Weak<Cell<usize>>>,
@@ -360,13 +360,17 @@ struct Cursor {
 impl Cursor {
     // A standalone iterator keeps its position inline. A view registration
     // or a compaction that retains positions needs a stable cell instead.
+    fn slot(&self) -> &Cell<usize> {
+        self.shared.as_deref().unwrap_or(&self.local)
+    }
+
     fn position(&self) -> usize {
-        self.shared.as_ref().map_or(self.local, |pos| pos.get())
+        self.slot().get()
     }
 
     fn share(&mut self) -> &Rc<Cell<usize>> {
         self.shared
-            .get_or_insert_with(|| Rc::new(Cell::new(self.local)))
+            .get_or_insert_with(|| Rc::new(self.local.clone()))
     }
 
     fn reset_store(&mut self) {
@@ -382,10 +386,7 @@ impl Cursor {
 
     fn move_to(&mut self, position: usize) {
         self.initialized = true;
-        match &self.shared {
-            Some(pos) => pos.set(position),
-            None => self.local = position,
-        }
+        self.slot().set(position);
     }
 
     fn bound_to(&self, owner: &Cursor) -> bool {
@@ -617,7 +618,7 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
 /// Fetch from a direct array or an already registered view of one.
 /// The outer option rejects cases requiring the general iterator path.
 /// A rejected step must leave both the cursor and first-fetch flag intact.
-#[inline]
+#[inline(always)]
 pub(crate) fn try_fetch_array(
     o: &ZObj,
     first: &mut bool,
@@ -632,15 +633,18 @@ pub(crate) fn try_fetch_array(
         if !d.cursor.initialized {
             return None;
         }
-        let position = d.cursor.position();
+        // No PHP runs during a bucket read. Resolve the cursor cell once
+        // for both the lookup and commit, including registered views.
+        let slot = d.cursor.slot();
+        let advance = !*first;
         let (pos, entry) = match d.direct_array() {
-            Some(a) => a.cursor_entry(position, !*first, need_key),
-            None => fetch_view(o, d, position, !*first, need_key)?,
+            Some(a) => a.cursor_entry(slot.get(), advance, need_key),
+            None => fetch_view(o, d, slot.get(), advance, need_key)?,
         };
         // Rewind already positioned the first entry. A read may skip a
         // hole, but only an advance changes the object's shared cursor.
-        if !*first {
-            d.cursor.move_to(pos);
+        if advance {
+            slot.set(pos);
         } else {
             *first = false;
         }
@@ -763,7 +767,13 @@ pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
 }
 
 fn array_entry(a: &ZArray, pos: usize) -> Option<(Key, Zval)> {
-    a.query_entry_at(a.valid_pos(pos), |k, v| (k.clone(), v.clone()))
+    // Rewind and next already point at a live bucket. Only a deletion
+    // between positioning and reading requires a search for a successor.
+    let read = |k: &Key, v: &Zval| (k.clone(), crate::kernel::vec::clone_slot(v));
+    a.query_entry_at(pos, read).or_else(|| {
+        let next = pos.checked_add(1)?;
+        a.query_entry_at(a.valid_pos(next), read)
+    })
 }
 
 fn entry_at_vm(vm: &mut Vm, o: &ZObj, pos: usize) -> Option<(Key, Zval)> {

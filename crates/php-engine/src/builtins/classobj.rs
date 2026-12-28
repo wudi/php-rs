@@ -85,7 +85,11 @@ fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let key = o.as_ptr();
-    if let Some(r) = WEAKREFS.with(|refs| refs.borrow().get(&key).and_then(WeakZObj::upgrade)) {
+    // Registration sets HAS_WEAK for the lifetime of the referent. Its
+    // first WeakReference needs only the insertion into the index.
+    if o.flags() & crate::object::oflags::HAS_WEAK != 0
+        && let Some(r) = WEAKREFS.with(|refs| refs.borrow().get(&key).and_then(WeakZObj::upgrade))
+    {
         return Zval::Obj(ZObj::from_rc(r));
     }
     let Some(ce) = vm.find_class(b"WeakReference") else {
@@ -176,22 +180,20 @@ pub(crate) fn has_registered_maps() -> bool {
     WEAKMAPS.with(|maps| !maps.borrow().is_empty())
 }
 
-/// Release the registry borrow before visiting any map. Pin the entire
-/// snapshot across callbacks, avoiding a vector for a single live map.
+/// Pin every live map before releasing the registry borrow. Keep the
+/// first pin inline even when the registry also contains expired maps.
+fn live_map_snapshot(maps: &[WeakZObj]) -> impl Iterator<Item = ZObj> + use<> {
+    let mut live = maps
+        .iter()
+        .filter_map(|map| map.upgrade().map(ZObj::from_rc));
+    let first = live.next();
+    let rest: Vec<_> = live.collect();
+    first.into_iter().chain(rest)
+}
+
 fn for_each_live_map(mut f: impl FnMut(&ZObj)) {
-    let (single, many) = WEAKMAPS.with(|maps| {
-        let maps = maps.borrow();
-        let upgrade = |map: &WeakZObj| map.upgrade().map(ZObj::from_rc);
-        match maps.as_slice() {
-            [] => (None, Vec::new()),
-            [only] => (upgrade(only), Vec::new()),
-            _ => (None, maps.iter().filter_map(upgrade).collect()),
-        }
-    });
-    if let Some(map) = single {
-        f(&map);
-    }
-    for map in many {
+    let snapshot = WEAKMAPS.with(|maps| live_map_snapshot(&maps.borrow()));
+    for map in snapshot {
         f(&map);
     }
 }
@@ -212,11 +214,12 @@ pub(crate) fn for_each_key_entry(
 ) {
     for_each_live_map(|map| {
         with_map(map, |d| {
-            for (k, v) in d.entries.iter() {
-                let Some(k) = k.upgrade() else { continue };
-                if crate::kernel::rc::KernelRc::as_ptr(&k) == key {
-                    f(map.rc(), v);
-                }
+            // Each key occurs at most once per map. The weak allocation
+            // preserves its address, so only pin the matching key.
+            if let Some((k, v)) = d.entries.iter().find(|(k, _)| k.as_ptr() == key)
+                && let Some(_pin) = k.upgrade()
+            {
+                f(map.rc(), v);
             }
         });
     });
@@ -246,16 +249,13 @@ pub fn notify_freed(o: &crate::object::ZObject) {
     let p = o as *const crate::object::ZObject;
     // an object can also be freed during thread-local teardown
     let _ = WEAKMAPS.try_with(|maps| {
-        let maps: Vec<ZObj> = maps
-            .try_borrow()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|w| w.upgrade().map(ZObj::from_rc))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let Ok(registry) = maps.try_borrow() else {
+            return;
+        };
+        let snapshot = live_map_snapshot(&registry);
+        drop(registry);
         let mut dropped = Vec::new();
-        for map in maps {
+        for map in snapshot {
             with_map(&map, |d| {
                 let mut i = 0;
                 while i < d.entries.len() {
