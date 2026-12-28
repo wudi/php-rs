@@ -3416,6 +3416,10 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
             (a.first_chunk::<32>() == b.first_chunk::<32>())
                 & (a.last_chunk::<16>() == b.last_chunk::<16>())
         }
+        49..=64 => {
+            (a.first_chunk::<32>() == b.first_chunk::<32>())
+                & (a.last_chunk::<32>() == b.last_chunk::<32>())
+        }
         _ => a == b,
     }
 }
@@ -3429,14 +3433,19 @@ struct Translation {
     from: [u8; CACHED_ALPHABET],
     to: [u8; CACHED_ALPHABET],
     map: [u8; 256],
-    recent: [[Option<ShortTranslation>; 2]; 16],
+    // A pair of overlapping 32-bit words is an exact key through eight
+    // bytes. Keep these rows compact, including the cached output.
+    short: [TranslationPair<u64, 8>; 5],
+    long: [TranslationPair<[u64; 2], 16>; 8],
 }
 
 // Keep two examples per length so alternating equal-width inputs can
 // reuse their translations. Never retain PHP owners or share changed results.
-struct ShortTranslation {
-    key: [u64; 2],
-    output: [u8; 16],
+type TranslationPair<K, const N: usize> = [Option<ShortTranslation<K, N>>; 2];
+
+struct ShortTranslation<K, const N: usize> {
+    key: K,
+    output: [u8; N],
     changed: bool,
 }
 
@@ -3447,14 +3456,14 @@ impl Translation {
         if self.len != n {
             return false;
         }
-        // Both alphabets have the same paired length. Check their four
-        // ends together, with no dependent branch between comparisons.
+        // Up to 32 bytes, the first and last blocks cover the whole
+        // alphabet. Keep the saved ends adjacent even when they overlap.
         if n <= 32 {
-            let equal = |saved: &[u8], bytes: &[u8]| {
-                (saved.first_chunk::<16>() == bytes.first_chunk::<16>())
-                    & (saved[n - 16..n] == bytes[n - 16..])
+            let diff = |saved: &[u8], bytes: &[u8]| {
+                let word = |s: &[u8]| u128::from_ne_bytes(*s.first_chunk().unwrap());
+                (word(saved) ^ word(bytes)) | (word(&saved[16..]) ^ word(&bytes[n - 16..]))
             };
-            return equal(&self.from, from) & equal(&self.to, to);
+            return diff(&self.from, from) | diff(&self.to, to) == 0;
         }
         cached_bytes_equal(&self.from[..n], from) && cached_bytes_equal(&self.to[..n], to)
     }
@@ -3464,8 +3473,13 @@ impl Translation {
         self.len = from.len();
         self.from[..self.len].copy_from_slice(from);
         self.to[..self.len].copy_from_slice(to);
+        if self.len <= 32 {
+            self.from[16..32].copy_from_slice(&from[self.len - 16..]);
+            self.to[16..32].copy_from_slice(&to[self.len - 16..]);
+        }
         self.map = translation_table(from, to);
-        self.recent.fill_with(Default::default);
+        self.short.fill_with(Default::default);
+        self.long.fill_with(Default::default);
     }
 
     #[inline]
@@ -3477,37 +3491,48 @@ impl Translation {
         }
         // Both ways have the same width. Load the overlapping ends once
         // and compare the resulting exact key against either candidate.
-        let key = if len < 8 {
-            [
-                u64::from(u32::from_ne_bytes(*bytes.first_chunk().unwrap())),
-                u64::from(u32::from_ne_bytes(*bytes.last_chunk().unwrap())),
-            ]
+        let output = if len <= 8 {
+            let lo = u32::from_ne_bytes(*bytes.first_chunk().unwrap());
+            let hi = u32::from_ne_bytes(*bytes.last_chunk().unwrap());
+            let key = u64::from(lo) | (u64::from(hi) << 32);
+            ShortTranslation::lookup(&mut self.short[len - 4], bytes, key, &self.map)
         } else {
-            [
+            let key = [
                 u64::from_ne_bytes(*bytes.first_chunk().unwrap()),
                 u64::from_ne_bytes(*bytes.last_chunk().unwrap()),
-            ]
+            ];
+            ShortTranslation::lookup(&mut self.long[len - 9], bytes, key, &self.map)
         };
-        let entries = &mut self.recent[len - 1];
-        let entry = match entries.iter().flatten().find(|hit| hit.key == key) {
-            Some(hit) => hit,
-            None => Self::remember(entries, bytes, key, &self.map),
+        output.map_or_else(|| input.clone(), ZStr::from_slice)
+    }
+}
+
+impl<K: Eq, const N: usize> ShortTranslation<K, N> {
+    #[inline]
+    fn lookup<'a>(
+        entries: &'a mut TranslationPair<K, N>,
+        bytes: &[u8],
+        key: K,
+        map: &[u8; 256],
+    ) -> Option<&'a [u8]> {
+        let entry = match entries
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|hit| hit.key == key))
+        {
+            Some(i) => entries[i].as_ref().unwrap(),
+            None => Self::remember(entries, bytes, key, map),
         };
-        if entry.changed {
-            ZStr::from_slice(&entry.output[..len])
-        } else {
-            input.clone()
-        }
+        entry.changed.then_some(&entry.output[..bytes.len()])
     }
 
     #[inline(never)]
     fn remember<'a>(
-        entries: &'a mut [Option<ShortTranslation>; 2],
+        entries: &'a mut TranslationPair<K, N>,
         bytes: &[u8],
-        key: [u64; 2],
+        key: K,
         map: &[u8; 256],
-    ) -> &'a ShortTranslation {
-        let mut output = [0; 16];
+    ) -> &'a Self {
+        let mut output = [0; N];
         for (dst, &src) in output.iter_mut().zip(bytes) {
             *dst = map[usize::from(src)];
         }
@@ -3527,7 +3552,8 @@ thread_local! {
             from: [0; CACHED_ALPHABET],
             to: [0; CACHED_ALPHABET],
             map: [0; 256],
-            recent: [const { [None, None] }; 16],
+            short: [const { [None, None] }; 5],
+            long: [const { [None, None] }; 8],
         })
     };
 }

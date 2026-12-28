@@ -49,8 +49,24 @@ pub struct Pce {
     name_count: u32,
     byte_class: Option<Box<ByteClass>>,
     byte_predicates: OnceCell<Box<[Cell<Option<bool>>; 256]>>,
-    subpats_table: RefCell<Option<Rc<Vec<Option<ZStr>>>>>,
+    subpats_table: OnceCell<CaptureNames>,
     cached_md: Cell<(*mut pcre2_match_data_8, usize)>,
+}
+
+struct CaptureNames {
+    groups: Vec<Option<ZStr>>,
+    count: usize,
+}
+
+impl CaptureNames {
+    // Only a trailing run of omitted captures can change the bucket count.
+    fn published(&self, len: usize) -> usize {
+        if len == self.groups.len() {
+            self.count
+        } else {
+            self.groups[..len].iter().flatten().count()
+        }
+    }
 }
 
 impl Drop for Pce {
@@ -69,10 +85,14 @@ impl Pce {
     }
 
     /// `ensure_subpats_table`: group number -> name.
-    fn subpats_table(&self) -> Rc<Vec<Option<ZStr>>> {
-        if let Some(t) = &*self.subpats_table.borrow() {
-            return t.clone();
-        }
+    fn subpats_table(&self) -> &CaptureNames {
+        self.subpats_table.get_or_init(|| self.read_subpat_names())
+    }
+
+    // Names are immutable for the lifetime of the compiled pattern. Even
+    // recursive callbacks can borrow them while building fresh match arrays.
+    #[inline(never)]
+    fn read_subpat_names(&self) -> CaptureNames {
         let n = self.capture_count as usize + 1;
         let mut names: Vec<Option<ZStr>> = vec![None; n];
         unsafe {
@@ -97,9 +117,10 @@ impl Pce {
                 }
             }
         }
-        let t = Rc::new(names);
-        *self.subpats_table.borrow_mut() = Some(t.clone());
-        t
+        CaptureNames {
+            count: names.iter().flatten().count(),
+            groups: names,
+        }
     }
 
     /// `calculate_unit_length`.
@@ -347,13 +368,10 @@ impl ShortCaptures {
     }
 
     fn expand(self) -> [usize; SHORT_OFFSETS] {
-        self.offsets.map(|v| {
-            if v == u8::MAX {
-                PCRE2_UNSET
-            } else {
-                usize::from(v)
-            }
-        })
+        // Bias before widening so the packed sentinel wraps to zero,
+        // then unbias at native width to recover PCRE2_UNSET.
+        self.offsets
+            .map(|v| usize::from(v.wrapping_add(1)).wrapping_sub(1))
     }
 }
 
@@ -934,7 +952,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         name_count,
         byte_class: ByteClass::recognize(pattern, coptions),
         byte_predicates: OnceCell::new(),
-        subpats_table: RefCell::new(None),
+        subpats_table: OnceCell::new(),
         cached_md: Cell::default(),
     });
     with_g(|g| {
@@ -1126,7 +1144,7 @@ impl MatchState {
             if candidate == key
                 && let Some(entry) = &bucket.entries[i]
                 && entry.search == search
-                && std::ptr::eq(entry.pattern.as_ptr(), pce)
+                && entry.pattern.ptr_eq(&pce.identity)
                 && (subject.len() <= INLINE_SUBJECT
                     || cached_bytes_equal(
                         &self.subjects[MATCH_WAYS * set + i][..subject.len()],
@@ -1163,7 +1181,7 @@ impl MatchState {
         }
         let target = &mut bucket.entries[way];
         if let Some(entry) = target
-            && std::ptr::eq(entry.pattern.as_ptr(), pce)
+            && entry.pattern.ptr_eq(&pce.identity)
         {
             entry.search = slot.search;
             entry.result = result;
@@ -1269,7 +1287,7 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
         limit: usize,
     ) -> Option<Self> {
         with_cached_pattern(vm, regex, |g, pce| {
-            if callback && pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+            if callback && pce.name_count != 0 && pce.subpats_table.get().is_none() {
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
@@ -1449,7 +1467,7 @@ pub(crate) fn empty_match_set(vm: &Vm, regex: &ZStr, subject: &ZStr, flags: i64)
 /// A caller that publishes offsets needs the UTF mode of a confirmed miss.
 fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
     with_cached_pattern(vm, regex, |g, pce| {
-        if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+        if pce.name_count != 0 && pce.subpats_table.get().is_none() {
             return None;
         }
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
@@ -1624,7 +1642,7 @@ pub(crate) fn fast_preg_match_matches(
             vm,
             subject,
             ov,
-            names.as_deref().map(Vec::as_slice),
+            names,
             pce.capture_count as usize + 1,
             mark,
             flags,
@@ -1851,7 +1869,8 @@ fn match_value(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
 }
 
 fn add_named(ht: &mut ZArray, name: &ZStr, val: Zval, unmatched: bool) {
-    let k = Key::from_zstr(name);
+    // PCRE2 group names cannot start with a decimal digit.
+    let k = Key::Str(name.clone());
     if !unmatched || !ht.contains_key(&k) {
         ht.set(k, val);
     }
@@ -1891,7 +1910,7 @@ fn subpat_array(
     vm: &Vm,
     s: &[u8],
     ov: &[usize],
-    names: Option<&[Option<ZStr>]>,
+    names: Option<&CaptureNames>,
     num_subpats: usize,
     mark: Option<Vec<u8>>,
     flags: i64,
@@ -1918,7 +1937,7 @@ fn capture_groups(
     vm: &Vm,
     s: &[u8],
     ov: &[usize],
-    names: Option<&[Option<ZStr>]>,
+    names: Option<&CaptureNames>,
     num_subpats: usize,
     mark: Option<Vec<u8>>,
     flags: i64,
@@ -1949,7 +1968,7 @@ fn capture_groups(
     // make the result mixed. Otherwise start with a hash table so capture
     // zero and any leading numeric groups never need to move from packed
     // storage. Count only published names, including unmatched nulls.
-    let named = names.map_or(0, |names| names[..len].iter().flatten().count());
+    let named = names.map_or(0, |names| names.published(len));
     if named == 0 && mark.is_none() {
         return ZArray::from_exact_values((0..len).map(offsets).map(value));
     }
@@ -1959,7 +1978,7 @@ fn capture_groups(
     for i in 0..len {
         let pair = offsets(i);
         let v = value(pair);
-        if let Some(n) = names.and_then(|n| n.get(i)).and_then(Option::as_ref) {
+        if let Some(n) = names.and_then(|n| n.groups[i].as_ref()) {
             add_named(&mut ht, n, v.clone(), pair.0 == PCRE2_UNSET);
         }
         ht.push(v);
@@ -2082,7 +2101,6 @@ fn match_impl(
     } else {
         None
     };
-    let names_ref = names.as_deref().map(|v| v.as_slice());
     let mut matched: i64 = 0;
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut match_sets: Option<Vec<ZArray>> =
@@ -2162,12 +2180,11 @@ fn match_impl(
                                 }
                             }
                         } else {
-                            let rs =
-                                subpat_array(vm, subject, ov, names_ref, num_subpats, mark, flags);
+                            let rs = subpat_array(vm, subject, ov, names, num_subpats, mark, flags);
                             result.push(Zval::arr(rs));
                         }
                     } else {
-                        result = subpat_array(vm, subject, ov, names_ref, num_subpats, mark, flags);
+                        result = subpat_array(vm, subject, ov, names, num_subpats, mark, flags);
                         break 'outer;
                     }
                 }
@@ -2208,8 +2225,8 @@ fn match_impl(
         if let Some(sets) = match_sets {
             for (i, set) in sets.into_iter().enumerate() {
                 let w = Zval::arr(set);
-                if let Some(Some(n)) = names_ref.map(|n| &n[i]) {
-                    result.set(Key::from_zstr(n), w.clone());
+                if let Some(Some(n)) = names.map(|n| &n.groups[i]) {
+                    result.set(Key::Str(n.clone()), w.clone());
                 }
                 result.push(w);
             }
@@ -2460,15 +2477,7 @@ fn replace_impl(
                         {
                             replacement_text(vm, value)
                         } else {
-                            let a = subpat_array(
-                                vm,
-                                s,
-                                ov,
-                                names.as_deref().map(|v| v.as_slice()),
-                                num_subpats,
-                                mark,
-                                *flags,
-                            );
+                            let a = subpat_array(vm, s, ov, names, num_subpats, mark, *flags);
                             let value = invoke.invoke(vm, [Zval::arr(a)]);
                             let text = value.and_then(|v| replacement_text(vm, v));
                             // Both the callback and __toString can change limits
