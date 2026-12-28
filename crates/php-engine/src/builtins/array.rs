@@ -704,7 +704,7 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if a.is_packed() && n == a.used() {
         if n == 1
-            && let Some(value) = a.query_int(0, Zval::deref)
+            && let Some((_, _, value)) = a.next_valid_entry(0, false)
         {
             let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                 return Zval::Null;
@@ -730,10 +730,17 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if start == n {
             return Zval::arr(out);
         }
-        for position in start..n {
-            let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
-                continue;
+        // Read each live value immediately before its callback. A pending
+        // write during suspension can leave holes in the original range.
+        let mut position = start;
+        while position < n {
+            let Some((next, _, value)) = a.next_valid_entry(position, false) else {
+                break;
             };
+            if next > n {
+                break;
+            }
+            position = next;
             let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                 return Zval::Null;
             };
@@ -975,7 +982,13 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     return Zval::Null;
                 };
                 if keep {
-                    out.set(Key::Int((next - 1) as i64), value);
+                    // Append only while every preceding index was kept.
+                    // A hole or rejected row makes the original key essential.
+                    if next - 1 == out.len() {
+                        out.push(value);
+                    } else {
+                        out.set(Key::Int((next - 1) as i64), value);
+                    }
                 }
             }
             return Zval::arr(out);

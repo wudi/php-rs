@@ -252,11 +252,12 @@ impl ShortCaptures {
     }
 }
 
-// The two words used for set selection also identify up to sixteen bytes
-// exactly. Longer subjects only need their intervening bytes in cold storage.
+// Keep three words with the result. Moving the second word out of the
+// cold buffer lets subjects up to 24 bytes probe just the selected entry.
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
     prefix: u64,
+    second: u64,
     suffix: u64,
     search: u32,
     result: ShortResult,
@@ -308,18 +309,27 @@ impl ShortMatch {
     }
 
     #[inline]
-    fn index(pce: &Pce, input: MatchSubject<'_>, prefix: u64, suffix: u64, start: usize) -> usize {
+    fn index(
+        pce: &Pce,
+        input: MatchSubject<'_>,
+        prefix: u64,
+        second: u64,
+        suffix: u64,
+        start: usize,
+    ) -> usize {
         let subject = input.bytes();
         let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
-        if subject.len() > 24 {
+        if subject.len() > 32 {
             word = input.hash();
         } else if subject.len() > 8 {
-            // Three overlapping words cover up to 24 bytes.
-            if subject.len() > 16 {
-                let middle = Self::middle(subject);
-                word ^= u64::from_le_bytes(*middle.first_chunk().unwrap()).rotate_left(23);
-            }
             word ^= suffix.rotate_left(29);
+            if subject.len() > 16 {
+                word ^= second.rotate_left(23);
+                if subject.len() > 24 {
+                    word ^=
+                        u64::from_le_bytes(*subject[16..].first_chunk().unwrap()).rotate_left(41);
+                }
+            }
         }
         // Mix aligned pattern addresses and subject bytes before selecting
         // the set. The index alone never establishes equality.
@@ -338,22 +348,27 @@ impl ShortMatch {
     }
 
     #[inline]
-    fn middle(subject: &[u8]) -> &[u8] {
-        // For 17–24 bytes the same overlapping word used by index()
-        // covers the gap and can be compared in a single load.
-        if subject.len() <= 24 {
-            &subject[subject.len() / 2 - 4..][..8]
+    fn second(subject: &[u8]) -> u64 {
+        if subject.len() > 16 {
+            u64::from_le_bytes(*subject[8..].first_chunk().unwrap())
         } else {
-            &subject[8..subject.len() - 8]
+            0
         }
     }
 
     #[inline]
-    fn middle_matches(saved: &[u8; CACHED_SUBJECT - 16], subject: &[u8]) -> bool {
-        let middle = Self::middle(subject);
-        if middle.len() == 8 {
-            saved[..8] == middle[..8]
+    fn middle(subject: &[u8]) -> &[u8] {
+        // For 25–32 bytes the last word overlaps the word at offset 16.
+        // Keep that entire word for a fixed-width comparison on a hit.
+        &subject[16..(subject.len() - 8).max(24)]
+    }
+
+    #[inline]
+    fn middle_matches(saved: &[u8; CACHED_SUBJECT - 24], subject: &[u8]) -> bool {
+        if subject.len() <= 32 {
+            saved[..8] == subject[16..24]
         } else {
+            let middle = Self::middle(subject);
             saved[..middle.len()] == *middle
         }
     }
@@ -369,7 +384,7 @@ struct PatternCache {
 
 struct MatchState {
     short_matches: Box<[Option<ShortMatch>]>,
-    subject_middles: Box<[[u8; CACHED_SUBJECT - 16]]>,
+    subject_middles: Box<[[u8; CACHED_SUBJECT - 24]]>,
     // Each pair shares one most-recently-used bit. No PHP owners are held.
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     mctx: *mut pcre2_match_context_8,
@@ -426,7 +441,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     },
                     subject_middles: {
                         let _metadata = crate::mem::pause();
-                        vec![[0; CACHED_SUBJECT - 16]; SHORT_MATCH_SLOTS].into_boxed_slice()
+                        vec![[0; CACHED_SUBJECT - 24]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
                     applied_limits: None,
@@ -1026,8 +1041,9 @@ impl MatchState {
             })
         };
         let prefix = ShortMatch::prefix(subject);
+        let second = ShortMatch::second(subject);
         let suffix = ShortMatch::suffix(subject);
-        let set = ShortMatch::index(pce, input, prefix, suffix, start);
+        let set = ShortMatch::index(pce, input, prefix, second, suffix, start);
         let way = &mut self.recent_way[set];
         let first = 2 * set + usize::from(*way);
         let lookup = |i: usize| {
@@ -1036,8 +1052,9 @@ impl MatchState {
             (std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && entry.search == search
                 && entry.prefix == prefix
+                && entry.second == second
                 && entry.suffix == suffix
-                && (subject.len() <= 16
+                && (subject.len() <= 24
                     || ShortMatch::middle_matches(&self.subject_middles[i], subject)))
             .then(|| project(&entry.result))
         };
@@ -1050,16 +1067,18 @@ impl MatchState {
 
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
         let i = usize::from(slot.index);
-        if subject.len() > 16 {
+        if subject.len() > 24 {
             let middle = ShortMatch::middle(subject);
             self.subject_middles[i][..middle.len()].copy_from_slice(middle);
         }
         let prefix = ShortMatch::prefix(subject);
+        let second = ShortMatch::second(subject);
         let suffix = ShortMatch::suffix(subject);
         if let Some(entry) = &mut self.short_matches[i]
             && std::ptr::eq(entry.pattern.as_ptr(), pce)
         {
             entry.prefix = prefix;
+            entry.second = second;
             entry.suffix = suffix;
             entry.search = slot.search;
             entry.result = result;
@@ -1067,6 +1086,7 @@ impl MatchState {
             self.short_matches[i] = Some(ShortMatch {
                 pattern: pce.identity.clone(),
                 prefix,
+                second,
                 suffix,
                 search: slot.search,
                 result,

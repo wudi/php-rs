@@ -70,6 +70,11 @@ impl Storage {
             self.backing.push(value);
             return;
         }
+        self.push_promoted(value);
+    }
+
+    #[inline(never)]
+    fn push_promoted(&mut self, value: Zval) {
         self.backing.push(Zval::Undef);
         if self.slots.len() == self.slots.capacity() {
             let _metadata = crate::mem::pause();
@@ -203,37 +208,58 @@ impl Arguments {
         }
     }
 
-    /// Inspect the entire store, including any values outside a range view.
-    /// Promoted slots can own displaced versions, so only the original
-    /// contiguous representation can prove that release needs no GC guard.
+    /// A framed handler may have replaced a value or exported a view.
+    /// Check exclusivity once, then inspect the live backing without a
+    /// RefCell borrow. Shared stores must keep their identity and contents.
     #[inline]
-    pub(crate) fn has_plain_backing(&self) -> bool {
-        self.storage.as_ref().is_none_or(|cell| {
-            cell.try_borrow().is_ok_and(|storage| {
-                storage.slots.is_empty()
-                    && storage.backing.len() <= 8
-                    && storage
-                        .backing
-                        .iter()
-                        .all(crate::vm::execute::slot_is_safe_overwrite)
-            })
-        })
+    pub(crate) fn retire_builtin(mut self, pool: &mut Vec<Self>) {
+        if pool.len() < 16 && self.clear_exclusive::<true>() {
+            pool.push(self);
+        } else {
+            crate::vm::gc::suppress_roots(|| drop(self));
+        }
     }
 
-    /// Keep only exclusive metadata. Retire PHP owners in argument order
-    /// before releasing the buffer charge, including after promotion.
+    // Direct JIT calls already suppress GC roots around argument release.
+    #[cfg(any(
+        test,
+        all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    #[inline]
     pub(crate) fn clear_for_pool(&mut self) -> bool {
+        self.clear_exclusive::<false>()
+    }
+
+    #[inline]
+    fn clear_exclusive<const FRAMED: bool>(&mut self) -> bool {
         let Some(storage) = self.storage.as_mut().and_then(KernelRc::get_mut) else {
             return false;
         };
         let storage = storage.get_mut();
-        // Even a zero-argument handler shares a stable store with its
-        // frame. Reuse that allocation once all views and identities retire.
-        if !storage.slots.is_empty() {
-            storage.slots.clear();
-            storage.backing.clamp_frame_len(0);
+        // Promoted slots may own displaced versions. Only a short, plain
+        // contiguous store can prove that no release will add a GC root.
+        let guard = FRAMED
+            && (!storage.slots.is_empty()
+                || storage.backing.len() > 8
+                || !storage
+                    .backing
+                    .iter()
+                    .all(crate::vm::execute::slot_is_safe_overwrite));
+        let mut release = || {
+            if !storage.slots.is_empty() {
+                storage.slots.clear();
+                storage.backing.clamp_frame_len(0);
+            }
+            drop(std::mem::take(&mut storage.backing));
+        };
+        if guard {
+            crate::vm::gc::suppress_roots(release);
+        } else {
+            release();
         }
-        drop(std::mem::take(&mut storage.backing));
         storage.pooled = true;
         self.start = 0;
         self.end = usize::MAX;
@@ -443,6 +469,7 @@ impl Arguments {
 
     /// Retain the current slots for execution, including an empty call's stable
     /// identity. This does not make another owner of any PHP value.
+    #[inline]
     pub(crate) fn share(&mut self) -> Self {
         let start = self.start;
         let end = self.end;
@@ -595,11 +622,14 @@ impl Arguments {
             .map_or(0, |storage| storage.borrow().backing.capacity())
     }
 
+    #[inline]
     fn ensure_storage(&mut self) -> &KernelRc<RefCell<Storage>> {
-        self.storage.get_or_insert_with(|| {
+        #[inline(never)]
+        fn allocate() -> KernelRc<RefCell<Storage>> {
             let _metadata = crate::mem::pause();
             KernelRc::new(RefCell::new(Storage::default()))
-        })
+        }
+        self.storage.get_or_insert_with(allocate)
     }
 
     fn assert_full_view(&self) {

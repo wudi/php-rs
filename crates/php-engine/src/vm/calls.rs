@@ -3592,20 +3592,7 @@ impl Vm<'_> {
     fn retire_builtin_frame(&mut self, idx: usize) {
         // vm_stack_free_args precedes OBJ_RELEASE(call->This). Check the
         // live store after callbacks, since a handler can replace arguments.
-        let mut args = std::mem::take(&mut self.frames[idx].args);
-        let plain = args.has_plain_backing();
-        let release = || {
-            if self.args_pool.len() < 16 && args.clear_for_pool() {
-                self.args_pool.push(args);
-            } else {
-                drop(args);
-            }
-        };
-        if plain {
-            release();
-        } else {
-            super::gc::suppress_roots(release);
-        }
+        std::mem::take(&mut self.frames[idx].args).retire_builtin(&mut self.args_pool);
         self.frames.truncate(idx);
     }
 
@@ -5056,6 +5043,17 @@ impl Vm<'_> {
         if let Some(callback) = self.capturing_callback(value) {
             return Some(callback);
         }
+        self.resolve_callback_call(value, fallback)
+    }
+
+    // Keep the general callable resolver and the pending Call off the
+    // stack of closures that already own their binding.
+    #[inline(never)]
+    fn resolve_callback_call<'a, const N: usize>(
+        &mut self,
+        value: &Zval,
+        fallback: &'a mut Option<Call>,
+    ) -> Option<FixedCallback<'a, N>> {
         let call = self.callable_to_call(self.caller_frame_idx(), value, false)?;
         Some(self.fixed_callback(fallback.insert(call)))
     }
@@ -5082,12 +5080,12 @@ impl Vm<'_> {
             && self.can_invoke_direct_user()
         {
             let fi = self.frames.len() - 1;
-            if let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
+            if oa.statics.is_empty()
+                && let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
                 && let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } =
                     oa.leaf_plan()
                 && binding.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
                 && func.flags & acc::FAKE_CLOSURE == 0
-                && oa.statics.is_empty()
                 && let Some(result) =
                     self.string_transform_leaf(fi, func, Operand::Unused, key, builtin, value)
             {
@@ -5121,10 +5119,23 @@ impl Vm<'_> {
             };
             return self.invoke_fixed_frame(binding, oa, args);
         }
-        let FixedCallback::Resolved { call, .. } = callback else {
-            // Interrupts, observers and stack checks require normal dispatch.
-            let call = self.closure_call(binding.closure?)?;
-            return self.invoke_call_args(call, args);
+        self.invoke_callback_fallback(callback, args)
+    }
+
+    // Only the general SEND path needs an owned Call and its unwind cleanup.
+    #[inline(never)]
+    fn invoke_callback_fallback<const N: usize>(
+        &mut self,
+        callback: &FixedCallback<'_, N>,
+        args: [Zval; N],
+    ) -> Option<Zval> {
+        let call = match callback {
+            FixedCallback::Resolved { call, .. } => *call,
+            FixedCallback::Closure { closure, .. } => {
+                // Interrupts, observers and stack checks require normal dispatch.
+                let call = self.closure_call(closure)?;
+                return self.invoke_call_args(call, args);
+            }
         };
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.
