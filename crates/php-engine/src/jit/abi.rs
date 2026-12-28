@@ -3560,16 +3560,22 @@ unsafe fn run_direct_frame(
             &mut timeout_countdown,
         )
     };
-    let direct = match outcome {
+    match outcome {
         Some(super::MethodRunOutcome::Returned(output)) => {
             let used = (oa.num_slots - output.untouched) as usize;
             vm.pop_or_recycle_frame_used(child_fi, used);
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
             }
-            Some(output.value)
+            // The native result already owns its value. Restore the caller
+            // after reentrant destructors and only drop a live VM result.
+            match std::mem::replace(&mut vm.nested_ret, saved_nested) {
+                Zval::Undef | Zval::Null => {}
+                other => drop(other),
+            }
+            return unsafe { finish_direct_call(vm, fi, out, output.value) };
         }
-        Some(super::MethodRunOutcome::FrameDone) => None,
+        Some(super::MethodRunOutcome::FrameDone) => {}
         resume => {
             if let Some(super::MethodRunOutcome::ResumeAt(next_ip)) = resume
                 && vm.frames.len() > child_fi
@@ -3577,13 +3583,10 @@ unsafe fn run_direct_frame(
                 vm.frames[child_fi].ip = next_ip as u32;
             }
             vm.execute(child_fi);
-            None
         }
-    };
-    // A VM return occupies nested_ret. Restore the caller in the same
-    // exchange, after any destructors that may themselves enter the VM.
-    let nested = std::mem::replace(&mut vm.nested_ret, saved_nested);
-    let value = direct.unwrap_or(nested);
+    }
+    // A return through the VM delivers its value in nested_ret instead.
+    let value = std::mem::replace(&mut vm.nested_ret, saved_nested);
     unsafe { finish_direct_call(vm, fi, out, value) }
 }
 
@@ -5340,18 +5343,28 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
     let Zval::Arr(row) = &slots[f.dst as usize] else {
         return 0;
     };
-    // Stage only values whose speculative release cannot enqueue a root
-    // or run user code. Preserve ordered writes and diagnostics on fallback.
-    let mut values = [const { Zval::Undef }; FetchList::LIMIT];
-    for (&(index, tmp, dst), value) in plan.columns.iter().zip(&mut values) {
+    // A later miss must leave earlier destinations untouched. Only stage
+    // values whose speculative release cannot enqueue a root or run PHP.
+    let read = |&(index, tmp, dst): &(u32, u32, u32)| {
         if !slots[tmp as usize].is_undef() || !slot_is_safe_overwrite(&slots[dst as usize]) {
-            return 0;
+            return None;
         }
-        let Some(Some(copy)) = row.query_int(i64::from(index), |v| {
+        row.query_int(i64::from(index), |v| {
             (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| v.clone())
-        }) else {
-            return 0;
-        };
+        })?
+    };
+    // Keep a pair in locals instead of initializing and retiring the
+    // maximum-width staging array for every row.
+    if let [a, b] = &*plan.columns {
+        let Some(left) = read(a) else { return 0 };
+        let Some(right) = read(b) else { return 0 };
+        slots[a.2 as usize] = left;
+        slots[b.2 as usize] = right;
+        return 3;
+    }
+    let mut values = [const { Zval::Undef }; FetchList::LIMIT];
+    for (column, value) in plan.columns.iter().zip(&mut values) {
+        let Some(copy) = read(column) else { return 0 };
         *value = copy;
     }
     for (&(_, _, dst), value) in plan.columns.iter().zip(values) {
@@ -5452,6 +5465,26 @@ fn commit_fetch(
     value: Zval,
     dst_is_tmp: bool,
 ) {
+    // A walk over objects can keep the CV's tag in place. The earlier
+    // can_release_slot guard proved the old handle is shared and buffered.
+    if let Zval::Obj(previous) = value_dst
+        && let Zval::Obj(next) = value
+    {
+        std::mem::replace(previous, next).drop_borrow();
+    } else {
+        replace_fetch_value(value_dst, value, dst_is_tmp);
+    }
+    if let Some(dst) = key_dst {
+        match std::mem::replace(dst, key) {
+            Zval::Str(text) => drop(text),
+            Zval::Undef | Zval::Long(_) => {}
+            other => drop(other),
+        }
+    }
+}
+
+#[inline(always)]
+fn replace_fetch_value(value_dst: &mut Zval, value: Zval, dst_is_tmp: bool) {
     // Transfer the whole slot first. Only a reference fetched into a CV
     // needs a second write, before releasing the old owner and binding the key.
     let old = std::mem::replace(value_dst, value);
@@ -5465,13 +5498,6 @@ fn commit_fetch(
         Zval::Str(text) => drop(text),
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
         other => drop(other),
-    }
-    if let Some(dst) = key_dst {
-        match std::mem::replace(dst, key) {
-            Zval::Str(text) => drop(text),
-            Zval::Undef | Zval::Long(_) => {}
-            other => drop(other),
-        }
     }
 }
 
