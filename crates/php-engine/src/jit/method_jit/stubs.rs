@@ -2,7 +2,6 @@
 //! Lookup borrows the caller's outgoing packet. Cleanup reuses the method
 //! frame and returns directly to the original native caller.
 
-#[cfg(target_arch = "aarch64")]
 use super::OutsideMask;
 use super::{
     FE_ITER_STRIDE, FRAME_RAW_END, InMask, OFF_CALL_TARGET, OFF_CALLEE_ENTRY, OFF_CALLEE_THIS,
@@ -126,18 +125,19 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         a.mov(RET1, MJ_TIMEOUT);
         a.emit_func_epilogue(align_frame_size(FRAME_RAW_END));
     }
-    // Only the AArch64 ABI currently publishes the verified reference
-    // source offsets. Other backends call the same assignment bridge directly.
-    #[cfg(target_arch = "aarch64")]
-    let store_index = {
-        let store = a.label();
-        a.bind(store);
-        #[cfg(feature = "jit-profile")]
-        a.region("store", None);
-        emit_scalar_ref_store(&mut a, abi, vm);
-        entries.push(store);
-        entries.len() - 1
-    };
+    // Without verified reference source offsets, call the bridge directly.
+    let store_index = abi
+        .reference_sources()
+        .filter(|_| abi.zref_fast_layout)
+        .map(|sources| {
+            let store = a.label();
+            a.bind(store);
+            #[cfg(feature = "jit-profile")]
+            a.region("store", None);
+            emit_scalar_ref_store(&mut a, abi, vm, sources);
+            entries.push(store);
+            entries.len() - 1
+        });
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let (code, offsets) = a.finish_with_labels(&entries)?;
@@ -158,10 +158,7 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         release: addr(1),
         truth: [addr(2), addr(3)],
         method_lookup: addr(4),
-        #[cfg(target_arch = "aarch64")]
-        ref_store: addr(store_index),
-        #[cfg(target_arch = "x86_64")]
-        ref_store: jit_assign_ref_slot as *const () as usize,
+        ref_store: store_index.map_or(jit_assign_ref_slot as *const () as usize, addr),
         frameless_return: frameless.then(|| ReturnStubs {
             long: addr(5),
             short: std::array::from_fn(|i| addr(6 + i)),
@@ -696,42 +693,37 @@ fn emit_non_bool_truth_branch(
 /// Same arguments and status as jit_assign_ref_slot. A scalar replacement
 /// cannot allocate or queue a destructor. Keep the original arguments live
 /// until every guard passes so the bridge can handle all other writes.
-#[cfg(target_arch = "aarch64")]
-fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>) {
+fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>, (borrow, len): (u32, u32)) {
     let fallback = a.label();
-    if abi.zref_fast_layout
-        && let Some((borrow, len)) = abi.zref_sources
-    {
-        a.ldr(MJ_SCR0, ARG1, 8);
-        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_rc_delta as u16);
-        for offset in [abi.zref_borrow_off, borrow, len] {
-            a.ldr(MJ_SCR1, MJ_SCR0, offset);
-            a.cbnz(MJ_SCR1, fallback);
-        }
-        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_val_off as u16);
-        a.ldrb(MJ_SCR1, MJ_SCR0, 0);
-        a.branch_tag(MJ_SCR1, abi.scalar_tag_mask, MJ_SCR2, OutsideMask(fallback));
-        a.ldp(MJ_SCR1, MJ_SCR2, ARG2, 0);
-        a.uxtb(MJ_SCR3, MJ_SCR1);
-        a.branch_tag(
-            MJ_SCR3,
-            abi.scalar_tag_mask & !(1 << abi.tag_undef),
-            MJ_SCR4,
-            OutsideMask(fallback),
-        );
-        // The request keeps this thread's safepoint word alive. Pending
-        // work still needs the bridge's post-assignment handling.
-        a.mov_imm64(MJ_SCR3, vm.safepoint.as_ptr() as u64);
-        a.ldrb(MJ_SCR3, MJ_SCR3, 0);
-        a.cbnz_w(MJ_SCR3, fallback);
-        a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR0, 0);
-        let done = a.label();
-        a.cbz(ARG3, done);
-        a.store_constant_pair(ARG2, 0, abi.raw_undef);
-        a.bind(done);
-        a.mov_imm64(RET0, 1);
-        a.ret();
+    a.ldr(MJ_SCR0, ARG1, 8);
+    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_rc_delta as u16);
+    for offset in [abi.zref_borrow_off, borrow, len] {
+        a.ldr(MJ_SCR1, MJ_SCR0, offset);
+        a.cbnz(MJ_SCR1, fallback);
     }
+    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_val_off as u16);
+    a.ldrb(MJ_SCR1, MJ_SCR0, 0);
+    a.branch_tag(MJ_SCR1, abi.scalar_tag_mask, MJ_SCR2, OutsideMask(fallback));
+    a.ldp(MJ_SCR1, MJ_SCR2, ARG2, 0);
+    a.uxtb(MJ_SCR3, MJ_SCR1);
+    a.branch_tag(
+        MJ_SCR3,
+        abi.scalar_tag_mask & !(1 << abi.tag_undef),
+        MJ_SCR4,
+        OutsideMask(fallback),
+    );
+    // The request keeps this thread's safepoint word alive. Pending
+    // work still needs the bridge's post-assignment handling.
+    a.mov_imm64(MJ_SCR3, vm.safepoint.as_ptr() as u64);
+    a.ldrb(MJ_SCR3, MJ_SCR3, 0);
+    a.cbnz_w(MJ_SCR3, fallback);
+    a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR0, 0);
+    let done = a.label();
+    a.cbz(ARG3, done);
+    a.store_constant_pair(ARG2, 0, abi.raw_undef);
+    a.bind(done);
+    a.mov_imm64(RET0, 1);
+    a.ret();
     a.bind(fallback);
     a.tail_call_abs(jit_assign_ref_slot as *const () as usize);
 }

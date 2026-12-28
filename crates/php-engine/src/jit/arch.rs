@@ -84,6 +84,59 @@ impl Code {
     }
 }
 
+/// Native probes are available only when the VM publishes both live
+/// invalidation state and verified offsets. Other backends use the bridges.
+pub(super) struct RequestProbe<'a> {
+    pub(super) cache: &'a std::cell::OnceCell<usize>,
+    pub(super) signals: &'static std::sync::atomic::AtomicUsize,
+    pub(super) frame_offsets: (u32, u32),
+    pub(super) max_frames: usize,
+    pub(super) timer_offset: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn request_probe<'a>(vm: &'a crate::vm::Vm<'_>) -> Option<RequestProbe<'a>> {
+    let frame_offsets = super::abi::frame_offsets(&vm.frames)?;
+    if !vm.timer.armed() {
+        vm.timer.needs_check.set(false);
+    }
+    Some(RequestProbe {
+        cache: &vm.jit_code.leaf_context,
+        signals: &super::abi::SIGNAL_GUARD,
+        frame_offsets,
+        max_frames: crate::vm::JIT_MAX_FRAMES,
+        timer_offset: std::mem::offset_of!(crate::vm::VmState, timer.needs_check),
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn request_probe<'a>(_vm: &'a crate::vm::Vm<'_>) -> Option<RequestProbe<'a>> {
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn timer_guard(vm: &crate::vm::Vm<'_>) -> Option<*const bool> {
+    Some(vm.timer.needs_check.as_ptr())
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn timer_guard(_vm: &crate::vm::Vm<'_>) -> Option<*const bool> {
+    None
+}
+
+impl super::abi::ZvalAbi {
+    pub(super) fn reference_sources(&self) -> Option<(u32, u32)> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.zref_sources
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Target {
     Unbound,

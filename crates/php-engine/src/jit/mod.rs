@@ -303,6 +303,9 @@ pub(crate) struct OpArrayJit {
     /// Callers read this slot dynamically so newly-compiled frameless callees
     /// become hot immediately without recompiling their callers!
     frameless_entry: Cell<usize>,
+    /// Value parameter prefix for a published entry that needs no more
+    /// cold-site polling. A paused entry always has a null code pointer.
+    frameless_prefix: Cell<Option<u8>>,
     frameless_hits: Cell<u16>,
     /// Nonzero while a compiled entry is unpublished after repeated exits.
     frameless_pause: Cell<u16>,
@@ -342,6 +345,7 @@ impl OpArrayJit {
                 method_state: RefCell::new(MethodState::Unsupported),
                 retired_methods: RefCell::new(Vec::new()),
                 frameless_entry: Cell::new(0),
+                frameless_prefix: Cell::new(None),
                 frameless_hits: Cell::new(0),
                 frameless_pause: Cell::new(0),
                 frameless_recompiles: Cell::new(0),
@@ -395,6 +399,7 @@ impl OpArrayJit {
             method_state: RefCell::new(MethodState::Cold),
             retired_methods: RefCell::new(Vec::new()),
             frameless_entry: Cell::new(0),
+            frameless_prefix: Cell::new(None),
             frameless_hits: Cell::new(0),
             frameless_pause: Cell::new(0),
             frameless_recompiles: Cell::new(0),
@@ -539,7 +544,7 @@ impl OpArrayJit {
         if matches!(&*self.frameless_state.borrow(), FramelessState::Unsupported) {
             return;
         }
-        let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope.cloned(), this_obj);
+        let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj);
     }
 
     // Rebuilding a frame and resuming the interpreter costs more than a
@@ -760,6 +765,14 @@ impl OpArrayJit {
 
     fn replace_frameless_state(&self, state: FramelessState) {
         self.frameless_pause.set(0);
+        self.frameless_prefix.set(match &state {
+            FramelessState::Compiled(f)
+                if self.frameless_recompiles.get() >= 2 || f.cold_sites.is_empty() =>
+            {
+                u8::try_from(f.value_params).ok()
+            }
+            _ => None,
+        });
         self.frameless_entry.set(match &state {
             FramelessState::Compiled(f) => f.entry as usize,
             _ => 0,
@@ -820,6 +833,7 @@ impl OpArrayJit {
             };
             self.retired_methods.borrow_mut().clear();
             self.frameless_entry.set(0);
+            self.frameless_prefix.set(None);
             self.frameless_hits.set(0);
             self.frameless_recompiles.set(0);
             self.frameless_pause.set(0);
@@ -841,15 +855,36 @@ impl OpArrayJit {
         vm: &Vm<'_>,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
         this_obj: Option<&ZObj>,
     ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
-        if !self.check_or_bind_scope(scope.as_ref().map(|s| s.id)) {
+        if !self.check_or_bind_scope(scope.map(|s| s.id)) {
             return None;
         }
         if self.has_compiled_loop.get() {
             return None;
         }
+        let entry = self.frameless_entry.get();
+        if entry != 0
+            && let Some(params) = self.frameless_prefix.get()
+        {
+            // SAFETY: only a compiled artifact publishes a nonzero entry.
+            // The request owns its code across replacement and reentry.
+            let entry =
+                unsafe { std::mem::transmute::<usize, method_jit::FramelessEntryFn>(entry) };
+            return Some((entry, oa_ref.num_slots, u32::from(params)));
+        }
+        self.prepare_frameless(vm, func, oa_ref, scope, this_obj)
+    }
+
+    fn prepare_frameless(
+        &self,
+        vm: &Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        this_obj: Option<&ZObj>,
+    ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
         let recompile_cold = {
             let state = self.frameless_state.borrow();
             match &*state {
@@ -885,7 +920,7 @@ impl OpArrayJit {
             vm,
             func,
             oa_ref,
-            scope,
+            scope.cloned(),
             this_obj.map(|o| o.ce().id),
         ) {
             Some(f) => {
@@ -1226,7 +1261,7 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(());
         }
         let Some((entry, slots, value_params)) =
-            self.get_or_compile_frameless(vm, func, oa, scope.cloned(), this.as_ref())
+            self.get_or_compile_frameless(vm, func, oa, scope, this.as_ref())
         else {
             return FramelessCallOutcome::Skipped(());
         };
@@ -1287,7 +1322,7 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(this);
         }
         let Some((entry, num_slots, value_params)) =
-            self.get_or_compile_frameless(vm, func, oa_ref, scope, this.as_ref())
+            self.get_or_compile_frameless(vm, func, oa_ref, scope.as_ref(), this.as_ref())
         else {
             return FramelessCallOutcome::Skipped(this);
         };
@@ -1483,18 +1518,21 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(args);
         }
         let Some((entry, num_slots, value_params)) =
-            self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj)
+            self.get_or_compile_frameless(vm, func, oa_ref, scope.as_ref(), this_obj)
         else {
             return FramelessCallOutcome::Skipped(args);
         };
         let params = value_params as usize;
         let extra = N > params;
-        if N.min(params) > num_slots as usize
-            || (extra
-                && (func.is_variadic()
-                    || params != func.num_params()
-                    || !crate::vm::Call::extra_scalar(&args, params)))
-        {
+        if extra {
+            if params > num_slots as usize
+                || func.is_variadic()
+                || params != func.num_params()
+                || !crate::vm::Call::extra_scalar(&args, params)
+            {
+                return FramelessCallOutcome::Skipped(args);
+            }
+        } else if N > num_slots as usize {
             return FramelessCallOutcome::Skipped(args);
         }
         // Keep the extra key passed by array_filter outside the compiled
@@ -1506,9 +1544,14 @@ impl OpArrayJit {
         let slots_ptr = nn_slots.as_ptr();
         {
             let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
-            for (i, value) in args.into_iter().enumerate() {
-                let slot = if i == params { num_slots as usize } else { i };
-                Self::install_argument(&mut dst[slot], value.unref());
+            // The common case is a contiguous prefix. Only the surplus
+            // scalar skips over locals, and extra_scalar ruled out a Ref.
+            let mut args = args.into_iter();
+            if extra {
+                Self::install_argument(&mut dst[num_slots as usize], args.next_back().unwrap());
+            }
+            for (slot, value) in dst.iter_mut().zip(args) {
+                Self::install_argument(slot, value.unref());
             }
         }
         // SAFETY: all slots are initialized and the tail matches the extra flag.
@@ -3949,6 +3992,7 @@ mod tests {
         let jit = oa.jit();
         assert_ne!(jit.frameless_entry.get(), 0);
         assert_eq!(jit.frameless_recompiles.get(), 0);
+        assert_eq!(jit.frameless_prefix.get(), None);
         let ip = oa
             .ops
             .iter()
@@ -3975,6 +4019,7 @@ mod tests {
         jit.replace_frameless_state(super::FramelessState::Unsupported);
         assert_eq!(jit.frameless_entry.get(), 0);
         assert_eq!(jit.retired_frameless.borrow().len(), 1);
+        assert_eq!(jit.frameless_prefix.get(), None);
         drop(vm);
         assert!(jit.retired_frameless.borrow().is_empty());
     }
@@ -4239,6 +4284,7 @@ mod tests {
             assert_ne!(oa.jit().frameless_pause.get(), 0);
         }
         let jit = changes.jit();
+        assert_eq!(jit.frameless_prefix.get(), Some(1));
         assert_ne!(jit.frameless_entry.get(), 0);
         assert_eq!(jit.frameless_pause.get(), 0);
         assert!(jit.retired_frameless.borrow().is_empty());
@@ -4274,9 +4320,11 @@ mod tests {
         assert_eq!(jit.frameless_pause.get(), 0);
         assert_eq!(jit.frameless_entry.get(), 0);
         assert_eq!(jit.retired_frameless.borrow().len(), 1);
+        assert_eq!(jit.frameless_prefix.get(), None);
         drop(vm);
         assert_eq!(slow.jit().frameless_pause.get(), 0);
         assert_eq!(changes.jit().frameless_entry.get(), 0);
+        assert_eq!(changes.jit().frameless_prefix.get(), None);
         assert!(jit.retired_frameless.borrow().is_empty());
     }
 

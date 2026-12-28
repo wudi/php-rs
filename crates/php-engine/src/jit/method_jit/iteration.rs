@@ -152,22 +152,13 @@ impl Iteration<'_, '_> {
         if let Some((tmp, cv)) = pair
             && leaf.is_some_and(|l| l.receiver == super::UserCallReceiver::Cv(dst))
         {
-            let checked = a.label();
-            checked_leaf = Some((next, checked));
             Pair {
                 tmp,
                 cv,
                 assign: op_labels[ip + 1],
                 next: op_labels[next],
             }
-            .emit_receiver_fetch(
-                a,
-                iter,
-                dst,
-                checked,
-                op_labels[op.jmp as usize],
-                slow,
-            );
+            .emit_receiver_fetch(a, iter, dst, op_labels[op.jmp as usize], slow);
         }
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
@@ -207,7 +198,7 @@ impl Iteration<'_, '_> {
                 }
             };
             a.call_abs(CALL_TMP, helper as usize);
-            if check_leaf && checked_leaf.is_none() {
+            if check_leaf {
                 checked_leaf = Some((next, a.label()));
             }
             if pair.is_some() {

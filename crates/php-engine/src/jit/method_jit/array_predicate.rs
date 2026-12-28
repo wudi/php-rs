@@ -3,9 +3,9 @@
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, ClassId, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2,
-    MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_TIMEOUT, OFF_SCRATCH_ZVAL, OutsideMask, RET0, RET1, SP,
-    VirtualArg, VirtualUserCall, Zval, ZvalAbi, emit_guard_scalar_slot, emit_operand_ptr,
-    emit_store_bool_const, jit_array_key_exists, leaf,
+    MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_TIMEOUT, OutsideMask, RET0, VirtualArg, VirtualUserCall, Zval,
+    ZvalAbi, emit_guard_scalar_slot, emit_operand_ptr, emit_store_bool_const, jit_array_key_exists,
+    leaf,
 };
 use crate::func::{FastBuiltin, FuncRef, acc};
 use crate::opcode::{LeafPlan, OpArrayRef, Opcode, Operand, adjacent_call_end};
@@ -412,11 +412,12 @@ impl PropertyQuery {
                 }
             }
         };
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        // Key and default are borrowed CVs or constants. The result TMP
+        // cannot be the receiver, and every miss leaves it untouched.
+        a.slot_addr(ARG2, MJ_SLOTS, self.dst);
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, miss);
-        a.load_scratch(RET0, RET1);
-        leaf::LeafResult::temporary(call, self.dst)
+        leaf::LeafResult::stored(call)
     }
 }
 

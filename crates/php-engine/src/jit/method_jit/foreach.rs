@@ -44,15 +44,14 @@ type Entry = (Zval, Zval);
 
 #[repr(usize)]
 enum Step {
-    Checked = 0,
-    Fetched = 1,
-    End = 2,
-    Retry = 3,
+    Fetched = 0,
+    End = 1,
+    Retry = 2,
 }
 
 /// A framed array or SPL cursor owns its storage. Only borrow it for one
 /// callback-free step, so mutations between iterations remain visible.
-/// Both success statuses transfer the entry, and Retry never advances.
+/// Only Fetched transfers an entry. Retry never advances the cursor.
 extern "C" fn next_pair(
     vm: &mut Vm<'_>,
     fi: usize,
@@ -81,8 +80,7 @@ extern "C" fn next_pair(
         } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
             Some(Some(entry)) => {
                 let (_, value) = out.write(entry);
-                // Only SPL returns reference wrappers. Keep the ordinary
-                // object pair in its output storage across the leaf check.
+                // Only SPL returns reference wrappers.
                 if value.is_ref() {
                     unwrap_spl_reference(value);
                 }
@@ -101,11 +99,7 @@ extern "C" fn next_pair(
     }
     #[cfg(test)]
     OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
-    if crate::jit::abi::leaf_context_available(vm) {
-        Step::Checked
-    } else {
-        Step::Fetched
-    }
+    Step::Fetched
 }
 
 // Keep the reference borrow and release off the ordinary object path.
@@ -128,7 +122,6 @@ impl Pair {
         a: &mut Assembler,
         iter: u32,
         dst: u32,
-        checked: Label,
         end: Label,
         slow: Label,
     ) {
@@ -163,8 +156,7 @@ impl Pair {
         a.cmp_imm(RET0, Step::End as u16);
         a.b_cond(Cond::Hs, no_entry);
 
-        // Keep the step in RET0 through both writes. Reload the count
-        // because the fetched value may be the same object.
+        // Reload the count because the fetched value may be the same object.
         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
         a.ldr(MJ_SCR3, MJ_SCR1, 0);
         a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
@@ -175,7 +167,8 @@ impl Pair {
         let assign = a.label();
         emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
         a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.cv, MJ_SCR3);
-        a.cbz(RET0, checked);
+        // Reuse the next call's live request guard after both writes.
+        // A key assignment that enters PHP must also run that guard.
         a.b(self.next);
         a.bind(assign);
         a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.tmp, MJ_SCR3);

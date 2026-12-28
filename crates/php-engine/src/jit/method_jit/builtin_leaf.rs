@@ -2,10 +2,10 @@
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, BuiltinDispatch, ByteTable, CALL_TMP, Cond, FastBuiltin,
-    FuncRef, HashMap, Label, MJ_SCR1, MJ_SCR3, MJ_SLOTS, MJ_TIMEOUT, MJ_VM, OFF_SCRATCH_ZVAL,
-    OpArray, Opcode, Operand, PinnedTables, RET0, RET1, SP, UserCallArm, VirtualArg,
-    VirtualInterOp, Vm, Zval, analyze_virtual_builtin_calls, collect_jump_targets,
-    emit_leaf_capacity, emit_varg_ptr, is_frameless_eligible, is_inline_literal_copyable, leaf,
+    FuncRef, HashMap, Label, MJ_SCR1, MJ_SCR3, MJ_SLOTS, MJ_TIMEOUT, MJ_VM, OpArray, Opcode,
+    Operand, PinnedTables, RET0, RET1, UserCallArm, VirtualArg, VirtualInterOp, Vm, Zval,
+    analyze_virtual_builtin_calls, collect_jump_targets, emit_leaf_capacity, emit_varg_ptr,
+    is_frameless_eligible, is_inline_literal_copyable, leaf,
 };
 use crate::jit::abi;
 use crate::zval::ZStr;
@@ -187,12 +187,18 @@ impl BuiltinLeaf {
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, plan);
             emit_varg_ptr(a, input, ARG2);
-            a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+            // Only a CV or literal is borrowed. The guarded result TMP
+            // is disjoint and the helper writes it only on success.
+            a.slot_addr(ARG3, MJ_SLOTS, dst);
             a.call_abs(CALL_TMP, helper as usize);
             a.cbz(RET0, miss);
         };
         match self {
-            Self::Table(table) => table.emit::<true>(a, input, miss),
+            Self::Table(table) => {
+                table.emit::<true>(a, input, miss);
+                a.load_scratch(RET0, RET1);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+            }
             Self::Test(plan) => emit_test(a, *plan as u64, jit_builtin_test as *const ()),
             Self::PregMatch { pattern, positive } => {
                 let helper = if *positive {
@@ -203,8 +209,6 @@ impl BuiltinLeaf {
                 emit_test(a, *pattern as u64, helper);
             }
         }
-        a.load_scratch(RET0, RET1);
-        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
         a.sub_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
         a.b(done);
         a.bind(miss);

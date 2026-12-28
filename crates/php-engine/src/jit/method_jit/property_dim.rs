@@ -266,27 +266,34 @@ thread_local! {
     static KEY_ASSIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// For a guarded `$key = $this->map[$key]`, read the old key before
-/// replacing it. read_dimension accepts only integer and string keys, so
-/// retiring the old owner cannot invoke PHP. A miss leaves the CV intact.
-extern "C" fn replace_key<const ISSET: bool>(container: &Zval, key: &mut Zval) -> usize {
+/// A successful read proves the old key is an integer or string. Replacing
+/// it cannot enter PHP. Keep the value in the caller so a second lookup
+/// need not cross another C bridge or reload the key from the frame.
+#[inline(always)]
+fn mapped_key<const ISSET: bool>(container: &Zval, key: &Zval) -> Result<Zval, usize> {
     let Zval::Arr(array) = container else {
-        return 0;
+        return Err(0);
     };
-    let Some(found) = array.read_dimension(key) else {
-        return 0;
-    };
-    let Some(value) = found else { return 2 };
-    if ISSET && value.is_null() {
-        return 2;
+    let value = array.read_dimension(key).ok_or(0usize)?.ok_or(2usize)?;
+    match value {
+        Zval::Null | Zval::Undef if ISSET => Err(2),
+        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => Err(0),
+        _ => {
+            #[cfg(test)]
+            KEY_ASSIGNMENTS.set(KEY_ASSIGNMENTS.get() + 1);
+            Ok(value)
+        }
     }
-    if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-        return 0;
+}
+
+extern "C" fn replace_key<const ISSET: bool>(container: &Zval, key: &mut Zval) -> usize {
+    match mapped_key::<ISSET>(container, key) {
+        Ok(value) => {
+            *key = value;
+            1
+        }
+        Err(status) => status,
     }
-    *key = value;
-    #[cfg(test)]
-    KEY_ASSIGNMENTS.set(KEY_ASSIGNMENTS.get() + 1);
-    1
 }
 
 /// After replacing the key, failure of the second read must resume at
@@ -300,17 +307,28 @@ extern "C" fn replace_and_read<const ISSET: bool>(
     source: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    let status = replace_key::<ISSET>(container, key);
-    if status == 1
-        && let Zval::Arr(array) = source
-        && let Some(Some(value)) = array.read_dimension(key)
-    {
-        out.write(value);
+    let value = match mapped_key::<ISSET>(container, key) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    // Project directly into the guarded TMP. Neither lookup can invoke
+    // PHP, and the first array borrow has ended even if both tables alias.
+    let copy = |v: &Zval| {
+        out.write(v.deref());
+    };
+    let hit = match (source, &value) {
+        (Zval::Arr(array), Zval::Str(name)) => array.query_string_offset(name, copy),
+        (Zval::Arr(array), Zval::Long(index)) => array.query_int(*index, copy),
+        _ => None,
+    };
+    *key = value;
+    if hit.is_some() {
         #[cfg(test)]
         MAPPED_READS.set(MAPPED_READS.get() + 1);
-        return MAPPED_HIT;
+        MAPPED_HIT
+    } else {
+        1
     }
-    status
 }
 
 struct MappedRead {

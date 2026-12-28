@@ -43,6 +43,7 @@ mod declared_write;
 mod dim_write;
 mod dispatch;
 mod exits;
+mod fcall;
 mod foreach;
 mod frame;
 mod framed;
@@ -62,6 +63,7 @@ mod scalar;
 mod slots;
 mod stubs;
 mod type_guards;
+mod type_ops;
 mod user_plan;
 
 use arguments::{
@@ -830,500 +832,46 @@ fn emit_method_code(
         expected_this_ce,
     };
     let mut list_end = 0;
-    let mut deferred_assert = None;
-    let mut deferred_test = None;
-    let mut checked_leaf = None;
+    let return_context = type_ops::ReturnContext {
+        vm,
+        func,
+        scope_id,
+        can_inline_return,
+    };
+    let mut calls = fcall::Calls {
+        control: &scalar_ops,
+        vm,
+        scope_id,
+        expected_this_ce,
+        fe_iter_tmps,
+        leaves: &inlined_leaf_calls,
+        users: &virtual_user_calls,
+        builtins: virtual_builtins,
+        pending_outer,
+        resume_parent: lbl_resume_parent,
+        deferred_assert: None,
+        deferred_test: None,
+        checked_leaf: None,
+    };
 
     while ip < ops.len() {
         a.bind(op_labels[ip]);
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
 
-        // A temporary containing an aggregate could release the last
-        // owner during the test. Resume with the outer target in place
-        // so any destructor observes the committed child exactly once.
-        if let Some((at, slot)) = deferred_test
-            && ip == at
-        {
-            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
-            a.branch_tag(
-                MJ_SCR0,
-                abi.slot_scalar_tag_mask | 0xffff,
-                MJ_SCR1,
-                OutsideMask(slow),
-            );
-        }
-
-        // Leave the ordinary lowering and every resume label intact on a miss.
-        if matches!(
-            ops[ip].code,
-            Opcode::InitFcallByName | Opcode::InitNsFcallByName
-        ) && let Some(plan) = crate::vm::calls_fast::split::SplitFirst::resolve(vm, oa, ip)
-            && let Some(&hit) = op_labels.get(plan.next)
-        {
-            let miss = a.label();
-            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.array, miss);
-            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.result, miss);
-            emit_split_first(&mut a, &plan, miss);
-            if plan.array != plan.result {
-                emit_store_undef(&mut a, abi, MJ_SLOTS, plan.array);
-            }
-            a.b(hit);
-            a.bind(miss);
-        }
-
-        if ops[ip].code == Opcode::New
-            && let Some((plan, dst, next)) =
-                property_list_initializer(oa, scope_id, ip, &jump_targets)
-        {
-            // No argument can call PHP. Guard the whole expression before
-            // NEW, retaining the original instructions for every side exit.
-            let miss = a.label();
-            a.cbz(MJ_THIS, miss);
-            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, miss);
-            for op in &ops[ip + 1..next - 2] {
-                if let Operand::Tmp(t) = op.result
-                    && op.code != Opcode::AddArrayElement
-                {
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Ne, miss);
-                }
-            }
-            a.mov(ARG0, MJ_VM);
-            a.mov(ARG1, MJ_THIS);
-            a.mov_imm64(ARG2, pinned_tables.pin(plan) as u64);
-            a.slot_addr(ARG3, MJ_SLOTS, dst);
-            a.call_abs(CALL_TMP, jit_new_property_list as *const () as usize);
-            a.cbz(RET0, miss);
-            let exit = make_dtor_exit(&mut a, &mut slow_sites, next);
-            a.cmp_imm(RET0, 2);
-            a.b_cond(Cond::Eq, exit);
-            a.b(op_labels[next]);
-            a.bind(miss);
-        }
-
-        // Keep the ordinary call and assignment lowerings as guard exits.
-        // A setter only commits after checking both parameter and storage.
-        if let Some(store) = Setter::analyze(oa, ip, scope_id, &jump_targets, mode.is_frameless())
-            && let Some(&done) = op_labels.get(store.next)
-        {
-            let miss = a.label();
-            if let Some(dst) = store.result {
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, miss);
-            }
-            if let Some(cv) = store.receiver {
-                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-                a.b_cond(Cond::Ne, miss);
-                a.ldr_slot_payload(ARG1, MJ_SLOTS, cv, MJ_SCR3);
-                a.add_imm(ARG1, ARG1, abi.zobj_rc_delta as u16);
-            } else {
-                a.cbz(MJ_THIS, miss);
-                a.mov(ARG1, MJ_THIS);
-            }
-            a.mov(ARG0, MJ_VM);
-            emit_operand_ptr(&mut a, store.value, ARG2);
-            a.mov_imm64(ARG3, pinned_tables.pin(store.plan) as u64);
-            a.call_abs(CALL_TMP, super::setter::jit_store as *const () as usize);
-            a.cbz(RET0, miss);
-            // The property now owns a copy, so releasing the argument cannot
-            // run a destructor. The receiver remains live in its original CV.
-            if let Operand::Tmp(tmp) = store.value {
-                emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, tmp, lbl_stub_drop);
-                emit_store_undef(&mut a, abi, MJ_SLOTS, tmp);
-            }
-            if let Some(dst) = store.result {
-                if !store.fluent {
-                    a.slot_addr(MJ_SCR3, MJ_SLOTS, dst);
-                    a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
-                } else if let Some(cv) = store.receiver {
-                    emit_clone_slot(&mut a, abi, MJ_SLOTS, cv, lbl_stub_clone);
-                    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                } else {
-                    emit_fetch_this_to_slot(&mut a, abi, dst);
-                }
-            }
-            a.b(done);
-            a.bind(miss);
-        }
-
-        // 1. Virtualized builtin call span (`Init*Fcall* ... DoFcall`)!
-        if let Some(vcall) = virtual_builtins.get(&ip) {
-            if mode.is_frameless()
-                && matches!(vcall.dispatch, BuiltinDispatch::Fast(FastBuiltin::Explode))
-            {
-                emit_split_loop(&mut a, oa, vcall, fe_iter_tmps, &op_labels);
-            }
-            emit_virtual_builtin_call(
-                &mut a,
-                abi,
-                vm,
-                ops,
-                literals,
-                vcall,
-                &op_labels,
-                mode,
-                &mut slow_sites,
-                &mut pinned_consts,
-                &mut pinned_tables,
-                lbl_stub_clone,
-                lbl_stub_drop,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-                lbl_resume_parent,
-            );
-            let next_ip = vcall.do_ip + 1;
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-            ip = next_ip;
-            continue;
-        }
-
-        if let Some(plan) = callback::Replacement::analyze(vm, oa, ip, &jump_targets)
-            && let Some(&done) = op_labels.get(plan.next)
-        {
-            plan.emit(&mut a, abi, done);
-        }
-
-        if let Some(pending) = pending_outer.as_deref_mut()
-            && matches!(
-                ops[ip].code,
-                Opcode::InitFcallByName | Opcode::InitNsFcallByName
-            )
-            && !virtual_user_calls.contains_key(&ip)
-            && let Some((site, dispatch)) =
-                deferred_argument(vm, oa, ip, &virtual_user_calls, &jump_targets)
-            && !pending.iter().any(|other| {
-                other.resume.start() <= site.resume.end()
-                    && site.resume.start() <= other.resume.end()
-            })
-        {
-            let send = *site.resume.end();
-            if let Some(inner) = virtual_user_calls.get(&(ip + 1))
-                && inner.do_ip + 1 < send
-                && let Operand::Tmp(slot) = ops[inner.do_ip].result
-            {
-                deferred_test = Some((inner.do_ip + 1, slot));
-            }
-            match dispatch {
-                DeferredDispatch::Assertion => deferred_assert = Some(send),
-                DeferredDispatch::Fast(builtin) => {
-                    virtual_builtins.insert(
-                        send,
-                        VirtualBuiltinCall {
-                            init_ip: send,
-                            do_ip: send + 1,
-                            dispatch: BuiltinDispatch::Fast(builtin),
-                            args: vec![VirtualArg::Op(ops[send].op1)],
-                            preg_matches_cv: None,
-                            byte_table: None,
-                            produced_tmps: vec![],
-                            inter_ops: vec![],
-                            nested_user_call: None,
-                        },
-                    );
-                }
-            }
-            pending.push(site);
-            ip += 1;
-            continue;
-        }
-
-        // 1a. Fast `\end($this->prop)` & `\array_pop($this->prop)`!
-        if ip + 4 < ops.len()
-            && matches!(
-                ops[ip].code,
-                Opcode::InitFcallByName | Opcode::InitNsFcallByName
-            )
-            && ops[ip + 1].code == Opcode::PathBegin
-            && ops[ip + 1].ext == path_base::THIS
-            && ops[ip + 1].op1.is_unused()
-            && ops[ip + 2].code == Opcode::PathObj
-            && ops[ip + 3].code == Opcode::SendVarEx
-            && ops[ip + 3].op1 == Operand::Path
-            && ops[ip + 3].op2.is_unused()
-            && ops[ip + 4].code == Opcode::DoFcall
-            && matches!(ops[ip + 4].result, Operand::Tmp(_) | Operand::Unused)
-            && !jump_targets[ip + 1]
-            && !jump_targets[ip + 2]
-            && !jump_targets[ip + 3]
-            && !jump_targets[ip + 4]
-            && let Some(func) = oa.cached_function(ip).or_else(|| {
-                if ops[ip].code == Opcode::InitFcallByName
-                    && let Operand::Const(ci) = ops[ip].op2
-                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
-                {
-                    let b = name.as_bytes();
-                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                    vm.functions
-                        .get(trimmed.to_ascii_lowercase().as_slice())
-                        .cloned()
-                } else {
-                    None
-                }
-            })
-            && let Some(is_array_pop) = if func.name.as_bytes().eq_ignore_ascii_case(b"end") {
-                Some(false)
-            } else if func.name.as_bytes().eq_ignore_ascii_case(b"array_pop") {
-                Some(true)
-            } else {
-                None
-            }
-            && vm.bundled_function_semantics(&func)
-            && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
-                vm,
-                oa,
-                abi,
-                scope_id,
-                expected_this_ce,
-                ops[ip + 2].jmp,
-                ops[ip + 2].op2,
-                literals,
-                false,
-            )
-            && (rhs_tag_mask & (1u32 << abi.tag_arr)) != 0
-        {
-            let do_op = &ops[ip + 4];
-            let result_unused =
-                do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 5);
-            let helper = if is_array_pop {
-                jit_array_pop_this_prop as *const () as usize
-            } else {
-                jit_end_this_prop as *const () as usize
-            };
-            a.cbz(MJ_THIS_PROPS, slow);
-            emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
-            if !result_unused && let Operand::Tmp(dst) = do_op.result {
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
-                a.slot_addr(ARG1, MJ_SLOTS, dst);
-                a.call_abs(CALL_TMP, helper);
-                a.cbz(RET0, slow);
-                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Eq, exit);
-            } else {
-                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
-                a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
-                a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, helper);
-                a.cbz(RET0, slow);
-                a.str(RET0, SP, OFF_ARGV);
-                a.load_scratch(ARG0, ARG1);
-                let lbl_done = a.label();
-                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
-                a.uxtb(MJ_SCR0, ARG0);
-                a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
-                a.bl(lbl_stub_drop);
-                // A discarded pop can release the last owner. Handle a
-                // queued destructor before executing the next instruction.
-                a.cbnz(RET0, exit);
-                a.bind(lbl_done);
-                a.ldr(MJ_SCR0, SP, OFF_ARGV);
-                a.cmp_imm(MJ_SCR0, 2);
-                a.b_cond(Cond::Eq, exit);
-            }
-            let next_ip = ip + 5;
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-            ip = next_ip;
-            continue;
-        }
-
-        // 1b. Fast `\assert($cond [, Const(desc)])` when `$cond === true` (returns `true` with
-        // zero side effects regardless of `zend.assertions`!). `compile_assert` always appends
-        // a synthetic `SendVal(Const(description))` for 1-arg calls.
-        let send = if deferred_assert == Some(ip) {
-            ip
-        } else {
-            ip + 1
-        };
-        if send + 2 < ops.len()
-            && assertion_sends(ops, send, &jump_targets)
-            && (send == ip
-                || (matches!(
-                    ops[ip].code,
-                    Opcode::InitFcallByName | Opcode::InitNsFcallByName
-                ) && assertion_target(vm, oa, ip).is_some()))
-        {
-            let do_op = &ops[send + 2];
-            let result_unused =
-                do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-            let slow = make_slow(&mut a, &mut slow_sites, ip, send + 3);
-            let cond_slot = match ops[send].op1 {
-                Operand::Cv(s) | Operand::Tmp(s) => s,
-                _ => unreachable!(),
-            };
-            if !result_unused
-                && let Operand::Tmp(dst) = do_op.result
-                && ops[send].op1 != do_op.result
-            {
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-            }
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cond_slot, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
-            a.b_cond(Cond::Ne, slow);
-            a.slot_addr(MJ_SCR1, MJ_SLOTS, cond_slot);
-            a.ldrb(MJ_SCR2, MJ_SCR1, abi.bool_byte_offset);
-            a.cbz_w(MJ_SCR2, slow);
-            if matches!(ops[send].op1, Operand::Tmp(_)) {
-                emit_store_undef(&mut a, abi, MJ_SLOTS, cond_slot);
-            }
-            if !result_unused && let Operand::Tmp(dst) = do_op.result {
-                emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-            }
-            let next_ip = send + 3;
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-            ip = next_ip;
-            continue;
-        }
-
-        if let Some(test) = assertions::Test::analyze(vm, oa, ip, &jump_targets) {
-            let next = ip + 5;
-            let slow = make_slow(&mut a, &mut slow_sites, ip, next);
-            test.emit(&mut a, abi, oa, ip, slow, &mut pinned_tables);
+        if let Some(next) = calls.emit(
+            &mut a,
+            ip,
+            &mut slow_sites,
+            &mut pinned_tables,
+            &mut pinned_consts,
+        ) {
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
             ip = next;
-            continue;
-        }
-
-        // 1c. Inlined pure 0-arg leaf getters & constant returns (Framed + Frameless)!
-        if let Some(leaf) = inlined_leaf_calls.get(&ip) {
-            let call = &ops[leaf.do_ip];
-            let dst = match call.result {
-                Operand::Tmp(dst) if call.ext & crate::compile::stmt::RESULT_UNUSED == 0 => {
-                    Some(dst)
-                }
-                _ => None,
-            };
-            // Keep the direct call available when the receiver changes
-            // class or a guarded getter takes its initialization path.
-            let next_ip = leaf.do_ip + 1;
-            let fallback = virtual_user_calls.contains_key(&ip).then(|| a.label());
-            let slow = fallback.unwrap_or_else(|| make_slow(&mut a, &mut slow_sites, ip, next_ip));
-            // Only the matching FETCH edge may bypass the context call.
-            // Leave any other edge unbound so assembly fails closed.
-            let checked = checked_leaf
-                .take()
-                .and_then(|(at, label)| (at == ip).then_some(label));
-            emit_leaf_guard(&mut a, vm, leaf.max_slots, slow, checked);
-            let result = leaf.guard_result(&mut a, abi, oa, dst, slow);
-            emit_inlined_leaf_call::<false>(
-                &mut a,
-                abi,
-                leaf,
-                dst.is_some(),
-                slow,
-                lbl_stub_clone,
-                &mut pinned_tables,
-            );
-            result.publish(&mut a, abi, &op_labels, &mut slow_sites, lbl_stub_drop);
-            if let Some(miss) = fallback {
-                a.b(op_labels[next_ip]);
-                a.bind(miss);
-            } else {
-                bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-                ip = next_ip;
-                continue;
-            }
-        }
-
-        // 2. Direct Frameless JIT-to-JIT User Call (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` ... `DoFcall`)!
-        if let Some(ucall) = virtual_user_calls.get(&ip) {
-            if let Some(query) = &ucall.property_query {
-                let miss = a.label();
-                let result = query.emit(&mut a, vm, ucall, literals, miss);
-                result.publish(&mut a, abi, &op_labels, &mut slow_sites, lbl_stub_drop);
-                a.b(op_labels[ucall.do_ip + 1]);
-                a.bind(miss);
-            }
-            emit_virtual_user_call(
-                &mut a,
-                abi,
-                vm,
-                ops,
-                literals,
-                ucall,
-                &op_labels,
-                mode,
-                &mut slow_sites,
-                &mut pinned_consts,
-                &mut pinned_tables,
-                lbl_stub_clone,
-                lbl_stub_drop,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-                lbl_resume_parent,
-                None,
-            );
-            let next_ip = ucall.do_ip + 1;
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-            ip = next_ip;
             continue;
         }
 
         let op = &ops[ip];
-
-        if !mode.is_frameless()
-            && let Some(site) = closure_send(vm, oa, ip, &jump_targets)
-        {
-            let next = site
-                .invoke
-                .as_ref()
-                .map_or(site.declaration + 2 + site.captures.len(), |(ip, _)| ip + 1);
-            a.mov(ARG0, MJ_VM);
-            load_fi_or_depth(&mut a, ARG1);
-            a.mov_imm64(ARG2, pinned_tables.pin(site) as u64);
-            a.call_abs(CALL_TMP, super::abi::jit_send_closure as *const () as usize);
-            emit_framed_result(
-                &mut a,
-                next,
-                &op_labels,
-                lbl_dispatch_ip,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-            );
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
-            ip = next;
-            continue;
-        }
-
-        if !mode.is_frameless()
-            && let Some((start, next)) = positional_run(ops, ip, &jump_targets)
-        {
-            a.mov(ARG0, MJ_VM);
-            load_fi_or_depth(&mut a, ARG1);
-            a.mov_imm64(ARG2, ip as u64);
-            a.mov_imm64(ARG3, next as u64);
-            let call = &ops[next - 1];
-            a.mov_imm64(
-                ARG4,
-                if call.code == Opcode::DoFcall {
-                    std::ptr::from_ref(call) as u64
-                } else {
-                    0
-                },
-            );
-            let helper = if start == ip {
-                super::abi::jit_positional_run::<false> as *const ()
-            } else {
-                super::abi::jit_positional_run::<true> as *const ()
-            };
-            a.call_abs(CALL_TMP, helper as usize);
-            emit_framed_result(
-                &mut a,
-                next,
-                &op_labels,
-                lbl_dispatch_ip,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-            );
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
-            ip = next;
-            continue;
-        }
-
         match op.code {
             Opcode::AssignStaticProp
             | Opcode::AssignObj
@@ -1877,154 +1425,7 @@ fn emit_method_code(
             }
 
             Opcode::TypeCheck => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && let Some(tag_mask) = typecheck_fast_tag_mask(abi, op.ext)
-                {
-                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
-                        matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
-                            && b.op1 == op.result
-                            && (b.jmp as usize) < ops.len()
-                            && (b.jmp as usize) > ip + 1
-                    });
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_branch && op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-                    if matches!(op.op1, Operand::Tmp(_)) {
-                        // The same tag must be defined and safe to consume.
-                        a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
-                    } else {
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                        a.b_cond(Cond::Eq, slow);
-                    }
-
-                    // A borrowed type check has no owner to release on either
-                    // edge. Branch straight to the bytecode target.
-                    if fuse_branch
-                        && !matches!(op.op1, Operand::Tmp(_))
-                        && op.ext & mask::RESOURCE == 0
-                    {
-                        let branch = &ops[ip + 1];
-                        let target = op_labels[branch.jmp as usize];
-                        let edge = if branch.code == Opcode::JmpNz {
-                            InMask(target)
-                        } else {
-                            OutsideMask(target)
-                        };
-                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, edge);
-                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
-                        ip += 2;
-                        continue;
-                    }
-
-                    let lbl_true = a.label();
-                    let lbl_false = a.label();
-                    let lbl_done = a.label();
-                    if op.ext & mask::RESOURCE != 0 {
-                        let non_res_mask = abi.scalar_tag_mask
-                            | 0xFFFFu32
-                            | (1u32 << abi.tag_arr)
-                            | (1u32 << abi.tag_obj);
-                        let lbl_check_res = a.label();
-                        a.branch_tag(MJ_SCR0, non_res_mask, MJ_SCR1, OutsideMask(lbl_check_res));
-                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
-                        a.b(lbl_false);
-                        a.bind(lbl_check_res);
-                        emit_operand_ptr(&mut a, op.op1, ARG0);
-                        a.mov_imm64(ARG1, op.ext as u64);
-                        a.call_abs(CALL_TMP, jit_type_check_slow as *const () as usize);
-                        a.cmp_imm(RET0, 1);
-                        a.b_cond(Cond::Eq, lbl_true);
-                        a.cbz(RET0, lbl_false);
-                        a.b(slow);
-                    } else {
-                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
-                        a.b(lbl_false);
-                    }
-
-                    if fuse_branch {
-                        let branch = &ops[ip + 1];
-                        let target = branch.jmp as usize;
-                        let jump_on_true = branch.code == Opcode::JmpNz;
-                        a.bind(lbl_true);
-                        if let Operand::Tmp(src) = op.op1 {
-                            emit_drop_slot_already_guarded(
-                                &mut a,
-                                abi,
-                                MJ_SLOTS,
-                                src,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
-                        }
-                        if jump_on_true {
-                            a.b(op_labels[target]);
-                        } else {
-                            a.b(lbl_done);
-                        }
-                        a.bind(lbl_false);
-                        if let Operand::Tmp(src) = op.op1 {
-                            emit_drop_slot_already_guarded(
-                                &mut a,
-                                abi,
-                                MJ_SLOTS,
-                                src,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
-                        }
-                        if !jump_on_true {
-                            a.b(op_labels[target]);
-                        }
-                        a.bind(lbl_done);
-                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
-                        ip += 2;
-                        continue;
-                    } else {
-                        a.bind(lbl_true);
-                        if let Operand::Tmp(src) = op.op1 {
-                            emit_drop_slot_already_guarded(
-                                &mut a,
-                                abi,
-                                MJ_SLOTS,
-                                src,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                        a.b(lbl_done);
-                        a.bind(lbl_false);
-                        if let Operand::Tmp(src) = op.op1 {
-                            emit_drop_slot_already_guarded(
-                                &mut a,
-                                abi,
-                                MJ_SLOTS,
-                                src,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                        a.bind(lbl_done);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
+                ip = scalar_ops.type_check(&mut a, &mut slow_sites, ip);
             }
 
             Opcode::FuncNumArgs if let Operand::Tmp(dst) = op.result => {
@@ -2873,7 +2274,7 @@ fn emit_method_code(
             }
 
             Opcode::FeResetR | Opcode::FeFetchR | Opcode::FeFree => {
-                checked_leaf = iteration::Iteration {
+                calls.checked_leaf = iteration::Iteration {
                     vm,
                     oa,
                     scope_id,
@@ -3094,188 +2495,14 @@ fn emit_method_code(
             }
 
             Opcode::InstanceOf => {
-                let mut unresolved = None;
-                let cached_ce_id = oa.cached_class(ip).map(|ce| ce.id).or_else(|| {
-                    if op.op2.is_unused() {
-                        // The compiled scope is guarded at entry. Late static
-                        // binding still depends on the actual called class.
-                        return match op.ext {
-                            fetch_class::SELF => scope_id,
-                            fetch_class::PARENT => {
-                                crate::class::query_class_by_id(scope_id?, |ce| {
-                                    ce.parent.as_ref().map(|parent| parent.id)
-                                })
-                                .flatten()
-                            }
-                            _ => None,
-                        };
-                    }
-                    if let Operand::Const(ci) = op.op2
-                        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
-                    {
-                        let b = cname.as_bytes();
-                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                        let key = trimmed.to_ascii_lowercase();
-                        if let Some(ce) = vm.classes.get(key.as_slice())
-                            && !vm.linking.contains_key(key.as_slice())
-                        {
-                            return Some(ce.id);
-                        }
-                        // Resolving a lazy internal definition can link its
-                        // dependencies. Leave that work to the VM.
-                        if !crate::builtins::classes::is_builtin_class(vm, &key) {
-                            unresolved = Some(key);
-                        }
-                        None
-                    } else {
-                        None
-                    }
-                });
-                if let Operand::Tmp(dst) = op.result
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                {
-                    let src = match op.op1 {
-                        Operand::Cv(i) | Operand::Tmp(i) => i,
-                        _ => unreachable!(),
-                    };
-                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
-                        matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
-                            && b.op1 == op.result
-                            && (b.jmp as usize) < ops.len()
-                            && (b.jmp as usize) > ip + 1
-                    });
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_branch && op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    let lbl_true = a.label();
-                    let lbl_false = a.label();
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-                    a.b_cond(Cond::Ne, lbl_false);
-                    if let Some(target_ce) = cached_ce_id {
-                        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
-                        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-                        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                        a.cmp_u32(MJ_SCR2, target_ce, MJ_SCR3);
-                        a.b_cond(Cond::Eq, lbl_true);
-                        emit_subtype_check(
-                            &mut a,
-                            abi,
-                            MJ_SCR1,
-                            MJ_SCR2,
-                            target_ce,
-                            &mut pinned_tables,
-                        );
-                        a.cbnz(RET0, lbl_true);
-                    } else if let Some(key) = unresolved {
-                        let name = {
-                            let _pause = crate::mem::pause();
-                            pinned_tables.pin(crate::zval::ZStr::from_slice(&key))
-                        };
-                        let check = if matches!(op.op1, Operand::Tmp(_)) {
-                            super::abi::jit_instanceof_literal::<true> as *const ()
-                        } else {
-                            super::abi::jit_instanceof_literal::<false> as *const ()
-                        };
-                        a.mov(ARG0, MJ_VM);
-                        a.slot_addr(ARG1, MJ_SLOTS, src);
-                        a.mov_imm64(ARG2, name as u64);
-                        a.call_abs(CALL_TMP, check as usize);
-                        a.cmp_imm(RET0, 2);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cbnz(RET0, lbl_true);
-                    } else if matches!(op.op2, Operand::Cv(_)) {
-                        a.ldr_slot_payload(ARG1, MJ_SLOTS, src, MJ_SCR3);
-                        a.mov(ARG0, MJ_VM);
-                        emit_operand_ptr(&mut a, op.op2, ARG2);
-                        a.call_abs(CALL_TMP, jit_instanceof_dynamic as *const () as usize);
-                        a.cmp_imm(RET0, 2);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cbnz(RET0, lbl_true);
-                    } else if op.op2.is_unused() && (op.ext & 0xff) == fetch_class::STATIC {
-                        emit_called_class(&mut a, abi, mode, scope_id, slow);
-                        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR4);
-                        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-                        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                        a.cmp_w(MJ_SCR2, MJ_SCR3);
-                        a.b_cond(Cond::Eq, lbl_true);
-                        a.mov(ARG0, MJ_SCR1);
-                        a.mov(ARG1, MJ_SCR3);
-                        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
-                        a.cbnz(RET0, lbl_true);
-                    } else {
-                        a.b(slow);
-                    }
-                    if fuse_branch {
-                        let branch = &ops[ip + 1];
-                        let target = branch.jmp as usize;
-                        let lbl_done = a.label();
-                        a.bind(lbl_false);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if branch.code == Opcode::JmpZ {
-                            a.b(op_labels[target]);
-                        } else {
-                            a.b(lbl_done);
-                        }
-                        a.bind(lbl_true);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if branch.code == Opcode::JmpNz {
-                            a.b(op_labels[target]);
-                        }
-                        a.bind(lbl_done);
-                        bind_fused_interior(
-                            &mut a,
-                            mode,
-                            &mut slow_sites,
-                            &op_labels,
-                            ip + 1..ip + 2,
-                        );
-                        ip += 2;
-                        continue;
-                    } else {
-                        let lbl_done = a.label();
-                        a.bind(lbl_false);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                        a.b(lbl_done);
-                        a.bind(lbl_true);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                        a.bind(lbl_done);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
+                ip = scalar_ops.instance_of(
+                    &mut a,
+                    &mut slow_sites,
+                    ip,
+                    vm,
+                    scope_id,
+                    &mut pinned_tables,
+                );
             }
 
             Opcode::CaseStrict | Opcode::Case => {
@@ -3290,106 +2517,14 @@ fn emit_method_code(
             }
 
             Opcode::VerifyReturnType => {
-                let fuse_ret = can_inline_return && returns::fused_verify(ops, ip);
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && let Some(ret_ty) = func.ret_type.as_ref()
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_ret && op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    // Check a referenced CV only on a failed native type
-                    // guard. A successful copy leaves the alias in the frame.
-                    let ref_return = (fuse_ret
-                        && matches!(op.op1, Operand::Cv(_))
-                        && ret_ty.mask & mask::ANY != 0
-                        && !ret_ty.has_classes())
-                    .then(|| a.label());
-                    let type_miss = ref_return.unwrap_or(slow);
-                    if ret_ty.mask & mask::STATIC != 0
-                        && ret_ty.mask & mask::CALLABLE == 0
-                        && ret_ty.classes.is_empty()
-                        && (!mode.is_frameless() || (!func.is_static() && !func.is_closure()))
-                        && let Operand::Tmp(slot) | Operand::Cv(slot) = op.op1
-                    {
-                        emit_guard_static_return(&mut a, abi, mode, slot, ret_ty, slow);
-                    } else {
-                        emit_guard_typed_operand(
-                            &mut a,
-                            abi,
-                            literals,
-                            op.op1,
-                            ret_ty,
-                            (
-                                oa.ret_ce_cache.get(),
-                                resolve_single_type_class_id(vm, scope_id, ret_ty),
-                            ),
-                            type_miss,
-                            &mut pinned_tables,
-                        );
-                    }
-                    if fuse_ret {
-                        let (lbl_exit_return, tail) = returns.target(&mut a, op.op1, &ops[ip + 1]);
-                        emit_inline_return_operand(
-                            &mut a,
-                            abi,
-                            literals,
-                            ReturnOperand::Verified(op.op1, tail),
-                            slow,
-                            lbl_stub_clone,
-                            lbl_exit_return,
-                        );
-                        if let Some(miss) = ref_return {
-                            a.bind(miss);
-                            emit_operand_ptr(&mut a, op.op1, ARG0);
-                            a.mov_imm64(ARG1, ret_ty.mask as u64);
-                            load_out_ret(&mut a, ARG2);
-                            a.call_abs(
-                                CALL_TMP,
-                                super::abi::jit_return_reference as *const () as usize,
-                            );
-                            a.cbz(RET0, slow);
-                            a.b(lbl_exit_return);
-                        }
-                        ip += 2;
-                        a.bind(op_labels[ip - 1]);
-                        emit_op_slow(
-                            &mut a,
-                            mode,
-                            ip - 1,
-                            ip,
-                            &op_labels,
-                            lbl_dispatch_ip,
-                            lbl_exit_interp,
-                            lbl_exit_frame_done,
-                        );
-                        continue;
-                    } else if op.op1 != op.result {
-                        emit_read_owned_value(
-                            &mut a,
-                            abi,
-                            literals,
-                            op.op1,
-                            RET0,
-                            RET1,
-                            lbl_stub_clone,
-                        );
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
+                ip = scalar_ops.verify_return(
+                    &mut a,
+                    &mut slow_sites,
+                    ip,
+                    &return_context,
+                    &mut pinned_tables,
+                    &mut returns,
+                );
             }
 
             Opcode::Return if can_inline_return => {

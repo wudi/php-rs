@@ -644,9 +644,11 @@ impl InlinedLeafCall {
 }
 
 impl LeafResult {
-    pub(super) fn temporary(call: &super::VirtualUserCall, dst: u32) -> Self {
+    /// The helper has already initialized the result. Only the receiver
+    /// retirement and possible GC root registration remain.
+    pub(super) fn stored(call: &super::VirtualUserCall) -> Self {
         Self {
-            tmp: Some(dst),
+            tmp: None,
             receiver: call.receiver,
             next: call.do_ip + 1,
             assign: None,

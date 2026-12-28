@@ -854,6 +854,11 @@ impl Assembler {
 
     // ---- Memory Load / Store -----------------------------------------------
 
+    pub(crate) fn ldar(&mut self, rt: Reg, rn: Reg) {
+        // An aligned word load already has acquire ordering on x86.
+        self.ldr(rt, rn, 0);
+    }
+
     pub(crate) fn ldr(&mut self, rt: Reg, rn: Reg, offset: u32) {
         self.rex(true, rt.ext(), 0, rn.ext(), false);
         self.b1(0x8B);
