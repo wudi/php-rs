@@ -143,7 +143,14 @@ pub(crate) const fn hash_bytes(bytes: &[u8]) -> u64 {
         _ => STRING_OFFSET,
     };
     if bytes.len() >= 8 {
-        return kind | (hash_words(bytes) & HASH_MASK);
+        // With a single full word the loop folds away, leaving two
+        // bounded loads for a field name with a partial tail.
+        let hash = if bytes.len() < 16 {
+            hash_word_span(bytes)
+        } else {
+            hash_words(bytes)
+        };
+        return kind | (hash & HASH_MASK);
     }
     // The length occupies bits 56..58, so trailing NULs are significant.
     // Odd multiplication modulo 2^62 and xor with a right shift are both
@@ -174,6 +181,11 @@ const fn tail_word(bytes: &[u8]) -> u64 {
 // Keep the full byte loop out of the monomorphized internal map operations.
 #[inline(never)]
 const fn hash_words(input: &[u8]) -> u64 {
+    hash_word_span(input)
+}
+
+#[inline(always)]
+const fn hash_word_span(input: &[u8]) -> u64 {
     let mut bytes = input;
     let mut h = 0x1319_8a2e_0370_7344 ^ bytes.len() as u64;
     while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
@@ -519,56 +531,96 @@ impl ArrayBody {
     /// unwrapped, unless it points at this table (`$a[] = &$a`). That
     /// self-reference is shared so a later write through it is visible in
     /// every copy (bug #69376).
+    #[inline]
     fn copy(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
         // array_dup resets an empty copy to uninitialized minimum-size
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
-        let empty = self.n_live == 0;
+        if self.n_live == 0 {
+            return self.copy_with_data(source, ArrayData::default());
+        }
+        self.copy_nonempty(source, inserting)
+    }
+
+    // Keep the allocation and partial-copy unwind guards off the empty path.
+    #[inline(never)]
+    fn copy_nonempty(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
         let no_refs =
             self.has_flag(Self::NO_DIRECT_REFS) || !self.has_flag(Self::MAY_HAVE_DIRECT_REFS);
-        let data = if empty {
-            ArrayData::Packed(OwnedVec::new())
-        } else {
-            match &self.data {
-                ArrayData::Packed(slots) => {
-                    if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
-                        ArrayData::Packed(slots.clone_packed_scalars_memcpy(self.bucket_capacity()))
-                    } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
-                        ArrayData::Packed(slots.clone_packed_no_refs_memcpy(self.bucket_capacity()))
-                    } else {
-                        ArrayData::Packed(OwnedVec::from_packed_iter(
-                            self.bucket_capacity(),
-                            slots.iter().map(|slot| {
-                                if slot.is_hole() {
-                                    ArraySlot::hole()
-                                } else {
-                                    ArraySlot::new(dup_bucket_val(source, slot))
-                                }
-                            }),
-                        ))
-                    }
+        let data = match &self.data {
+            ArrayData::Packed(slots) => {
+                if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+                    ArrayData::Packed(slots.clone_packed_scalars_memcpy(self.bucket_capacity()))
+                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                    ArrayData::Packed(slots.clone_packed_no_refs_memcpy(self.bucket_capacity()))
+                } else {
+                    ArrayData::Packed(OwnedVec::from_packed_iter(
+                        self.bucket_capacity(),
+                        slots.iter().map(|slot| {
+                            if slot.is_hole() {
+                                ArraySlot::hole()
+                            } else {
+                                ArraySlot::new(dup_bucket_val(source, slot))
+                            }
+                        }),
+                    ))
                 }
-                ArrayData::Hash(buckets, ix) => {
-                    // A separating write can add a key even to a dense map.
-                    // Leave room for that insertion and, after unsets, for
-                    // replacing holes at the tail. Keep PHP's capacity intact.
-                    let used = buckets.len();
-                    let spare = (used - self.n_live as usize)
-                        .clamp(usize::from(inserting), 8)
-                        .min(self.bucket_capacity().saturating_sub(used));
-                    let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
-                    let copy = if scalar_vals {
-                        buckets.clone_hash_scalars(used + spare)
-                    } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
-                        buckets.clone_hash_no_refs_memcpy(used + spare)
-                    } else {
-                        Self::copy_shared_buckets(buckets, used + spare, source, no_refs)
-                    };
-                    ArrayData::Hash(copy, ix.duplicate(inserting))
-                }
+            }
+            ArrayData::Hash(buckets, ix) => {
+                // A separating write can add a key even to a dense map.
+                // Leave room for that insertion and, after unsets, for
+                // replacing holes at the tail. Keep PHP's capacity intact.
+                let used = buckets.len();
+                let spare = (used - self.n_live as usize)
+                    .clamp(usize::from(inserting), 8)
+                    .min(self.bucket_capacity().saturating_sub(used));
+                let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
+                let copy = if scalar_vals {
+                    buckets.clone_hash_scalars(used + spare)
+                } else if self.is_inline_complex_leaf() {
+                    Self::copy_leaf_buckets(buckets, used + spare)
+                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                    buckets.clone_hash_no_refs_memcpy(used + spare)
+                } else {
+                    Self::copy_shared_buckets(buckets, used + spare, source, no_refs)
+                };
+                ArrayData::Hash(copy, ix.duplicate(inserting))
             }
         };
         self.copy_with_data(source, data)
+    }
+
+    /// These tables can contain objects and resources, but no references,
+    /// nested arrays or promoted slots. A mutable escape sets all value flags.
+    #[inline(always)]
+    fn is_inline_complex_leaf(&self) -> bool {
+        self.flags.get()
+            & (Self::MAY_HAVE_COMPLEX_VAL | Self::MAY_HAVE_NESTED_ARR | Self::HAS_PROMOTED_SLOT)
+            == Self::MAY_HAVE_COMPLEX_VAL
+    }
+
+    /// Retain object handles directly without materializing a general Zval
+    /// copy for each bucket. Mixed leaves can still contain scalars and holes.
+    #[inline(never)]
+    fn copy_leaf_buckets(buckets: &[Bucket], capacity: usize) -> OwnedVec<Bucket> {
+        let mut copy = OwnedVec::with_capacity(capacity);
+        for bucket in buckets {
+            let key = || ArraySlot::new(bucket.key.inline_key().clone());
+            // Initialize the destination inside each branch so the object
+            // path can write both handles without staging a mixed bucket.
+            if let Some(object) = bucket.val.inline_object() {
+                copy.push_with(|| Bucket {
+                    key: key(),
+                    val: ArraySlot::new(Zval::Obj(object.clone())),
+                });
+            } else {
+                copy.push_with(|| Bucket {
+                    key: key(),
+                    val: bucket.val.copy_inline(),
+                });
+            }
+        }
+        copy
     }
 
     /// Keep read-version resolution and reference separation outside the
@@ -710,9 +762,18 @@ impl Drop for ArrayBody {
             }
             return;
         }
-        // Without array children, slice drop already releases each bucket
-        // in place, key before value, and keeps the hash index alive until
-        // the last bucket. Promoted slots release their shared version once.
+        // The consuming iterator owns the unvisited suffix on unwind. Keep
+        // normal object destruction, including GC root and destructor checks.
+        if self.is_inline_complex_leaf()
+            && let ArrayData::Hash(buckets, _) = &mut self.data
+        {
+            for Bucket { key, val } in std::mem::take(buckets) {
+                key.release_inline_key();
+                val.release_leaf();
+            }
+            return;
+        }
+        // Promoted leaves use slice drop to release their shared versions.
         if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
             self.drop_children();
         }
@@ -1629,14 +1690,33 @@ impl ArrayBody {
             return Self::last_string_position(buckets, key).ok_or(None);
         }
         let hash = key.array_hash();
-        match index.find_or_vacant(hash, |p| {
-            Self::matches_string_key(&buckets[p as usize], key, hash)
-        }) {
+        // Probe tags alone, including past tombstones. Only a matching
+        // tag needs a bucket load. A false match must restart at home to
+        // recover the first tombstone if the complete key is absent.
+        let probe = match index.find_or_vacant(hash, |_| true) {
+            Ok(pos) if !Self::matches_string_key(&buckets[pos as usize], key, hash) => {
+                Self::probe_tag_collision(buckets, index, key, hash)
+            }
+            result => result,
+        };
+        match probe {
             Ok(pos) => Ok(pos as usize),
             // A hit is independent of capacity. Only a miss can move the
             // buckets and invalidate the vacant probe during compaction.
             Err(vacant) => Err((buckets.len() < self.bucket_capacity()).then_some(vacant)),
         }
+    }
+
+    #[cold]
+    fn probe_tag_collision(
+        buckets: &[Bucket],
+        index: &HashIndex,
+        key: &ZStr,
+        hash: u64,
+    ) -> Result<u32, index::Vacancy> {
+        index.find_or_vacant(hash, |p| {
+            Self::matches_string_key(&buckets[p as usize], key, hash)
+        })
     }
 
     /// The probe must describe this index or its unchanged COW copy. Growing
@@ -2451,6 +2531,19 @@ mod entry_read_tests {
             Some(Zval::Long(3))
         ));
         drop(reads);
+        table.set(Key::Str(query.clone()), Zval::Long(5));
+        assert_eq!(table.len(), 4);
+        assert!(matches!(
+            table.query_zstr(&key, Zval::clone),
+            Some(Zval::Long(5))
+        ));
+        table.remove(&Key::Str(query.clone()));
+        table.set(Key::Str(query), Zval::Long(6));
+        assert_eq!(table.len(), 4);
+        assert!(matches!(
+            table.query_zstr(&key, Zval::clone),
+            Some(Zval::Long(6))
+        ));
     }
 
     #[test]
@@ -2584,7 +2677,11 @@ mod entry_read_tests {
                     };
                     h = fold_mul(h ^ u64::from_le_bytes(padded), factor);
                 }
-                assert_eq!(hash_words(bytes), fold_mul(h, 0xe703_7ed1_a0b4_28db));
+                let expected = fold_mul(h, 0xe703_7ed1_a0b4_28db);
+                assert_eq!(hash_words(bytes), expected);
+                if len >= 8 {
+                    assert_eq!(hash_bytes(bytes) & HASH_MASK, expected & HASH_MASK);
+                }
             }
         }
     }

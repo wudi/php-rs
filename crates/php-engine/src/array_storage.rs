@@ -258,6 +258,15 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
+    /// An inline object owns a normal PHP handle. All other leaf variants
+    /// (including resources) retain their usual drop semantics.
+    #[inline(always)]
+    pub(crate) fn release_leaf(self) {
+        if let Repr::Inline(crate::zval::Zval::Obj(object)) = self.0 {
+            drop(object);
+        }
+    }
+
     /// Release non-array owners in place. A promoted array can be handed
     /// to the iterative destructor only when no read retains this version.
     #[inline(always)]
