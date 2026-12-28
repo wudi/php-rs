@@ -1322,8 +1322,8 @@ impl std::ops::Deref for ZObj {
 /// release order under a single TLS borrow. Every object in `order` must
 /// already have its properties/extras dismantled, no weak/lazy/gc flags, and
 /// strong count == 1.
-pub(crate) fn batch_release_gc_handles(objs: &[Option<KernelRc<ZObject>>], order: &[u32]) {
-    if order.is_empty() {
+pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = &'a ZObject>) {
+    if order.len() == 0 {
         return;
     }
     let _ = STORE.try_with(|s| {
@@ -1335,8 +1335,7 @@ pub(crate) fn batch_release_gc_handles(objs: &[Option<KernelRc<ZObject>>], order
             if reuse {
                 s.free.reserve(order.len());
             }
-            for &ku in order {
-                let obj: &ZObject = objs[ku as usize].as_ref().unwrap();
+            for obj in order {
                 let h = obj.handle;
                 let self_ptr = obj as *const ZObject;
                 if let Some(slot) = s.objects.get_mut(h as usize)

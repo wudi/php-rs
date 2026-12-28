@@ -705,12 +705,17 @@ impl Drop for ArrayBody {
             }
             return;
         }
-        let nested = self.has_flag(Self::MAY_HAVE_NESTED_ARR);
+        // Without array children, slice drop already releases each bucket
+        // in place, key before value, and keeps the hash index alive until
+        // the last bucket. Promoted slots release their shared version once.
+        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            return;
+        }
         // Most child arrays are shared or leaves. Keep the concrete cursor
         // through that walk and only materialize a suspended parent if a
         // final release actually needs iterative descent.
         match &mut self.data {
-            ArrayData::Packed(slots) if !nested || slots.is_empty() => {}
+            ArrayData::Packed(slots) if slots.is_empty() => {}
             ArrayData::Packed(slots) => {
                 let mut rest = std::mem::take(slots).into_iter();
                 if let Some(child) = DropIter::next_packed(&mut rest) {
@@ -750,10 +755,13 @@ impl DropIter {
 
     #[inline]
     fn next_hash(buckets: &mut crate::owned_vec::IntoIter<Bucket>) -> Option<ArrayHandle> {
-        buckets.find_map(|Bucket { key, val }| {
+        for Bucket { key, val } in buckets {
             drop(key);
-            Self::release(val)
-        })
+            if let Some(child) = Self::release(val) {
+                return Some(child);
+            }
+        }
+        None
     }
 
     fn next_deep_child(&mut self) -> Option<ArrayHandle> {

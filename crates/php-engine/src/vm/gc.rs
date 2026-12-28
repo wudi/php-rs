@@ -843,7 +843,8 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
 
 /// `get_gc`: the collectable values an object holds strong references to.
 /// Return whether these are also the stable release edges. Native tracers,
-/// lazy objects and separate dynamic tables require a fresh walk.
+/// lazy objects, possible map keys and separate dynamic tables require
+/// a fresh walk.
 fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
     let Some(owner) = graph.upgrade(k) else {
         return false;
@@ -885,7 +886,11 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                     extra_children(graph, &o, out, true);
                     return false;
                 }
-                return stable;
+                // A map has native state, and every key carries HAS_WEAK.
+                // Rule out both roles while we still have the live owner.
+                return stable
+                    && (o.flags.get() & oflags::HAS_WEAK == 0
+                        || !crate::builtins::classobj::has_registered_maps());
             }
             StrongNode::Arr(array) => {
                 array.for_each_entry(|_, value| zval_key(graph, value, out));
@@ -1047,12 +1052,15 @@ impl WeakLinks {
 
 /// Append strong children followed by the values a white WeakMap key
 /// or WeakMap must still visit.
-fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) {
-    children(graph, k, out);
+fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
+    if children(graph, k, out) {
+        return true;
+    }
     if let Some(links) = graph.weak_links(k) {
         out.extend(links.key_edges(graph).into_iter().map(|(_, v)| v));
         out.extend(links.map_edges(graph).into_iter().map(|(_, v)| v));
     }
+    false
 }
 
 /// For ordinary graphs the grey pass sees all strong edges in release
@@ -1066,6 +1074,13 @@ struct StrongEdges {
 }
 
 impl StrongEdges {
+    fn new(capacity: usize) -> Self {
+        Self {
+            ranges: Vec::with_capacity(capacity),
+            targets: Vec::with_capacity(capacity),
+        }
+    }
+
     fn record(&mut self, key: Key, edges: &[Key]) {
         if key >= self.ranges.len() {
             self.ranges.resize(key + 1, 0..0);
@@ -1088,6 +1103,9 @@ struct Traversal {
     black: Vec<Key>,
     edges: Vec<Key>,
     strong: Option<StrongEdges>,
+    /// When the whole graph was unstable, the white subgraph may still
+    /// have ordinary release edges. Publish this only after the last white.
+    white: Option<StrongEdges>,
 }
 
 impl Collector {
@@ -1308,7 +1326,15 @@ impl Collector {
                 stack.extend(snapshot.get(k).iter().rev().copied());
             } else {
                 let start = stack.len();
-                reachable(&self.graph, k, stack);
+                let stable = reachable(&self.graph, k, stack);
+                if let Some(snapshot) = &mut work.white {
+                    let edges = &stack[start..];
+                    if stable && snapshot.targets.len() + edges.len() <= self.graph.len() * 4 {
+                        snapshot.record(k, edges);
+                    } else {
+                        work.white = None;
+                    }
+                }
                 stack[start..].reverse();
             }
         }
@@ -1632,10 +1658,8 @@ impl Vm<'_> {
         };
         crate::builtins::classobj::prune_maps();
         let mut work = Traversal {
-            strong: (!crate::builtins::classobj::has_registered_maps()).then(|| StrongEdges {
-                ranges: Vec::with_capacity(root_count),
-                targets: Vec::with_capacity(root_count),
-            }),
+            strong: (!crate::builtins::classobj::has_registered_maps())
+                .then(|| StrongEdges::new(root_count)),
             ..Traversal::default()
         };
         // our own handles are not references from the heap (a carried
@@ -1668,12 +1692,25 @@ impl Vm<'_> {
             }
         }
         let mut garbage = Vec::with_capacity(starts.len());
+        // A live native object or registered WeakMap can prevent reuse of
+        // grey edges even when every white node has ordinary storage. Record
+        // only those nodes, in discovery order before reversing the DFS stack.
+        if work.strong.is_none() && !starts.is_empty() {
+            work.white = Some(StrongEdges::new(starts.len()));
+        }
         for &k in &starts {
             count += c.collect_white(k, &mut garbage, &mut work);
         }
+        // Release ordering only follows Dead nodes. A temporary root left
+        // as the sole owner by a tracer can run cleanup when its hold drops.
+        if let Some(white) = work.white.take()
+            && refs.iter().all(|r| KernelRc::strong_count(r) > 1)
+        {
+            work.strong = Some(white);
+        }
         refs.clear();
         // keep everything alive while we work
-        let mut held_objs: Vec<ZObj> = Vec::new();
+        let mut held_objs: Vec<ZObj> = Vec::with_capacity(roots.len().min(garbage.len()));
         // Arrays and references have no handles, but dismantling an object's
         // properties releases the array that is still later in `garbage`; hold
         // them too so the destroy loop never touches freed storage (gc_006).
@@ -1704,6 +1741,9 @@ impl Vm<'_> {
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots.drain(..) {
+            if KernelRc::strong_count(&rc) == 1 {
+                work.strong = None;
+            }
             let o = ZObj::from_rc(rc);
             if o.flags() & oflags::HAS_WEAK != 0
                 && crate::builtins::classobj::has_registered_maps()
@@ -1839,7 +1879,14 @@ impl Vm<'_> {
         c.graph.clear();
         // A map can be created or destroyed by a destructor during this pass.
         let held_entries = if crate::builtins::classobj::has_registered_maps() {
-            let dead: FastHashSet<usize> = held_objs.iter().map(|o| o.as_ptr() as usize).collect();
+            // Only marked keys can belong to a map. Keep one real address
+            // even without keys so the sweep still removes expired entries.
+            let dead: FastHashSet<usize> = held_objs
+                .iter()
+                .enumerate()
+                .filter(|(i, o)| *i == 0 || o.flags() & oflags::HAS_WEAK != 0)
+                .map(|(_, o)| o.as_ptr() as usize)
+                .collect();
             crate::builtins::classobj::purge_collected_keys(&dead)
         } else {
             Vec::new()
@@ -1884,6 +1931,22 @@ impl Vm<'_> {
         }
         drop(trash_extra);
         drop(held_entries);
+        // With stable edges the entire batch is already dismantled. Reuse
+        // the plain collector's store borrow only for final, inert handles.
+        if work.strong.is_some()
+            && release_order.len() == held_objs.len()
+            && held_objs.iter().flatten().all(|o| {
+                o.refcount() == 1
+                    && o.gc_idx.get() == 0
+                    && o.flags() & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
+            })
+        {
+            crate::object::batch_release_gc_handles(
+                release_order
+                    .iter()
+                    .map(|&i| held_objs[i].as_ref().unwrap().inner()),
+            );
+        }
         // Unvisited objects, if any, retain their original relative order.
         for index in release_order {
             drop(held_objs[index].take());
@@ -2329,7 +2392,11 @@ impl Vm<'_> {
                 KernelRc::strong_count(rc) == 1 && rc.gc_idx.get() == 0
             });
         if can_batch {
-            crate::object::batch_release_gc_handles(objs, release_order);
+            crate::object::batch_release_gc_handles(
+                release_order
+                    .iter()
+                    .map(|&k| &**objs[k as usize].as_ref().unwrap()),
+            );
         }
 
         for &ku in release_order.iter() {

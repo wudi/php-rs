@@ -368,7 +368,17 @@ impl StringHandle {
     /// Copy the initial bytes into a new inline string.
     #[inline]
     fn alloc_with_bytes(src: &[u8], min_cap: usize) -> Self {
-        let len = src.len();
+        Self::alloc_with_spans(src, &[], min_cap)
+    }
+
+    /// Both spans may borrow the same input. Initialize the final header
+    /// once, and copy directly into the disjoint result before publishing it.
+    #[inline(always)]
+    fn alloc_with_spans(left: &[u8], right: &[u8], min_cap: usize) -> Self {
+        let len = left
+            .len()
+            .checked_add(right.len())
+            .expect("string length overflow");
         let need_cap = min_cap.max(len);
         let (header_ptr, bin, cap) = if need_cap <= MAX_SMALL_SIZE - HEADER_SIZE {
             // SAFETY: the bounded sum fits a slab, whose full payload
@@ -396,7 +406,9 @@ impl StringHandle {
                     checked_utf8: Cell::new(false),
                 },
             );
-            copy_span(src, header_ptr.as_ptr().cast::<u8>().add(HEADER_SIZE));
+            let data = header_ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            copy_span(left, data);
+            copy_span(right, data.add(left.len()));
         }
         Self {
             flags: StringViewFlags::Plain,
@@ -432,24 +444,9 @@ impl StringHandle {
         out
     }
 
-    /// Allocate the complete result and initialize the prefix in one step.
     #[inline]
     pub(crate) fn concat(left: &[u8], right: &[u8]) -> Self {
-        let len = left
-            .len()
-            .checked_add(right.len())
-            .expect("string length overflow");
-        let len_u32 = u32::try_from(len).expect("string length exceeds u32::MAX");
-        let out = Self::alloc_with_bytes(left, len);
-        // SAFETY: out is fresh, uniquely owned and has room for both spans.
-        // The inputs may alias each other but neither can overlap out.
-        // Publish the full length only after initializing the suffix.
-        unsafe {
-            let data = out.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            copy_span(right, data.add(left.len()));
-            (*out.ptr.as_ptr()).len = len_u32;
-        }
-        out
+        Self::alloc_with_spans(left, right, 0)
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -823,6 +820,19 @@ mod tests {
         assert_eq!(input.rc_count(), 1);
         assert_eq!(joined.rc_count(), 1);
         assert!(!StringHandle::ptr_eq(&input, &joined));
+    }
+
+    #[test]
+    fn concat_spans_across_slab_boundary() {
+        let limit = MAX_SMALL_SIZE - HEADER_SIZE;
+        let bytes: Vec<_> = (0..=limit).map(|i| i as u8).collect();
+        for total in [limit - 1, limit, limit + 1] {
+            for split in [0, 1, 32, total / 2, total - 1, total] {
+                let joined = StringHandle::concat(&bytes[..split], &bytes[split..total]);
+                assert_eq!(joined.as_bytes(), &bytes[..total]);
+                assert_eq!(joined.header().bin == LARGE_BIN, total > limit);
+            }
+        }
     }
 
     #[test]
