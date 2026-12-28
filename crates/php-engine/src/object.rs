@@ -279,17 +279,16 @@ impl Default for ObjectProps {
     }
 }
 
-/// Keep the ordinary slot copy in the filling loop. Only a reference can
-/// require a different value or bookkeeping for a shared type source.
+/// A clone separates a sole reference. Other references retain their
+/// type source and may now be shared by more than one instance.
 #[inline(always)]
-fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
-    if SEPARATE
-        && let Zval::Ref(reference) = value
-        && reference.refcount() == 1
-    {
-        return copy_sole_reference(reference);
+fn clone_property(value: &Zval) -> Zval {
+    if let Zval::Ref(reference) = value {
+        if reference.refcount() == 1 {
+            return copy_sole_reference(reference);
+        }
+        reference.0.allocation.mark_shared_source();
     }
-    ZObj::mark_shared_source(value);
     clone_slot(value)
 }
 
@@ -297,33 +296,6 @@ fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
 #[inline(never)]
 fn copy_sole_reference(reference: &ZRef) -> Zval {
     clone_default_slot(&reference.borrow())
-}
-
-// Scalars and permanent strings need no retain. Check the current slot
-// because a cached constant expression may acquire an owner on reevaluation.
-#[inline(always)]
-fn copy_inert_default(value: &Zval) -> Zval {
-    if DefaultKind::is_inert(value) {
-        clone_slot(value)
-    } else {
-        copy_replaced_default(value)
-    }
-}
-
-// Array literals share their storage until a write. As with inert defaults,
-// classify the current slot before using the cached table hint.
-#[inline(always)]
-fn copy_array_default(value: &Zval) -> Zval {
-    if let Zval::Arr(_) = value {
-        clone_slot(value)
-    } else {
-        copy_inert_default(value)
-    }
-}
-
-#[cold]
-fn copy_replaced_default(value: &Zval) -> Zval {
-    copy_property::<false>(value)
 }
 
 impl ObjectProps {
@@ -344,35 +316,29 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
-        Self::map_slice(slice, copy_property::<false>)
+        Self::map_slice(slice, clone_default_slot)
     }
 
     #[inline]
     pub(crate) fn from_defaults(ce: &ClassEntry) -> Self {
         // Uniform tables have one implicit default per declaration. Once
         // initialized, neither the values nor the length require a borrow.
-        let mut kind = ce.default_kind.get();
-        if !ce.defaults_ready.get() {
-            return Self::from_slice(&ce.defaults.borrow());
-        }
-        if matches!(kind, DefaultKind::Undef | DefaultKind::Null) {
+        if ce.defaults_ready.get() {
             let slots = 0..ce.slots.len();
-            return if kind == DefaultKind::Undef {
-                Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Undef)))
-            } else {
-                Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Null)))
-            };
+            match ce.default_kind {
+                DefaultKind::Undef => {
+                    return Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Undef)));
+                }
+                DefaultKind::Null => {
+                    return Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Null)));
+                }
+                DefaultKind::General => {}
+            }
         }
-        let defaults = ce.defaults.borrow();
-        if kind == DefaultKind::Pending {
-            kind = DefaultKind::evaluated(&defaults);
-            ce.default_kind.set(kind);
-        }
-        match kind {
-            DefaultKind::Inert => Self::map_heap(&defaults, copy_inert_default),
-            DefaultKind::Arrays => Self::map_heap(&defaults, copy_array_default),
-            _ => Self::map_slice(&defaults, clone_default_slot),
-        }
+        // clone_default_slot already copies scalars and retains arrays and
+        // strings inline. Inspect each current value once, even after a
+        // constant expression was reevaluated.
+        Self::from_slice(&ce.defaults.borrow())
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -892,11 +858,14 @@ struct ObjectState {
 }
 
 impl ObjectState {
+    // Bound the speculative walk. Ordinary drop glue handles deeper chains.
+    const CHILD_DEPTH: u8 = 8;
+
     /// The kernel stops before a new root or a potentially final release.
     /// Consume adjacent shared children here without restarting the prefix
     /// scan for each one. A preceding slot may own the very same child.
     #[inline]
-    fn release_property_prefix(&self, mut slots: &mut [Zval]) -> usize {
+    fn release_property_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
         let len = slots.len();
         while !slots.is_empty() {
             let consumed = crate::kernel::vec::reset_property_prefix(slots);
@@ -905,10 +874,13 @@ impl ObjectState {
                 break;
             }
             while let [Zval::Obj(child), ..] = slots {
-                if child.refcount() == 1
-                    || (child.gc_idx.get() == 0
-                        && child.flags() & oflags::FREE_CALLED == 0
-                        && self.roots.borrow_mut().buffer_object(child.rc()))
+                if child.refcount() == 1 {
+                    if depth == 0 || !self.release_plain_child(child, depth - 1) {
+                        return len - slots.len();
+                    }
+                } else if child.gc_idx.get() == 0
+                    && child.flags() & oflags::FREE_CALLED == 0
+                    && self.roots.borrow_mut().buffer_object(child.rc())
                 {
                     // The ordinary drop path also handles threshold overflow.
                     return len - slots.len();
@@ -921,6 +893,54 @@ impl ObjectState {
             }
         }
         len - slots.len()
+    }
+
+    /// The slot still owns the last strong handle. Only consume a prefix
+    /// that cannot run callbacks, queue a destructor or search the store
+    /// for a typed source. On a miss, unwind all property borrows and let
+    /// normal final release make the owner impossible to upgrade first.
+    fn release_plain_child(&self, child: &ZObj, depth: u8) -> bool {
+        let flags = child.flags();
+        if flags
+            & (oflags::HAS_WEAK
+                | oflags::HAD_LAZY
+                | oflags::FREE_CALLED
+                | oflags::HANDLE_RELEASED
+                | oflags::NATIVE_DTOR)
+            != 0
+            || child.ce.magic.dtor.is_some()
+            || !child.dyn_props.try_borrow().is_ok_and(|d| d.is_none())
+            || !child
+                .extra
+                .try_borrow()
+                .is_ok_and(|e| matches!(*e, Extra::None))
+        {
+            return false;
+        }
+        let Ok(mut props) = child.props.try_borrow_mut() else {
+            return false;
+        };
+        if child.gc_idx.get() != 0 {
+            RootBuffer::remove_object(&self.roots, child);
+        }
+        if !matches!(*props, ObjectProps::Empty) {
+            if self.release_property_prefix(&mut props, depth) != props.len() {
+                return false;
+            }
+            std::mem::take(&mut *props).discard_cleared();
+        }
+        // Dropping the last class entry could itself release PHP owners.
+        if Rc::strong_count(&child.ce) == 1 {
+            return false;
+        }
+        // Postorder is observable through handle reuse. No release above
+        // can have queued a destructor, so only pending GC can defer reuse.
+        let Ok(mut store) = self.handles.try_borrow_mut() else {
+            return false;
+        };
+        store.release_handle(child, false);
+        child.set_flag(oflags::HANDLE_RELEASED);
+        true
     }
 
     /// Keep the handle reserved and both borrows clear during nested drops.
@@ -1222,7 +1242,7 @@ impl ZObject {
         }
         let slots = &mut props[..];
         let queued = if let Some(state) = monitor {
-            let first = state.release_property_prefix(slots);
+            let first = state.release_property_prefix(slots, ObjectState::CHILD_DEPTH);
             first < slots.len()
                 && state.queued_during(|| {
                     Self::release_slot_owners(&self.ce, &mut slots[first..], first)
@@ -1340,7 +1360,7 @@ impl ZObj {
     /// Other slots can acquire their owners directly, including objects.
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(copy_property::<true>);
+        let props = self.props.borrow().map_values(clone_property);
         Self::allocate(self.ce.clone(), props, extra)
     }
 
@@ -1801,10 +1821,9 @@ mod tests {
     }
 
     #[test]
-    fn inert_hint_checks_replaced_slots_in_place() {
+    fn defaults_check_replaced_slots_in_place() {
         let _request = crate::RequestGuard::begin();
         let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
-        ce.default_kind.set(DefaultKind::Pending);
         ce.defaults.replace(vec![
             Zval::Null,
             Zval::Bool(false),
@@ -1815,7 +1834,6 @@ mod tests {
             Zval::Str(ZStr::one_byte(b'/')),
         ]);
         let copy = ObjectProps::from_defaults(&ce);
-        assert!(ce.default_kind.get() == DefaultKind::Inert);
         assert!(
             matches!(&copy[..], [Zval::Null, Zval::Bool(false), Zval::Long(42),
             Zval::Double(n), Zval::Undef, Zval::Str(empty), Zval::Str(slash)]
@@ -1854,9 +1872,7 @@ mod tests {
             Zval::empty_str(),
             Zval::new_arr(),
         ]);
-        ce.default_kind.set(DefaultKind::Pending);
         let copy = ObjectProps::from_defaults(&ce);
-        assert!(ce.default_kind.get() == DefaultKind::Arrays);
         assert!(
             matches!(&copy[..], [Zval::Undef, Zval::Null, Zval::Bool(false),
             Zval::Long(42), Zval::Double(1.5), Zval::Str(s), Zval::Arr(_)] if s.is_empty())
@@ -2053,6 +2069,54 @@ mod tests {
         drop(queue);
         flush_deferred_handles();
         assert_eq!(bare_object().handle(), handle);
+    }
+
+    #[test]
+    fn plain_child_prefix_stops_before_a_nested_destructor() {
+        let _request = crate::RequestGuard::begin();
+        let leaf = bare_object();
+        let leaf_handle = leaf.handle();
+        let shared = bare_object();
+        let child = ZObj::new(
+            leaf.ce.clone(),
+            vec![Zval::Obj(leaf), Zval::Obj(shared.clone())],
+            Extra::None,
+        );
+        let child_handle = child.handle();
+        let witness = bare_object();
+        let witness_handle = witness.handle();
+        witness.set_flag(oflags::NATIVE_DTOR);
+        let parent = ZObj::new(
+            witness.ce.clone(),
+            vec![Zval::Obj(bare_object()), Zval::Obj(witness)],
+            Extra::None,
+        );
+        let parent_handle = parent.handle();
+        drop(parent.clone());
+        drop(child.clone());
+        assert_eq!(crate::vm::gc::status().3, 2);
+        let mut slots = [Zval::Obj(child), Zval::Null, Zval::Obj(parent)];
+        STORE.with(|state| {
+            assert_eq!(
+                state.release_property_prefix(&mut slots, ObjectState::CHILD_DEPTH),
+                2
+            );
+            assert!(state.dtors.borrow().is_empty());
+        });
+        assert!(object_by_handle(leaf_handle).is_none());
+        assert!(object_by_handle(child_handle).is_none());
+        assert_eq!(shared.refcount(), 1);
+        assert_ne!(shared.gc_idx.get(), 0);
+        assert_eq!(crate::vm::gc::status().3, 1);
+        drop(slots);
+        let queue = take_dtor_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].handle, witness_handle);
+        let reused = bare_object();
+        assert_ne!(reused.handle(), parent_handle);
+        drop(queue);
+        flush_deferred_handles();
+        assert_eq!(bare_object().handle(), parent_handle);
     }
 
     #[test]

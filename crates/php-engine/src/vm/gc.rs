@@ -215,7 +215,7 @@ impl RootBuffer {
 
     /// A true result leaves the release to the overflow handler, which
     /// may acquire another strong owner after this borrow ends.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn buffer_object(&mut self, object: &KernelRc<ZObject>) -> bool {
         debug_assert_eq!(object.gc_idx.get(), 0);
         if self.flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
@@ -1333,10 +1333,16 @@ impl StrongEdges {
         }
         let stable = trace == Trace::Stable && self.within_budget(graph);
         if stable {
-            if key >= self.ranges.len() {
-                self.ranges.resize(key + 1, 0..0);
+            // Dense roots often arrive in index order. Publish their
+            // ranges directly, filling holes only for forward DFS edges.
+            if key < self.ranges.len() {
+                self.ranges[key] = start..self.targets.len();
+            } else {
+                if key > self.ranges.len() {
+                    self.ranges.resize(key, 0..0);
+                }
+                self.ranges.push(start..self.targets.len());
             }
-            self.ranges[key] = start..self.targets.len();
         }
         (&self.targets[start..], stable)
     }
@@ -1422,10 +1428,12 @@ impl Collector {
         }
     }
 
-    fn mark_grey(&mut self, root: Key, roots: &[Option<KernelRc<ZObject>>], work: &mut Traversal) {
+    fn mark_greys(&mut self, roots: &[Option<KernelRc<ZObject>>], work: &mut Traversal) {
         let stack = &mut work.stack;
-        stack.push(root);
-        while let Some(k) = stack.pop() {
+        // Drain each DFS before advancing through the dense root prefix.
+        // A root needs neither a stack entry nor a second color check.
+        let mut pending = 0..roots.len();
+        while let Some(k) = stack.pop().or_else(|| pending.next()) {
             // Roots are seeded before the walk. Both ordinary and map
             // edges initialize their target before pushing it.
             let n = self.nodes[k].as_mut().unwrap();
@@ -2088,11 +2096,7 @@ impl Vm<'_> {
         if c.nodes.is_empty() {
             c.seed_roots();
         }
-        for k in 0..root_count {
-            if c.nodes[k].as_ref().unwrap().color != Color::Grey {
-                c.mark_grey(k, roots, &mut work);
-            }
-        }
+        c.mark_greys(roots, &mut work);
         if let Some(snapshot) = &work.strong {
             c.scan_snapshot(snapshot, &mut work.stack);
         } else {

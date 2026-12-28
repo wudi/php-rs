@@ -219,7 +219,7 @@ pub struct ClassEntryData {
 }
 
 const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassEntryData>());
-const INTERFACE_BUCKETS: usize = 4;
+const INTERFACE_BUCKETS: usize = 8;
 const INDEXED_INTERFACES: usize = u8::BITS as usize - 1;
 const CHECK_HIERARCHY: u8 = 1 << INDEXED_INTERFACES;
 
@@ -236,19 +236,13 @@ pub struct ClassEntry {
     /// Candidate interface bits by name length. The high bit covers the
     /// remaining interfaces, class names and declared aliases.
     interface_slots: [u8; INTERFACE_BUCKETS],
-    pub(crate) default_kind: Cell<DefaultKind>,
+    pub(crate) default_kind: DefaultKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultKind {
     Null,
     Undef,
-    /// Inspect the evaluated table on its first use, after linking.
-    Pending,
-    /// A copy hint only. A later request can replace the table.
-    Inert,
-    /// Only array handles need a retain in the evaluated table.
-    Arrays,
     General,
 }
 
@@ -274,33 +268,8 @@ impl DefaultKind {
         {
             kind
         } else {
-            Self::Pending
+            Self::General
         }
-    }
-
-    pub(crate) fn evaluated(values: &[Zval]) -> Self {
-        let mut kind = Self::Inert;
-        for value in values {
-            if matches!(value, Zval::Arr(_)) {
-                kind = Self::Arrays;
-            } else if !Self::is_inert(value) {
-                return Self::General;
-            }
-        }
-        kind
-    }
-
-    #[inline(always)]
-    pub(crate) fn is_inert(value: &Zval) -> bool {
-        Self::is_scalar(value) || matches!(value, Zval::Str(text) if text.counted().is_none())
-    }
-
-    #[inline(always)]
-    pub(crate) fn is_scalar(value: &Zval) -> bool {
-        matches!(
-            value,
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-        )
     }
 }
 
@@ -347,7 +316,7 @@ impl ClassEntry {
             .builtin
             .and_then(crate::builtins::extensions::registered_object_handlers);
         let interface_slots = Self::hierarchy_index(&data);
-        let default_kind = Cell::new(DefaultKind::for_table(&data));
+        let default_kind = DefaultKind::for_table(&data);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         let mut entry = Self {
