@@ -291,20 +291,48 @@ impl Call {
         value: Zval,
     ) {
         if self.args.capacity() == 0 {
-            match &self.func.body {
-                FuncBody::User(oa) if oa.auto_globals.is_empty() && !self.func.is_variadic() => {
-                    let count = oa.num_slots as usize;
-                    self.args = if self.magic_name.is_none() && !oa.is_generator {
-                        pool.pending(count)
-                    } else {
-                        pool.acquire(count)
-                    };
-                }
-                FuncBody::Builtin(_) if self.magic_name.is_none() => self.reserve_builtin_args(),
-                _ => {}
-            }
+            self.reserve_positional(pool);
         }
         self.args.push(value);
+    }
+
+    #[inline]
+    fn reserve_positional(&mut self, pool: &mut crate::value_buffer::SlotPool) {
+        match &self.func.body {
+            FuncBody::User(oa) if oa.auto_globals.is_empty() && !self.func.is_variadic() => {
+                let count = oa.num_slots as usize;
+                self.args = if self.magic_name.is_none() && !oa.is_generator {
+                    pool.pending(count)
+                } else {
+                    pool.acquire(count)
+                };
+            }
+            FuncBody::Builtin(_) if self.magic_name.is_none() => self.reserve_builtin_args(),
+            _ => {}
+        }
+    }
+
+    /// A positional list sent entirely by value needs no key snapshot or
+    /// per-element parameter lookup. Finish reservation before borrowing
+    /// the buckets. Reference diagnostics can reenter PHP.
+    fn append_value_list(
+        &mut self,
+        pool: &mut crate::value_buffer::SlotPool,
+        array: &ZArray,
+    ) -> bool {
+        let n = array.len();
+        if self.has_named
+            || !self.func.accepts_positional_values(self.args.len() + n)
+            || !array.is_list()
+        {
+            return false;
+        }
+        if n != 0 && self.args.capacity() == 0 {
+            self.reserve_positional(pool);
+        }
+        self.args.reserve(n);
+        array.for_each_entry(|_, value| self.args.push(value.deref()));
+        true
     }
 
     /// A checked signature has only non-reentrant literal defaults. Finish
@@ -2655,6 +2683,11 @@ impl Vm<'_> {
             ));
             return;
         };
+        // Retiring the intermediate copies of objects or references can
+        // register GC roots. Only omit those copies for scalar lists.
+        if a.has_only_scalars() && self.unpack_value_list(fi, &a) {
+            return;
+        }
         // `fcall_info_args_ex` copies each element as it stands, so a
         // reference element is passed on as a reference (`ZVAL_COPY`)
         let items: Vec<(Option<ZStr>, Zval)> = a
@@ -2706,31 +2739,12 @@ impl Vm<'_> {
         }
     }
 
-    /// A list has no named keys. If every destination takes a value, copy
-    /// directly into the pending call without a key or argument snapshot.
     fn unpack_value_list(&mut self, fi: usize, array: &ZArray) -> bool {
         let state = &mut **self;
-        let Some(call) = state.frames[fi].calls.last_mut() else {
-            return false;
-        };
-        if call.has_named
-            || !array.is_list()
-            || !call
-                .func
-                .accepts_positional_values(call.args.len() + array.len())
-        {
-            return false;
-        }
-        // Variadic sends have no fixed frame reservation. The list
-        // length is known, so grow the argument buffer only once.
-        if call.func.is_variadic() {
-            call.args.reserve(array.len());
-        }
-        // push_positional only grows argument storage. It cannot invoke PHP.
-        array.for_each_entry(|_, value| {
-            call.push_positional(&mut state.slot_pool, value.deref());
-        });
-        true
+        state.frames[fi]
+            .calls
+            .last_mut()
+            .is_some_and(|call| call.append_value_list(&mut state.slot_pool, array))
     }
 
     /// Unpack a CV array, turning by-ref arguments into references to the
@@ -3127,8 +3141,10 @@ impl Vm<'_> {
             {
                 Some(Zval::Arr(input.clone()))
             }
+            // The transform validates both frame omissions after recognizing
+            // the body. Ordinary capturing callbacks need neither probe.
             [Zval::Obj(callback), Zval::Arr(input)]
-                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
+                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) =>
             {
                 self.map_string_closure(callback, input)
             }
@@ -3188,8 +3204,7 @@ impl Vm<'_> {
                 Some(Zval::Str(result))
             }
             [Zval::Str(pattern), callback, Zval::Str(subject), tail @ ..]
-                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
-                    && can_omit() =>
+                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
             {
                 let (limit, count, flags) = match tail {
                     [] => (-1, None, 0),
@@ -3236,7 +3251,9 @@ impl Vm<'_> {
                 let (result, replaced) = if let Some(builtin) = builtin {
                     pcre::cached_callback_replace(self, pattern, subject, builtin, limit)?
                 } else {
-                    if !pcre::replacement_misses(self, pattern, subject) {
+                    // A recognized transform checked both entries. A plain
+                    // miss still needs the builtin frame omission guards.
+                    if !can_omit() || !pcre::replacement_misses(self, pattern, subject) {
                         return None;
                     }
                     (Zval::Str(subject.clone()), 0)
@@ -3301,7 +3318,7 @@ impl Vm<'_> {
         let mut complete = true;
         let output = ZArray::from_exact_values((0..len).map(|i| {
             if complete
-                && let Some(Some(result)) = input.query_entry_at(i, |_, value| {
+                && let Some(Some(result)) = input.query_int(i as i64, |value| {
                     let Zval::Str(text) = value else { return None };
                     let bound = super::calls_fast::unary_scalar_bound(builtin, text.len())?;
                     if !self.can_enter_direct_call()
@@ -4218,12 +4235,20 @@ impl Vm<'_> {
                 }
             }
         }
-        // A hole may evaluate a default that reenters PHP. After the first
-        // one, inspect the remaining slots individually as before.
+        // A hole can run a default expression and invalidate earlier type
+        // checks. Only reuse the prefix when all supplied slots were defined.
         let supplied = n.min(nparams);
-        let defined = self.frames[idx]
-            .args
-            .matching_prefix(supplied, |v| !v.is_undef());
+        let (defined, checked) =
+            if bundled && !own_zpp && func.flags & acc::CUSTOM_ARGUMENT_CHECK == 0 {
+                Self::builtin_prefix(&self.frames[idx].args, func, n, supplied)
+            } else {
+                (
+                    self.frames[idx]
+                        .args
+                        .matching_prefix(supplied, |v| !v.is_undef()),
+                    0,
+                )
+            };
         for (i, p) in func.params.iter().enumerate().take(supplied).skip(defined) {
             if !self.frames[idx].args.is_defined(i) {
                 if crate::builtins::zpp_unknown_default(p) {
@@ -4283,7 +4308,35 @@ impl Vm<'_> {
                 }
             }
         }
-        own_zpp || self.coerce_builtin_args(func, idx, 0..n, strict, bundled)
+        own_zpp || checked == n || self.coerce_builtin_args(func, idx, checked..n, strict, bundled)
+    }
+
+    /// Framed parsers still need to find named holes after appending defaults.
+    /// Check exact types under the same borrow, stopping at the first special
+    /// parser or conversion. Later arguments may change during that conversion.
+    fn builtin_prefix(args: &Arguments, func: &Func, n: usize, supplied: usize) -> (usize, usize) {
+        let mut checked = 0;
+        let mut exact = true;
+        let defined = args.matching_prefix(supplied, |value| {
+            if value.is_undef() {
+                return false;
+            }
+            if exact {
+                let i = checked;
+                exact = !value.is_ref()
+                    && func.params[i]
+                        .ty
+                        .as_ref()
+                        .is_none_or(|ty| ty.accepts_scalar(value.ty()))
+                    && !crate::builtins::zpp_path_arg(func, i + 1)
+                    && crate::builtins::zpp_arg_override(func, i + 1, n).is_none();
+                if exact {
+                    checked += 1;
+                }
+            }
+            true
+        });
+        (defined, if defined == supplied { checked } else { 0 })
     }
 
     /// Coerce the supplied arguments in order, leaving defaults untouched.
@@ -4960,6 +5013,11 @@ impl Vm<'_> {
         if self.bailout {
             return None;
         }
+        // Magic trampolines collect reference wrappers from the source array.
+        if call.magic_name.is_none() && call.append_value_list(&mut self.slot_pool, args) {
+            let fi = self.frames.len() - 1;
+            return self.do_call(fi, call, Operand::Unused, false, true);
+        }
         for entry in args.entry_cursors() {
             let Some(key) = entry.key_read() else {
                 continue;
@@ -5215,6 +5273,9 @@ impl Vm<'_> {
         use crate::zval::Ty;
 
         let oa = func.op_array()?;
+        if !oa.statics.is_empty() {
+            return None;
+        }
         let LeafPlan::StringUnaryTransform { key, builtin } = oa.leaf_plan() else {
             return None;
         };
@@ -5226,8 +5287,7 @@ impl Vm<'_> {
         let [param] = func.params.as_slice() else {
             return None;
         };
-        if !oa.statics.is_empty()
-            || func.flags & (acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) != 0
+        if func.flags & (acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) != 0
             || func.hook.is_some()
             || param.default.is_some()
             || param
@@ -5914,27 +5974,17 @@ impl Vm<'_> {
             if receiver.gc_idx.get() == 0 || ce.has_internal_handlers {
                 return None;
             }
-            // Both queries are read-only. Look up lowercase names directly
-            // while the bucket is borrowed. Qualified names still go through
+            // Both queries are read-only. Qualified names still go through
             // the full callable parser, including its deprecations.
             let method = array.query_int(1, |v| {
                 let Zval::Str(name) = v else { return None };
                 let bytes = name.as_bytes();
-                if bytes.len() > 64 {
+                let mut buffer = [0; 64];
+                if bytes.len() > buffer.len() || bytes.contains(&b':') {
                     return None;
                 }
-                if !bytes.iter().any(|b| b.is_ascii_uppercase() || *b == b':') {
-                    return ce.methods.get(bytes);
-                }
-                let mut buffer = [0; 64];
-                let lower = &mut buffer[..bytes.len()];
-                for (dst, &byte) in lower.iter_mut().zip(bytes) {
-                    if byte == b':' {
-                        return None;
-                    }
-                    *dst = byte.to_ascii_lowercase();
-                }
-                ce.methods.get(&*lower)
+                let lower = super::lowercase_lookup_name(bytes, &mut buffer);
+                ce.methods.get(lower.as_ref())
             })??;
             // CHANGED can select a different private method in the caller.
             // The pending builtin's caller is still the top frame here.
