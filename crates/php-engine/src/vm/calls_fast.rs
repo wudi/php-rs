@@ -1581,6 +1581,75 @@ impl Vm<'_> {
         }
     }
 
+    /// compile_params emits one RECV and one ASSIGN_OBJ / OP_DATA pair
+    /// per promoted parameter. An immediate implicit return leaves no body
+    /// to execute. Validate every destination before committing any write.
+    pub(super) fn init_promoted_properties(
+        &self,
+        fi: usize,
+        ctor: &FuncRef,
+        receiver: &ZObj,
+        sends: &[Op],
+    ) -> Option<()> {
+        let n = sends.len();
+        let oa = ctor.op_array()?;
+        if n == 0
+            || n != ctor.params.len()
+            || oa.ops.len() != 3 * n + 1
+            || oa.ops.last()?.code != Opcode::Return
+            || oa.ops.last()?.ext & crate::opcode::IMPLICIT_RETURN == 0
+            || receiver.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, ctor, Operand::Unused)?;
+        let caller = &self.frames[fi];
+        let literals = &caller.oa.as_ref()?.literals;
+        let mut writes = [(0, &Zval::Undef); crate::opcode::MAX_ADJACENT_ARGS as usize];
+        let writes = writes.get_mut(..n)?;
+        let mut props = receiver.props.borrow_mut();
+        for (i, (param, send)) in ctor.params.iter().zip(sends).enumerate() {
+            if param.promoted == 0 || param.by_ref {
+                return None;
+            }
+            let value = match send.op1 {
+                Operand::Cv(cv) => &caller.slots[cv as usize],
+                Operand::Const(index) => &literals[index as usize],
+                _ => return None,
+            };
+            let site = oa.ops[n + 2 * i].jmp;
+            if site == 0 || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+                return None;
+            }
+            let (slot, accepted) =
+                oa.property_cache
+                    .get_write(site, receiver.ce().id, ctor.scope)?;
+            if receiver.slot_flag(slot) != 0
+                || !accepted.accepts(value)
+                || !super::execute::can_release_slot(&props[slot])
+                || param.ty.as_ref().is_some_and(|ty| {
+                    !accepts_plain_value_cached(ty, value, oa.param_ce_cache.get(i))
+                })
+            {
+                return None;
+            }
+            writes[i] = (slot, value);
+        }
+        for &(slot, value) in writes.iter() {
+            props[slot] = value.clone();
+        }
+        drop(props);
+        // A real frame releases the argument CVs before the receiver.
+        for &(_, value) in writes.iter() {
+            if let Zval::Obj(o) = value
+                && o.gc_idx.get() == 0
+            {
+                o.note_possible_root();
+            }
+        }
+        Some(())
+    }
+
     #[inline(always)]
     pub(crate) fn try_direct_fused_method_call(
         &mut self,
@@ -3727,13 +3796,24 @@ impl Vm<'_> {
         {
             return None;
         }
-        let args = &call.args;
+        self.eval_prepared_query(func, builtin, &call.args)
+    }
+
+    // Ordinary framed calls need neither the query operand scratch space
+    // nor the inlined scalar evaluator on their native stack.
+    #[inline(never)]
+    fn eval_prepared_query(
+        &self,
+        func: &FuncRef,
+        builtin: Option<FastBuiltin>,
+        args: &[Zval],
+    ) -> Option<Zval> {
         if let Some(builtin) = builtin
             && args.len() <= 5
             && (!self.timer.armed() || !self.timer.expired())
         {
             // Borrow the supplied prefix without initializing spare slots.
-            let refs: &[&Zval] = match &**args {
+            let refs: &[&Zval] = match args {
                 [] => &[],
                 [a] => &[a],
                 [a, b] => &[a, b],
