@@ -8,8 +8,7 @@ use crate::object::{ZObject, oflags};
 use crate::opcode::{LeafPlan, METHOD_NAME_LOWERCASE, OpArray, Opcode, Operand, fetch_class};
 use crate::types::{TypeDecl, mask};
 use crate::vm::{
-    Vm, calls::accepts_plain_object, execute::slot_is_safe_overwrite,
-    typecheck::plain_type_mask_pub,
+    Vm, calls::accepts_plain_object, execute::can_release_slot, typecheck::plain_type_mask_pub,
 };
 use crate::zval::Zval;
 
@@ -27,6 +26,7 @@ pub(super) struct StorePlan {
     slot: usize,
     frame_slots: usize,
     plain_mask: u32,
+    accepted_class: std::cell::Cell<ClassId>,
     parameter: Option<TypeDecl>,
     property: Option<TypeDecl>,
     hook: bool,
@@ -202,6 +202,7 @@ impl StorePlan {
             slot: info.slot as usize,
             frame_slots: body.num_slots as usize,
             plain_mask,
+            accepted_class: std::cell::Cell::new(0),
             parameter: param.ty.clone(),
             property: (param.ty != info.ty).then(|| info.ty.clone()).flatten(),
             hook,
@@ -219,10 +220,20 @@ impl StorePlan {
             return true;
         }
         let Zval::Obj(obj) = value else { return false };
-        [&self.parameter, &self.property]
+        let ce = obj.ce();
+        if ce.id != 0 && self.accepted_class.get() == ce.id {
+            return true;
+        }
+        // Cache only the intersection. A parameter hit alone says nothing
+        // about a narrower property declaration.
+        let accepted = [&self.parameter, &self.property]
             .into_iter()
             .flatten()
-            .all(|ty| ty.is_mixed() || accepts_plain_object(ty, obj.ce(), None))
+            .all(|ty| ty.is_mixed() || accepts_plain_object(ty, ce, None));
+        if accepted {
+            self.accepted_class.set(ce.id);
+        }
+        accepted
     }
 }
 
@@ -334,10 +345,11 @@ pub(super) unsafe extern "C" fn jit_store(
     let Some(old) = props.get_mut(plan.slot) else {
         return 0;
     };
-    if !slot_is_safe_overwrite(old) {
+    if !can_release_slot(old) {
         return 0;
     }
-    *old = crate::kernel::vec::clone_slot(value);
+    let displaced = std::mem::replace(old, crate::kernel::vec::clone_slot(value));
+    super::abi::release_guarded_slot(displaced);
     drop(props);
     // The omitted parameter and explicit receiver would each release a
     // non-final owner. Preserve their order in the collector's root buffer.

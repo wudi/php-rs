@@ -4690,24 +4690,7 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
             return 0;
         }
     }
-    let mut call_args = vm.args_pool.pop().unwrap_or_default();
-    for &v in raw_args {
-        call_args.push(v.clone());
-    }
-    for param in &func.params[argc..] {
-        let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
-            if vm.args_pool.len() < 16
-                && crate::vm::gc::suppress_roots(|| call_args.clear_for_pool())
-            {
-                vm.args_pool.push(call_args);
-            }
-            if must_complete {
-                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-            }
-            return 0;
-        };
-        call_args.push(value.clone());
-    }
+    let mut call_args = direct_builtin_args(vm, raw_args, &func.params[argc..]);
     let r = h(vm, &mut call_args);
     if vm.args_pool.len() < 16 {
         let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
@@ -4732,6 +4715,38 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
     }
     unsafe { out.write(r) };
     1
+}
+
+/// A recycled store normally reserves eight stack slots on its first push.
+/// Fill the reservation before installing it, avoiding a storage lookup and
+/// mutable borrow for each argument. Plain arity guarantees literal defaults.
+#[inline]
+fn direct_builtin_args(
+    vm: &mut Vm<'_>,
+    args: &[&Zval],
+    defaults: &[crate::func::ParamInfo],
+) -> crate::args::Arguments {
+    let pooled = vm.args_pool.pop();
+    let reuse = pooled.is_some();
+    let mut store = pooled.unwrap_or_default();
+    if reuse
+        && args.len() + defaults.len() <= 8
+        && let Some(mut values) = crate::args::ArgumentValues::try_stack_capacity(8)
+    {
+        for &arg in args {
+            values.push(crate::kernel::vec::clone_slot(arg));
+        }
+        for param in defaults {
+            values.push(crate::args::literal_default(param));
+        }
+        store.refill_from_buffer(crate::value_buffer::ValueBuffer::from_values(values));
+        return store;
+    }
+    for &arg in args {
+        store.push(crate::kernel::vec::clone_slot(arg));
+    }
+    store.push_defaults(defaults);
+    store
 }
 
 /// Borrow a scalar array element for a by-value builtin. A failed lookup
@@ -5483,7 +5498,10 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) else {
+            // Borrow the nested result in place. Moving through both Option
+            // layers separately can unpack and rebuild each tagged slot.
+            let mut step = crate::builtins::spl_array::try_fetch_array(obj, first, keyed);
+            let Some(entry) = &mut step else {
                 // Reentrant iteration needs fresh destination lookups after
                 // callbacks. It cannot participate in a fused assignment.
                 if INITIAL || BIND_KEY || dst_is_tmp {
@@ -5499,7 +5517,13 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 }
                 return 1;
             };
-            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            commit_fetch(
+                value_dst,
+                key_dst,
+                std::mem::take(key),
+                std::mem::take(value),
+                dst_is_tmp,
+            );
         }
         _ => return 2,
     }
@@ -5550,8 +5574,15 @@ fn replace_fetch_value(value_dst: &mut Zval, value: Zval, dst_is_tmp: bool) {
     if !dst_is_tmp && let Zval::Ref(reference) = value_dst {
         *value_dst = reference.get();
     }
+    release_guarded_slot(old);
+}
+
+/// The caller checked can_release_slot and has not run PHP since then.
+/// A buffered object cannot add a root and still has another owner.
+#[inline(always)]
+pub(super) fn release_guarded_slot(old: Zval) {
+    debug_assert!(crate::vm::execute::can_release_slot(&old));
     match old {
-        // No callback ran after can_release_slot checked the GC entry.
         Zval::Obj(obj) => obj.drop_borrow(),
         Zval::Arr(array) => drop(array),
         Zval::Str(text) => drop(text),
