@@ -759,7 +759,7 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
         if a.len() == 1
             && let Some(value) = indexed_argument(&a, 0)
         {
-            return map_one(vm, &callback, value);
+            return map_one(vm, &callback, a, value);
         }
         return map_bound(vm, a, &callback);
     }
@@ -819,14 +819,43 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zv
     let Some(value) = packed_argument(&a, 0) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
-    map_one(vm, callback, value)
+    map_one(vm, callback, a, value)
+}
+
+/// After the last callback, an unobserved scalar temporary can supply the
+/// output buckets. A backtrace may have retained the original argument.
+/// Retire only the matching frame slot and require exclusive access before
+/// editing. No argument borrow or displaced PHP destructor spans a callback.
+#[inline]
+fn take_list_argument<'a>(vm: &Vm, index: usize, a: &'a mut ArrayHandle) -> Option<&'a mut ZArray> {
+    let args = &vm.frame().args;
+    if ArrayHandle::strong_count(a) != 2
+        || a.is_immutable()
+        || !a.has_only_scalars()
+        || !matches!(args.copy_value(index), Some(Zval::Arr(input)) if ArrayHandle::ptr_eq(&input, a))
+    {
+        return None;
+    }
+    drop(args.take(index));
+    ArrayHandle::get_mut(a)
 }
 
 #[inline]
-fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, value: Zval) -> Zval {
+fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, mut a: ArrayHandle, value: Zval) -> Zval {
     let Some(result) = callback.invoker().invoke(vm, [value]) else {
         return Zval::Null;
     };
+    // Recheck the layout after reentry. A singleton hash or a removed
+    // tail need not have the cursor and append index of a fresh list.
+    if a.is_packed()
+        && a.used() == 1
+        && a.ip() == 0
+        && a.next_index() == 1
+        && let Some(out) = take_list_argument(vm, 1, &mut a)
+    {
+        drop(out.replace_at(0, result));
+        return Zval::Arr(a);
+    }
     Zval::arr(ZArray::from_exact_values(std::iter::once(result)))
 }
 
@@ -1097,7 +1126,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 /// A private scalar list stays dense across callbacks. Read by integer
 /// offset and materialize only the accepted prefix on the first rejection.
 #[cfg(not(target_os = "wasi"))]
-fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
+fn filter_list(vm: &mut Vm, mut a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
     for pos in 0..len {
         let value = indexed_argument(&a, pos).expect("dense temporary list");
@@ -1109,6 +1138,17 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
         };
         if !keep {
             drop(result);
+            // Rejecting only the final row leaves a dense prefix. Reuse
+            // its storage and restore the append index of the fresh result.
+            if pos != 0
+                && pos + 1 == len
+                && let Some(out) = take_list_argument(vm, 0, &mut a)
+            {
+                drop(out.remove_at(pos));
+                out.set_next_free(pos as i64);
+                out.reset_ip();
+                return Zval::Arr(a);
+            }
             let out = filter_list_prefix(&a, pos);
             return if pos + 1 == len {
                 Zval::arr(out)
