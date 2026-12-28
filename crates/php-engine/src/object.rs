@@ -665,6 +665,9 @@ struct Store {
     // handle is removed by ZObject::drop before the rest of the payload drops.
     serials: Vec<u64>,
     objects: OwnedVec<Option<KernelWeak<ZObject>>>,
+    // Keep the most recently freed handle next to the table descriptor.
+    // Alternating releases and allocations never touch the spill vector.
+    free_head: u32,
     free: Vec<u32>,
     // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `objects_store_call_destructors`
     // a freed handle is NOT put back on the free list.
@@ -706,14 +709,28 @@ impl Store {
         if defer_dtor || self.gc_pending {
             let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
         } else if !self.no_reuse {
-            self.free.push(h);
+            self.push_free(h);
+        }
+    }
+
+    #[inline]
+    fn push_free(&mut self, h: u32) {
+        debug_assert_ne!(h, 0);
+        let previous = std::mem::replace(&mut self.free_head, h);
+        if previous != 0 {
+            self.free.push(previous);
         }
     }
 
     /// A previous request's Vm can drop objects after `reset_store()` cleared
     /// `objects`, leaving their handles in `free`. Discard those instead of
     /// indexing an empty vec (object.rs:249).
+    #[inline]
     fn pop_free(&mut self) -> Option<u32> {
+        let head = std::mem::take(&mut self.free_head);
+        if head != 0 && (head as usize) < self.objects.len() {
+            return Some(head);
+        }
         while let Some(h) = self.free.pop() {
             if (h as usize) < self.objects.len() {
                 return Some(h);
@@ -766,6 +783,7 @@ thread_local! {
         handles: RefCell::new(Store {
             objects: OwnedVec::new(),
             serials: Vec::new(),
+            free_head: 0,
             free: Vec::new(),
             no_reuse: false,
             gc_pending: false,
@@ -1366,7 +1384,7 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
                 {
                     *slot = None;
                     if reuse {
-                        s.free.push(h);
+                        s.push_free(h);
                     }
                     obj.flags.set(obj.flags.get() | oflags::HANDLE_RELEASED);
                 }
@@ -1402,7 +1420,7 @@ pub fn flush_deferred_handles() {
         if let Ok(mut s) = s.handles.try_borrow_mut() {
             for h in hs {
                 if (h as usize) < s.objects.len() {
-                    s.free.push(h);
+                    s.push_free(h);
                 }
             }
         }
@@ -1447,6 +1465,7 @@ pub fn reset_store() {
         let mut s = s.handles.borrow_mut();
         s.objects.clear();
         s.serials.clear();
+        s.free_head = 0;
         s.free.clear();
         s.no_reuse = false;
     });
@@ -1499,7 +1518,7 @@ impl Drop for IterHandle {
             if let Ok(mut s) = s.handles.try_borrow_mut()
                 && (h as usize) < s.objects.len()
             {
-                s.free.push(h);
+                s.push_free(h);
             }
         });
     }
@@ -1541,10 +1560,14 @@ mod tests {
         let mut s = Store {
             objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
             serials: Vec::new(),
-            free: vec![2, 467, 1],
+            free_head: 1,
+            free: vec![2, 467],
             no_reuse: false,
             gc_pending: false,
         };
+        assert_eq!(s.pop_free(), Some(1));
+        s.push_free(1);
+        s.push_free(468);
         assert_eq!(s.pop_free(), Some(1));
         assert_eq!(s.pop_free(), Some(2));
         assert_eq!(s.pop_free(), None);

@@ -3686,8 +3686,14 @@ impl Vm<'_> {
 
     /// `objects_clone_obj` + __clone.
     pub fn clone_object(&mut self, o: &ZObj) -> Option<ZObj> {
-        let fi = self.frames.len() - 1;
-        let scope = self.scope_of(self.user_frame_idx().unwrap_or(fi));
+        // Only a non-public __clone needs the executing frame's scope.
+        let scope = o.ce().magic.clone.as_ref().and_then(|method| {
+            if method.flags & (acc::PRIVATE | acc::PROTECTED) == 0 {
+                return None;
+            }
+            let fi = self.user_frame_idx().unwrap_or(self.frames.len() - 1);
+            self.scope_of(fi)
+        });
         self.clone_object_scoped(o, scope.as_ref())
     }
 
@@ -3697,11 +3703,11 @@ impl Vm<'_> {
         o: &ZObj,
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<ZObj> {
-        let ce = o.ce().clone();
+        let ce = o.ce();
         let plain = !ce.has_internal_handlers && matches!(*o.extra.borrow(), Extra::None);
         if ce.is_enum()
             || ce.builtin.is_some_and(|b| b.no_clone)
-            || (!plain && crate::builtins::spl_directory::uncloneable(&ce))
+            || (!plain && crate::builtins::spl_directory::uncloneable(ce))
         {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
@@ -3721,25 +3727,16 @@ impl Vm<'_> {
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
         }
-        if let Some(c) = ce.magic.clone.clone()
+        if let Some(c) = &ce.magic.clone
             && c.flags & (acc::PRIVATE | acc::PROTECTED) != 0
         {
-            let scope = scope.cloned();
             let ok = if c.flags & acc::PRIVATE != 0 {
-                scope.as_ref().map(|s| s.id) == c.scope
+                scope.map(|s| s.id) == c.scope
             } else {
-                method_root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
+                method_root_class(c).is_some_and(|r| check_protected(&r, scope))
             };
             if !ok {
-                let from = match &scope {
-                    Some(s) => format!("scope {}", s.name.c_str()),
-                    None => "global scope".into(),
-                };
-                self.plain_error(format!(
-                    "Call to {} method {}::__clone() from {from}",
-                    visibility_str(c.flags),
-                    ce.name.c_str()
-                ));
+                self.method_access_error(c, scope);
                 return None;
             }
         }
@@ -3752,34 +3749,36 @@ impl Vm<'_> {
             // real instance, and never calls __clone
             return crate::builtins::lazy::clone_object(self, o);
         }
-        // Native clone handlers can run user callbacks on the original.
-        let extra = if plain {
-            Extra::None
+        let n = if plain {
+            o.clone_with_extra(Extra::None)
         } else {
-            crate::builtins::classes::clone_extra(self, o)?
+            // Native clone handlers can run user callbacks on the original.
+            let extra = crate::builtins::classes::clone_extra(self, o)?;
+            let n = o.clone_with_extra(extra);
+            let native_dtor = ce.builtin.is_some_and(|handlers| {
+                self.extension_registry()
+                    .class_definition(handlers.name.as_bytes())
+                    .is_some()
+            }) && n.native_destructor().is_some();
+            #[cfg(feature = "ext-intl")]
+            let native_dtor =
+                native_dtor || crate::builtins::intl::uconverter::is_callback_object(&n);
+            if native_dtor {
+                n.set_flag(oflags::NATIVE_DTOR);
+            }
+            if crate::builtins::classobj::is_weakmap(&n) {
+                crate::builtins::classobj::register_map(&n);
+            }
+            n
         };
-        let n = o.clone_with_extra(extra);
-        let native_dtor = ce.builtin.is_some_and(|handlers| {
-            self.extension_registry()
-                .class_definition(handlers.name.as_bytes())
-                .is_some()
-        }) && n.native_destructor().is_some();
-        #[cfg(feature = "ext-intl")]
-        let native_dtor = native_dtor || crate::builtins::intl::uconverter::is_callback_object(&n);
-        if !plain && native_dtor {
-            n.set_flag(crate::object::oflags::NATIVE_DTOR);
-        }
-        if !plain && crate::builtins::classobj::is_weakmap(&n) {
-            crate::builtins::classobj::register_map(&n);
-        }
         n.clone_slot_flags_from(o);
-        *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
+        if let Some(a) = o.dyn_props.borrow().as_ref() {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {
                 out.set(k.clone(), Self::separate_clone_prop(&v));
             }
-            BoxArray::new(out)
-        });
+            *n.dyn_props.borrow_mut() = Some(BoxArray::new(out));
+        }
         if o.flags() & crate::object::oflags::PROPS_FROZEN != 0 {
             n.set_flag(crate::object::oflags::PROPS_FROZEN);
         }

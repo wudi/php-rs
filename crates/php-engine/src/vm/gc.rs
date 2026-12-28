@@ -884,7 +884,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
 
 /// `get_gc`: the collectable values an object holds strong references to.
 /// Return whether these are also the stable release edges. Native tracers,
-/// lazy objects, possible map keys and separate dynamic tables require
+/// lazy objects, possible map keys and conflicting property orders require
 /// a fresh walk.
 fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
     let Some(owner) = graph.upgrade(k) else {
@@ -912,20 +912,28 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                 let hidden_data_slot = crate::builtins::ev::gc_hidden_data_slot(&o);
                 #[cfg(not(all(unix, feature = "ext-ev")))]
                 let hidden_data_slot: Option<usize> = None;
+                let start = out.len();
                 for (index, v) in o.props.borrow().iter().enumerate() {
                     if hidden_data_slot != Some(index) {
                         zval_key(graph, v, out);
                     }
                 }
-                let dynamic = o.dyn_props.borrow();
-                if let Some(d) = dynamic.as_ref() {
+                // Release visits dynamics first. The order is identical if
+                // either table contributes no collectable edges.
+                let declared_end = out.len();
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
                     d.for_each_gc_value(|value| zval_key(graph, value, out));
                 }
-                let stable = hidden_data_slot.is_none() && dynamic.is_none();
-                drop(dynamic);
-                if !matches!(*o.extra.borrow(), Extra::None) {
-                    extra_children(graph, &o, out, true);
-                    return false;
+                let stable = hidden_data_slot.is_none()
+                    && (start == declared_end || declared_end == out.len());
+                let extra = o.extra.borrow();
+                if !matches!(*extra, Extra::None) {
+                    extra_children(graph, &extra, out, true);
+                    // Closure captures and the bound receiver have the same
+                    // order in both walks and invoke no native tracer.
+                    if !matches!(*extra, Extra::Closure(_)) {
+                        return false;
+                    }
                 }
                 // A map has native state, and every key carries HAS_WEAK.
                 // Rule out both roles while we still have the live owner.
@@ -943,8 +951,8 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
 }
 
 /// The values a native or closure `Extra` holds.
-fn extra_children(graph: &Graph, o: &ZObject, out: &mut Vec<Key>, visible: bool) {
-    match &*o.extra.borrow() {
+fn extra_children(graph: &Graph, extra: &Extra, out: &mut Vec<Key>, visible: bool) {
+    match extra {
         Extra::Closure(c) => {
             if let Some(t) = &c.this {
                 out.push(graph.object(t.rc()));
@@ -1000,7 +1008,7 @@ fn destroy_children(graph: &Graph, k: Key, out: &mut Vec<Key>) {
                 for v in o.props.borrow().iter() {
                     zval_key(graph, v, out);
                 }
-                extra_children(graph, &o, out, false);
+                extra_children(graph, &o.extra.borrow(), out, false);
                 return;
             }
         }
@@ -1220,7 +1228,11 @@ impl Collector {
                 continue;
             }
             n.color = Color::Grey;
-            if let Some(links) = self.graph.weak_links(k) {
+            // A full snapshot starts with no registered maps. Any native
+            // tracer that could change that state invalidates it immediately.
+            if work.strong.is_none()
+                && let Some(links) = self.graph.weak_links(k)
+            {
                 for (map, val) in links.key_edges(&self.graph) {
                     self.note_edge(map, k, val, true, stack);
                 }
@@ -1315,12 +1327,12 @@ impl Collector {
         stack.push(root);
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
-            if let Some(links) = self.graph.weak_links(k) {
-                self.scan_black_weak(k, links, stack);
-            }
             let edges = if let Some(snapshot) = &work.strong {
                 snapshot.get(k)
             } else {
+                if let Some(links) = self.graph.weak_links(k) {
+                    self.scan_black_weak(k, links, stack);
+                }
                 work.edges.clear();
                 children(&self.graph, k, &mut work.edges);
                 &work.edges
@@ -1363,7 +1375,9 @@ impl Collector {
         let mut count = 0;
         stack.push(root);
         while let Some(k) = stack.pop() {
-            if self.graph.strong_count(k) == 0 {
+            // In a complete snapshot every node is held by a root or a
+            // stable parent edge until trial deletion finishes.
+            if work.strong.is_none() && self.graph.strong_count(k) == 0 {
                 // A native trace can have visited a temporary that was not
                 // retained. Expired handles are not collectable heap nodes.
                 self.node(k).color = Color::Black;
