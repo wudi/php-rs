@@ -173,12 +173,18 @@ pub(crate) struct UrlParts<'a> {
 }
 
 fn ctrl_strip(v: &[u8]) -> Cow<'_, [u8]> {
+    // Printable ASCII needs no locale lookup. php_replace_controlchars
+    // classifies the remaining bytes individually, even in a UTF-8 locale.
+    let Some(first) = v.iter().position(|b| !(b' '..=b'~').contains(b)) else {
+        return Cow::Borrowed(v);
+    };
+    let _locale = super::locale::locale_lock();
     let mut value = Cow::Borrowed(v);
-    if let Some(first) = v.iter().position(|&c| c.is_ascii_control()) {
-        for c in &mut value.to_mut()[first..] {
-            if c.is_ascii_control() {
-                *c = b'_';
-            }
+    for (i, &byte) in v.iter().enumerate().skip(first) {
+        // SAFETY: the unsigned byte is in the ctype domain and the lock
+        // prevents concurrent changes to LC_CTYPE.
+        if unsafe { libc::iscntrl(byte.into()) } != 0 {
+            value.to_mut()[i] = b'_';
         }
     }
     value
@@ -1334,55 +1340,51 @@ fn explode_parts(st: &ZStr, width: usize, mut matches: impl Iterator<Item = usiz
     Zval::arr(out)
 }
 
-/// php_implode returns a lone string directly. With several plain strings,
-/// measure the live buckets and copy into one allocation. Neither pass can
-/// invoke PHP, so no bucket needs to be promoted to an escaping read.
+/// Keep empty and single-value joins independent of the multi-piece
+/// scratch buffer. A sole string (including a reference) is returned as is.
+#[inline]
 pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
-    let n = pieces.len();
-    match n {
-        0 => return Some(ZStr::empty()),
-        1 => {
-            return pieces.query_nth_value(0, |v| match v {
-                Zval::Str(s) => Some(s.clone()),
-                Zval::Ref(r) => match &*r.borrow() {
-                    Zval::Str(s) => Some(s.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })?;
-        }
-        _ => {}
+    match pieces.len() {
+        0 => Some(ZStr::empty()),
+        1 => pieces.query_nth_value(0, |v| match v {
+            Zval::Str(s) => Some(s.clone()),
+            Zval::Ref(r) => r.borrow().as_zstr().cloned(),
+            _ => None,
+        })?,
+        n => implode_many(glue, pieces, n),
     }
-    // Stage only the prefix, including its trailing separator. The final
-    // string can be copied straight from the last live bucket, even when
-    // that piece by itself is larger than the scratch buffer.
-    let mut len = glue.len().checked_mul(n - 1)?;
+}
+
+/// Measure the live buckets in order. The length also acts as the write
+/// cursor until the prefix outgrows the scratch buffer. The final piece
+/// can be copied directly from its bucket regardless of its size.
+#[inline(never)]
+fn implode_many(glue: &[u8], pieces: &ZArray, mut remaining: usize) -> Option<ZStr> {
     let mut prefix = [0u8; 128];
-    let mut written = 0;
-    let mut remaining = n;
+    let mut len = 0usize;
     let mut joined = None;
     pieces
         .try_for_each_entry(|_, value| {
             let Zval::Str(s) = value else { return Err(()) };
-            len = len.checked_add(s.len()).ok_or(())?;
+            let end = len.checked_add(s.len()).ok_or(())?;
             remaining -= 1;
             if remaining == 0 {
-                if written == len - s.len()
-                    && len != 0
-                    && crate::mem::has_string_result_headroom(len)
-                {
-                    joined = Some(ZStr::concat_bytes(&prefix[..written], s, false));
+                if len <= prefix.len() && end != 0 && crate::mem::has_string_result_headroom(end) {
+                    joined = Some(ZStr::concat_bytes(&prefix[..len], s, false));
                 }
-            } else if len <= prefix.len() {
-                let end = written + s.len();
-                prefix[written..end].copy_from_slice(s);
-                written = end + glue.len();
-                match glue.as_bytes() {
-                    [] => {}
-                    [byte] => prefix[end] = *byte,
-                    [a, b] => [prefix[end], prefix[end + 1]] = [*a, *b],
-                    bytes => prefix[end..written].copy_from_slice(bytes),
+                len = end;
+            } else {
+                let next = end.checked_add(glue.len()).ok_or(())?;
+                if next <= prefix.len() {
+                    prefix[len..end].copy_from_slice(s);
+                    match glue {
+                        [] => {}
+                        [byte] => prefix[end] = *byte,
+                        [a, b] => [prefix[end], prefix[end + 1]] = [*a, *b],
+                        bytes => prefix[end..next].copy_from_slice(bytes),
+                    }
                 }
+                len = next;
             }
             Ok(())
         })
@@ -1390,6 +1392,10 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
     if joined.is_some() {
         return joined;
     }
+    implode_measured(glue, pieces, len)
+}
+
+fn implode_measured(glue: &[u8], pieces: &ZArray, len: usize) -> Option<ZStr> {
     if !crate::mem::has_string_result_headroom(len) {
         // Repeated glue can dwarf the input. Preflight PHP's exact request
         // before a growing buffer can trip the limit at a different size.

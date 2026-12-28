@@ -215,6 +215,24 @@ enum ShortResult {
     Captures(ShortCaptures),
 }
 
+impl ShortResult {
+    // A complete run is also the first search's entire capture vector
+    // only for a pattern without subgroups. Keep the run in the cache.
+    fn for_captures(self, pce: &Pce) -> Self {
+        match self {
+            Self::Spans { offsets, .. } if pce.capture_count == 0 => {
+                let mut hit = ShortCaptures {
+                    offsets: [0; SHORT_OFFSETS],
+                    len: 2,
+                };
+                hit.offsets[..2].copy_from_slice(&offsets[0]);
+                Self::Captures(hit)
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ShortCaptures {
     offsets: [u8; SHORT_OFFSETS],
@@ -443,7 +461,7 @@ fn ini_long_value(v: &ZStr) -> i64 {
 }
 
 fn ini_jit(vm: &Vm) -> bool {
-    !cfg!(target_os = "wasi") && vm.ini.get(b"pcre.jit".as_slice()).is_none_or(ini_jit_value)
+    !cfg!(target_os = "wasi") && vm.ini.get(JIT).is_none_or(ini_jit_value)
 }
 
 fn ini_jit_value(v: &ZStr) -> bool {
@@ -472,11 +490,7 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
 fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8 {
     // The thread can serve several VMs, including nested calls. Even an
     // empty override table must be compared with the last applied settings.
-    let limits = if vm.ini.is_empty() {
-        DEFAULT_LIMITS
-    } else {
-        configured_limits(vm)
-    };
+    let limits = configured_limits(vm);
     if g.applied_limits != Some(limits) {
         update_match_limits(g, limits);
     }
@@ -485,28 +499,51 @@ fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8
 
 const DEFAULT_LIMITS: MatchLimits = (1_000_000, 100_000, !cfg!(target_os = "wasi"));
 
-#[inline(never)]
+const BACKTRACK_LIMIT: &[u8] = b"pcre.backtrack_limit";
+const RECURSION_LIMIT: &[u8] = b"pcre.recursion_limit";
+const JIT: &[u8] = b"pcre.jit";
+
+#[inline]
 fn configured_limits(vm: &Vm) -> MatchLimits {
-    // A small override table fits in one scan, even when it contains
-    // PCRE directives. Bound iteration by capacity, including deleted keys.
+    // A small override table often has no PCRE keys at all. Rule them out
+    // from the string headers alone. Always inspect the live table, even
+    // when an ini_set or ini_restore left its size unchanged.
+    if vm.ini.is_empty() {
+        return DEFAULT_LIMITS;
+    }
     if vm.ini.capacity() <= 14 {
-        let (mut bt, mut rl, mut jit) = DEFAULT_LIMITS;
+        let mut limits = DEFAULT_LIMITS;
         for (key, value) in &vm.ini {
-            match key.as_bytes() {
-                b"pcre.backtrack_limit" => bt = ini_long_value(value) as u32,
-                b"pcre.recursion_limit" => rl = ini_long_value(value) as u32,
-                b"pcre.jit" if !cfg!(target_os = "wasi") => jit = ini_jit_value(value),
-                _ => {}
+            let n = key.len();
+            if n == BACKTRACK_LIMIT.len()
+                || n == RECURSION_LIMIT.len()
+                || (!cfg!(target_os = "wasi") && n == JIT.len())
+            {
+                apply_override(&mut limits, key, value);
             }
         }
-        (bt, rl, jit)
-    } else {
-        (
-            ini_long(vm, b"pcre.backtrack_limit", DEFAULT_LIMITS.0.into()) as u32,
-            ini_long(vm, b"pcre.recursion_limit", DEFAULT_LIMITS.1.into()) as u32,
-            ini_jit(vm),
-        )
+        return limits;
     }
+    lookup_limits(vm)
+}
+
+#[inline(never)]
+fn apply_override(limits: &mut MatchLimits, key: &[u8], value: &ZStr) {
+    match key {
+        BACKTRACK_LIMIT => limits.0 = ini_long_value(value) as u32,
+        RECURSION_LIMIT => limits.1 = ini_long_value(value) as u32,
+        JIT if !cfg!(target_os = "wasi") => limits.2 = ini_jit_value(value),
+        _ => {}
+    }
+}
+
+#[inline(never)]
+fn lookup_limits(vm: &Vm) -> MatchLimits {
+    (
+        ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
+        ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
+        ini_jit(vm),
+    )
 }
 
 #[inline(never)]
@@ -1143,7 +1180,7 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
             let (index, cached) =
                 g.probe_match(pce, MatchSubject::String(subject), options, 0, |r| *r);
             let mut run = Self::default();
-            match cached {
+            let mut first = match cached {
                 Some(ShortResult::Miss) => return Some(run),
                 Some(ShortResult::Spans { offsets, len }) => {
                     if callback && pce.capture_count != 0 {
@@ -1155,35 +1192,52 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
                     }
                     return Some(run);
                 }
-                _ => {}
-            }
+                Some(ShortResult::Captures(hit)) => {
+                    let [a, b, ..] = hit.offsets;
+                    Some([usize::from(a), usize::from(b)])
+                }
+                _ => None,
+            };
             let mut matcher = Matcher::with_context(pce, subject, g.mctx);
-            let mut rc = matcher.first(0, options);
             let mut end = 0;
             let mut marked = false;
-            while rc > 0 {
+            loop {
+                // A saved first search excludes MARK. Only consult native
+                // match data after a live search has overwritten it.
+                let [a, b] = if let Some(pair) = first.take() {
+                    pair
+                } else {
+                    let rc = if run.len == 0 {
+                        matcher.first(0, options)
+                    } else {
+                        matcher.next(end)
+                    };
+                    if rc == PCRE2_ERROR_NOMATCH {
+                        break;
+                    }
+                    if rc <= 0 {
+                        return None;
+                    }
+                    marked |= matcher.md.has_mark();
+                    let ov = matcher.md.ov(rc);
+                    [ov[0], ov[1]]
+                };
                 // A limited replacement stops after the same lookahead as
                 // replace_impl. A prefix cannot stand in for a complete run.
                 if run.len == limit {
                     return Some(run);
                 }
-                let ov = matcher.md.ov(rc);
                 // Empty matches require an anchored retry. Leave those and
                 // unusual spans (including reversed offsets) to replace_impl.
-                if ov[0] < end || ov[1] <= ov[0] || ov[1] > subject.len() {
+                if a < end || b <= a || b > subject.len() {
                     return None;
                 }
-                marked |= matcher.md.has_mark();
                 if callback && (marked || pce.capture_count != 0) {
                     return None;
                 }
-                *run.pairs.get_mut(run.len)? = [T::try_from(ov[0]).ok()?, T::try_from(ov[1]).ok()?];
+                *run.pairs.get_mut(run.len)? = [T::try_from(a).ok()?, T::try_from(b).ok()?];
                 run.len += 1;
-                end = ov[1];
-                rc = matcher.next(end);
-            }
-            if rc != PCRE2_ERROR_NOMATCH {
-                return None;
+                end = b;
             }
             if let Some(i) = index
                 && !marked
@@ -1439,7 +1493,7 @@ pub(crate) fn fast_preg_match_matches(
             MatchSubject::Bytes(subject),
             options,
             start_offset as usize,
-            |r| *r,
+            |r| r.for_captures(pce),
         );
         Some((pce.clone(), g.mctx, options, index, cached))
     })?;
@@ -1511,7 +1565,9 @@ impl<'a> Matcher<'a> {
             let g = &mut g.matches;
             let context = apply_match_limits(vm, g);
             let (index, first) =
-                g.probe_match(pce, MatchSubject::String(subject), options, start, |r| *r);
+                g.probe_match(pce, MatchSubject::String(subject), options, start, |r| {
+                    r.for_captures(pce)
+                });
             let mut matcher = Self::with_context(pce, subject, context);
             match first {
                 Some(ShortResult::Miss) => return (matcher, PCRE2_ERROR_NOMATCH, None),
@@ -1703,12 +1759,45 @@ fn offset_pair(vm: &Vm, s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -
             Zval::Arr(pair)
         });
     }
+    matched_pair(s, a, b)
+}
+
+#[inline]
+fn matched_pair(s: &[u8], a: usize, b: usize) -> Zval {
     Zval::arr(ZArray::from_exact_values(
         [substr(s, a, b), Zval::Long(a as i64)].into_iter(),
     ))
 }
 
+#[inline]
 fn subpat_array(
+    vm: &Vm,
+    s: &[u8],
+    ov: &[usize],
+    names: Option<&[Option<ZStr>]>,
+    num_subpats: usize,
+    mark: Option<Vec<u8>>,
+    flags: i64,
+) -> ZArray {
+    // Capture zero always participated. Build its bucket and optional
+    // offset pair directly when no other entries will be published. Each
+    // invocation gets fresh arrays that can escape through the callback.
+    if let [a, b] = *ov
+        && mark.is_none()
+        && (num_subpats == 1 || flags & PREG_UNMATCHED_AS_NULL == 0)
+    {
+        return ZArray::from_exact_values(std::iter::once_with(|| {
+            if flags & PREG_OFFSET_CAPTURE != 0 {
+                matched_pair(s, a, b)
+            } else {
+                substr(s, a, b)
+            }
+        }));
+    }
+    capture_groups(vm, s, ov, names, num_subpats, mark, flags)
+}
+
+fn capture_groups(
     vm: &Vm,
     s: &[u8],
     ov: &[usize],
@@ -1739,11 +1828,6 @@ fn subpat_array(
             match_value(s, a, b, unmatched_as_null)
         }
     };
-    // Capture zero is always numeric, even when every optional named
-    // group was omitted. Initialize the sole bucket without a name scan.
-    if len == 1 && mark.is_none() {
-        return ZArray::from_exact_values(std::iter::once_with(|| value(offsets(0))));
-    }
     // An optional named group beyond the last published capture does not
     // make the result mixed. Otherwise start with a hash table so capture
     // zero and any leading numeric groups never need to move from packed
