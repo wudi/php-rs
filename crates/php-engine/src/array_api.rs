@@ -243,39 +243,52 @@ impl super::ArrayHandle {
         produce: impl FnOnce() -> Zval,
         can_release: impl FnOnce(&Zval) -> bool,
     ) -> bool {
-        let pos = {
-            let body = self.body.borrow();
-            // A copy restores lookup during a sort, invalidating a miss.
-            if body.storage_flags.get() & 1 != 0 {
-                return false;
-            }
-            let pos = body.find_pos(&key);
-            if pos.is_some_and(|p| !can_release(body.val_slot(p))) {
-                return false;
-            }
-            pos
+        let body = self.body.borrow();
+        // A copy restores lookup during a sort, invalidating a miss.
+        if body.storage_flags.get() & 1 != 0 {
+            return false;
+        }
+        // An empty copy becomes packed even if the source still has an index.
+        let probe = if body.n_live == 0 {
+            Err(None)
+        } else {
+            body.probe_write(&key)
         };
+        if let Ok(pos) = probe
+            && !can_release(body.val_slot(pos))
+        {
+            return false;
+        }
+        let inserting = probe.is_err();
         let value = produce();
-        if let Some(pos) = pos {
-            let displaced = {
-                let mut body = Self::make_mut(self).body.borrow_mut();
-                body.note_val(&value);
-                body.val_slot_mut_known(pos).displace(value)
-            };
-            drop(displaced);
-        } else if Self::strong_count(self) > 1 {
-            *self = Self::new_with(|| {
-                let mut copy = self.body.borrow().copy(Self::as_ptr(self), true);
-                copy.insert_missing(key, value);
+        let assign = |table: &mut ArrayBody| match probe {
+            Ok(pos) => {
+                table.note_val(&value);
+                Some(table.val_slot_mut_known(pos).displace(value))
+            }
+            Err(vacant) => {
+                table.insert_probed(key, value, vacant);
+                None
+            }
+        };
+        let displaced = if Self::strong_count(self) > 1 {
+            // Keep the source borrowed until its buckets and index have been
+            // duplicated. The copy can consume the original probe directly.
+            let mut old = None;
+            let copy = Self::new_with(|| {
+                let mut copy = body.copy(Self::as_ptr(self), inserting);
+                old = assign(&mut copy);
                 ZArray::from_body(copy)
             });
+            drop(body);
+            *self = copy;
+            old
         } else {
             // Detaching weak handles moves the table without duplicating it.
-            Self::make_mut(self)
-                .body
-                .borrow_mut()
-                .insert_missing(key, value);
-        }
+            drop(body);
+            assign(&mut Self::make_mut(self).body.borrow_mut())
+        };
+        drop(displaced);
         true
     }
 

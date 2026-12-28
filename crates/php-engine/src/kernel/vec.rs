@@ -893,22 +893,29 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// A stack frame can release every kind of owner in one ordered walk.
-/// Unlike property cleanup, there is no store borrow to end at the first
-/// final release. Let each drop test its own count exactly once.
+/// Return short scalar frames without entering the destructor loop. The
+/// permanent string tags adjoin the scalar tags and carry no count either.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    // Short frames also have temporary slots. Skip whole unused groups,
-    // then trim the last partial group so the owner loop never writes
-    // back an already undefined tail. Dense argument lists need only
-    // the last tag check.
-    let mut live = slots;
-    if let [prefix @ .., Zval::Undef] = live {
-        live = skip_undef_groups(prefix);
-        while let [prefix @ .., Zval::Undef] = live {
-            live = prefix;
+    // Only skip complete groups. The forward walk clears any partial group
+    // along with the live slots, without a second backwards tag scan.
+    let live = match slots {
+        [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
+        _ => slots,
+    };
+    for (index, first) in live.iter_mut().enumerate() {
+        if !scalar_slot(first) && !matches!(first, Zval::Str(s) if s.counted().is_none()) {
+            return reset_stack_owners(&mut live[index..]);
         }
+        // SAFETY: neither a scalar nor a permanent string owns storage.
+        unsafe { ptr::write(first, Zval::Undef) };
     }
+}
+
+/// Establish the unwind guard at the first owner. Keeping the destructor
+/// calls here lets scalar returns avoid saving the loop state across calls.
+#[inline(never)]
+fn reset_stack_owners(live: &mut [Zval]) {
     reset_slot_owners::<true>(live, |_, _| {});
 }
 

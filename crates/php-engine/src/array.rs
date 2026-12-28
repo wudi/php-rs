@@ -617,7 +617,17 @@ impl ArrayBody {
             } else {
                 self.flags.get() & Self::VALUE_FLAGS
             }),
-            ip: if empty { 0 } else { self.ip },
+            // array_dup rewinds an exhausted mutable cursor before the
+            // separating write can make the old end position live again.
+            ip: if empty
+                || (self.ip != 0
+                    && self.ip as usize >= self.data.len()
+                    && !self.has_flag(Self::IMMUTABLE))
+            {
+                0
+            } else {
+                self.ip
+            },
             generation: self.generation,
             iter_id: Cell::new(self.iter_id()),
             shrink_gen: self.shrink_gen,
@@ -696,14 +706,24 @@ impl Drop for ArrayBody {
             return;
         }
         let nested = self.has_flag(Self::MAY_HAVE_NESTED_ARR);
-        let mut rest = match &mut self.data {
-            ArrayData::Packed(slots) if !nested || slots.is_empty() => return,
-            ArrayData::Packed(slots) => DropIter::Packed(std::mem::take(slots).into_iter()),
+        // Most child arrays are shared or leaves. Keep the concrete cursor
+        // through that walk and only materialize a suspended parent if a
+        // final release actually needs iterative descent.
+        match &mut self.data {
+            ArrayData::Packed(slots) if !nested || slots.is_empty() => {}
+            ArrayData::Packed(slots) => {
+                let mut rest = std::mem::take(slots).into_iter();
+                if let Some(child) = DropIter::next_packed(&mut rest) {
+                    DropIter::Packed(rest).drop_nested(child);
+                }
+            }
             // Keep the index alive until the last bucket has been released.
-            ArrayData::Hash(buckets, _) => DropIter::Hash(std::mem::take(buckets).into_iter()),
-        };
-        if let Some(child) = rest.next_deep_child() {
-            rest.drop_nested(child);
+            ArrayData::Hash(buckets, _) => {
+                let mut rest = std::mem::take(buckets).into_iter();
+                if let Some(child) = DropIter::next_hash(&mut rest) {
+                    DropIter::Hash(rest).drop_nested(child);
+                }
+            }
         }
     }
 }
@@ -717,18 +737,29 @@ enum DropIter {
 impl DropIter {
     /// Release in bucket order, stopping only at a final, potentially
     /// nested child. Recheck the count for every occurrence of an alias.
+    #[inline(always)]
+    fn release(slot: ArraySlot<Zval>) -> Option<ArrayHandle> {
+        let child = slot.release_except_array()?;
+        (ArrayHandle::strong_count(&child) == 1 && !child.body.is_leaf()).then_some(child)
+    }
+
     #[inline]
+    fn next_packed(slots: &mut crate::owned_vec::IntoIter<ArraySlot<Zval>>) -> Option<ArrayHandle> {
+        slots.find_map(Self::release)
+    }
+
+    #[inline]
+    fn next_hash(buckets: &mut crate::owned_vec::IntoIter<Bucket>) -> Option<ArrayHandle> {
+        buckets.find_map(|Bucket { key, val }| {
+            drop(key);
+            Self::release(val)
+        })
+    }
+
     fn next_deep_child(&mut self) -> Option<ArrayHandle> {
-        let release = |slot: ArraySlot<Zval>| {
-            let child = slot.release_except_array()?;
-            (ArrayHandle::strong_count(&child) == 1 && !child.body.is_leaf()).then_some(child)
-        };
         match self {
-            Self::Packed(slots) => slots.find_map(release),
-            Self::Hash(buckets) => buckets.find_map(|Bucket { key, val }| {
-                drop(key);
-                release(val)
-            }),
+            Self::Packed(slots) => Self::next_packed(slots),
+            Self::Hash(buckets) => Self::next_hash(buckets),
         }
     }
 
@@ -1572,8 +1603,8 @@ impl ArrayBody {
         self.find_zstr_pos(key).ok_or(None)
     }
 
-    /// Called under the same exclusive borrow as the probe. Growing the
-    /// bucket vector alone leaves the index and existing positions intact.
+    /// The probe must describe this index or its unchanged COW copy. Growing
+    /// the bucket vector alone leaves the index and existing positions intact.
     #[inline]
     fn insert_probed(&mut self, key: Key, value: Zval, vacant: Option<index::Vacancy>) -> usize {
         let Some(vacant) = vacant else {
@@ -1672,7 +1703,6 @@ impl ArrayBody {
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
         if let Key::Int(i) = k {
-            self.bump_next_free(i);
             if let ArrayData::Packed(slots) = &self.data
                 && i >= 0
             {
@@ -1689,7 +1719,11 @@ impl ArrayBody {
                     }
                     slots.push(ArraySlot::new(value));
                     self.n_live += 1;
-                    return slots.len() - 1;
+                    // add_to_packed sets both counters to h + 1, even if
+                    // an empty COW copy inherited a larger append index.
+                    self.next_free = slots.len() as i64;
+                    self.next_free_present = true;
+                    return i as usize;
                 }
                 // Conversion compacts holes, but a full packed allocation
                 // still doubles its logical capacity before conversion.
@@ -1697,6 +1731,7 @@ impl ArrayBody {
                     self.set_bucket_capacity(slots.len() + 1);
                 }
             }
+            self.bump_next_free(i);
         }
         self.convert_to_hash();
         self.hash_insert_new(k, value)
@@ -3361,6 +3396,57 @@ mod escaping_bucket_tests {
         assert!(owner.try_set_shared_releasable(Key::Int(9), || Zval::Null, |_| panic!()));
         assert!(weak.upgrade().is_none());
         assert_eq!(owner.next_index(), 10);
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn shared_writes_preserve_probe_chains_across_holes_and_compaction() {
+        let _request = crate::RequestGuard::begin();
+        // Force a cluster wrapping past slot zero in the initial index.
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("field{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 15 == 15)
+            .take(10)
+            .collect();
+        for count in [1, 5, 8] {
+            let mut table = ZArray::new();
+            for (i, key) in keys[..count].iter().enumerate() {
+                table.set(Key::Str(key.clone()), Zval::Long(i as i64));
+            }
+            table.remove(&Key::Str(keys[0].clone()));
+            let original = ArrayHandle::new(table);
+            for i in [0, count - 1, count] {
+                let mut owner = original.clone();
+                assert!(owner.try_set_shared_releasable(
+                    Key::Str(keys[i].clone()),
+                    || Zval::Long(99),
+                    |_| true,
+                ));
+                assert_eq!(original.len(), count - 1);
+                assert!(original.find_zstr_pos(&keys[0]).is_none());
+                let replace = i > 0 && i < count;
+                assert_eq!(owner.len(), count - usize::from(replace));
+                for (j, key) in keys[..=count].iter().enumerate() {
+                    let expected = if j == i {
+                        Some(99)
+                    } else if j > 0 && j < count {
+                        Some(j as i64)
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        owner.query_str(key.as_bytes(), |v| match v {
+                            Zval::Long(n) => *n,
+                            _ => unreachable!(),
+                        }),
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(all(
