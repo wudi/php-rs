@@ -12,7 +12,7 @@ use crate::zval::Zval;
 
 /// Both headers (SCR1, SCR3) have at least SCR4 bytes. Leave the original
 /// operands intact on fallthrough for transferred buffers and long inputs.
-fn emit_inline_bytes(a: &mut Assembler, equal: Label, different: Label) {
+fn emit_inline_bytes(a: &mut Assembler, suffix: bool, equal: Label, different: Label) {
     use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
     let fallback = a.label();
     a.cmp_w_imm(MJ_SCR4, 64);
@@ -26,6 +26,12 @@ fn emit_inline_bytes(a: &mut Assembler, equal: Label, different: Label) {
         a.cmp_w_imm(MJ_SCR5, BUFFER_BIN as u16);
         a.b_cond(Cond::Eq, fallback);
     }
+    if suffix {
+        // SCR2 holds the zero-extended haystack length. Adjust the base
+        // only after checking both real headers for transferred buffers.
+        a.sub(MJ_SCR2, MJ_SCR2, MJ_SCR4);
+        a.add(MJ_SCR1, MJ_SCR1, MJ_SCR2);
+    }
     a.add_imm(ARG2, MJ_SCR1, HEADER_SIZE as u16);
     a.add_imm(ARG3, MJ_SCR3, HEADER_SIZE as u16);
     a.mov(ARG4, MJ_SCR4);
@@ -35,25 +41,76 @@ fn emit_inline_bytes(a: &mut Assembler, equal: Label, different: Label) {
     a.bind(fallback);
 }
 
-/// Borrow both operands until the surrounding builtin span consumes its
-/// temporaries. Non-string arguments still require PHP argument handling.
-pub(super) fn emit_string_prefix(a: &mut Assembler, abi: &ZvalAbi, abort: Label) -> Label {
+/// Compare one length-checked word. SCR1 is the header, SCR2 the full
+/// length for a suffix. A transferred buffer still needs the original pair.
+fn emit_literal_word(a: &mut Assembler, text: &[u8], suffix: bool, fallback: Label) {
+    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+    a.ldrb(
+        MJ_SCR4,
+        MJ_SCR1,
+        std::mem::offset_of!(PhpStringHeader, bin) as u32,
+    );
+    a.cmp_w_imm(MJ_SCR4, BUFFER_BIN as u16);
+    a.b_cond(Cond::Eq, fallback);
+    if suffix {
+        a.add(MJ_SCR1, MJ_SCR1, MJ_SCR2);
+        a.sub_imm(MJ_SCR1, MJ_SCR1, text.len() as u16);
+    }
+    let mut bytes = [0; 8];
+    bytes[..text.len()].copy_from_slice(text);
+    let value = u64::from_le_bytes(bytes);
+    match text.len() {
+        1 => a.ldrb(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
+        2 => a.ldrh(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
+        4 => a.ldr_w(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
+        8 => a.ldr(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
+        _ => unreachable!(),
+    }
+    if text.len() == 8 {
+        a.mov_imm64(MJ_SCR5, value);
+        a.cmp(MJ_SCR4, MJ_SCR5);
+    } else {
+        a.cmp_u32(MJ_SCR4, value as u32, MJ_SCR5);
+    }
+}
+
+/// Borrow ARG0 and ARG1 until the surrounding span consumes its inputs.
+/// All misses preserve both pointers, even when the target aliases scratch
+/// registers with the argument registers used by the byte comparator.
+pub(super) fn emit_string_edge(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    suffix: bool,
+    needle: Option<&[u8]>,
+    abort: Label,
+) -> Label {
+    use crate::kernel::string::PhpStringHeader;
+    const LEN: u32 = std::mem::offset_of!(PhpStringHeader, len) as u32;
     let yes = a.label();
     let no = a.label();
     let done = a.label();
     let fallback = a.label();
-    for (arg, header) in [(ARG0, MJ_SCR1), (ARG1, MJ_SCR3)] {
-        a.ldrb(MJ_SCR0, arg, 0);
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.ldrb(MJ_SCR0, ARG0, 0);
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
+    a.b_cond(Cond::Hs, abort);
+    a.ldr(MJ_SCR1, ARG0, 8);
+    a.ldr_w(MJ_SCR2, MJ_SCR1, LEN);
+    if let Some(bytes) = needle.filter(|s| matches!(s.len(), 1 | 2 | 4 | 8)) {
+        a.cmp_w_imm(MJ_SCR2, bytes.len() as u16);
+        a.b_cond(Cond::Lo, no);
+        emit_literal_word(a, bytes, suffix, fallback);
+        a.b_cond(Cond::Ne, no);
+    } else {
+        a.ldrb(MJ_SCR0, ARG1, 0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
         a.b_cond(Cond::Hs, abort);
-        a.ldr(header, arg, 8);
+        a.ldr(MJ_SCR3, ARG1, 8);
+        a.ldr_w(MJ_SCR4, MJ_SCR3, LEN);
+        a.cmp_w(MJ_SCR4, MJ_SCR2);
+        a.b_cond(Cond::Hi, no);
+        emit_inline_bytes(a, suffix, yes, no);
+        a.b(fallback);
     }
-    a.ldr_w(MJ_SCR4, MJ_SCR3, 16);
-    a.ldr_w(MJ_SCR5, MJ_SCR1, 16);
-    a.cmp_w(MJ_SCR4, MJ_SCR5);
-    a.b_cond(Cond::Hi, no);
-    emit_inline_bytes(a, yes, no);
-    a.b(fallback);
     a.bind(yes);
     a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
     a.b(done);
@@ -78,37 +135,14 @@ fn emit_string_literal_eq(a: &mut Assembler, literal: &Zval, equal: Label) {
     // The length guard makes a load of exactly this width safe. Compare
     // binary literals without a second header probe or a byte-loop call.
     if matches!(text.len(), 1 | 2 | 4 | 8) {
-        use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
         let fallback = a.label();
-        a.ldrb(
-            MJ_SCR4,
-            MJ_SCR1,
-            std::mem::offset_of!(PhpStringHeader, bin) as u32,
-        );
-        a.cmp_w_imm(MJ_SCR4, BUFFER_BIN as u16);
-        a.b_cond(Cond::Eq, fallback);
-        let mut bytes = [0; 8];
-        bytes[..text.len()].copy_from_slice(text.as_bytes());
-        let value = u64::from_le_bytes(bytes);
-        match text.len() {
-            1 => a.ldrb(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
-            2 => a.ldrh(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
-            4 => a.ldr_w(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
-            8 => a.ldr(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32),
-            _ => unreachable!(),
-        }
-        if text.len() == 8 {
-            a.mov_imm64(MJ_SCR5, value);
-            a.cmp(MJ_SCR4, MJ_SCR5);
-        } else {
-            a.cmp_u32(MJ_SCR4, value as u32, MJ_SCR5);
-        }
+        emit_literal_word(a, text.as_bytes(), false, fallback);
         a.b_cond(Cond::Eq, equal);
         a.b(different);
         a.bind(fallback);
     } else if text.len() <= 64 {
         a.mov_imm64(MJ_SCR4, text.len() as u64);
-        emit_inline_bytes(a, equal, different);
+        emit_inline_bytes(a, false, equal, different);
     }
     a.mov(ARG0, MJ_SCR0);
     a.mov(ARG1, MJ_SCR1);
@@ -309,7 +343,7 @@ pub(super) fn emit_strict_identity(
     a.ldr_w(MJ_SCR5, MJ_SCR3, 16);
     a.cmp_w(MJ_SCR4, MJ_SCR5);
     a.b_cond(Cond::Ne, lbl_ne);
-    emit_inline_bytes(a, lbl_eq, lbl_ne);
+    emit_inline_bytes(a, false, lbl_eq, lbl_ne);
     a.mov(ARG0, MJ_SCR0);
     a.mov(ARG1, MJ_SCR1);
     a.mov(ARG2, MJ_SCR2);

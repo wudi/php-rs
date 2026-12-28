@@ -5,7 +5,7 @@ use super::{
     MJ_SCR2, MJ_SCR3, MJ_SLOTS, MJ_VM, OFF_ARG_PTRS, OFF_INT_ARG, OFF_SCRATCH_ZVAL, Op, Opcode,
     Operand, RET0, RET1, SP, VirtualArg, Vm, Zval, ZvalAbi, emit_guard_scalar_slot,
     emit_integer_argument, emit_operand_ptr, emit_retain_plain, emit_varg_ptr,
-    request::emit_scalar_inputs,
+    identity::emit_string_edge, request::emit_scalar_inputs,
 };
 use crate::jit::abi;
 
@@ -103,6 +103,70 @@ impl TrimMask<'_> {
     }
 }
 
+pub(super) fn literal_needle(arg: VirtualArg, literals: &[Zval]) -> Option<&[u8]> {
+    let VirtualArg::Op(Operand::Const(i)) = arg else {
+        return None;
+    };
+    let Zval::Str(s) = literals.get(i as usize)? else {
+        return None;
+    };
+    Some(s.as_bytes())
+}
+
+/// ClassEntryData is embedded in the class allocation. Anchor its name
+/// to the probed id offset so the Rc header and outer struct can vary.
+fn class_name_offset(abi: &ZvalAbi) -> Option<u32> {
+    use crate::class::ClassEntryData;
+    use std::mem::offset_of;
+    let data = abi
+        .ce_rc_id_off
+        .checked_sub(offset_of!(ClassEntryData, id) as u32)?;
+    let name = data + offset_of!(ClassEntryData, name) as u32;
+    (abi.zobj_fast_layout && abi.fast_rc_at_zero && name.is_multiple_of(8) && name < 4096)
+        .then_some(name)
+}
+
+/// A class name is a borrowed ZStr. Read only its initialized flag byte
+/// and header pointer and acquire a separate owner for the result.
+fn emit_class_name(a: &mut Assembler, abi: &ZvalAbi, name: u32, miss: Label) {
+    a.ldrb(MJ_SCR0, ARG3, 0);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(MJ_SCR3, ARG3, 8);
+    a.ldr(MJ_SCR3, MJ_SCR3, abi.zobj_rc_delta + abi.zobj_ce_off);
+    a.ldrb(RET0, MJ_SCR3, name);
+    a.ldr(RET1, MJ_SCR3, name + 8);
+    emit_retain_plain(a, abi, 0xffff);
+}
+
+fn emit_edge_probe(
+    a: &mut Assembler,
+    vm: &Vm<'_>,
+    args: &[VirtualArg],
+    suffix: bool,
+    literals: &[Zval],
+) -> Label {
+    let fallback = a.label();
+    let restore = a.label();
+    emit_scalar_inputs(a, vm, args, fallback);
+    // ARG3 and ARG4 alias scratch on SysV. Save both pointers in the
+    // comparator's input registers and restore them only on a miss.
+    a.mov(ARG0, ARG3);
+    a.mov(ARG1, ARG4);
+    let done = emit_string_edge(
+        a,
+        ZvalAbi::get(),
+        suffix,
+        literal_needle(args[1], literals),
+        restore,
+    );
+    a.bind(restore);
+    a.mov(ARG3, ARG0);
+    a.mov(ARG4, ARG1);
+    a.bind(fallback);
+    done
+}
+
 /// Integer division, single-byte ordinals and unchanged trims need no
 /// allocation or conversion. Keep the argument registers intact until
 /// every guard succeeds so the borrowed builtin can handle other inputs.
@@ -114,6 +178,34 @@ fn emit_scalar_builtin(
     literals: &[Zval],
 ) -> Option<Label> {
     use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+    let abi = ZvalAbi::get();
+    if matches!(
+        builtin,
+        FastBuiltin::StrStartsWith | FastBuiltin::StrEndsWith
+    ) && args.len() == 2
+    {
+        return Some(emit_edge_probe(
+            a,
+            vm,
+            args,
+            builtin == FastBuiltin::StrEndsWith,
+            literals,
+        ));
+    }
+    if builtin == FastBuiltin::GetClass && args.len() == 1 {
+        let name = class_name_offset(abi)?;
+        let fallback = a.label();
+        let done = a.label();
+        emit_scalar_inputs(a, vm, args, fallback);
+        a.mov_imm64(MJ_SCR0, vm.safepoint.as_ptr() as u64);
+        a.ldrb(MJ_SCR0, MJ_SCR0, 0);
+        a.cbnz_w(MJ_SCR0, fallback);
+        emit_class_name(a, abi, name, fallback);
+        a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
+        a.b(done);
+        a.bind(fallback);
+        return Some(done);
+    }
     let trim = match (builtin, args) {
         (FastBuiltin::Ord, [_]) | (FastBuiltin::Intdiv, [_, _]) => None,
         (FastBuiltin::Trim | FastBuiltin::Ltrim | FastBuiltin::Rtrim, [_]) => {
@@ -136,7 +228,6 @@ fn emit_scalar_builtin(
         }
         _ => return None,
     };
-    let abi = ZvalAbi::get();
     let fallback = a.label();
     let done = a.label();
     emit_scalar_inputs(a, vm, args, fallback);
@@ -285,6 +376,114 @@ mod tests {
         EmitMode, PinnedTables, VirtualInterOp, analyze_inlined_leaf_calls,
         analyze_virtual_builtin_calls, analyze_virtual_user_calls, collect_jump_targets,
     };
+
+    /// Exercise the generated probe without the Rust fallback masking misses.
+    /// Status 2 indicates a damaged argument packet on the fallback edge.
+    fn scalar_probe(
+        vm: &Vm<'_>,
+        builtin: FastBuiltin,
+    ) -> extern "C" fn(&Vm<'_>, &[Zval; 2], &mut Zval) -> usize {
+        use crate::jit::arch::{MJ_THIS, align_frame_size};
+        let frame = align_frame_size(OFF_SCRATCH_ZVAL + 16);
+        let args = [
+            VirtualArg::Op(Operand::Cv(0)),
+            VirtualArg::Op(Operand::Cv(1)),
+        ];
+        let n = if builtin == FastBuiltin::GetClass {
+            1
+        } else {
+            2
+        };
+        let mut a = Assembler::new();
+        a.emit_func_prologue(frame);
+        a.mov(MJ_VM, ARG0);
+        a.mov(MJ_SLOTS, ARG1);
+        a.mov(MJ_THIS, ARG2);
+        let exit = a.label();
+        let done = emit_scalar_builtin(&mut a, vm, builtin, &args[..n], &[]).unwrap();
+        a.mov_imm64(RET0, 2);
+        a.cmp(ARG3, MJ_SLOTS);
+        a.b_cond(Cond::Ne, exit);
+        if n == 2 {
+            a.slot_addr(MJ_SCR3, MJ_SLOTS, 1);
+            a.cmp(ARG4, MJ_SCR3);
+            a.b_cond(Cond::Ne, exit);
+        }
+        a.mov_imm64(RET0, 0);
+        a.b(exit);
+        a.bind(done);
+        a.load_scratch(RET0, RET1);
+        a.stp(RET0, RET1, MJ_THIS, 0);
+        a.mov_imm64(RET0, 1);
+        a.bind(exit);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: This wrapper takes a VM, two readable slots and an undef
+        // output slot. Tests keep that VM and its code lease alive throughout.
+        unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn native_edges_bound_reads_and_preserve_borrowed_inputs() {
+        use crate::zval::ZStr;
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let text = |bytes: &[u8]| Zval::Str(ZStr::from_slice(bytes));
+        for builtin in [FastBuiltin::StrStartsWith, FastBuiltin::StrEndsWith] {
+            let probe = scalar_probe(&vm, builtin);
+            let hay: Vec<u8> = (0..73).map(|i| (i * 31) as u8).collect();
+            for len in 0..=65 {
+                let mut needle = if builtin == FastBuiltin::StrStartsWith {
+                    hay[..len].to_vec()
+                } else {
+                    hay[hay.len() - len..].to_vec()
+                };
+                for hit in [true, false] {
+                    if !hit {
+                        if len == 0 {
+                            continue;
+                        }
+                        needle[len - 1] ^= 1;
+                    }
+                    let mut out = Zval::Undef;
+                    let status = probe(&vm, &[text(&hay), text(&needle)], &mut out);
+                    assert_eq!(status, usize::from(len <= 64), "length {len}");
+                    if status == 1 {
+                        assert!(matches!(out, Zval::Bool(v) if v == hit));
+                    } else {
+                        assert!(out.is_undef());
+                    }
+                }
+            }
+            let mut out = Zval::Undef;
+            assert_eq!(probe(&vm, &[text(b"x"), Zval::Null], &mut out), 0);
+            assert_eq!(probe(&vm, &[Zval::Null, text(b"x")], &mut out), 0);
+            assert!(out.is_undef());
+        }
+    }
+
+    #[test]
+    fn native_class_name_returns_an_independent_string_owner() {
+        use crate::{object::ZObj, zval::ZStr};
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let probe = scalar_probe(&vm, FastBuiltin::GetClass);
+        let ce = vm.find_class_noload(b"stdclass").unwrap();
+        let count = ce.name.rc_count();
+        let obj = ZObj::new_unregistered_for_probe(ce.clone(), vec![]);
+        let mut out = Zval::Undef;
+        assert_eq!(probe(&vm, &[Zval::Obj(obj), Zval::Null], &mut out), 1);
+        assert!(matches!(&out, Zval::Str(name) if ZStr::ptr_eq(name, &ce.name)));
+        assert_eq!(
+            ce.name.rc_count(),
+            count + usize::from(ce.name.counted().is_some())
+        );
+        drop(out);
+        assert_eq!(ce.name.rc_count(), count);
+        let mut out = Zval::Undef;
+        assert_eq!(probe(&vm, &[Zval::Long(1), Zval::Null], &mut out), 0);
+        assert!(out.is_undef());
+    }
 
     #[test]
     fn trim_guards_cover_all_bytes_on_the_native_backend() {

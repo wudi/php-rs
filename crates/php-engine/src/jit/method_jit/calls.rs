@@ -9,10 +9,10 @@ use super::{
     OFF_CALLEE_THIS, OFF_FE_ITERS, OFF_FL_LINK, OFF_PREV_CLOSURE, OFF_SAVED_SP, OFF_SCRATCH_ZVAL,
     Op, Operand, OutsideMask, PinnedTables, RET0, RET1, Reg, SP, SlowSite, UserCallArm,
     UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualInterOp, VirtualUserCall,
-    Vm, Zval, ZvalAbi, array_predicate, emit_byte_table, emit_called_class,
-    emit_drop_slot_already_guarded, emit_guard_plain_value, emit_guard_scalar_slot,
-    emit_leaf_capacity, emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain,
-    emit_store_undef, emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
+    Vm, Zval, ZvalAbi, array_predicate, emit_called_class, emit_drop_slot_already_guarded,
+    emit_guard_plain_value, emit_guard_scalar_slot, emit_leaf_capacity,
+    emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain, emit_store_undef,
+    emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
     is_inline_literal_copyable, jit_builtin_test, jit_new_initialized_obj, jit_new_plain_obj,
     jit_note_obj_possible_root, load_fi_or_depth, make_dtor_exit, make_slow, method_stubs,
     plain_tag_mask, stack_header,
@@ -1074,8 +1074,8 @@ pub(super) fn emit_virtual_user_call(
         // Check the tail here and the live VM inside the operation's bridge.
         emit_leaf_capacity(a, ucall.arms[0].callee_num_slots, miss);
         match leaf {
-            BuiltinLeaf::Table(builtin, table) => {
-                emit_byte_table::<true>(a, *builtin, *table, ucall.args[0], miss);
+            BuiltinLeaf::Table(table) => {
+                table.emit::<true>(a, ucall.args[0], miss);
             }
             BuiltinLeaf::Test(plan) => {
                 a.mov(ARG0, MJ_VM);

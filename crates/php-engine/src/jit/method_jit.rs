@@ -23,7 +23,9 @@
 mod array_dim;
 mod array_predicate;
 mod assertions;
+mod builtin_call;
 mod builtins;
+mod byte_table;
 mod calls;
 mod guarded_read;
 mod identity;
@@ -34,9 +36,11 @@ mod returns;
 mod stubs;
 
 use assertions::{assertion_sends, assertion_target};
+use builtin_call::emit_virtual_builtin_call;
 use builtins::{emit_builtin_inputs, emit_fast_builtin, emit_final_arithmetic, emit_split_first};
+use byte_table::{ByteTable, constant_byte_table};
 use calls::{emit_virtual_user_call, temporary_send_mask};
-use identity::{emit_strict_identity, emit_string_match, emit_string_prefix};
+use identity::{emit_strict_identity, emit_string_match};
 use leaf::{
     InlinedLeafCall, analyze_inlined_leaf_calls, emit_inlined_leaf_call, emit_leaf_capacity,
     emit_leaf_guard,
@@ -55,20 +59,18 @@ use super::abi::{
     jit_append_string, jit_append_string_tmp, jit_array_count, jit_array_key_exists,
     jit_array_pop_this_prop, jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly,
     jit_assign_static_prop, jit_binary_arith, jit_bind_lexical, jit_bind_static_closure,
-    jit_bind_static_frameless, jit_byte_table, jit_call_builtin_direct, jit_called_scope,
-    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim,
-    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
-    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
-    jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name, jit_fetch_constant,
-    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
-    jit_func_num_args, jit_init_array, jit_instanceof_ce, jit_instanceof_dynamic,
-    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
-    jit_note_obj_possible_root, jit_note_overflow_at, jit_reference_matches,
-    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_starts_with,
-    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
-    jit_substr_compare, jit_type_check_slow, jit_unset_dim, jit_unset_obj_dim_pic,
+    jit_bind_static_frameless, jit_called_scope, jit_case_dispatch, jit_cast_plain,
+    jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
+    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
+    jit_exec_op_slow, jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline,
+    jit_fe_finish_inline, jit_fe_free_framed, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
+    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_frameless_materialize, jit_func_num_args, jit_init_array,
+    jit_instanceof_ce, jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim,
+    jit_new_initialized_obj, jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
+    jit_reference_matches, jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op,
+    jit_scalar_cmp, jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long,
+    jit_type_check_slow, jit_unset_dim, jit_unset_obj_dim_pic,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -480,7 +482,7 @@ struct VirtualBuiltinCall {
     dispatch: BuiltinDispatch,
     args: Vec<VirtualArg>,
     preg_matches_cv: Option<u32>,
-    byte_table: Option<*const [u8; 256]>,
+    byte_table: Option<ByteTable>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
     nested_user_call: Option<Box<VirtualUserCall>>,
@@ -5872,135 +5874,6 @@ fn capture_run(
     (count >= 2).then_some((count, references))
 }
 
-/// A positional send consumes its TMP. Slot allocation can therefore reuse
-/// it for the next constant and the final result. Read each constant at its
-/// send site, before the ordinary virtual-call analysis requires distinct TMPs.
-fn constant_byte_table(
-    oa: &OpArray,
-    scope: Option<ClassId>,
-    builtin: FastBuiltin,
-    init: usize,
-    targets: &[bool],
-) -> Option<(usize, Operand, [u8; 256])> {
-    let ops = &oa.ops;
-    let input_at = |ip: usize| {
-        let send = ops.get(ip)?;
-        (matches!(
-            send.code,
-            Opcode::SendVar | Opcode::SendVarEx | Opcode::SendVal
-        ) && matches!(send.op1, Operand::Cv(_) | Operand::Const(_))
-            && send.op2.is_unused())
-        .then_some(send.op1)
-    };
-    // str_replace takes its subject after both constant arguments.
-    let mut ip = if builtin == FastBuiltin::StrReplace {
-        init + 1
-    } else {
-        init + 2
-    };
-    let mut temp = None;
-    let mut next_literal = || {
-        let op = ops.get(ip)?;
-        let value = if op.code == Opcode::FetchClassConstant
-            && op.jmp != 0
-            && op.op1.is_unused()
-            && op.ext & 0xff == fetch_class::SELF
-            && matches!(op.result, Operand::Tmp(_))
-            && temp.is_none_or(|previous| previous == op.result)
-        {
-            // Only a successful, scope-checked lookup is eligible. Unresolved,
-            // deprecated and late-bound constants retain normal evaluation.
-            let value = oa
-                .class_constant_cache
-                .get_const_value(op.jmp, scope?, scope)?;
-            temp = Some(op.result);
-            ip += 1;
-            if ops.get(ip)?.op1 != op.result {
-                return None;
-            }
-            value
-        } else if let Operand::Const(index) = op.op1 {
-            oa.literals.get(index as usize)?.clone()
-        } else {
-            return None;
-        };
-        let send = ops.get(ip)?;
-        if send.code != Opcode::SendVal || !send.op2.is_unused() {
-            return None;
-        }
-        ip += 1;
-        Some(value)
-    };
-    let from = next_literal()?;
-    let table = match (builtin, from) {
-        (FastBuiltin::StrReplace, Zval::Arr(terms)) => {
-            // If no search string can start, later substitutions cannot
-            // cascade. Conversions can run PHP, so require plain strings.
-            let mut table = [0; 256];
-            terms
-                .try_for_each_entry(|_, term| {
-                    let Zval::Str(term) = term else {
-                        return Err(());
-                    };
-                    if let Some(&first) = term.first() {
-                        table[first as usize] = 1;
-                    }
-                    Ok(())
-                })
-                .ok()?;
-            match next_literal()? {
-                Zval::Str(_) => {}
-                Zval::Arr(values) => values
-                    .try_for_each_entry(|_, value| {
-                        matches!(value, Zval::Str(_)).then_some(()).ok_or(())
-                    })
-                    .ok()?,
-                _ => return None,
-            }
-            table
-        }
-        (FastBuiltin::Strtr, Zval::Str(from)) => {
-            let Zval::Str(to) = next_literal()? else {
-                return None;
-            };
-            // A single pair uses the byte-search path, which also copies
-            // on a match when source and replacement are identical.
-            if from.len().min(to.len()) < 2 {
-                return None;
-            }
-            crate::builtins::string::translation_table(&from, &to)
-        }
-        (FastBuiltin::Strpbrk, Zval::Str(from)) if !from.is_empty() => {
-            let mut table = [0; 256];
-            for &byte in from.as_bytes() {
-                table[byte as usize] = 1;
-            }
-            table
-        }
-        _ => return None,
-    };
-    let input = if builtin == FastBuiltin::StrReplace {
-        let subject = input_at(ip)?;
-        ip += 1;
-        subject
-    } else {
-        input_at(init + 1)?
-    };
-    // Require DO_FCALL immediately after the last argument. In particular,
-    // a fourth str_replace argument needs a write to the count variable.
-    let call = ops.get(ip)?;
-    // The result guard also protects the elided temporary, if any.
-    if call.code != Opcode::DoFcall
-        || !matches!(call.result, Operand::Tmp(_))
-        || call.ext & crate::compile::stmt::RESULT_UNUSED != 0
-        || temp.is_some_and(|t| t != call.result)
-        || targets[init + 1..=ip].contains(&true)
-    {
-        return None;
-    }
-    Some((ip, input, table))
-}
-
 /// A packed argument can contain computed values as well as lexical
 /// constants. Delay allocation until every input is available, crossing
 /// only foldable, non-observable reads. The ordinary SEND owns the array.
@@ -6284,13 +6157,8 @@ fn analyze_virtual_builtin_calls(
                 builtin,
                 FastBuiltin::Strtr | FastBuiltin::Strpbrk | FastBuiltin::StrReplace
             )
-            && func.accepts_positional_values(if builtin == FastBuiltin::Strpbrk {
-                2
-            } else {
-                3
-            })
             && let Some((end, input, table)) =
-                constant_byte_table(oa, scope_id, builtin, i, jump_targets)
+                constant_byte_table(oa, scope_id, &func, builtin, i, jump_targets, pinned_tables)
         {
             out.insert(
                 i,
@@ -6300,7 +6168,7 @@ fn analyze_virtual_builtin_calls(
                     dispatch: BuiltinDispatch::Fast(builtin),
                     args: vec![VirtualArg::Op(input)],
                     preg_matches_cv: None,
-                    byte_table: Some(pinned_tables.pin(table)),
+                    byte_table: Some(table),
                     produced_tmps: Vec::new(),
                     inter_ops: Vec::new(),
                     nested_user_call: None,
@@ -6788,7 +6656,7 @@ type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
 /// strict test of a builtin result. All operands except the borrowed input
 /// must already be constants. The caller owns every embedded address.
 enum BuiltinLeaf {
-    Table(FastBuiltin, *const [u8; 256]),
+    Table(ByteTable),
     Test(*const BuiltinTest),
 }
 
@@ -6866,7 +6734,7 @@ impl BuiltinLeaf {
             return (call.args == [VirtualArg::Op(Operand::Cv(0))]
                 && accepts(Ty::String)
                 && (builtin != FastBuiltin::Strpbrk || accepts(Ty::False)))
-            .then_some(Self::Table(builtin, table));
+            .then_some(Self::Table(table));
         }
         let (test, tail) = tail.split_first()?;
         if !matches!(test.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
@@ -6946,27 +6814,6 @@ extern "C" fn jit_builtin_test(
     let equal = crate::vm::ops::is_identical(vm, &value, &plan.expected);
     out.write(Zval::Bool(equal != plan.negate));
     1
-}
-
-fn emit_byte_table<const LEAF: bool>(
-    a: &mut Assembler,
-    builtin: FastBuiltin,
-    table: *const [u8; 256],
-    input: VirtualArg,
-    miss: Label,
-) {
-    emit_varg_ptr(a, input, ARG0);
-    a.mov_imm64(ARG1, table as u64);
-    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-    a.mov(ARG3, MJ_VM);
-    let helper = match builtin {
-        FastBuiltin::Strtr => jit_byte_table::<true, LEAF> as *const (),
-        FastBuiltin::Strpbrk => jit_byte_table::<false, LEAF> as *const (),
-        FastBuiltin::StrReplace => super::abi::jit_replace_miss::<LEAF> as *const (),
-        _ => unreachable!(),
-    };
-    a.call_abs(CALL_TMP, helper as usize);
-    a.cbz(RET0, miss);
 }
 
 /// Prove that the entire constructor just copies each required argument
@@ -9991,433 +9838,6 @@ fn emit_split_loop(
     }
     a.b(body);
     a.bind(miss);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_virtual_builtin_call(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    vm: &Vm<'_>,
-    ops: &[Op],
-    literals: &[Zval],
-    vcall: &VirtualBuiltinCall,
-    labels: &[Label],
-    mode: EmitMode,
-    slow_sites: &mut Vec<SlowSite>,
-    pinned_consts: &mut Vec<Zval>,
-    pinned_tables: &mut PinnedTables,
-    lbl_stub_clone: Label,
-    lbl_stub_drop: Label,
-    lbl_exit_interp: Label,
-    lbl_exit_frame_done: Label,
-    lbl_resume_parent: Label,
-) {
-    let slow_init = make_slow(a, slow_sites, vcall.init_ip, vcall.do_ip + 1);
-    let do_op = &ops[vcall.do_ip];
-    let result_unused =
-        do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-
-    let lbl_abort = if vcall.produced_tmps.is_empty()
-        || (mode.is_frameless() && vcall.nested_user_call.is_some())
-    {
-        slow_init
-    } else {
-        a.label()
-    };
-
-    if !result_unused
-        && let Operand::Tmp(dst) = do_op.result
-        && !vcall.args.contains(&VirtualArg::Op(do_op.result))
-        && !vcall.produced_tmps.contains(&dst)
-    {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
-    }
-    for &arg in &vcall.args {
-        if let VirtualArg::Defaulted { cv, tmp, .. } = arg {
-            // Skipping a TMP write must not skip the release of a live owner.
-            emit_guard_scalar_slot(a, abi, MJ_SLOTS, tmp, slow_init);
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-            a.b_cond(Cond::Eq, slow_init);
-        }
-        if let VirtualArg::Op(Operand::Tmp(t)) = arg
-            && !vcall.produced_tmps.contains(&t)
-        {
-            emit_guard_safe_overwrite_or_str(a, abi, MJ_SLOTS, t, slow_init);
-        }
-    }
-    for &t in &vcall.produced_tmps {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, t, slow_init);
-    }
-
-    // If any argument borrows `$this->props[slot]` directly, guard `MJ_THIS_PROPS` + flags once!
-    let uses_this_prop_arg = vcall.args.iter().any(|arg| arg.uses_this());
-    if uses_this_prop_arg {
-        a.cbz(MJ_THIS_PROPS, slow_init);
-        a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
-        a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, slow_init);
-    }
-
-    emit_virtual_inter_ops(
-        a,
-        abi,
-        vm,
-        literals,
-        &vcall.inter_ops,
-        lbl_abort,
-        pinned_consts,
-        pinned_tables,
-        lbl_stub_clone,
-        lbl_stub_drop,
-    );
-
-    emit_final_arithmetic(a, abi, literals, &vcall.args, lbl_abort);
-
-    if let Some(ref inner) = vcall.nested_user_call {
-        emit_virtual_user_call(
-            a,
-            abi,
-            vm,
-            ops,
-            literals,
-            inner,
-            labels,
-            mode,
-            slow_sites,
-            pinned_consts,
-            pinned_tables,
-            lbl_stub_clone,
-            lbl_stub_drop,
-            lbl_exit_interp,
-            lbl_exit_frame_done,
-            lbl_resume_parent,
-            Some(lbl_abort),
-        );
-    }
-
-    if mode.is_frameless()
-        && let Some(inner) = &vcall.nested_user_call
-    {
-        // The inner call has committed. A failed pure builtin probe leaves
-        // its result intact for SEND, including object conversions in PHP.
-        let BuiltinDispatch::Fast(builtin) = vcall.dispatch else {
-            unreachable!()
-        };
-        let (Operand::Tmp(arg), Operand::Tmp(dst)) = (ops[inner.do_ip].result, do_op.result) else {
-            unreachable!()
-        };
-        let resume = make_slow(a, slow_sites, inner.do_ip + 1, vcall.do_ip + 1);
-        emit_fast_builtin(a, vm, literals, builtin, &vcall.args, resume);
-        let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
-        a.load_scratch(RET0, RET1);
-        if arg == dst {
-            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, lbl_stub_drop, exit);
-        } else {
-            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-            a.mov_imm64(RET0, abi.raw_undef[0]);
-            a.mov_imm64(RET1, abi.raw_undef[1]);
-            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, arg, lbl_stub_drop, exit);
-        }
-        return;
-    }
-
-    let mut lbl_post_err: Option<Label> = None;
-    match &vcall.dispatch {
-        BuiltinDispatch::Dimension(builtin, container, key) => {
-            a.mov(ARG0, MJ_VM);
-            a.mov_imm64(ARG1, *builtin as u64);
-            emit_operand_ptr(a, *container, ARG2);
-            emit_operand_ptr(a, *key, ARG3);
-            a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(
-                CALL_TMP,
-                super::abi::jit_dimension_builtin as *const () as usize,
-            );
-            a.cbz(RET0, lbl_abort);
-        }
-        BuiltinDispatch::Direct(func_ref) => {
-            if func_ref.fast_builtin() == Some(FastBuiltin::MbCheckEncoding) {
-                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
-                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
-                a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-                a.b_cond(Cond::Hs, lbl_abort);
-            }
-            let func_ptr = pinned_tables.pin(func_ref.clone()) as usize;
-            for (idx, &arg) in vcall.args.iter().enumerate() {
-                emit_varg_ptr(a, arg, MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
-            }
-            a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
-            a.mov(ARG0, MJ_VM);
-            a.mov_imm64(ARG1, func_ptr as u64);
-            let argc_bits = (vcall.args.len() as u64)
-                | if vcall.nested_user_call.is_some() {
-                    super::abi::BUILTIN_MUST_COMPLETE as u64
-                } else {
-                    0
-                };
-            a.mov_imm64(ARG2, argc_bits);
-            a.add_imm(ARG3, SP, OFF_ARGV as u16);
-            a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(CALL_TMP, jit_call_builtin_direct as *const () as usize);
-            if vcall.nested_user_call.is_none() {
-                a.cbz(RET0, lbl_abort);
-            }
-            let lbl_err = a.label();
-            a.cmp_imm(RET0, 2);
-            a.b_cond(Cond::Eq, lbl_err);
-            lbl_post_err = Some(lbl_err);
-        }
-        BuiltinDispatch::Fast(builtin) => {
-            let builtin = *builtin;
-            if vcall
-                .args
-                .iter()
-                .any(|arg| matches!(arg, VirtualArg::ThisDim { .. }))
-            {
-                emit_fast_builtin(a, vm, literals, builtin, &vcall.args, lbl_abort);
-            } else if let Some(table) = vcall.byte_table {
-                emit_byte_table::<false>(a, builtin, table, vcall.args[0], lbl_abort);
-            } else if let Some(matches_cv) = vcall.preg_matches_cv {
-                emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_ARGV);
-                emit_varg_ptr(a, vcall.args[1], MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_ARGV + 8);
-                if vcall.args.len() >= 4 {
-                    emit_varg_ptr(a, vcall.args[3], MJ_SCR0);
-                } else {
-                    a.mov_imm64(MJ_SCR0, 0);
-                }
-                a.str(MJ_SCR0, SP, OFF_ARGV + 16);
-                if vcall.args.len() >= 5 {
-                    emit_varg_ptr(a, vcall.args[4], MJ_SCR0);
-                } else {
-                    a.mov_imm64(MJ_SCR0, 0);
-                }
-                a.str(MJ_SCR0, SP, OFF_ARGV + 24);
-
-                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
-                a.mov(ARG0, MJ_VM);
-                a.slot_addr(ARG1, MJ_SLOTS, matches_cv);
-                a.add_imm(ARG2, SP, OFF_ARGV as u16);
-                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_eval_preg_match_matches as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else if vcall.args.len() == 1
-                && builtin == FastBuiltin::Strlen
-                && matches!(
-                    vcall.args[0],
-                    VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_)
-                )
-            {
-                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
-                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
-                a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-                a.b_cond(Cond::Hs, lbl_abort);
-                a.ldr(MJ_SCR1, MJ_SCR1, 8);
-                a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
-                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                a.stp(MJ_SCR0, MJ_SCR2, SP, OFF_SCRATCH_ZVAL as i32);
-            } else if vcall.args.len() == 1
-                && let Some(tc_mask) = builtin.typecheck_mask()
-                && let Some(tag_mask) = typecheck_fast_tag_mask(abi, tc_mask)
-                && tc_mask & mask::RESOURCE == 0
-            {
-                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
-                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
-                a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                a.b_cond(Cond::Eq, lbl_abort);
-                a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                a.b_cond(Cond::Eq, lbl_abort);
-                let lbl_true = a.label();
-                let lbl_done_tc = a.label();
-                a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
-                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_false);
-                a.b(lbl_done_tc);
-                a.bind(lbl_true);
-                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
-                a.bind(lbl_done_tc);
-            } else if matches!(builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
-                && (2..=4).contains(&vcall.args.len())
-                && let VirtualArg::Op(Operand::Const(mask_ci)) = vcall.args[1]
-                && let Some(Zval::Str(mask_str)) = literals.get(mask_ci as usize)
-            {
-                let mut uniq = [0u8; 4];
-                let mut n_uniq = 0usize;
-                for &b in mask_str.as_bytes() {
-                    if !uniq[..n_uniq.min(4)].contains(&b) {
-                        if n_uniq < 4 {
-                            uniq[n_uniq] = b;
-                        }
-                        n_uniq += 1;
-                    }
-                }
-                if builtin == FastBuiltin::Strcspn && (1..=3).contains(&n_uniq) {
-                    let packed = (uniq[0] as u64)
-                        | ((uniq[1] as u64) << 8)
-                        | ((uniq[2] as u64) << 16)
-                        | ((n_uniq as u64) << 24);
-                    emit_varg_ptr(a, vcall.args[0], ARG0);
-                    a.mov_imm64(ARG1, packed);
-                    if vcall.args.len() >= 3 {
-                        emit_varg_ptr(a, vcall.args[2], ARG2);
-                    } else {
-                        a.mov_imm64(ARG2, 0);
-                    }
-                    if vcall.args.len() >= 4 {
-                        emit_varg_ptr(a, vcall.args[3], ARG3);
-                    } else {
-                        a.mov_imm64(ARG3, 0);
-                    }
-                    a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_strcspn_memchr as *const () as usize);
-                    a.cbz(RET0, lbl_abort);
-                } else {
-                    // Compile-time precomputed 256-bit mask: ZERO `memset`, ZERO `eval_other_builtin`!
-                    let mut bits = [0u64; 4];
-                    for &b in mask_str.as_bytes() {
-                        bits[(b >> 6) as usize] |= 1u64 << (b & 63);
-                    }
-                    let mask_ptr = pinned_tables.pin(bits);
-                    emit_varg_ptr(a, vcall.args[0], ARG0);
-                    a.mov_imm64(ARG1, mask_ptr as u64);
-                    if vcall.args.len() >= 3 {
-                        emit_varg_ptr(a, vcall.args[2], ARG2);
-                    } else {
-                        a.mov_imm64(ARG2, 0);
-                    }
-                    if vcall.args.len() >= 4 {
-                        emit_varg_ptr(a, vcall.args[3], ARG3);
-                    } else {
-                        a.mov_imm64(ARG3, 0);
-                    }
-                    a.mov_imm64(ARG4, u64::from(builtin == FastBuiltin::Strspn));
-                    a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_strspn_mask256 as *const () as usize);
-                    a.cbz(RET0, lbl_abort);
-                }
-            } else if builtin == FastBuiltin::SubstrCompare && (3..=5).contains(&vcall.args.len()) {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                emit_varg_ptr(a, vcall.args[1], ARG1);
-                emit_varg_ptr(a, vcall.args[2], ARG2);
-                if vcall.args.len() >= 4 {
-                    emit_varg_ptr(a, vcall.args[3], ARG3);
-                } else {
-                    a.mov_imm64(ARG3, 0);
-                }
-                if vcall.args.len() >= 5 {
-                    emit_varg_ptr(a, vcall.args[4], ARG4);
-                } else {
-                    a.mov_imm64(ARG4, 0);
-                }
-                a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_substr_compare as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else if builtin == FastBuiltin::Strpos && (2..=3).contains(&vcall.args.len()) {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                emit_varg_ptr(a, vcall.args[1], ARG1);
-                if vcall.args.len() == 3 {
-                    emit_varg_ptr(a, vcall.args[2], ARG2);
-                } else {
-                    a.mov_imm64(ARG2, 0);
-                }
-                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_strpos as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else if builtin == FastBuiltin::Substr && (2..=3).contains(&vcall.args.len()) {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                emit_varg_ptr(a, vcall.args[1], ARG1);
-                if vcall.args.len() == 3 {
-                    emit_varg_ptr(a, vcall.args[2], ARG2);
-                } else {
-                    a.mov_imm64(ARG2, 0);
-                }
-                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_substr as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else if builtin == FastBuiltin::Strtolower && vcall.args.len() == 1 {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_strtolower as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else if builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                emit_varg_ptr(a, vcall.args[1], ARG1);
-                let done = emit_string_prefix(a, abi, lbl_abort);
-                a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-                a.bind(done);
-            } else if builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
-                emit_varg_ptr(a, vcall.args[0], ARG0);
-                emit_varg_ptr(a, vcall.args[1], ARG1);
-                emit_varg_ptr(a, vcall.args[2], ARG2);
-                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
-                a.cbz(RET0, lbl_abort);
-            } else {
-                emit_fast_builtin(a, vm, literals, builtin, &vcall.args, lbl_abort);
-            }
-        }
-    }
-
-    for &arg in &vcall.args {
-        if let VirtualArg::Op(Operand::Tmp(t)) = arg {
-            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-            emit_store_undef(a, abi, MJ_SLOTS, t);
-        }
-    }
-    for &t in &vcall.produced_tmps {
-        if !vcall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
-            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-            emit_store_undef(a, abi, MJ_SLOTS, t);
-        }
-    }
-
-    if result_unused {
-        a.load_scratch(ARG0, ARG1);
-        let lbl_done = a.label();
-        a.uxtb(MJ_SCR0, ARG0);
-        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
-        a.bl(lbl_stub_drop);
-        a.bind(lbl_done);
-    } else if let Operand::Tmp(dst) = do_op.result {
-        a.load_scratch(MJ_SCR0, MJ_SCR1);
-        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-    }
-
-    if !vcall.produced_tmps.is_empty() || lbl_post_err.is_some() {
-        let lbl_after_abort = a.label();
-        a.b(lbl_after_abort);
-        if let Some(lbl_err) = lbl_post_err {
-            a.bind(lbl_err);
-            for &arg in &vcall.args {
-                if let VirtualArg::Op(Operand::Tmp(t)) = arg {
-                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                    emit_store_undef(a, abi, MJ_SLOTS, t);
-                }
-            }
-            for &t in &vcall.produced_tmps {
-                if !vcall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
-                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                    emit_store_undef(a, abi, MJ_SLOTS, t);
-                }
-            }
-            let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
-            a.b(exit);
-        }
-        if !vcall.produced_tmps.is_empty() {
-            a.bind(lbl_abort);
-            for &t in &vcall.produced_tmps {
-                emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                emit_store_undef(a, abi, MJ_SLOTS, t);
-            }
-            a.b(slow_init);
-        }
-        a.bind(lbl_after_abort);
-    }
 }
 
 /// Resolve a static property's `RefCell<Zval>` cell pointer at compile time for
