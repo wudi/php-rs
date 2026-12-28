@@ -362,6 +362,18 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
         }
         return;
     }
+    unsafe { release_large_buffer(ptr, cap, free_info) };
+}
+
+// Keep the global deallocation and its TLS accounting off the slab return path.
+// SAFETY: ptr must own a large allocation with the given aligned capacity.
+#[cold]
+#[inline(never)]
+unsafe fn release_large_buffer(
+    ptr: NonNull<u8>,
+    cap: usize,
+    free_info: Option<(u64, usize, bool)>,
+) {
     unsafe { free_large(ptr, cap) };
     if let Some((state_epoch, old_size, raw)) = free_info {
         crate::mem::note_buffer_change(state_epoch, ptr.as_ptr() as usize, old_size, 0, 0, raw);

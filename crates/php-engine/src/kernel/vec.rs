@@ -42,22 +42,49 @@ pub(crate) struct KernelVec<T> {
 const UNALLOCATED_BIN: u8 = 0xFE;
 const STACK_BIN: u8 = 0xFD;
 
-/// Share the first allocation across element types. A fresh buffer has no
-/// prefix to move, previous charge to resize or stack reservation to release.
+// A new PHP packed table reserves at least eight slots. Keep this common
+// request constant through bin selection, charging and free-list access.
+const MIN_PACKED_BYTES: usize = 8 * size_of::<crate::array_storage::ArraySlot<Zval>>();
+
 #[inline(never)]
+fn first_packed_slab(raw: bool) -> (NonNull<u8>, u64) {
+    // SAFETY: the packed slots fit the slab alignment and size limits.
+    const { assert!(MIN_PACKED_BYTES <= super::heap::MAX_SMALL_SIZE) };
+    let (ptr, _, _, epoch) = unsafe { alloc_bytes_and_charge_slab(MIN_PACKED_BYTES, true, raw) };
+    (ptr, epoch)
+}
+
+/// Resolve the heap before entering the shared allocator so copies and
+/// fresh buffers use the same allocation and accounting code.
+#[inline(always)]
 fn first_buffer(
     bytes: usize,
     packed: bool,
     source: Option<&crate::mem::HeapAccounting>,
 ) -> (NonNull<u8>, u8, SlabAllocation) {
+    if let Some(heap) = source {
+        return first_buffer_on(heap, bytes, packed);
+    }
+    if packed && bytes == MIN_PACKED_BYTES {
+        let raw = crate::mem::take_slab_raw();
+        let (ptr, epoch) = first_packed_slab(raw);
+        let bin = super::heap::size_to_bin(MIN_PACKED_BYTES).unwrap();
+        let ticket =
+            SlabAllocation::from_charged_epoch(epoch, true, raw, ptr.as_ptr() as usize, bytes);
+        return (ptr, bin, ticket);
+    }
+    crate::mem::with_heap(|heap| first_buffer_on(heap, bytes, packed))
+}
+
+#[inline(never)]
+fn first_buffer_on(
+    heap: &crate::mem::HeapAccounting,
+    bytes: usize,
+    packed: bool,
+) -> (NonNull<u8>, u8, SlabAllocation) {
     let raw_flag = crate::mem::take_slab_raw();
     // SAFETY: callers check the byte count and require at most 8-byte alignment.
-    let (raw, bin, _, epoch) = unsafe {
-        match source {
-            Some(local) => alloc_charged_on(local, bytes, packed, raw_flag),
-            None => alloc_bytes_and_charge_slab(bytes, packed, raw_flag),
-        }
-    };
+    let (raw, bin, _, epoch) = unsafe { alloc_charged_on(heap, bytes, packed, raw_flag) };
     let ticket =
         SlabAllocation::from_charged_epoch(epoch, packed, raw_flag, raw.as_ptr() as usize, bytes);
     (raw, bin, ticket)
@@ -1554,7 +1581,7 @@ mod tests {
             .is_err()
         );
         for packed in [false, true] {
-            for count in [1, 5, 61, 384, 385, 2048, 2049] {
+            for count in [1, 5, 16, 61, 384, 385, 2048, 2049] {
                 let allocate = |fresh| {
                     let mut v = KernelVec::<u64>::new();
                     v.set_packed_flag(packed);

@@ -335,7 +335,7 @@ impl super::ArrayHandle {
             // Keep the source borrowed until its buckets and index have been
             // duplicated. The copy can consume the original probe directly.
             let mut old = None;
-            let copy = Self::new_with(|| {
+            let copy = self.copy_with(|| {
                 let mut copy = body.copy(Self::as_ptr(self), inserting);
                 old = assign(&mut copy);
                 ZArray::from_body(copy)
@@ -377,7 +377,7 @@ impl super::ArrayHandle {
             // position before publishing it, keeping the displaced value
             // alive until the new header has replaced the old owner.
             let mut removed = None;
-            let copy = Self::new_with(|| {
+            let copy = self.copy_with(|| {
                 let mut copy = body.copy(Self::as_ptr(self), false);
                 removed = Some(copy.remove_at_indexed(pos, slot));
                 ZArray::from_body(copy)
@@ -422,7 +422,7 @@ impl super::ArrayHandle {
             *self = Self::empty_next_free_1();
             return true;
         }
-        let copy = Self::new_with(|| {
+        let copy = self.copy_with(|| {
             let buckets = crate::owned_vec::OwnedVec::with_packed_capacity(body.bucket_capacity());
             let mut copy = body.copy_with_data(Self::as_ptr(self), ArrayData::Packed(buckets));
             copy.n_live = 0;

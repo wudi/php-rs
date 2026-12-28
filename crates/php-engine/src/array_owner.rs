@@ -5,20 +5,48 @@
 use std::ops::{Deref, DerefMut};
 
 use super::ZArray;
-use crate::heap_allocation::FixedHeader;
 use crate::kernel::boxed::KernelBox;
 use crate::kernel::rc::{KernelRc, KernelWeak};
+use crate::mem::{self, HeapAccounting};
 
 // Preserve the PHP heap model's header charges independently of the
 // physical slab sizes, including when cursor history is allocated lazily.
 const SHARED_REQUEST: usize = 176;
 const BOX_REQUEST: usize = 160;
 
+/// A table header can be charged through the same heap that supplies its
+/// Rc slot. Store only the request epoch and raw allocation bit. The table
+/// can move out of the slab, so release must not depend on its address.
+struct ArrayHeader<const REQUEST: usize>(u64);
+
+impl<const REQUEST: usize> ArrayHeader<REQUEST> {
+    #[inline(always)]
+    fn charge(heap: &HeapAccounting) -> Self {
+        let raw = mem::next_is_raw();
+        let epoch = heap.epoch_and_note_buffer_alloc_on(0, REQUEST, raw);
+        if epoch != 0 {
+            mem::take_slab_raw();
+        }
+        // Request epochs fit in 46 bits, including on 32-bit targets.
+        Self((epoch << 1) | u64::from(raw))
+    }
+}
+
+impl<const REQUEST: usize> Drop for ArrayHeader<REQUEST> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let epoch = self.0 >> 1;
+        if epoch != 0 {
+            mem::release_header_if_epoch(epoch, REQUEST, self.0 & 1 != 0);
+        }
+    }
+}
+
 #[repr(C)]
 struct ArrayData<const REQUEST: usize> {
     // Payload cleanup precedes retiring its header charge.
     table: ZArray,
-    allocation: FixedHeader<REQUEST>,
+    allocation: ArrayHeader<REQUEST>,
 }
 
 impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
@@ -27,7 +55,7 @@ impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
         // A bare descriptor alone owns no allocated header.
         Self {
             table: self.table.clone(),
-            allocation: FixedHeader::unowned(),
+            allocation: ArrayHeader(0),
         }
     }
 }
@@ -48,11 +76,25 @@ impl ArrayHandle {
 
     #[inline]
     pub(super) fn new_with(build: impl FnOnce() -> ZArray) -> Self {
+        mem::with_heap(|heap| Self::new_on(heap, build))
+    }
+
+    /// Charge the current request even if the source was built while paused.
+    #[inline]
+    pub(super) fn copy_with(&self, build: impl FnOnce() -> ZArray) -> Self {
+        match KernelRc::slab_heap(&self.0) {
+            Some(heap) => Self::new_on(heap, build),
+            None => Self::new_with(build),
+        }
+    }
+
+    #[inline(always)]
+    fn new_on(heap: &HeapAccounting, build: impl FnOnce() -> ZArray) -> Self {
         #[cfg(test)]
         let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
-        let allocation = FixedHeader::new_slab();
+        let allocation = ArrayHeader::charge(heap);
         let table = build();
-        let owner = KernelRc::new(ArrayData { table, allocation });
+        let owner = KernelRc::new_on(ArrayData { table, allocation }, Some(heap));
         #[cfg(test)]
         observation.attach(KernelRc::as_ptr(&owner) as usize);
         Self(owner)
@@ -66,7 +108,10 @@ impl ArrayHandle {
         // disassociating Weak owners. Both allocate a fresh physical header.
         #[cfg(test)]
         let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
-        let allocation = FixedHeader::new_slab();
+        let allocation = match KernelRc::slab_heap(&owner.0) {
+            Some(heap) => ArrayHeader::charge(heap),
+            None => mem::with_heap(ArrayHeader::charge),
+        };
         let data = KernelRc::make_mut(&mut owner.0);
         #[cfg(test)]
         observation.attach(std::ptr::from_ref(data) as usize);
@@ -130,7 +175,7 @@ impl BoxArray {
     pub fn new(table: ZArray) -> Self {
         #[cfg(test)]
         let observation = crate::mem::SlabObservation::new(BOX_REQUEST, true);
-        let allocation = FixedHeader::new_slab();
+        let allocation = mem::with_heap(ArrayHeader::charge);
         let owner = KernelBox::new(ArrayData { table, allocation });
         #[cfg(test)]
         observation.attach(std::ptr::from_ref(&*owner) as usize);
@@ -148,7 +193,7 @@ impl Clone for BoxArray {
     fn clone(&self) -> Self {
         #[cfg(test)]
         let observation = crate::mem::SlabObservation::new(BOX_REQUEST, true);
-        let allocation = FixedHeader::new_slab();
+        let allocation = mem::with_heap(ArrayHeader::charge);
         let mut data = (*self.0).clone();
         data.allocation = allocation;
         let owner = KernelBox::new(data);
@@ -195,7 +240,7 @@ impl AsMut<ZArray> for BoxArray {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<ZArray>() == 136);
-    assert!(size_of::<FixedHeader<SHARED_REQUEST>>() == 8);
+    assert!(size_of::<ArrayHeader<SHARED_REQUEST>>() == 8);
     assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 144);
     assert!(size_of::<ArrayData<BOX_REQUEST>>() == 144);
     assert!(size_of::<ArrayHandle>() == 8);
@@ -282,6 +327,56 @@ mod tests {
             assert_eq!(owned, observed);
         }
         drop(borrowed);
+    }
+
+    #[test]
+    fn array_charges_match_fixed_headers_and_consume_raw_once() {
+        use crate::heap_allocation::FixedHeader;
+
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        for raw in [false, true] {
+            if raw {
+                mem::raw_next();
+            }
+            let original = FixedHeader::<SHARED_REQUEST>::new_slab();
+            let expected = mem::usage_now();
+            drop(original);
+            assert_eq!(mem::usage_now(), base);
+            if raw {
+                mem::raw_next();
+            }
+            let array = ArrayHandle::new(ZArray::new());
+            assert!(!mem::next_is_raw());
+            assert_eq!(mem::usage_now(), expected);
+            drop(array);
+            assert_eq!(mem::usage_now(), base);
+        }
+    }
+
+    #[test]
+    fn copied_headers_use_the_current_epoch_and_pause_state() {
+        mem::reset_request();
+        let source = ArrayHandle::new(ZArray::new());
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let excluded = {
+            let _pause = mem::pause();
+            source.copy_with(ZArray::new)
+        };
+        assert_eq!(mem::usage_now(), base);
+        let mut copy = excluded.clone();
+        ArrayHandle::make_mut(&mut copy);
+        let with_copy = mem::usage_now();
+        assert!(with_copy > base);
+        let fresh = excluded.copy_with(ZArray::new);
+        assert_eq!(mem::usage_now() - with_copy, with_copy - base);
+        drop((source, excluded, copy));
+        assert_eq!(mem::usage_now(), with_copy);
+        drop(fresh);
+        assert_eq!(mem::usage_now(), base);
     }
 
     #[test]

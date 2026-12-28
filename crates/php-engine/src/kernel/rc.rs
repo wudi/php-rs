@@ -6,7 +6,10 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 
-use super::heap::{BIN_SIZES, LARGE_BIN, alloc_bytes, free_bytes, size_to_bin};
+use super::heap::{
+    BIN_SIZES, LARGE_BIN, alloc_bytes, alloc_storage_from, free_bytes, size_to_bin, slab_accounting,
+};
+use crate::mem::HeapAccounting;
 
 #[repr(C)]
 struct RcInner<T> {
@@ -55,12 +58,19 @@ pub(crate) struct KernelWeak<T> {
 impl<T> KernelRc<T> {
     #[inline]
     pub(crate) fn new(value: T) -> Self {
+        Self::new_on(value, None)
+    }
+
+    /// Reuse the allocator that charged the payload, or the source slab
+    /// when separating an existing owner. Always acquire fresh storage.
+    #[inline(always)]
+    pub(crate) fn new_on(value: T, heap: Option<&HeapAccounting>) -> Self {
         assert!(
             align_of::<RcInner<T>>() <= 8,
             "KernelRc requires align <= 8"
         );
         let bytes = size_of::<RcInner<T>>();
-        let (raw, _bin, _cap) = unsafe { alloc_bytes(bytes) };
+        let (raw, _bin, _cap) = unsafe { alloc_storage_from::<true>(bytes, heap) };
         let ptr = raw.cast::<RcInner<T>>();
         unsafe {
             ptr.as_ptr().write(RcInner {
@@ -73,6 +83,13 @@ impl<T> KernelRc<T> {
             ptr,
             _marker: PhantomData,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slab_heap(this: &Self) -> Option<&HeapAccounting> {
+        // SAFETY: this strong owner keeps its thread-local allocation live.
+        // The same type-derived bin selects the deallocator in free_rc_inner.
+        unsafe { slab_accounting(&this.ptr, rc_bin::<T>()) }
     }
 
     // Construct the payload in the allocation without passing a large
@@ -163,10 +180,11 @@ impl<T> KernelRc<T> {
     {
         if Self::strong_count(this) != 1 {
             let cloned = (**this).clone();
-            *this = Self::new(cloned);
+            *this = Self::new_on(cloned, Self::slab_heap(this));
         } else if Self::weak_count(this) != 0 {
             // Unique strong owner with outstanding weak handles: move value
             // into a fresh allocation and retire the old allocation's strong slot.
+            let heap = Self::slab_heap(this);
             let fresh = unsafe {
                 let value = ptr::read(&(*this.ptr.as_ptr()).value);
                 let inner = this.inner();
@@ -175,7 +193,7 @@ impl<T> KernelRc<T> {
                 let w = inner.weak.get() - 1;
                 inner.weak.set(w);
                 debug_assert!(w > 0);
-                Self::new(value)
+                Self::new_on(value, heap)
             };
             // Replace without running Drop on the old `this` (we already decremented strong).
             let old = std::mem::replace(this, fresh);
