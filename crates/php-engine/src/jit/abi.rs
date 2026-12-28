@@ -2005,40 +2005,23 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     if matches!(fb, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    match c {
-        Zval::Arr(arr) => {
-            if arr.is_empty() {
-                unsafe { *out = fb.clone() };
-                return 1;
-            }
-            let k = unsafe { &*key };
-            let found = match k {
-                Zval::Str(s) => arr.get_str(s),
-                Zval::Long(i) => arr.get_int(*i),
-                Zval::Null => arr.get_str(&ZStr::empty()),
-                Zval::Bool(b) => arr.get_int(i64::from(*b)),
-                _ => return 0,
-            };
-            let val = match found {
-                Some(v) => {
-                    let d = v.deref();
-                    if matches!(d, Zval::Null | Zval::Undef) {
-                        fb.clone()
-                    } else {
-                        d
-                    }
-                }
-                None => fb.clone(),
-            };
-            unsafe { *out = val };
-            1
-        }
-        Zval::Null | Zval::Undef => {
-            unsafe { *out = fb.clone() };
-            1
-        }
-        _ => 0,
-    }
+    // Borrow the bucket only for the copy. Creating a retained read
+    // version would promote the slot even though no borrow escapes.
+    let found = match c {
+        Zval::Arr(arr) => match unsafe { &*key } {
+            Zval::Bool(b) => arr.query_int(i64::from(*b), Zval::deref),
+            // Null offsets need the VM's deprecation and error handler.
+            key => match arr.read_dimension(key) {
+                Some(found) => found,
+                None => return 0,
+            },
+        },
+        Zval::Null | Zval::Undef => None,
+        _ => return 0,
+    };
+    let value = found.filter(|v| !v.is_null()).unwrap_or_else(|| fb.clone());
+    unsafe { *out = value };
+    1
 }
 
 /// A positional SEND can reserve the callee's complete local area. If its
@@ -2074,7 +2057,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
         || vm.frames.len() == vm.frames.capacity()
         || vm.depth >= 24
         || !can_push_direct_frame(vm, fi)
-        || !pending_entry_allowed(vm)
+        || !pending_context_allowed(vm)
     {
         return false;
     }
@@ -2156,14 +2139,15 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
     true
 }
 
+/// The prepared path already checked pending events in can_push_direct_frame.
+/// A frame installed by the VM must check them after argument preparation.
 #[inline]
-fn pending_entry_allowed(vm: &Vm<'_>) -> bool {
+fn pending_context_allowed(vm: &Vm<'_>) -> bool {
     #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
     if !vm.can_skip_dispatch_for_coverage() {
         return false;
     }
     vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
-        && !vm.jit_has_pending_events()
         && !vm.timer.armed()
         && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
         && vm.const_expr_loc.is_none()
@@ -2172,7 +2156,7 @@ fn pending_entry_allowed(vm: &Vm<'_>) -> bool {
 /// Enter a child installed by the VM after general argument preparation.
 #[inline]
 fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
-    if !pending_entry_allowed(vm) {
+    if vm.jit_has_pending_events() || !pending_context_allowed(vm) {
         return;
     }
     let frame = &vm.frames[fi];
@@ -5416,22 +5400,13 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     if *id != iter_tmp {
         return 2;
     }
-    // Destructuring reads the original element from a temporary. Only
-    // assignment to a CV dereferences the element at FE_FETCH_R.
-    let fetched = |value: Zval| {
-        if dst_is_tmp { value } else { value.unref() }
-    };
-    match iter {
+    let (key, value) = match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
             *pos = next;
-            frame.slots[dst as usize] = fetched(value);
-            if keyed {
-                frame.slots[key_slot as usize] = key;
-            }
-            0
+            (key, value)
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -5442,51 +5417,74 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            if let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) {
-                let Some((key, value)) = entry else {
-                    if INITIAL {
-                        *first = true;
-                    }
-                    return 1;
-                };
-                frame.slots[dst as usize] = fetched(value);
-                if keyed {
-                    frame.slots[key_slot as usize] = key;
+            let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) else {
+                // Reentrant iteration needs fresh destination lookups after
+                // callbacks. It cannot participate in a fused assignment.
+                if INITIAL || BIND_KEY || dst_is_tmp {
+                    return 2;
                 }
-                return 0;
-            }
-            // A non-array backing store may run PHP. Keep the cursor
-            // untouched if a callback could invalidate a destination guard.
-            if INITIAL || BIND_KEY || dst_is_tmp {
-                return 2;
-            }
-            let obj = obj.clone();
-            let was_first = *first;
-            *first = false;
-            if !was_first {
-                crate::builtins::spl_array::it_next(vm, &obj);
-            }
-            let entry = crate::builtins::spl_array::it_current_vm(vm, &obj);
-            if vm.exception.is_some()
-                || vm.exiting
-                || vm.bailout
-                || vm.abandoning
-                || vm.delayed_oom.is_some()
-            {
-                return 2;
-            }
+                let obj = obj.clone();
+                let advance = !std::mem::replace(first, false);
+                return fetch_spl_slow(vm, fi, obj, advance, dst, key_slot);
+            };
             let Some((key, value)) = entry else {
+                if INITIAL {
+                    *first = true;
+                }
                 return 1;
             };
-            let frame = &mut vm.frames[fi];
-            frame.slots[dst as usize] = fetched(value);
-            if keyed {
-                frame.slots[key_slot as usize] = key.to_zval();
-            }
-            0
+            (key, value)
         }
-        _ => 2,
+        _ => return 2,
+    };
+    // As in store_foreach_value, keep the original element for
+    // destructuring and dereference only on assignment to a CV.
+    let value = if dst_is_tmp { value } else { value.unref() };
+    // No callback has run since can_release_slot. A displaced object is
+    // already buffered and shared, so releasing the handle cannot add a
+    // root. Commit the value before the key, just like ordinary assignment.
+    let old = std::mem::replace(&mut frame.slots[dst as usize], value);
+    if let Zval::Obj(obj) = old {
+        obj.drop_borrow();
+    } else {
+        drop(old);
     }
+    if keyed {
+        frame.slots[key_slot as usize] = key;
+    }
+    0
+}
+
+#[inline(never)]
+fn fetch_spl_slow(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    obj: ZObj,
+    advance: bool,
+    dst: u32,
+    key_slot: u32,
+) -> usize {
+    if advance {
+        crate::builtins::spl_array::it_next(vm, &obj);
+    }
+    let entry = crate::builtins::spl_array::it_current_vm(vm, &obj);
+    if vm.exception.is_some()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+    {
+        return 2;
+    }
+    let Some((key, value)) = entry else {
+        return 1;
+    };
+    let frame = &mut vm.frames[fi];
+    frame.slots[dst as usize] = value.unref();
+    if key_slot != u32::MAX {
+        frame.slots[key_slot as usize] = key.to_zval();
+    }
+    0
 }
 
 /// Reset a framed array iterator. Return 0 to fetch normally, 1 on

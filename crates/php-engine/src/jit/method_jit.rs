@@ -1123,12 +1123,10 @@ fn emit_method_code(
                 });
                 let lbl_ce_ok = a.label();
                 a.ldr_w(MJ_SCR2, MJ_SCR0, abi.ce_rc_id_off);
-                a.mov_imm64(MJ_SCR1, sid as u64);
-                a.cmp_w(MJ_SCR2, MJ_SCR1);
+                a.cmp_class(MJ_SCR2, sid, MJ_SCR1);
                 a.b_cond(Cond::Eq, lbl_ce_ok);
                 if let Some(sub_id) = safe_subclass_ce {
-                    a.mov_imm64(MJ_SCR1, sub_id as u64);
-                    a.cmp_w(MJ_SCR2, MJ_SCR1);
+                    a.cmp_class(MJ_SCR2, sub_id, MJ_SCR1);
                     a.b_cond(Cond::Eq, lbl_ce_ok);
                 }
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
@@ -1144,8 +1142,7 @@ fn emit_method_code(
             }
         } else if let Some(ce_id) = expected_this_ce {
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.mov_imm64(MJ_SCR1, ce_id as u64);
-            a.cmp_w(MJ_SCR0, MJ_SCR1);
+            a.cmp_class(MJ_SCR0, ce_id, MJ_SCR1);
             a.b_cond(Cond::Ne, lbl_no_this_props);
         }
         a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
@@ -3240,8 +3237,7 @@ fn emit_method_code(
                     if backing_write {
                         a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
                         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                        a.mov_imm64(MJ_SCR1, scope_id.unwrap() as u64);
-                        a.cmp_w(MJ_SCR0, MJ_SCR1);
+                        a.cmp_class(MJ_SCR0, scope_id.unwrap(), MJ_SCR1);
                         a.b_cond(Cond::Ne, slow);
                     }
                     if let Operand::Tmp(dst) = op.result {
@@ -3439,8 +3435,7 @@ fn emit_method_code(
                 // different asymmetric visibility.
                 a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                a.mov_imm64(MJ_SCR1, scope as u64);
-                a.cmp_w(MJ_SCR0, MJ_SCR1);
+                a.cmp_class(MJ_SCR0, scope, MJ_SCR1);
                 a.b_cond(Cond::Ne, slow);
                 emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, slot, slow);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
@@ -4133,6 +4128,9 @@ fn emit_method_code(
                     && (!is_list || (op.ext & 1 == 0 && container != op.result))
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if let Operand::Cv(src) = container {
+                        emit_coalesced_offset(&mut a, abi, ops, ip, &op_labels, MJ_SLOTS, src);
+                    }
                     if container != op.result && key != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
@@ -5223,8 +5221,7 @@ fn emit_method_code(
                         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
                         a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
                         a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                        a.mov_imm64(MJ_SCR3, target_ce as u64);
-                        a.cmp_w(MJ_SCR2, MJ_SCR3);
+                        a.cmp_class(MJ_SCR2, target_ce, MJ_SCR3);
                         a.b_cond(Cond::Eq, lbl_true);
                         emit_subtype_check(
                             &mut a,
@@ -7987,12 +7984,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             slow_init
         };
         if let Some(ce_id) = arm.ce_id {
-            if ce_id < 4096 {
-                a.cmp_w_imm(MJ_SCR0, ce_id as u16);
-            } else {
-                a.mov_imm64(MJ_SCR3, ce_id as u64);
-                a.cmp_w(MJ_SCR0, MJ_SCR3);
-            }
+            a.cmp_class(MJ_SCR0, ce_id, MJ_SCR3);
             a.b_cond(Cond::Ne, lbl_next);
         }
         match &arm.body {
@@ -8047,8 +8039,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                     a.b_cond(Cond::Ne, slow_init);
                     a.ldr(MJ_SCR4, RET1, abi.zobj_rc_delta + abi.zobj_ce_off);
                     a.ldr_w(MJ_SCR4, MJ_SCR4, abi.ce_rc_id_off);
-                    a.mov_imm64(MJ_SCR5, *class as u64);
-                    a.cmp_w(MJ_SCR4, MJ_SCR5);
+                    a.cmp_class(MJ_SCR4, *class, MJ_SCR5);
                     a.b_cond(Cond::Eq, valid);
                     // A subtype or interface match needs the inheritance table.
                     a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
@@ -12034,8 +12025,7 @@ fn emit_virtual_user_call(
         // Check before producing any argument temporaries. A miss resumes
         // at INIT with the original caller and all operands intact.
         emit_called_class(a, abi, mode, Some(scope), slow_init);
-        a.mov_imm64(MJ_SCR1, called as u64);
-        a.cmp_w(MJ_SCR3, MJ_SCR1);
+        a.cmp_class(MJ_SCR3, called, MJ_SCR1);
         a.b_cond(Cond::Ne, slow_init);
     }
     let do_op = &ops[ucall.do_ip];
@@ -12118,21 +12108,41 @@ fn emit_virtual_user_call(
     let lbl_post_call = a.label();
     let lbl_arm_ready = a.label();
 
+    // On AArch64 a plain send sequence makes no calls between target
+    // selection and BLR. Keep the publication load in X16 and the slot
+    // count in SCR2 through the argument guards. Still save the count for
+    // post-call stack holes and parent materialization. A resolver runs
+    // before this live range, and rejoins with the same register contract.
+    let register_call = cfg!(target_arch = "aarch64")
+        && !may_have_extra
+        && !is_dynamic_closure
+        && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. })
+        && ucall.nested_user_call.is_none()
+        && ucall.inter_ops.is_empty()
+        && ucall.builtin_leaf.is_none()
+        && ucall.array_predicate.is_none()
+        && ucall.args.iter().all(|arg| match arg {
+            VirtualArg::Op(Operand::Const(i)) => is_inline_literal_copyable(&literals[*i as usize]),
+            VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_) => true,
+            _ => false,
+        });
+    let entry = if register_call { CALL_TMP } else { MJ_SCR1 };
+
     // A paused entry can still enter its framed specialization. For a
     // polymorphic site carry the selected plan across argument evaluation.
     // A resolver miss instead fills both words with the general target.
     let emit_arm_entry = |a: &mut Assembler, arm: UserCallArm| {
         a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
-        a.ldr(MJ_SCR1, MJ_SCR1, 0);
+        a.ldr(entry, MJ_SCR1, 0);
         if let Some(framed) = lbl_framed_direct {
             if let Some(site) = arm.short_call {
                 if ucall.arms.len() == 1 && ucall.megamorphic_method.is_none() {
-                    a.cbz(MJ_SCR1, framed);
+                    a.cbz(entry, framed);
                 } else {
                     let native = a.label();
-                    a.cbnz(MJ_SCR1, native);
+                    a.cbnz(entry, native);
                     if ucall.megamorphic_method.is_some() {
-                        a.str(MJ_SCR1, SP, OFF_FE_ITERS);
+                        a.str(entry, SP, OFF_FE_ITERS);
                     }
                     if ucall.arms.len() > 1 {
                         a.mov_imm64(MJ_SCR0, site as u64);
@@ -12144,7 +12154,7 @@ fn emit_virtual_user_call(
             } else {
                 debug_assert_ne!(arm.func_ptr, 0);
                 let native = a.label();
-                a.cbnz(MJ_SCR1, native);
+                a.cbnz(entry, native);
                 a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS);
                 a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
@@ -12153,9 +12163,11 @@ fn emit_virtual_user_call(
                 a.bind(native);
             }
         } else {
-            a.cbz(MJ_SCR1, slow_init);
+            a.cbz(entry, slow_init);
         }
-        a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        if !register_call {
+            a.str(entry, SP, OFF_CALLEE_ENTRY);
+        }
         a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
     };
 
@@ -12257,7 +12269,11 @@ fn emit_virtual_user_call(
         a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
         a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
         a.bind(check_layout);
-        a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        if register_call {
+            a.mov(entry, MJ_SCR1);
+        } else {
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        }
         if !may_have_extra {
             // Keep the single cached arm's compact argument layout. A
             // different target with fewer parameters needs the VM's
@@ -12299,8 +12315,7 @@ fn emit_virtual_user_call(
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
             let lbl_this_ok = a.label();
             for arm in &ucall.arms {
-                a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
-                a.cmp_w(MJ_SCR0, MJ_SCR3);
+                a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                 a.b_cond(Cond::Eq, lbl_this_ok);
             }
             a.b(slow_init);
@@ -12408,8 +12423,7 @@ fn emit_virtual_user_call(
                         None
                     };
                     if let Some(next) = lbl_next {
-                        a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
-                        a.cmp_w(MJ_SCR0, MJ_SCR3);
+                        a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                         a.b_cond(Cond::Ne, next);
                     }
                     a.mov_imm64(MJ_SCR1, arm.func_ptr as u64);
@@ -12440,8 +12454,7 @@ fn emit_virtual_user_call(
                 let compatible = a.label();
                 a.ldr(MJ_SCR2, MJ_THIS, abi.zobj_ce_off);
                 a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                a.mov_imm64(MJ_SCR3, scope as u64);
-                a.cmp_w(MJ_SCR2, MJ_SCR3);
+                a.cmp_class(MJ_SCR2, scope, MJ_SCR3);
                 a.b_cond(Cond::Eq, compatible);
                 a.sub_imm(MJ_SCR1, MJ_THIS, abi.zobj_rc_delta as u16);
                 emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, scope, pinned_tables);
@@ -12486,8 +12499,7 @@ fn emit_virtual_user_call(
                     } else {
                         lbl_mega_or_slow
                     };
-                    a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
-                    a.cmp_w(MJ_SCR0, MJ_SCR3);
+                    a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                     a.b_cond(Cond::Ne, lbl_next_arm);
                     emit_arm_entry(a, *arm);
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
@@ -12521,8 +12533,7 @@ fn emit_virtual_user_call(
                     } else {
                         lbl_mega_or_slow
                     };
-                    a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
-                    a.cmp_w(MJ_SCR0, MJ_SCR3);
+                    a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                     a.b_cond(Cond::Ne, lbl_next_arm);
                     emit_arm_entry(a, *arm);
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
@@ -12741,7 +12752,9 @@ fn emit_virtual_user_call(
     let hdr = stack_header(a, MJ_SCR0);
     let old_sp = MJ_SAVED_SP.unwrap_or(MJ_SCR1);
     a.ldp_slot(old_sp, MJ_SCR4, hdr, 0, MJ_SCR3); // sp, cap
-    a.ldr(MJ_SCR2, SP, OFF_ARGV); // callee_num_slots
+    if !register_call {
+        a.ldr(MJ_SCR2, SP, OFF_ARGV);
+    }
     a.add(MJ_SCR3, old_sp, MJ_SCR2); // new_sp = old_sp + callee_num_slots
     a.cmp(MJ_SCR3, MJ_SCR4);
     a.b_cond(Cond::Hi, lbl_abort_post_closure);
@@ -12906,7 +12919,9 @@ fn emit_virtual_user_call(
     }
     a.mov_imm64(ARG4, info as u64);
     a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
-    a.ldr(CALL_TMP, SP, OFF_CALLEE_ENTRY);
+    if !register_call {
+        a.ldr(CALL_TMP, SP, OFF_CALLEE_ENTRY);
+    }
     a.blr(CALL_TMP);
 
     // The AArch64 unlink and stack pop use only scratch registers. Keep
@@ -13557,8 +13572,7 @@ fn emit_guard_prop_write_type(
         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, idx, MJ_SCR3);
         a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
         a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-        a.mov_imm64(MJ_SCR3, ce_id as u64);
-        a.cmp_w(MJ_SCR2, MJ_SCR3);
+        a.cmp_class(MJ_SCR2, ce_id, MJ_SCR3);
         a.b_cond(Cond::Eq, lbl_ok);
         emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, ce_id, pinned_tables);
         a.cbnz(RET0, lbl_ok);
@@ -14287,6 +14301,17 @@ fn raw_zval_words(val: &Zval) -> [u64; 2] {
 }
 
 impl Assembler {
+    /// Most request-local class IDs fit the immediate compare shared by
+    /// both backends. Keep the full 32-bit comparison for larger tables.
+    fn cmp_class(&mut self, actual: Reg, expected: ClassId, scratch: Reg) {
+        if expected < 4096 {
+            self.cmp_w_imm(actual, expected as u16);
+        } else {
+            self.mov_imm64(scratch, u64::from(expected));
+            self.cmp_w(actual, scratch);
+        }
+    }
+
     /// Extract a contiguous field in place. The scratch register may be
     /// the destination when the mask must be materialized separately.
     fn and_mask(&mut self, dst: Reg, src: Reg, mask: u64, scratch: Reg) {
@@ -14574,8 +14599,7 @@ impl PackedList {
             a.cbz(MJ_THIS_PROPS, miss);
             a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.mov_imm64(MJ_SCR1, owner as u64);
-            a.cmp_w(MJ_SCR0, MJ_SCR1);
+            a.cmp_class(MJ_SCR0, owner, MJ_SCR1);
             a.b_cond(Cond::Ne, miss);
         }
         // Check every destination before taking the packed view. An alias,
@@ -14796,6 +14820,72 @@ impl PropertyProbe {
     }
 }
 
+/// Forward a non-null array element directly to the result of ?? or ??=.
+/// The null edge enters the original fallback expression, which may have
+/// arbitrary side effects. Keep both bytecode entries for independent entry,
+/// unsupported offsets and non-array containers.
+fn emit_coalesced_offset(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    ip: usize,
+    labels: &[Label],
+    base: Reg,
+    slot: u32,
+) {
+    let [dim, test, _, ..] = &ops[ip..] else {
+        return;
+    };
+    let (Operand::Tmp(tmp), Operand::Tmp(dst)) = (dim.result, test.result) else {
+        return;
+    };
+    if dim.code != Opcode::FetchDimIs
+        || dim.ext != 0
+        || !matches!(dim.op2, Operand::Cv(_) | Operand::Const(_))
+        || test.code != Opcode::Coalesce
+        || test.op1 != dim.result
+        || test.jmp as usize <= ip + 1
+        || test.jmp as usize >= labels.len()
+    {
+        return;
+    }
+    // Skipped temporaries must already be empty. The property path has
+    // guarded its first slot as scalar, so clear it after a committed read.
+    let property = match dim.op1 {
+        Operand::Tmp(t) if t != dst => Some(t),
+        Operand::Tmp(_) => return,
+        _ => None,
+    };
+    let miss = a.label();
+    if tmp != dst && property != Some(tmp) {
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, tmp, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+        a.b_cond(Cond::Ne, miss);
+    }
+    emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, miss);
+    a.slot_addr(ARG0, base, slot);
+    emit_operand_ptr(a, dim.op2, ARG1);
+    a.slot_addr(ARG2, MJ_SLOTS, dst);
+    a.call_abs(
+        CALL_TMP,
+        super::abi::jit_guarded_dim::<true> as *const () as usize,
+    );
+    if base == MJ_SCR5 {
+        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+    }
+    a.cbz(RET0, miss);
+    if let Some(t) = property {
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+    }
+    a.cmp_imm(RET0, 1);
+    a.b_cond(Cond::Eq, labels[test.jmp as usize]);
+    if tmp == dst {
+        emit_store_undef(a, abi, MJ_SLOTS, tmp);
+    }
+    a.b(labels[ip + 2]);
+    a.bind(miss);
+}
+
 /// Borrow the guarded property through a callback-free read. The caller
 /// has already checked the property temporary. Keep both original opcode
 /// entries for misses, including uninitialized, hooked and reference reads.
@@ -14825,6 +14915,7 @@ fn emit_property_offset(
     {
         return;
     }
+    emit_coalesced_offset(a, abi, &oa.ops, ip + 1, labels, base, slot);
     let string = integer_offset_candidate(&oa.literals, dim.op2);
     // The existing property_dim lowering covers implicit array receivers.
     let array = base == MJ_SCR5 && matches!(dim.op2, Operand::Cv(_) | Operand::Const(_));
@@ -14944,8 +15035,7 @@ fn emit_resolve_cv_obj_props(
     a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
     a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
     a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
-    a.mov_imm64(MJ_SCR2, cached_ce as u64);
-    a.cmp_w(MJ_SCR1, MJ_SCR2);
+    a.cmp_class(MJ_SCR1, cached_ce, MJ_SCR2);
     a.b_cond(Cond::Ne, slow);
     a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
     a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
@@ -15162,14 +15252,12 @@ fn emit_guard_loaded_type(
             a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
             a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
             if cached_ce != 0 {
-                a.mov_imm64(MJ_SCR3, cached_ce as u64);
-                a.cmp_w(MJ_SCR2, MJ_SCR3);
+                a.cmp_class(MJ_SCR2, cached_ce, MJ_SCR3);
                 a.b_cond(Cond::Eq, lbl_ok);
             }
             if let Some(dce) = decl_ce {
                 if cached_ce == 0 || dce != cached_ce {
-                    a.mov_imm64(MJ_SCR3, dce as u64);
-                    a.cmp_w(MJ_SCR2, MJ_SCR3);
+                    a.cmp_class(MJ_SCR2, dce, MJ_SCR3);
                     a.b_cond(Cond::Eq, lbl_ok);
                 }
                 emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, dce, pinned_tables);
