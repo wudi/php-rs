@@ -757,7 +757,7 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
         // Direct closures have by-value parameters. A single bucket at
         // key zero needs neither a result builder nor a general Call.
         if a.len() == 1
-            && let Some(value) = a.query_int(0, Zval::deref)
+            && let Some(value) = indexed_argument(&a, 0)
         {
             return map_one(vm, &callback, value);
         }
@@ -773,6 +773,13 @@ fn map_call(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         return Zval::Null;
     };
     map_bound(vm, a, &vm.fixed_callback(&call))
+}
+
+/// The dimension reader copies strings and integers directly and dereferences
+/// aliases under the same borrow. Only use this when the integer key is known.
+#[inline(always)]
+fn indexed_argument(a: &ZArray, index: usize) -> Option<Zval> {
+    a.read_dimension(&Zval::Long(index as i64)).flatten()
 }
 
 // Copy only the argument at this physical position. End the bucket
@@ -817,7 +824,7 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zv
 
 #[inline]
 fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, value: Zval) -> Zval {
-    let Some(result) = vm.invoke_fixed_callback(callback, [value]) else {
+    let Some(result) = callback.invoker().invoke(vm, [value]) else {
         return Zval::Null;
     };
     Zval::arr(ZArray::from_exact_values(std::iter::once(result)))
@@ -1092,14 +1099,9 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
-    let read = |i: usize| {
-        a.query_int(i as i64, Zval::deref)
-            .expect("dense temporary list")
-    };
-    // Once the prefix length is known, fill its final slots in one pass.
-    let prefix = |count| ZArray::from_exact_values((0..count).map(read));
     for pos in 0..len {
-        let Some(result) = invoker.invoke(vm, [read(pos)]) else {
+        let value = indexed_argument(&a, pos).expect("dense temporary list");
+        let Some(result) = invoker.invoke(vm, [value]) else {
             return Zval::Null;
         };
         let Some(keep) = filter_result(vm, &result) else {
@@ -1107,7 +1109,7 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
         };
         if !keep {
             drop(result);
-            let out = prefix(pos);
+            let out = filter_list_prefix(&a, pos);
             return if pos + 1 == len {
                 Zval::arr(out)
             } else {
@@ -1120,8 +1122,29 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
     if ArrayHandle::strong_count(&a) == 2 && a.ip() == 0 && a.next_index() == len as i64 {
         Zval::Arr(a)
     } else {
-        Zval::arr(prefix(len))
+        Zval::arr(filter_list_prefix(&a, len))
     }
+}
+
+/// The predicate has finished with this prefix. Copy it under one source
+/// borrow without repeating integer lookups or invoking PHP.
+#[cfg(not(target_os = "wasi"))]
+fn filter_list_prefix(a: &ZArray, count: usize) -> ZArray {
+    if count == 0 {
+        return ZArray::new();
+    }
+    if count == 1 {
+        let value = indexed_argument(a, 0).expect("dense temporary list");
+        return ZArray::from_exact_values(std::iter::once(value));
+    }
+    let mut out = ZArray::with_capacity(count);
+    let mut remaining = count;
+    let _ = a.try_for_each_entry(|_, value| {
+        assert!(out.push_reserved(|| crate::kernel::vec::clone_slot(value)));
+        remaining -= 1;
+        if remaining == 0 { Err(()) } else { Ok(()) }
+    });
+    out
 }
 
 #[cfg(not(target_os = "wasi"))]

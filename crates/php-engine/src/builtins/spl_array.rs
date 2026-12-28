@@ -28,9 +28,6 @@ const DEFAULT_ITERATOR: &str = "ArrayIterator";
 enum Backing {
     Empty,
     Array(ArrayHandle),
-    /// A private copy with no holes or reference buckets. Only direct
-    /// reads are allowed until materialize exposes the table to a writer.
-    Dense(ArrayHandle),
     Object(ZObj),
 }
 
@@ -43,22 +40,10 @@ impl Backing {
         }
         // array_dup preserves packed holes but compacts a mixed table.
         let mut copy = (*a).clone();
-        if copy.len() != copy.used() {
-            if copy.is_packed() {
-                return Self::Array(ArrayHandle::new(copy));
-            }
+        if !copy.is_packed() && copy.len() != copy.used() {
             copy.compact();
         }
-        // Only a fresh duplicate excludes outstanding writable bucket
-        // locations. The table flags usually rule out references directly.
-        let mut dense = true;
-        copy.for_each_direct_ref(|_| dense = false);
-        let table = ArrayHandle::new(copy);
-        if dense {
-            Self::Dense(table)
-        } else {
-            Self::Array(table)
-        }
+        Self::Array(ArrayHandle::new(copy))
     }
 }
 
@@ -79,15 +64,13 @@ impl SplArrayData {
     fn materialize(&mut self) -> &Backing {
         if matches!(self.backing, Backing::Empty) && self.flags & SPL_ARRAY_IS_SELF == 0 {
             self.init_array(ZArray::new());
-        } else if let Backing::Dense(a) = &self.backing {
-            self.backing = Backing::Array(a.clone());
         }
         &self.backing
     }
 
     fn direct_array(&self) -> Option<&ZArray> {
         match &self.backing {
-            Backing::Array(a) | Backing::Dense(a) => Some(a),
+            Backing::Array(a) => Some(a),
             _ => None,
         }
     }
@@ -103,7 +86,7 @@ impl SplArrayData {
     pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
         match &self.backing {
             Backing::Empty => {}
-            Backing::Array(a) | Backing::Dense(a) => f(&Zval::Arr(a.clone())),
+            Backing::Array(a) => f(&Zval::Arr(a.clone())),
             Backing::Object(o) => f(&Zval::Obj(o.clone())),
         }
     }
@@ -178,7 +161,7 @@ fn store(o: &ZObj) -> Store {
         }
         match backing {
             Backing::Empty => unreachable!("a direct table was materialized"),
-            Backing::Array(a) | Backing::Dense(a) => return Store::Arr(owner.clone(), a),
+            Backing::Array(a) => return Store::Arr(owner.clone(), a),
             Backing::Object(b) if flags & SPL_ARRAY_USE_OTHER != 0 => {
                 current = b;
                 owner = &current;
@@ -307,7 +290,7 @@ fn back_zval(o: &ZObj) -> Zval {
     with_data(o, |d| match d.materialize() {
         Backing::Empty => Zval::Null,
         Backing::Object(b) => Zval::Obj(b.clone()),
-        Backing::Array(a) | Backing::Dense(a) => Zval::Arr(a.native_alias()),
+        Backing::Array(a) => Zval::Arr(a.native_alias()),
     })
     .unwrap_or(Zval::Null)
 }
@@ -611,18 +594,13 @@ fn store_count(o: &ZObj) -> i64 {
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
     if let Some(first) = with_data(o, |d| {
-        let first = match &d.backing {
-            Backing::Dense(_) => 0,
-            Backing::Array(a) => a.valid_pos(0),
-            _ => return None,
-        };
+        let first = d.direct_array()?.valid_pos(0);
         d.cursor.move_to(first);
         Some(first)
     })
     .flatten()
     {
-        // Match the temporary store owner's release on the first visit,
-        // without exposing the private table to the general store path.
+        // Match the temporary store owner's release on the first visit.
         if o.gc_idx.get() == 0 {
             drop(o.clone());
         }
@@ -706,21 +684,9 @@ pub(crate) fn try_fetch_array(
     }
     let slot = d.cursor.slot();
     let advance = !*first;
+    // The cursor reader handles dense storage and holes under one borrow,
+    // retaining reference wrappers until foreach assigns the destination.
     let (pos, entry) = match &d.backing {
-        Backing::Dense(a) => {
-            // No deleted current bucket to normalize, and by-value fetch
-            // cannot strip a reference here. Read the live cursor after reentry.
-            let pos = slot.get() + usize::from(advance);
-            let entry = a.query_entry_at(pos, |key, value| {
-                let key = if need_key { key.to_zval() } else { Zval::Undef };
-                (key, crate::kernel::vec::clone_slot(value))
-            });
-            if entry.is_some() {
-                (pos, entry)
-            } else {
-                (a.used(), None)
-            }
-        }
         Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
         _ => fetch_view(o, d, slot.get(), advance, need_key)?,
     };
