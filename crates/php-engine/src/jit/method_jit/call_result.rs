@@ -25,19 +25,25 @@ struct NullBranch {
     defined: usize,
 }
 
+/// The defined edge of a strict null test can consume a proven string
+/// without retaining it or writing the temporary.
+pub(super) fn defined_target(ops: &[Op], literals: &[Zval], ip: usize) -> Option<usize> {
+    Some(NullBranch::analyze(ops, literals, ip)?.defined)
+}
+
 impl NullBranch {
     fn analyze(ops: &[Op], literals: &[Zval], ip: usize) -> Option<Self> {
-        let [assign, test, branch, _, ..] = ops.get(ip..)? else {
+        let [producer, test, branch, _, ..] = ops.get(ip..)? else {
             return None;
         };
-        let Operand::Tmp(copy) = assign.result else {
+        let Operand::Tmp(copy) = producer.result else {
             return None;
         };
         let ((Operand::Const(i), value) | (value, Operand::Const(i))) = (test.op1, test.op2) else {
             return None;
         };
         let target = branch.jmp as usize;
-        if value != assign.result
+        if value != producer.result
             || !matches!(literals.get(i as usize), Some(Zval::Null))
             || !matches!(test.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
             || test.ext != FUSE_NEXT_BRANCH

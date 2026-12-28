@@ -14,7 +14,7 @@ use super::{
 };
 use crate::jit::abi::{
     jit_cast_plain, jit_clone_plain_obj, jit_coalesce_dim, jit_concat_zvals, jit_fetch_dim_r,
-    jit_init_array, jit_new_initialized_obj, jit_packed_argument,
+    jit_new_initialized_obj, jit_packed_argument,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,19 +519,15 @@ pub(super) fn emit_virtual_inter_ops(
                 a.cbz(RET0, lbl_abort);
             }
             VirtualInterOp::InitArray { key, val, dst_tmp } => {
-                if let Some(k) = *key {
-                    emit_operand_ptr(a, k, ARG0);
-                } else {
-                    a.mov_imm64(ARG0, 0);
-                }
-                if let Some(v) = *val {
-                    emit_operand_ptr(a, v, ARG1);
-                } else {
-                    a.mov_imm64(ARG1, 0);
-                }
-                a.mov_imm64(ARG2, 0); // move_val = 0 (keep any produced_tmp intact on abort)
-                a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
-                a.call_abs(CALL_TMP, jit_init_array as *const () as usize);
+                // Preserve every produced temporary until the call commits.
+                super::array_literal::emit_build(
+                    a,
+                    abi,
+                    key.unwrap_or(Operand::Unused),
+                    val.unwrap_or(Operand::Unused),
+                    false,
+                    Some(*dst_tmp),
+                );
                 a.cmp_imm(RET0, 1);
                 a.b_cond(Cond::Ne, lbl_abort);
             }

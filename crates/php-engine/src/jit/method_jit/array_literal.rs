@@ -1,0 +1,161 @@
+//! Build empty and single-element array literals. Only a consumed key or
+//! an overlapping input requires staging the result on the native stack.
+
+use super::{
+    ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR1, MJ_SCR3, MJ_SCR4, MJ_SLOTS,
+    OFF_ARGV, OFF_SCRATCH_ZVAL, Op, Operand, RET0, SP, Zval, ZvalAbi,
+    emit_drop_slot_already_guarded, emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot,
+    emit_operand_ptr, emit_store_undef,
+};
+use crate::array::ZArray;
+use crate::jit::abi::jit_init_array;
+
+/// A speculative argument always borrows its inputs. A standalone literal
+/// owns its temporary inputs and must leave them untouched on guard failure.
+pub(super) fn emit_init(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    op: &Op,
+    dst: u32,
+    slow: Label,
+    overflow: Label,
+    drop_slot: Label,
+) {
+    let separate = op.op1 != op.result && op.op2 != op.result;
+    if separate {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
+    }
+    if let Operand::Tmp(t) = op.op2 {
+        emit_guard_safe_overwrite_or_str(a, abi, MJ_SLOTS, t, slow);
+    }
+    let direct = separate && !matches!(op.op2, Operand::Tmp(_));
+    let moving = matches!(op.op1, Operand::Tmp(_));
+    emit_build(a, abi, op.op2, op.op1, moving, direct.then_some(dst));
+    a.cbz(RET0, slow);
+    if let Operand::Tmp(t) = op.op2 {
+        a.str(RET0, SP, OFF_ARGV);
+        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, drop_slot);
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+        a.ldr(RET0, SP, OFF_ARGV);
+    }
+    if !direct {
+        // RET0 can alias SCR0. Keep the allocation status live through publication.
+        a.load_scratch(MJ_SCR1, MJ_SCR3);
+        a.stp_slot(MJ_SCR1, MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
+    }
+    // Status 2 has already transferred ownership to the output.
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Eq, overflow);
+}
+
+pub(super) fn emit_build(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    key: Operand,
+    value: Operand,
+    moving: bool,
+    dst: Option<u32>,
+) {
+    if !moving
+        && key.is_unused()
+        && !value.is_unused()
+        && let Some(dst) = dst
+    {
+        emit_operand_ptr(a, value, ARG0);
+        a.slot_addr(ARG1, MJ_SLOTS, dst);
+        a.call_abs(CALL_TMP, singleton as *const () as usize);
+        return;
+    }
+    for (operand, reg) in [(key, ARG0), (value, ARG1)] {
+        if operand.is_unused() {
+            a.mov_imm64(reg, 0);
+        } else {
+            emit_operand_ptr(a, operand, reg);
+        }
+    }
+    a.mov_imm64(ARG2, u64::from(moving));
+    if let Some(dst) = dst {
+        a.slot_addr(ARG3, MJ_SLOTS, dst);
+    } else {
+        a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+    }
+    a.call_abs(CALL_TMP, jit_init_array as *const () as usize);
+}
+
+/// The source is borrowed, so clone straight into the one packed bucket.
+/// References still require the VM's by-value read and undefined CV check.
+extern "C" fn singleton(value: &Zval, out: &mut std::mem::MaybeUninit<Zval>) -> usize {
+    if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return 0;
+    }
+    let value = crate::kernel::vec::clone_slot(value);
+    out.write(Zval::arr(ZArray::from_exact_values(std::iter::once(value))));
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::arch::align_frame_size;
+    use crate::jit::memory::emit_code;
+    use crate::opcode::Opcode;
+    use crate::zval::ZRef;
+
+    fn compile(value: Operand, dst: u32) -> extern "C" fn(&mut [Zval; 34]) -> usize {
+        let op = Op::new(
+            Opcode::InitArray,
+            value,
+            Operand::Unused,
+            Operand::Tmp(dst),
+            1,
+        );
+        let mut a = Assembler::new();
+        let frame = align_frame_size(OFF_ARGV + 8);
+        let slow = a.label();
+        let overflow = a.label();
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        // Neither shape has a temporary key, so no release stub is needed.
+        emit_init(&mut a, ZvalAbi::get(), &op, dst, slow, overflow, slow);
+        a.emit_func_epilogue(frame);
+        a.bind(slow);
+        a.mov_imm64(RET0, 0);
+        a.emit_func_epilogue(frame);
+        a.bind(overflow);
+        a.mov_imm64(RET0, 2);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the wrapper accepts one live slot array and returns the
+        // bridge status. All embedded code lives until request teardown.
+        unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn singleton_direct_and_overlapping_outputs_keep_status_and_ownership() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let copy = compile(Operand::Cv(0), 33);
+        let wrap = compile(Operand::Tmp(33), 33);
+        let mut slots = [const { Zval::Undef }; 34];
+        slots[0] = Zval::Long(17);
+        assert_eq!(copy(&mut slots), 1);
+        assert!(matches!(slots[0], Zval::Long(17)));
+        assert_eq!(copy(&mut slots), 0);
+        assert_eq!(wrap(&mut slots), 1);
+        let Zval::Arr(outer) = &slots[33] else {
+            panic!()
+        };
+        assert_eq!(
+            outer.query_int(0, |inner| {
+                let Zval::Arr(inner) = inner else { panic!() };
+                inner.query_int(0, |v| matches!(v, Zval::Long(17)))
+            }),
+            Some(Some(true))
+        );
+        slots[33] = Zval::Null;
+        slots[0] = Zval::Ref(ZRef::new(Zval::Long(8)));
+        assert_eq!(copy(&mut slots), 0);
+        assert!(matches!(slots[33], Zval::Null));
+    }
+}
