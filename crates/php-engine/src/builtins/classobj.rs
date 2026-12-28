@@ -1172,11 +1172,12 @@ fn get_class_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let m = vm.zval_to_bytes_silent(&arg(args, 1)).to_ascii_lowercase();
-    let ce = match arg(args, 0) {
-        Zval::Obj(o) => o.ce().clone(),
+    let mut buffer = [0; 128];
+    let m = lookup_name_arg(vm, args, 1, &mut buffer, true);
+    let (ce, obj) = match arg(args, 0) {
+        Zval::Obj(o) => (o.ce().clone(), Some(o)),
         Zval::Str(s) => match vm.find_class(&s) {
-            Some(c) => c,
+            Some(c) => (c, None),
             None => return Zval::Bool(false),
         },
         other => {
@@ -1187,23 +1188,23 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    if let Some(f) = ce.methods.get(m.as_slice()) {
+    if let Some(f) = ce.methods.get(m.as_ref()) {
         // a private method of an ancestor is a "shadow" for a class-name
         // lookup, but an object lookup ignores visibility
         use crate::func::acc;
         let private = f.flags & acc::PRIVATE != 0;
         let own = f.scope == Some(ce.id);
-        return Zval::Bool(matches!(arg(args, 0), Zval::Obj(_)) || !private || own);
+        return Zval::Bool(obj.is_some() || !private || own);
     }
     // `get_closure_invoke_method` is a handler, not a function-table
     // entry, so method_exists() special-cases it for both the class name and
     // an object (builtin_functions.c)
-    if ce.lcname.as_bytes() == b"closure" && m == b"__invoke" {
+    if ce.lcname.as_bytes() == b"closure" && m.as_ref() == b"__invoke" {
         return Zval::Bool(true);
     }
-    if let Zval::Obj(o) = arg(args, 0) {
+    if let Some(o) = obj {
         // PDO's driver methods come from the object handler, not the class
-        if super::pdo::driver_method(vm, &o, m.as_slice()).is_some() {
+        if super::pdo::driver_method(vm, &o, &m).is_some() {
             return Zval::Bool(true);
         }
         // SPL delegating iterators forward to the inner iterator
@@ -1227,10 +1228,11 @@ fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     .dyn_props
                     .borrow()
                     .as_ref()
-                    .is_some_and(|props| props.get_str(name).is_some()),
+                    .is_some_and(|props| props.query_zstr(name, |_| ()).is_some()),
         );
     }
-    let p = vm.zval_to_bytes_silent(&arg(args, 1));
+    let mut buffer = [0; 128];
+    let p = lookup_name_arg(vm, args, 1, &mut buffer, false);
     let (ce, obj) = match arg(args, 0) {
         Zval::Obj(o) => (o.ce().clone(), Some(o)),
         Zval::Str(s) => match vm.find_class(&s) {
@@ -1249,7 +1251,7 @@ fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // consulting the caller (`_property_exists` before `has_property`)
     if ce
         .props
-        .get(p.as_slice())
+        .get(p.as_ref())
         .is_some_and(|i| i.flags & crate::func::acc::PRIVATE == 0 || i.ce == ce.id)
     {
         return Zval::Bool(true);
@@ -1266,20 +1268,28 @@ fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// Snapshot short names on the stack. An autoloader can inspect the
 /// original argument's refcount or change the variable it came from.
-fn class_name_arg<'a>(
+fn lookup_name_arg<'a>(
     vm: &Vm,
     args: &CallArgs,
     index: usize,
     buffer: &'a mut [u8],
+    lowercase: bool,
 ) -> Cow<'a, [u8]> {
     let value = arg(args, index);
     if let Zval::Str(name) = &value
         && let Some(bytes) = buffer.get_mut(..name.len())
     {
         bytes.copy_from_slice(name);
+        if lowercase {
+            bytes.make_ascii_lowercase();
+        }
         return Cow::Borrowed(bytes);
     }
-    Cow::Owned(vm.zval_to_bytes_silent(&value))
+    let mut bytes = vm.zval_to_bytes_silent(&value);
+    if lowercase {
+        bytes.make_ascii_lowercase();
+    }
+    Cow::Owned(bytes)
 }
 
 fn class_exists_kind(
@@ -1288,7 +1298,7 @@ fn class_exists_kind(
     accepts: impl FnOnce(&ClassEntry) -> bool,
 ) -> Zval {
     let mut buffer = [0; 128];
-    let name = class_name_arg(vm, args, 0, &mut buffer);
+    let name = lookup_name_arg(vm, args, 0, &mut buffer, false);
     let autoload = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let ce = if autoload {
         vm.find_class(&name)
@@ -1314,7 +1324,7 @@ fn enum_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
     let v = arg(args, 0);
     let mut buffer = [0; 128];
-    let cname = class_name_arg(vm, args, 1, &mut buffer);
+    let cname = lookup_name_arg(vm, args, 1, &mut buffer, false);
     let allow_string = if has_arg(args, 2) {
         crate::vm::ops::truthy(&arg(args, 2))
     } else {

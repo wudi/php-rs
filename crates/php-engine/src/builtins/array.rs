@@ -130,7 +130,7 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if has_arg(args, 1) {
         let needle = arg(args, 1);
         let strict = has_arg(args, 2) && truthy(&arg(args, 2));
-        let mut out = Vec::new();
+        let mut out = ZArray::new();
         for (k, v) in a.iter() {
             let v = v.deref();
             let eq = if strict {
@@ -142,7 +142,7 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 out.push(key_zval(&k));
             }
         }
-        return Zval::arr(ZArray::from_list(out));
+        return Zval::arr(out);
     }
     // A dense packed table has implicit keys. Fill the output directly
     // without reading values or constructing intermediate Keys.
@@ -201,9 +201,9 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if right_len == 0 && merge_preserves_keys(&left) {
             return Zval::Arr(left);
         }
-        let mut out = ZArray::with_capacity(count as usize);
-        merge_into(&mut out, &left);
-        merge_into(&mut out, &right);
+        let mut out = merge_destination(&left, count as usize);
+        merge_input(&mut out, &left);
+        merge_input(&mut out, &right);
         return Zval::arr(out);
     }
     // array.c:4346: the total is checked before anything is copied
@@ -213,13 +213,27 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if count >= HT_MAX_SIZE {
         return merge_size_error(vm);
     }
-    let mut out = ZArray::with_capacity(count as usize);
-    for i in 0..args.len() {
+    let Some(Zval::Arr(first)) = args.deref_value(0) else {
+        return Zval::new_arr();
+    };
+    let mut out = merge_destination(&first, count as usize);
+    merge_input(&mut out, &first);
+    for i in 1..args.len() {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
-            merge_into(&mut out, &a);
+            merge_input(&mut out, &a);
         }
     }
     Zval::arr(out)
+}
+
+// array.c:4418 initializes a mixed destination for a mixed first table,
+// even when renumbering its integer keys would produce a list.
+fn merge_destination(first: &ZArray, count: usize) -> ZArray {
+    if first.is_packed() {
+        ZArray::with_capacity(count)
+    } else {
+        ZArray::from_unique_str_keys(count, [])
+    }
 }
 
 #[cold]
@@ -243,17 +257,27 @@ fn merge_preserves_keys(a: &ZArray) -> bool {
     .is_ok()
 }
 
+/// The VM reserves a packed result and only calls this for nonempty
+/// operands, so an empty destination identifies the first operand.
+#[inline]
+pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
+    if out.is_empty() && !input.is_packed() {
+        out.make_hash();
+    }
+    merge_input(out, input);
+}
+
 /// Numeric keys are renumbered, including across holes. Packed unpacking
 /// already implements array.c:4165's rule for lone and shared references.
 #[inline]
-pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
+fn merge_input(out: &mut ZArray, input: &ZArray) {
     // Both callers reserve the combined size. Handle a singleton under
     // one source borrow, including a string key that replaces an entry.
     if input.used() == 1
         && input.query_entry_at(0, |key, value| match key {
             Key::Int(_) => out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value)),
-            Key::Str(_) => {
-                out.set(key.clone(), crate::kernel::vec::clone_separated_slot(value));
+            Key::Str(name) => {
+                overlay_string(out, name, value);
                 true
             }
         }) == Some(true)
@@ -267,15 +291,27 @@ fn merge_entries(out: &mut ZArray, input: &ZArray) {
     if out.unpack_packed(input) {
         return;
     }
-    input.for_each_entry(|k, v| {
-        let v = crate::array::unref_copy(v);
-        match k {
-            Key::Int(_) => {
-                out.push(v);
-            }
-            Key::Str(_) => out.set(k.clone(), v),
+    input.for_each_entry(|k, v| match k {
+        Key::Int(_) => {
+            out.push(crate::kernel::vec::clone_separated_slot(v));
         }
+        Key::Str(name) => overlay_string(out, name, v),
     });
+}
+
+/// On replacement the existing bucket keeps its key. Only a new bucket
+/// needs another string owner. The inputs still own displaced values.
+#[inline]
+fn overlay_string(out: &mut ZArray, name: &ZStr, value: &Zval) {
+    let copy = || crate::kernel::vec::clone_separated_slot(value);
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if out.try_set_zstr_releasable(name, copy, |_| true) {
+        return;
+    }
+    out.set(Key::Str(name.clone()), copy());
 }
 
 fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
@@ -398,7 +434,11 @@ fn replace_nonempty(first: &ArrayHandle, second: &ZArray, len: usize, reuse: boo
         && ArrayHandle::weak_count(first) == 0
         && !std::ptr::eq(&**first, second)
     {
-        replace_entries(first, second);
+        second.for_each_entry(|key, value| {
+            drop(
+                first.native_replace(key.clone(), crate::kernel::vec::clone_separated_slot(value)),
+            );
+        });
         return Zval::Arr(first.clone());
     }
     // Probe a single update while separating, so a new string key has
@@ -424,20 +464,21 @@ fn replace_nonempty(first: &ArrayHandle, second: &ZArray, len: usize, reuse: boo
     if second.is_packed() && first.is_empty() && second.used() == len {
         return reindex_values(second, len);
     }
-    let out = (**first).clone();
-    replace_entries(&out, second);
+    let mut out = (**first).clone();
+    replace_entries(&mut out, second);
     Zval::arr(out)
 }
 
-fn replace_entries(out: &ZArray, source: &ZArray) {
+fn replace_entries(out: &mut ZArray, source: &ZArray) {
     // hash_merge calls zval_add_ref, which unwraps a lone reference.
-    source.for_each_entry(|k, v| {
-        drop(out.native_replace(k.clone(), crate::kernel::vec::clone_separated_slot(v)));
+    source.for_each_entry(|k, v| match k {
+        Key::Str(name) => overlay_string(out, name, v),
+        Key::Int(i) => out.set(Key::Int(*i), crate::kernel::vec::clone_separated_slot(v)),
     });
 }
 
 pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let out = match args.copy_value(0) {
+    let mut out = match args.copy_value(0) {
         Some(Zval::Arr(first)) => {
             // The frame and this local own a temporary between them.
             if args.len() == 2
@@ -460,7 +501,7 @@ pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // preserve numeric keys and shared references when copying values.
     for i in 1..args.len() {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
-            replace_entries(&out, &a);
+            replace_entries(&mut out, &a);
         }
     }
     Zval::arr(out)
@@ -620,11 +661,14 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // Dense packed offsets are physical positions. Project only the
     // requested range, without promoting skipped buckets to read versions.
-    if (!preserve || off == 0) && a.is_packed() && a.used() == n as usize {
-        let range = off as usize..end as usize;
-        return Zval::arr(ZArray::from_exact_values(
-            range.map(|pos| a.query_entry_at(pos, |_, v| slice_elem(v)).unwrap()),
-        ));
+    if (!preserve || off == 0) && a.is_packed() {
+        let dense = a.used() == n as usize;
+        if off == 0 && end == n && (!preserve || dense) {
+            return reindex_values(&a, n as usize);
+        }
+        if dense {
+            return dense_slice(&a, off as usize..end as usize);
+        }
     }
     let mut out = ZArray::with_capacity((end - off) as usize);
     // Count live entries across holes. No comparison or callback runs
@@ -646,6 +690,14 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if ordinal == end { Err(()) } else { Ok(()) }
     });
     Zval::arr(out)
+}
+
+/// Dense offsets are live ordinals. Copy just the value of each bucket.
+fn dense_slice(a: &ZArray, range: std::ops::Range<usize>) -> Zval {
+    Zval::arr(ZArray::from_exact_values(range.map(|pos| {
+        a.query_nth_value(pos, crate::kernel::vec::clone_separated_slot)
+            .expect("dense range within the input")
+    })))
 }
 
 /// `array_slice`'s element copy: `Z_ISREF_P(entry) && Z_REFCOUNT_P(entry) == 1`
@@ -3735,24 +3787,62 @@ fn php_array_intersect(
 /// Key-only comparisons never enter PHP. Probe each peer without
 /// promoting its buckets and copy only values that survive the selection.
 fn select_keys(vm: &mut Vm, args: &CallArgs, intersect: bool) -> Zval {
-    let select = |first: &ZArray, others: &[ArrayHandle]| {
-        let mut out = ZArray::new();
-        first.for_each_entry(|key, value| {
-            if others.iter().all(|a| a.contains_key(key) == intersect) {
-                out.set(key.clone(), dup_value(value));
-            }
-        });
-        Zval::arr(out)
-    };
     if args.len() == 2
         && let [Zval::Arr(a), Zval::Arr(b)] = args.deref_prefix()
     {
-        return select(&a, &[b]);
+        let len = a.len();
+        let peer_len = b.len();
+        if len == 0 || (intersect && peer_len == 0) {
+            return Zval::new_arr();
+        }
+        // A dense peer covers exactly the initial range of integer keys.
+        // Test lookup as well as layout because sorting can reset the index.
+        if b.is_packed()
+            && peer_len == b.used()
+            && a.is_packed()
+            && len == a.used()
+            && (peer_len == 0 || b.contains_int(0))
+        {
+            let end = len.min(peer_len);
+            if intersect {
+                return if end == len {
+                    reindex_values(&a, len)
+                } else {
+                    dense_slice(&a, 0..end)
+                };
+            }
+            if end == 0 {
+                return reindex_values(&a, len);
+            }
+            // The suffix retains its original keys. Its first key can
+            // force mixed storage even if the suffix itself is long.
+            let mut out = ZArray::new();
+            for i in end..len {
+                let value = a
+                    .query_nth_value(i, crate::kernel::vec::clone_separated_slot)
+                    .expect("dense suffix within the input");
+                out.set(Key::Int(i as i64), value);
+            }
+            return Zval::arr(out);
+        }
+        return select_entries(&a, |key| b.contains_key(key) == intersect);
     }
     let Some(arrays) = set_arrays(vm, args, args.len()) else {
         return Zval::Null;
     };
-    select(&arrays[0], &arrays[1..])
+    select_entries(&arrays[0], |key| {
+        arrays[1..].iter().all(|a| a.contains_key(key) == intersect)
+    })
+}
+
+fn select_entries(first: &ZArray, keep: impl Fn(&Key) -> bool) -> Zval {
+    let mut out = ZArray::new();
+    first.for_each_entry(|key, value| {
+        if keep(key) {
+            out.set(key.clone(), crate::kernel::vec::clone_separated_slot(value));
+        }
+    });
+    Zval::arr(out)
 }
 
 fn diff_key_lookup(vm: &mut Vm, args: &CallArgs, nargs: usize, data: KeyDataCmp) -> Zval {

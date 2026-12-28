@@ -471,11 +471,26 @@ impl Cursor {
 
     fn move_to(&mut self, position: usize) {
         match self {
+            Self::Local(slot) => slot.set(position),
             Self::Shared(cursor) => {
                 cursor.initialized = true;
                 cursor.position.set(position);
             }
-            _ => *self = Self::Local(Cell::new(position)),
+            Self::Uninitialized => *self = Self::Local(Cell::new(position)),
+        }
+    }
+
+    fn rewind(&mut self, array: &ZArray) -> usize {
+        let first = array.valid_pos(0);
+        self.move_to(first);
+        first
+    }
+
+    fn advance(&mut self, array: &ZArray) {
+        if let Some(slot) = self.slot() {
+            slot.set(array.next_live_bucket(slot.get()));
+        } else {
+            self.move_to(array.next_live_bucket(0));
         }
     }
 
@@ -653,19 +668,29 @@ fn note_receiver_release(o: &ZObj) {
     }
 }
 
+/// A direct table needs no lazy initialization or temporary store owner.
+/// End the payload borrow before notifying the collector or returning a value
+/// that the caller may release.
+#[inline]
+fn direct_cursor<R>(o: &ZObj, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
+    let result = with_data(o, |d| match &d.backing {
+        Backing::Array(a) => Some(f(&mut d.cursor, a)),
+        _ => None,
+    })??;
+    note_receiver_release(o);
+    Some(result)
+}
+
 /// `spl_array_create_ht_iter` and rewind both save the first live bucket.
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
-    if let Some(first) = with_data(o, |d| {
-        let first = d.direct_array()?.valid_pos(0);
-        d.cursor.move_to(first);
-        Some(first)
-    })
-    .flatten()
-    {
-        note_receiver_release(o);
+    if let Some(first) = direct_cursor(o, Cursor::rewind) {
         return first;
     }
+    rewind_store(o)
+}
+
+fn rewind_store(o: &ZObj) -> usize {
     match store(o) {
         Store::Arr(owner, a) => {
             let first = a.valid_pos(0);
@@ -739,8 +764,9 @@ pub(crate) fn try_fetch_array(
     // borrowed directly so the bucket result can go straight to foreach.
     let extra = o.extra.borrow();
     let d = array_data(&extra)?;
-    let (Backing::Array(a), Cursor::Local(slot)) = (&d.backing, &d.cursor) else {
-        return fetch_registered(o, d, first, need_key);
+    let slot = d.cursor.slot()?;
+    let Some(a) = d.direct_array() else {
+        return fetch_registered(o, d, slot, first, need_key);
     };
     // Keep the direct result separate from the fallible view lookup.
     let advance = !*first;
@@ -749,21 +775,18 @@ pub(crate) fn try_fetch_array(
     Some(entry)
 }
 
-/// Registering a view promotes both positions. The owner still reads
-/// its own array, while the view must validate its current registration.
+/// Only a view needs to validate its registration. A promoted owner
+/// still uses the same direct bucket read as a local cursor.
 #[inline(never)]
 fn fetch_registered(
     o: &ZObj,
     d: &SplArrayData,
+    slot: &Cell<usize>,
     first: &mut bool,
     need_key: bool,
 ) -> Option<Option<(Zval, Zval)>> {
-    let slot = d.cursor.slot()?;
     let advance = !*first;
-    let (pos, entry) = match &d.backing {
-        Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
-        _ => fetch_view(o, d, slot.get(), advance, need_key)?,
-    };
+    let (pos, entry) = fetch_view(o, d, slot.get(), advance, need_key)?;
     commit_fetch(slot, first, advance, pos);
     Some(entry)
 }
@@ -940,13 +963,11 @@ pub(crate) fn it_current_ref_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
 /// moving. A cursor at the end may become valid after an append.
 pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
     let pos = with_data(o, |d| {
-        let pos = d.cursor.position().unwrap_or(0);
-        if let Some(a) = d.direct_array() {
-            let next = a.next_live_bucket(pos);
-            d.cursor.move_to(next);
+        if let Backing::Array(a) = &d.backing {
+            d.cursor.advance(a);
             None
         } else {
-            Some(pos)
+            Some(d.cursor.position().unwrap_or(0))
         }
     });
     let Some(Some(pos)) = pos else { return };
@@ -1470,32 +1491,36 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = frame.num_args as usize;
     // An untouched store has no lazy owner to initialize, cursor to
     // retire or displaced value to release. Install it in one native borrow.
-    if matches!(nargs, 1 | 2)
+    if nargs <= 2
         && with_data(o, |d| {
             if !matches!(d.backing, Backing::Empty) || d.flags != 0 || d.sorting != 0 {
                 return false;
             }
-            if nargs == 1 {
-                // Inspect the frame slot itself. With no local owner, a
-                // shared argument already needs an eager array_dup.
-                return args.matching_prefix(1, |value| {
-                    let Zval::Arr(a) = value else {
-                        return false;
-                    };
-                    d.backing = if ArrayHandle::strong_count(a) == 1 {
-                        Backing::Array(a.clone())
-                    } else {
-                        Backing::duplicate(a)
-                    };
-                    true
-                }) == 1;
+            if nargs == 0 {
+                return true;
             }
-            let [Zval::Arr(a), Zval::Long(flags)] = args.deref_prefix() else {
-                return false;
+            let flags = if nargs == 2 {
+                let Some(Zval::Long(flags)) = args.deref_value(1) else {
+                    return false;
+                };
+                flags & !SPL_ARRAY_INT_MASK
+            } else {
+                0
             };
-            d.backing = Backing::from_argument(a);
-            d.flags = flags & !SPL_ARRAY_INT_MASK;
-            true
+            // Inspect the frame slot itself. With no local owner, a
+            // shared argument already needs an eager array_dup.
+            args.matching_prefix(1, |value| {
+                let Zval::Arr(a) = value else {
+                    return false;
+                };
+                d.backing = if ArrayHandle::strong_count(a) == 1 {
+                    Backing::Array(a.clone())
+                } else {
+                    Backing::duplicate(a)
+                };
+                d.flags = flags;
+                true
+            }) == 1
         }) == Some(true)
     {
         note_receiver_release(o);
@@ -2132,29 +2157,51 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 // ---- ArrayIterator methods ------------------------------------------------------------------
 
+#[inline]
+fn direct_method<R>(vm: &Vm, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
+    direct_cursor(vm.frames.last()?.this.as_ref()?, f)
+}
+
 fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+    if direct_method(vm, Cursor::rewind).is_some() {
+        return Zval::Null;
+    }
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    it_rewind(&o);
+    rewind_store(&o);
     Zval::Null
 }
 
+fn method_bucket(vm: &mut Vm, need_key: bool) -> Option<(Zval, Zval)> {
+    if let Some(entry) = direct_method(vm, |cursor, array| {
+        let pos = cursor.position();
+        let (at, entry) = array.cursor_entry(pos.unwrap_or(0), false, need_key);
+        // The first observation initializes the cursor. A later read
+        // through a deleted bucket must leave its saved position intact.
+        if pos.is_none() {
+            cursor.move_to(at);
+        }
+        entry
+    }) {
+        return entry;
+    }
+    let o = this_spl(vm)?;
+    current_bucket(vm, &o, need_key)
+}
+
 fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    let Some(o) = this_spl(vm) else {
-        return Zval::Null;
-    };
-    current_bucket(vm, &o, false).map_or(Zval::Null, |(_, v)| v.unref())
+    method_bucket(vm, false).map_or(Zval::Null, |(_, v)| v.unref())
 }
 
 fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    let Some(o) = this_spl(vm) else {
-        return Zval::Null;
-    };
-    current_bucket(vm, &o, true).map_or(Zval::Null, |(key, _)| key)
+    method_bucket(vm, true).map_or(Zval::Null, |(key, _)| key)
 }
 
 fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+    if direct_method(vm, Cursor::advance).is_some() {
+        return Zval::Null;
+    }
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
@@ -2163,6 +2210,15 @@ fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+    if let Some(valid) = direct_method(vm, |cursor, array| {
+        let pos = match cursor.position() {
+            Some(pos) => array.valid_pos(pos),
+            None => cursor.rewind(array),
+        };
+        pos < array.used()
+    }) {
+        return Zval::Bool(valid);
+    }
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };

@@ -1802,7 +1802,6 @@ pub(crate) fn fe_precheck(vm: &mut Vm, o: &ZObj, by_ref: bool) -> bool {
 /// looked up on the inner iterator's class, bypassing visibility. Returns the
 /// object to bind as `$this`, the function, and whether it is `__call`.
 pub(crate) fn forward(o: &ZObj, name: &[u8]) -> Option<(ZObj, crate::func::FuncRef, bool)> {
-    let lc = name.to_ascii_lowercase();
     let inner = if is_dit(o) {
         with_dit(o, |d| inner_of(d)).flatten()?.0
     } else if is_rii(o) {
@@ -1811,7 +1810,14 @@ pub(crate) fn forward(o: &ZObj, name: &[u8]) -> Option<(ZObj, crate::func::FuncR
     } else {
         return None;
     };
-    if let Some(f) = inner.ce().methods.get(lc.as_slice()).cloned() {
+    let lower;
+    let name = if name.iter().any(u8::is_ascii_uppercase) {
+        lower = name.to_ascii_lowercase();
+        lower.as_slice()
+    } else {
+        name
+    };
+    if let Some(f) = inner.ce().methods.get(name).cloned() {
         return Some((inner, f, false));
     }
     if is_dit(&inner) || is_rii(&inner) {
