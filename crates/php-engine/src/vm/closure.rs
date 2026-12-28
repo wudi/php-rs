@@ -185,7 +185,6 @@ impl Vm<'_> {
     }
 
     pub fn new_closure(&mut self, data: ClosureData) -> ZObj {
-        let ce = self.closure_ce();
         // `create_closure_ex` copies the function and sets CLOSURE on the
         // copy, so every Closure object's body carries it. Skip the clone when
         // the caller already prepared the flags on a fresh FuncRef.
@@ -204,7 +203,16 @@ impl Vm<'_> {
         } else {
             data
         };
-        ZObj::new(ce, Vec::new(), Extra::Closure(ClosurePayload::boxed(data)))
+        self.allocate_closure(data)
+    }
+
+    fn allocate_closure(&mut self, data: ClosureData) -> ZObj {
+        debug_assert!(data.func.is_closure());
+        ZObj::new(
+            self.closure_ce(),
+            Vec::new(),
+            Extra::Closure(ClosurePayload::boxed(data)),
+        )
     }
 
     /// `create_closure_ex`'s static-variable table: a real closure
@@ -238,29 +246,77 @@ impl Vm<'_> {
 
     /// DECLARE_LAMBDA_FUNCTION.
     pub(crate) fn create_closure_from_decl(&mut self, fi: usize, f: FuncRef) -> ZObj {
+        self.declared_closure(fi, &f, |vm, func| vm.initial_statics(func, false))
+    }
+
+    /// The fused SEND planner excludes ordinary static initializers. Leave
+    /// every capture undefined until the allocation event check has passed.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn create_closure_for_send(&mut self, fi: usize, f: &FuncRef) -> ZObj {
+        self.declared_closure(fi, f, |_, func| {
+            let body = func.op_array().expect("closure declaration");
+            debug_assert!(body.statics.iter().all(|slot| slot.bound));
+            if body.statics.is_empty() {
+                // No BIND_LEXICAL or BIND_STATIC can write this table.
+                // Only the empty storage is shared, never the closure object.
+                return func.statics.clone();
+            }
+            let mut slots = ValueBuffer::with_capacity(body.statics.len());
+            slots.resize_undef(body.statics.len());
+            Statics::new(slots)
+        })
+    }
+
+    fn declared_closure(
+        &mut self,
+        fi: usize,
+        f: &FuncRef,
+        init: impl FnOnce(&mut Self, &Func) -> Statics,
+    ) -> ZObj {
         let fr = &self.frames[fi];
-        let is_static = f.flags & acc::STATIC_CLOSURE != 0;
-        let this = if is_static { None } else { fr.this.clone() };
-        let scope = fr.scope.clone();
-        let called = if is_static {
-            fr.called_scope.clone()
+        let this = if f.flags & acc::STATIC_CLOSURE != 0 {
+            None
         } else {
-            fr.called_scope
-                .clone()
-                .or_else(|| this.as_ref().map(|t| t.ce().clone()))
+            fr.this.clone()
         };
-        let target_scope = scope.as_ref().map(|s| s.id);
-        let func = if f.scope == target_scope
+        let scope = fr.scope.clone();
+        let called_scope = fr
+            .called_scope
+            .clone()
+            .or_else(|| this.as_ref().map(|t| t.ce().clone()));
+        let func = self.scoped_closure_func(f, scope.as_ref().map(|s| s.id));
+        let statics = init(self, &func);
+        self.allocate_closure(ClosureData {
+            func,
+            this,
+            scope,
+            called_scope,
+            statics,
+            fake: false,
+            magic_name: None,
+            extra_named: false,
+        })
+    }
+
+    fn scoped_closure_func(
+        &mut self,
+        f: &FuncRef,
+        target_scope: Option<crate::class::ClassId>,
+    ) -> FuncRef {
+        if f.scope == target_scope
             && f.flags & acc::CLOSURE != 0
-            && (scope.is_none() || f.flags & acc::PUBLIC != 0)
+            && (target_scope.is_none() || f.flags & acc::PUBLIC != 0)
         {
-            f
+            f.clone()
         } else if let Some(sid) = target_scope {
-            let key = (std::ptr::from_ref(&*f) as usize, sid);
+            let key = (std::ptr::from_ref(&**f) as usize, sid);
             if let Some(cached) = self.scoped_closure_cache.get(&key) {
                 cached.clone()
             } else {
-                let mut nf = (*f).clone();
+                let mut nf = (**f).clone();
                 nf.scope = Some(sid);
                 nf.flags |= acc::CLOSURE | acc::PUBLIC;
                 let created = FuncRef::new(nf);
@@ -270,22 +326,11 @@ impl Vm<'_> {
                 created
             }
         } else {
-            let mut nf = (*f).clone();
+            let mut nf = (**f).clone();
             nf.scope = None;
             nf.flags |= acc::CLOSURE;
             FuncRef::new(nf)
-        };
-        let statics = self.initial_statics(&func, false);
-        self.new_closure(ClosureData {
-            func,
-            this,
-            scope,
-            called_scope: called,
-            statics,
-            fake: false,
-            magic_name: None,
-            extra_named: false,
-        })
+        }
     }
 
     /// A static closure from a constant expression.

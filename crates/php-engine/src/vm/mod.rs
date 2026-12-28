@@ -1897,40 +1897,16 @@ impl Vm<'_> {
         }
     }
 
-    /// A compiled RETURN has already identified the live slot prefix. Keep
-    /// the single stack frame's owners local to this routine so the stack
-    /// and cold-state checks also apply to their destruction.
+    /// Compiled RETURN supplies the live prefix. Truncation detaches the
+    /// frame before dropping it in place, preserving field order without
+    /// copying the frame and its buffers onto the native stack.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline(never)]
     pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
-        let state: &mut VmState = self;
-        let single = state.frames.len() == fi + 1;
-        let frame = &mut state.frames[fi];
-        if !single
-            || !frame.slots.is_on_stack()
-            || frame.cold.is_some()
-            || frame.flags & fflags::EXTRA_SCALAR != 0
-        {
-            return self.pop_or_recycle_frame_used(fi, used);
-        }
-
-        frame.release_borrowed_this();
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::retire(frame, used);
-        frame.calls.recycle_into(&mut state.call_buf_pool);
-        frame.slots.clamp_frame_len(used);
-        // Match Frame's field order. In particular, release the locals
-        // before an owned receiver and keep any extra arguments alive.
-        let frame = state.frames.pop().unwrap();
-        drop(frame.func);
-        drop(frame.oa);
-        drop(frame.slots);
-        drop(frame.this);
-        drop(frame.scope);
-        drop(frame.called_scope);
+        self.pop_or_recycle_frame_used(fi, used);
     }
 
     /// The innermost frame running user code.

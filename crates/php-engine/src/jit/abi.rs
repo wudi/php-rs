@@ -2475,7 +2475,7 @@ pub(super) extern "C" fn jit_send_closure(
         return SlowOpResult { next_ip, status };
     }
 
-    let closure = vm.create_closure_from_decl(fi, site.func.clone());
+    let closure = vm.create_closure_for_send(fi, &site.func);
     if vm.jit_has_pending_events() {
         // Allocation committed. Publish the owner before handling an event,
         // leaving the original BIND_LEXICAL and SEND available for resumption.
@@ -5042,8 +5042,8 @@ pub(crate) unsafe extern "C" fn jit_eval_preg_match_matches(
     1
 }
 
-/// Project the bucket directly into the disjoint result slot while the
-/// array is borrowed. Only the status crosses the borrow boundary. Return
+/// Share the VM's single-borrow string and integer read, including
+/// numeric string conversion and dereferencing on a hit. Return
 /// 0 for an unsupported key, 1 for a hit and 2 for the missing branch.
 #[inline(always)]
 fn copy_dimension<const ISSET: bool>(
@@ -5051,16 +5051,14 @@ fn copy_dimension<const ISSET: bool>(
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    match crate::vm::execute::query_plain_dimension(array, key, |value| {
-        let value = value.deref();
-        if ISSET && value.is_null() {
-            return 2;
-        }
-        out.write(value);
-        1
-    }) {
-        Some(hit) => hit.unwrap_or(2),
+    match array.read_dimension(key) {
         None => 0,
+        Some(None) => 2,
+        Some(Some(value)) if ISSET && value.is_null() => 2,
+        Some(Some(value)) => {
+            out.write(value);
+            1
+        }
     }
 }
 
