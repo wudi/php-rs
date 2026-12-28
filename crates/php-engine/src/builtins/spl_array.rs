@@ -590,6 +590,15 @@ fn store_count(o: &ZObj) -> i64 {
     }
 }
 
+/// A borrowed receiver stays alive through the frame or iterator. Preserve
+/// the GC notification of releasing a temporary owner without acquiring it.
+#[inline]
+fn note_receiver_release(o: &ZObj) {
+    if o.gc_idx.get() == 0 && o.flags() & crate::object::oflags::FREE_CALLED == 0 {
+        o.note_possible_root();
+    }
+}
+
 /// `spl_array_create_ht_iter` and rewind both save the first live bucket.
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
@@ -600,10 +609,7 @@ pub(crate) fn it_rewind(o: &ZObj) -> usize {
     })
     .flatten()
     {
-        // Match the temporary store owner's release on the first visit.
-        if o.gc_idx.get() == 0 {
-            drop(o.clone());
-        }
+        note_receiver_release(o);
         return first;
     }
     match store(o) {
@@ -1380,16 +1386,19 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
 }
 
 fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(frame) = vm.frames.last() else {
+        return Zval::Null;
+    };
+    let Some(o) = frame.this.as_ref() else {
         return Zval::Null;
     };
     // the args vec is nparams wide after default filling, so "given" must come
     // from NUM_ARGS(), not has_arg (spl_array.c:1006, 1016, 1022)
-    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let nargs = frame.num_args as usize;
     // An untouched store has no lazy owner to initialize, cursor to
     // retire or displaced value to release. Install it in one native borrow.
     if nargs == 1
-        && with_data(&o, |d| {
+        && with_data(o, |d| {
             if !matches!(d.backing, Backing::Empty) || d.flags != 0 || d.sorting != 0 {
                 return false;
             }
@@ -1400,8 +1409,11 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             true
         }) == Some(true)
     {
+        note_receiver_release(o);
         return Zval::Null;
     }
+    // Initializing a lazy store can reenter PHP and move the frame.
+    let o = o.clone();
     init_store(vm, &o);
     if nargs == 0 {
         return Zval::Null; /* nothing to do */

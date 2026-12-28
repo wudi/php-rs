@@ -553,24 +553,36 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     };
-    let mut out = ZArray::new();
-    for (i, (k, v)) in a.iter().enumerate() {
-        let i = i as i64;
-        if i < off {
-            continue;
+    if off == end {
+        return Zval::new_arr();
+    }
+    // Dense packed offsets are physical positions. Project only the
+    // requested range, without promoting skipped buckets to read versions.
+    if (!preserve || off == 0) && a.is_packed() && a.used() == n as usize {
+        let range = off as usize..end as usize;
+        return Zval::arr(ZArray::from_exact_values(
+            range.map(|pos| a.query_entry_at(pos, |_, v| slice_elem(v)).unwrap()),
+        ));
+    }
+    let mut out = ZArray::with_capacity((end - off) as usize);
+    // Count live entries across holes. No comparison or callback runs
+    // while the source is borrowed.
+    let mut ordinal = 0;
+    let _ = a.try_for_each_entry(|k, v| {
+        ordinal += 1;
+        if ordinal <= off {
+            return Ok(());
         }
-        if i >= end {
-            break;
-        }
-        match &*k {
+        match k {
             Key::Int(_) if !preserve => {
-                out.push(slice_elem(&v));
+                out.push(slice_elem(v));
             }
             k => {
-                out.set(k.clone(), slice_elem(&v));
+                out.set(k.clone(), slice_elem(v));
             }
         }
-    }
+        if ordinal == end { Err(()) } else { Ok(()) }
+    });
     Zval::arr(out)
 }
 
@@ -2755,8 +2767,11 @@ fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
     // For short dense tables the live ordinal is the physical position.
     // Sort just this permutation and transfer each value once, in order.
     let mut order = [(0i64, 0usize); 16];
-    let dense = a.len() == a.used();
-    let short = dense && a.len() <= order.len();
+    let len = a.len();
+    let dense = len == a.used();
+    let short = dense && len <= order.len();
+    // Complement reverses signed order without overflowing at MIN.
+    let rank = |i: i64| if reverse { !i } else { i };
     let mut count = 0;
     let mut previous = None;
     let mut ordered = true;
@@ -2766,33 +2781,39 @@ fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
             return Err(());
         }
         if short {
-            order[count] = (*key, count);
+            // Insert into the small permutation during validation. Equal
+            // ranks stay in bucket order, including on a reverse sort.
+            let mut at = count;
+            while at > 0 && rank(order[at - 1].0) > rank(*key) {
+                order[at] = order[at - 1];
+                at -= 1;
+            }
+            ordered &= at == count && (at == 0 || order[at - 1].0 != *key);
+            order[at] = (*key, count);
             count += 1;
+        } else {
+            let current = rank(*key);
+            ordered &= previous.is_none_or(|prev| prev < current);
+            previous = Some(current);
         }
-        if let Some(prev) = previous {
-            ordered &= if reverse { prev > *key } else { prev < *key };
-        }
-        previous = Some(*key);
         Ok(())
     });
     if integers.is_err() {
         return false;
     }
     if ordered {
-        // hash_sort_internal still unpacks, removes holes and rewinds.
-        // Converting first preserves the integer keys of sparse lists.
-        a.make_hash();
-        a.compact();
+        // do_sort already unpacked the table. Only holes need removal.
+        if !dense {
+            a.compact();
+        }
     } else {
         // Capture the original mixed buffer identity before taking its
         // entries. Integer comparisons cannot reenter PHP, so we can move
         // the values through the sort without retaining a second owner.
-        let mut out = ZArray::from_unique_str_keys(a.len(), []);
+        let mut out = ZArray::from_unique_str_keys(len, []);
         let next = a.next_index();
         out.inherit_rebuilt_identity(a, true);
-        let rank = |i: i64| if reverse { !i } else { i };
         if short {
-            order[..count].sort_by_key(|&(key, _)| rank(key));
             for &(key, pos) in &order[..count] {
                 let value = a.replace_at(pos, Zval::Null).into_value();
                 out.set(Key::Int(key), value);
