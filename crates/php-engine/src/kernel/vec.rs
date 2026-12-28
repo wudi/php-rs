@@ -71,8 +71,17 @@ fn first_buffer(
             epoch,
         )
     } else {
-        let allocate =
-            |heap: &crate::mem::HeapAccounting| first_buffer_on(heap, bytes, packed, raw);
+        // Packed storage always uses raw charging. For ordinary vectors the
+        // one-shot raw marker exists only under the allocation observer.
+        let allocate = |heap: &crate::mem::HeapAccounting| {
+            if packed {
+                first_buffer_on::<true, true>(heap, bytes)
+            } else if raw {
+                first_buffer_on::<false, true>(heap, bytes)
+            } else {
+                first_buffer_on::<false, false>(heap, bytes)
+            }
+        };
         let (ptr, metadata) = match source {
             Some(heap) => allocate(heap),
             None => crate::mem::with_heap(allocate),
@@ -87,14 +96,12 @@ fn first_buffer(
 /// Return the pointer and one word of metadata so the caller can construct
 /// the six-byte ticket directly in the vector. Slab epochs occupy 46 bits.
 #[inline(never)]
-fn first_buffer_on(
+fn first_buffer_on<const PACKED: bool, const RAW: bool>(
     heap: &crate::mem::HeapAccounting,
     bytes: usize,
-    packed: bool,
-    raw: bool,
 ) -> (NonNull<u8>, u64) {
     // SAFETY: callers check the byte count and require at most 8-byte alignment.
-    let (ptr, bin, _, epoch) = unsafe { alloc_charged_on(heap, bytes, packed, raw) };
+    let (ptr, bin, _, epoch) = unsafe { alloc_charged_on(heap, bytes, PACKED, RAW) };
     debug_assert!(epoch <= u64::MAX >> 8);
     (ptr, (epoch << 8) | u64::from(bin))
 }
@@ -912,16 +919,15 @@ macro_rules! take_slot_owner {
 /// to the unwind guard. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    // A defined last slot needs no scan. Otherwise skip four untouched
-    // temporaries at a time, then trim the partial group exactly.
+    // After skipping whole groups at most three undefined slots remain.
+    // Peel those directly instead of starting a second reverse scan.
     let mut live = match slots {
-        [prefix @ .., Zval::Undef] => {
-            let rest = skip_undef_groups(prefix);
-            let Some(last) = rest.iter().rposition(|slot| !slot.is_undef()) else {
-                return;
-            };
-            &mut rest[..=last]
-        }
+        [prefix @ .., Zval::Undef] => match skip_undef_groups(prefix) {
+            [rest @ .., Zval::Undef, Zval::Undef, Zval::Undef] => rest,
+            [rest @ .., Zval::Undef, Zval::Undef] => rest,
+            [rest @ .., Zval::Undef] => rest,
+            rest => rest,
+        },
         _ => slots,
     };
     while let Some(slot) = live.first_mut() {

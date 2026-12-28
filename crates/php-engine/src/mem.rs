@@ -142,6 +142,11 @@ impl HeapAccounting {
             let free = self.values[FREE_PAGES_I].get();
             if pages <= free {
                 self.values[FREE_PAGES_I].set(free - pages);
+                // Spending an existing page cannot raise real usage. Only
+                // a new byte peak still needs a snapshot of the model.
+                if after <= self.fast_peak_small.get() {
+                    return;
+                }
             } else {
                 let mut model = self.snapshot();
                 let prev_overflow = model.values[OVERFLOW_I];
@@ -270,6 +275,16 @@ impl HeapAccounting {
         new_size: usize,
         raw: bool,
     ) {
+        // A growing small buffer charges both allocations at the peak.
+        // Keep that order and publish the new tail after releasing the old
+        // pages, just as Model::note_reallocation does on a moving grow.
+        if new_size > old_size && allocation_size(new_size, raw) <= MAX_SMALL {
+            self.note_alloc_fast(new_size, raw, new);
+            self.note_free_fast(old_size, raw, old);
+            self.tail.set(new.into());
+            self.values[TAIL_FREE_I].set(self.values[FREE_PAGES_I].get());
+            return;
+        }
         let mut model = self.snapshot();
         let before = model.values[OVERFLOW_I];
         model.note_reallocation(old.into(), old_size, new.into(), new_size, raw);
@@ -877,6 +892,37 @@ mod tests {
                     usize::from(small_crosses_page(total, charge)),
                     pages_for(total) - pages_for(total - charge)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn growing_small_buffers_match_model_peaks_pages_and_tail() {
+        for raw in [false, true] {
+            for free in [0, 1, 8] {
+                for used in [PAGE - 1, PAGE, PAGE + 1, 2 * PAGE] {
+                    let heap = init_heap_accounting();
+                    let mut model = Model::new();
+                    model.values[SMALL_BYTES_I] = used;
+                    model.values[FREE_PAGES_I] = free;
+                    model.values[BASE_I] = 0;
+                    model.raise_peaks();
+                    heap.store(&model);
+                    for (old, from, new, to) in [
+                        (1, 64, 2, 128),
+                        (2, 128, 2, 129),
+                        (2, 129, 3, 2048),
+                        (3, 2048, 4, 64),
+                        (4, 64, 5, 128),
+                        (5, 128, 6, MAX_SMALL + 1),
+                    ] {
+                        model.note_reallocation(old.into(), from, new.into(), to, raw);
+                        heap.note_reallocation_fast(old, from, new, to, raw);
+                        let actual = heap.snapshot();
+                        assert_eq!(actual.values, model.values);
+                        assert_eq!(actual.tail(), model.tail());
+                    }
+                }
             }
         }
     }

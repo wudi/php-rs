@@ -2380,6 +2380,14 @@ impl Vm<'_> {
             let depth = fi + 1;
             let mut ip = self.frames[fi].ip as usize;
 
+            // Loop metadata is fixed for this op array. Calls and safepoints
+            // can change at each dispatch, so only hoist the structural test.
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let has_loops = !PARKED && oa.jit().has_loops();
+
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
@@ -2505,8 +2513,7 @@ impl Vm<'_> {
                     not(target_os = "wasi"),
                     any(target_arch = "aarch64", target_arch = "x86_64")
                 ))]
-                if !PARKED
-                    && oa.jit().has_loops()
+                if has_loops
                     && self.exception.is_none()
                     && !self.exiting
                     && !self.bailout
@@ -2608,16 +2615,17 @@ impl Vm<'_> {
                         not(target_os = "wasi"),
                         any(target_arch = "aarch64", target_arch = "x86_64")
                     ))]
-                    let allow_method_osr = !oa.is_generator
-                        && !state.main_finished
-                        && state.frames[fi].calls.is_empty()
-                        && state.frames[fi].flags & fflags::MAIN != 0
+                    let allow_method_osr = has_loops
                         && state.frames[fi].flags
-                            & (fflags::SHARED_SYMBOLS
+                            & (fflags::MAIN
+                                | fflags::SHARED_SYMBOLS
                                 | fflags::ATTACHED
                                 | fflags::EVAL
                                 | fflags::INCLUDE)
-                            == 0;
+                            == fflags::MAIN
+                        && !oa.is_generator
+                        && !state.main_finished
+                        && state.frames[fi].calls.is_empty();
                     // Keep ip at the first unconsumed instruction until
                     // the branch is known to be safe to consume.
                     macro_rules! integer_branch {
@@ -5388,6 +5396,15 @@ impl Vm<'_> {
         }
         if cursor.fast_pure {
             return (self.frames[fi].ip as usize, 0);
+        }
+        // A completed opcode with no child or pending call cannot fuse a
+        // call tail. Use the published IP (including jumps and OP_DATA) and
+        // leave all callbacks and timer polls to the shared exit path.
+        if self.frames.len() == fi + 1 && self.frames[fi].calls.is_empty() {
+            if cursor.timeout_countdown > 1 && !self.jit_has_pending_events() {
+                return (self.frames[fi].ip as usize, 0);
+            }
+            return self.finish_jit_events(fi, &oa, &cursor);
         }
         self.finish_jit_dispatch(fi, &oa, &mut cursor)
     }

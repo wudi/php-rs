@@ -617,25 +617,38 @@ mod tests {
             }
         }
 
-        thread_local! {
-            static CACHE: RefCell<Option<Buffers>> = const { RefCell::new(None) };
-        }
+        // Thread shutdown can free unrelated Rust allocations observed by
+        // the test allocator. Start measuring in the last TLS key installed,
+        // immediately before the heap retires and the cache releases its data.
+        struct Prepare(Cell<KernelVec<u8>>);
 
-        // Initialize the cache before the slab heap so its destructor runs last.
-        for capacity in [128, MAX_SMALL_SIZE + 1] {
-            std::thread::spawn(move || {
+        impl Drop for Prepare {
+            fn drop(&mut self) {
+                let stale = self.0.replace(KernelVec::new());
+                mem::reset_request();
+                mem::calibrate();
+                let baseline = mem::usage_now();
+                let current = KernelVec::with_capacity(stale.capacity());
                 CACHE.with(|cache| {
-                    let stale = KernelVec::with_capacity(capacity);
-                    mem::reset_request();
-                    mem::calibrate();
-                    let baseline = mem::usage_now();
-                    let current = KernelVec::with_capacity(capacity);
                     *cache.borrow_mut() = Some(Buffers {
                         stale,
                         current,
                         baseline,
                     });
                 });
+            }
+        }
+
+        thread_local! {
+            static CACHE: RefCell<Option<Buffers>> = const { RefCell::new(None) };
+            static PREPARE: Prepare = const { Prepare(Cell::new(KernelVec::new())) };
+        }
+
+        for capacity in [128, MAX_SMALL_SIZE + 1] {
+            std::thread::spawn(move || {
+                CACHE.with(|_| {});
+                let stale = KernelVec::with_capacity(capacity);
+                PREPARE.with(|prepare| prepare.0.set(stale));
             })
             .join()
             .unwrap();

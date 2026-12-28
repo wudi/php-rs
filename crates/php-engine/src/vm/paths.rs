@@ -2297,7 +2297,69 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_assign_obj(&mut self, fi: usize, op: &Op, ip: usize) {
-        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let frame = &self.frames[fi];
+        let data = frame.oa.as_ref().unwrap().ops[ip + 1].op1;
+        if op.op1 == Operand::Unused
+            && let Some((name, true)) = &frame.func.hook
+            && let Operand::Cv(cv) = data
+            && self.exception.is_none()
+            && Self::write_setter_local(frame, op, name, &frame.slots[cv as usize]).is_some()
+        {
+            return;
+        }
+        self.assign_obj_slow(fi, op, data);
+    }
+
+    /// The current setter on its own $this proves hook recursion without
+    /// searching callers. A cached offset alone never authorizes a store.
+    fn write_setter_local(frame: &super::Frame, op: &Op, name: &ZStr, rhs: &Zval) -> Option<()> {
+        if op.code != Opcode::AssignObj
+            || op.ext != 0
+            || !op.result.is_unused()
+            || op.jmp == 0
+            || matches!(rhs, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+        {
+            return None;
+        }
+        let (object, slot, accepted) = super::objects::cached_write_target(
+            frame.oa.as_ref()?,
+            frame.scope.as_ref().map(|scope| scope.id),
+            frame.this.as_ref(),
+            &frame.slots,
+            op,
+        )?;
+        let info = &object.ce().slots[slot];
+        if accepted.mask != 0
+            || accepted.classes.is_some()
+            || !crate::func::FuncRef::ptr_eq(&frame.func, info.hooks[1].as_ref()?)
+            || info.name != *name
+            || info.is_readonly()
+            || info.is_virtual()
+        {
+            return None;
+        }
+        // The setter can accept a wider type or reassign its parameter.
+        // Only exact matches avoid ordinary verification and coercion.
+        if let Some(ty) = &info.ty
+            && !ty.accepts_scalar(rhs.ty())
+            && !matches!((ty.classes.as_slice(), rhs),
+                ([crate::types::TypeClass::Name(class)], Zval::Obj(value))
+                    if value.ce().name == *class
+                        && !class.eq_ignore_ascii_case(b"self")
+                        && !class.eq_ignore_ascii_case(b"parent"))
+        {
+            return None;
+        }
+        let mut props = object.props.borrow_mut();
+        if !super::execute::slot_is_safe_overwrite(&props[slot]) {
+            return None;
+        }
+        props[slot] = rhs.clone();
+        Some(())
+    }
+
+    #[inline(never)]
+    fn assign_obj_slow(&mut self, fi: usize, op: &Op, data: Operand) {
         let compound = op.code == Opcode::AssignObjOp;
         // promoted ctor params use ext=1 for by-ref assignment
         let by_ref = !compound && op.ext == 1;
