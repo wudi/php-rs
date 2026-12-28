@@ -1755,16 +1755,11 @@ fn array_pop(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .unref()
 }
 
-/// A dense table ends at its last physical bucket. Sparse tables may
-/// need to walk back over holes before reading or deleting that bucket.
+/// prev_pos clamps its starting point to the physical end under the
+/// same borrow that skips any trailing holes.
 #[inline]
 fn last_position(a: &ZArray) -> Option<usize> {
-    let used = a.used();
-    if used == a.len() {
-        used.checked_sub(1)
-    } else {
-        a.prev_pos(used)
-    }
+    a.prev_pos(usize::MAX)
 }
 
 // Keep the element wrapped until the caller releases the array borrow.
@@ -2763,11 +2758,10 @@ fn sort_source_unchanged(a: &ZArray, source: &[(Key, Zval)]) -> bool {
 
 /// Integer keys have a total order in both regular and numeric mode.
 /// No comparison can enter PHP, so the table stays exclusively borrowed.
-fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
+fn sort_integer_keys(a: &mut ZArray, len: usize, reverse: bool) -> bool {
     // For short dense tables the live ordinal is the physical position.
     // Sort just this permutation and transfer each value once, in order.
     let mut order = [(0i64, 0usize); 16];
-    let len = a.len();
     let dense = len == a.used();
     let short = dense && len <= order.len();
     // Complement reverses signed order without overflowing at MIN.
@@ -2853,7 +2847,8 @@ fn do_sort(
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Bool(true);
     };
-    let flags = if user { 0 } else { l(args, 1, 0) };
+    // Missing flags and SORT_REGULAR both convert to zero.
+    let flags = if user { 0 } else { to_long(&arg(args, 1)) };
     let call = if user {
         match prepare_cb(vm, &arg(args, 1)) {
             Some(c) => Some(c),
@@ -2865,30 +2860,39 @@ fn do_sort(
     // Sorting keeps the original table alive while comparisons run. Even a
     // built-in comparison can call userland through __toString().
     let mut entries: ArrayEntries = match with_ref_array(&r, |a| {
-        if user && a.is_empty() {
-            return None;
-        }
-        if !user {
-            // Key sorts use hash_sort_ex, whose trivial case returns
-            // before unpacking or resetting the internal pointer.
-            if matches!(by, SortBy::Key) && a.len() <= 1 {
+        let len = a.len();
+        if user {
+            if len == 0 {
                 return None;
             }
-            // Value sorts use array_sort_ex: retire an initialized packed
-            // buffer before comparisons, even for a trivial keep-key sort.
+        } else if by == SortBy::Key {
+            // hash_sort_ex leaves trivial tables and their pointers alone.
+            if len <= 1 {
+                return None;
+            }
+            // Conversion also compacts holes in ascending integer order.
+            let packed = a.is_packed();
+            if packed {
+                a.make_hash();
+            }
+            if matches!(flags & !8, 0 | 1) {
+                if packed && !reverse {
+                    a.set_ip(0);
+                    return None;
+                }
+                if sort_integer_keys(a, len, reverse) {
+                    return None;
+                }
+            }
+        } else {
+            // array_sort_ex retires an initialized packed buffer even for
+            // a trivial keep-key value sort.
             if a.is_packed() && a.has_bucket_allocation() {
                 a.make_hash();
             }
-            if a.is_empty() || (keep_keys && a.len() == 1) {
+            if len == 0 || (keep_keys && len == 1) {
                 return None;
             }
-        }
-        if !user
-            && by == SortBy::Key
-            && matches!(flags & !8, 0 | 1)
-            && sort_integer_keys(a, reverse)
-        {
-            return None;
         }
         Some(a.map_entries_owned(|k, v| (k.clone(), v.clone())))
     }) {
@@ -2955,6 +2959,9 @@ fn do_sort(
         Zval::Arr(a) => a.clone(),
         _ => return Zval::Bool(true),
     };
+    // Non-renumbering sorts retain the append index even when the highest
+    // key was deleted. A user comparison can change the original table.
+    let next = keep_keys.then(|| sorted.next_index());
     if !user {
         sorted.set_hash_reset(true);
     }
@@ -2981,8 +2988,11 @@ fn do_sort(
         }
         // the table object survives a sort: only bucket positions move, so a
         // foreach cursor relocates by its last key instead of restarting
-        if keep_keys {
+        if let Some(next) = next {
             out.make_hash();
+            if next != out.next_index() {
+                out.set_next_free(next);
+            }
         }
         // Only non-renumbering built-in sorts reuse their mixed buffer.
         // User sorts install a duplicate; renumbering allocates packed data.
