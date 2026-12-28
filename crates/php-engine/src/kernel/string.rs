@@ -178,7 +178,7 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
     // The two destinations may overlap each other, never the source.
     unsafe {
         match len {
-            33.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
+            65.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
             0 => {}
             1..=3 => {
                 *dst = src[0];
@@ -196,6 +196,10 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
             16..=32 => {
                 ptr::copy_nonoverlapping(src.as_ptr(), dst, 16);
                 ptr::copy_nonoverlapping(src.as_ptr().add(len - 16), dst.add(len - 16), 16);
+            }
+            33..=64 => {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 32);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 32), dst.add(len - 32), 32);
             }
         }
     }
@@ -241,7 +245,17 @@ impl CountedString<'_> {
                 // SAFETY: the bin alone identifies the physical slot. Slab
                 // strings have no individual request charge or size prefix.
                 unsafe { super::heap::free_slab(ptr.cast(), bin) };
-            } else if bin == BUFFER_BIN {
+            } else {
+                // SAFETY: permanent strings never enter release.
+                unsafe { free_non_slab(ptr, bin) };
+            }
+        }
+
+        // Keep the slab free-list update independent of the Box destructor
+        // and large allocation accounting, including their unwind paths.
+        #[inline(never)]
+        unsafe fn free_non_slab(ptr: NonNull<PhpStringHeader>, bin: u8) {
+            if bin == BUFFER_BIN {
                 // SAFETY: from_buffer stored the Box pointer with the header
                 // at offset zero. This is its last strong owner.
                 unsafe { drop(Box::from_raw(ptr.cast::<BufferedString>().as_ptr())) };
@@ -776,12 +790,12 @@ mod tests {
 
     #[test]
     fn span_copies_touch_only_the_requested_bytes() {
-        let src: Vec<u8> = (0..96).map(|i| (i * 71) as u8).collect();
+        let src: Vec<u8> = (0..112).map(|i| (i * 71) as u8).collect();
         for start in 1..=16 {
-            for len in 0..=64 {
-                let mut dst = [0xa5; 96];
+            for len in 0..=80 {
+                let mut dst = [0xa5; 112];
                 let input = &src[17 - start..][..len];
-                // SAFETY: input and dst are separate, and start + len <= 80.
+                // SAFETY: input and dst are separate, and start + len <= 96.
                 unsafe { copy_span(input, dst.as_mut_ptr().add(start)) };
                 assert_eq!(&dst[start..start + len], input);
                 assert!(dst[..start].iter().all(|&b| b == 0xa5));

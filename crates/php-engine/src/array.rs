@@ -561,46 +561,45 @@ impl ArrayBody {
                         buckets.clone_hash_scalars(used + spare)
                     } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
                         buckets.clone_hash_no_refs_memcpy(used + spare)
-                    } else if no_refs {
-                        OwnedVec::from_exact_iter_with_capacity(
-                            used + spare,
-                            buckets.iter().map(|bucket| {
-                                if bucket.val.is_hole() {
-                                    Bucket {
-                                        key: ArraySlot::new(Key::Int(0)),
-                                        val: ArraySlot::hole(),
-                                    }
-                                } else {
-                                    Bucket {
-                                        key: ArraySlot::new(bucket.key.clone()),
-                                        val: ArraySlot::new((*bucket.val).clone()),
-                                    }
-                                }
-                            }),
-                        )
                     } else {
-                        OwnedVec::from_exact_iter_with_capacity(
-                            used + spare,
-                            buckets.iter().map(|bucket| {
-                                if bucket.val.is_hole() {
-                                    Bucket {
-                                        key: ArraySlot::new(Key::Int(0)),
-                                        val: ArraySlot::hole(),
-                                    }
-                                } else {
-                                    Bucket {
-                                        key: ArraySlot::new(bucket.key.clone()),
-                                        val: ArraySlot::new(dup_bucket_val(source, &bucket.val)),
-                                    }
-                                }
-                            }),
-                        )
+                        Self::copy_shared_buckets(buckets, used + spare, source, no_refs)
                     };
                     ArrayData::Hash(copy, ix.duplicate(inserting))
                 }
             }
         };
         self.copy_with_data(source, data)
+    }
+
+    /// Keep read-version resolution and reference separation outside the
+    /// inline bucket copy loop. A deleted bucket retains its position only.
+    #[inline(never)]
+    fn copy_shared_buckets(
+        buckets: &[Bucket],
+        capacity: usize,
+        source: *const ZArray,
+        no_refs: bool,
+    ) -> OwnedVec<Bucket> {
+        OwnedVec::from_exact_iter_with_capacity(
+            capacity,
+            buckets.iter().map(|bucket| {
+                if bucket.val.is_hole() {
+                    Bucket {
+                        key: ArraySlot::new(Key::Int(0)),
+                        val: ArraySlot::hole(),
+                    }
+                } else {
+                    Bucket {
+                        key: ArraySlot::new(bucket.key.clone()),
+                        val: ArraySlot::new(if no_refs {
+                            (*bucket.val).clone()
+                        } else {
+                            dup_bucket_val(source, &bucket.val)
+                        }),
+                    }
+                }
+            }),
+        )
     }
 
     #[inline(always)]
@@ -691,14 +690,11 @@ impl Drop for ArrayBody {
             // Keep the allocation alive through the last string release.
             // A hash bucket always releases its key before its value.
             match &mut self.data {
-                // A single string needs no iterator or suffix guard.
-                ArrayData::Packed(slots) if slots.len() == 1 => {
-                    slots.pop().unwrap().release_plain();
-                }
                 ArrayData::Packed(slots) => {
-                    for slot in std::mem::take(slots) {
-                        slot.release_plain();
+                    for slot in &mut *slots {
+                        slot.clear_plain_string();
                     }
+                    slots.clear_scalars_no_drop();
                 }
                 ArrayData::Hash(buckets, _) if buckets.len() == 1 => {
                     let Bucket { key, val } = buckets.pop().unwrap();
@@ -1626,20 +1622,21 @@ impl ArrayBody {
     /// buckets. Sorting and duplicate property names have special lookup rules.
     #[inline]
     fn probe_string_write(&self, key: &ZStr) -> Result<usize, Option<index::Vacancy>> {
-        if let ArrayData::Hash(buckets, index) = &self.data
-            && !self.has_duplicate_keys
-            && self.storage_flags.get() & 1 == 0
-            && buckets.len() < self.bucket_capacity()
-        {
-            let hash = key.array_hash();
-            return index
-                .find_or_vacant(hash, |p| {
-                    Self::matches_string_key(&buckets[p as usize], key, hash)
-                })
-                .map(|p| p as usize)
-                .map_err(Some);
+        let Some((buckets, index)) = self.string_lookup_table() else {
+            return Err(None);
+        };
+        if self.has_duplicate_keys {
+            return Self::last_string_position(buckets, key).ok_or(None);
         }
-        self.find_zstr_pos(key).ok_or(None)
+        let hash = key.array_hash();
+        match index.find_or_vacant(hash, |p| {
+            Self::matches_string_key(&buckets[p as usize], key, hash)
+        }) {
+            Ok(pos) => Ok(pos as usize),
+            // A hit is independent of capacity. Only a miss can move the
+            // buckets and invalidate the vacant probe during compaction.
+            Err(vacant) => Err((buckets.len() < self.bucket_capacity()).then_some(vacant)),
+        }
     }
 
     /// The probe must describe this index or its unchanged COW copy. Growing

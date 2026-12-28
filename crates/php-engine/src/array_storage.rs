@@ -217,13 +217,24 @@ impl ArraySlot<crate::zval::Zval> {
     /// of live Undef values. The caller has ruled out reference separation.
     #[inline(always)]
     pub(crate) fn copy_inline(&self) -> Self {
-        use crate::zval::Zval;
         match &self.0 {
-            Repr::Inline(Zval::Obj(object)) => Self::new(Zval::Obj(object.clone())),
-            Repr::Inline(Zval::Arr(array)) => Self::new(Zval::Arr(array.clone())),
-            Repr::Inline(value) => Self::new(crate::kernel::vec::clone_slot(value)),
+            // Zval::clone retains the owner and copies the entire value,
+            // including the tag, for objects and nested arrays too.
+            Repr::Inline(value) => Self::new(value.clone()),
             Repr::Hole => Self::hole(),
             _ => unreachable!("expected an unpromoted array slot"),
+        }
+    }
+
+    /// Retire the only possible owner in a plain packed table. Leave a
+    /// hole before dropping it so the vector still owns a valid suffix
+    /// and the entire allocation if a release unwinds.
+    #[inline(always)]
+    pub(crate) fn clear_plain_string(&mut self) {
+        if let Repr::Inline(crate::zval::Zval::Str(text)) = &self.0
+            && text.counted().is_some()
+        {
+            std::mem::replace(self, Self::hole()).release_plain();
         }
     }
 
