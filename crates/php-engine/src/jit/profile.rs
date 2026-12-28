@@ -36,15 +36,40 @@ impl Map {
         func: &Func,
         oa: &OpArray,
     ) {
+        self.publish_block(code, size, tier, Some((func, oa)));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn publish_stubs(self, code: *const u8, size: usize, tier: &str) {
+        self.publish_block(code, size, tier, None);
+    }
+
+    fn publish_block(
+        self,
+        code: *const u8,
+        size: usize,
+        tier: &str,
+        origin: Option<(&Func, &OpArray)>,
+    ) {
         let _pause = crate::mem::pause();
         if std::env::var_os("PHPRS_JIT_MAP").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }
-        let ops: Vec<_> = oa.ops.iter().map(|op| (op.code, op.line)).collect();
+        let (name, file, line, ops) = if let Some((func, oa)) = origin {
+            let ops: Vec<_> = oa.ops.iter().map(|op| (op.code, op.line)).collect();
+            (
+                func.name.to_string_lossy(),
+                oa.filename.to_string_lossy(),
+                oa.line_start,
+                ops,
+            )
+        } else {
+            (tier.into(), "".into(), 0, Vec::new())
+        };
         let record = serde_json::json!({
             "pid": std::process::id(), "base": code as usize, "size": size,
-            "tier": tier, "name": func.name.to_string_lossy(),
-            "file": oa.filename.to_string_lossy(), "line": oa.line_start,
+            "tier": tier, "name": name,
+            "file": file, "line": line,
             "ops": ops, "regions": self.regions, "spans": self.spans,
         });
         // Formatting directly into unbuffered stderr issues a write per JSON

@@ -915,8 +915,14 @@ fn emit_method_code(
     let op_labels: Vec<Label> = (0..oa.ops.len()).map(|_| a.label()).collect();
     let mut slow_sites: Vec<SlowSite> = Vec::new();
 
-    let lbl_stub_clone = a.label();
-    let lbl_stub_drop = a.label();
+    #[cfg(target_arch = "aarch64")]
+    let (lbl_stub_clone, lbl_stub_drop) = {
+        let stubs = method_stubs(vm, mode.is_frameless())?;
+        a.truth_stubs = Some(stubs.truth);
+        (a.call_label(stubs.retain), a.call_label(stubs.release))
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (lbl_stub_clone, lbl_stub_drop) = (a.label(), a.label());
     #[cfg(target_arch = "aarch64")]
     let mut scalar_ref_store = None;
     let lbl_dispatch_ip = a.label();
@@ -1163,13 +1169,19 @@ fn emit_method_code(
         a.mov_imm64(MJ_THIS_PROPS, 0);
     }
 
-    // For Framed mode: if `start_ip != 0` (e.g. `prepared_entry` skipping Recv!),
-    // jump straight into `op_labels[start_ip]` via `lbl_dispatch_ip`!
+    // A fully supplied positional prefix frequently resumes after RECV.
+    // Match the actual IP before bypassing the indirect dispatch table.
+    // Holes, missing defaults and other resume points keep their own IP.
     if !mode.is_frameless() {
         if let Some(start) = MJ_SAVED_SP {
             a.mov(RET0, start);
         } else {
             a.ldr(RET0, SP, OFF_SAVED_SP);
+        }
+        let prepared = func.positional_entry(u32::MAX) as usize;
+        if (1..4096).contains(&prepared) && prepared < op_labels.len() {
+            a.cmp_imm(RET0, prepared as u16);
+            a.b_cond(Cond::Eq, op_labels[prepared]);
         }
         a.cbnz(RET0, lbl_dispatch_ip);
     }
@@ -5814,79 +5826,14 @@ fn emit_method_code(
         emit_scalar_ref_store(&mut a, abi, vm);
     }
 
-    // ---- Shared Inline Refcount Helpers ------------------------------------
-    a.bind(lbl_stub_clone);
-    #[cfg(feature = "jit-profile")]
-    a.region("retain", None);
-    {
-        let lbl_inc_rc = a.label();
-        let lbl_c_clone = a.label();
-        let lbl_ret = a.label();
-        a.uxtb(MJ_SCR3, RET0);
-        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-        let lbl_not_str = a.label();
-        a.b_cond(Cond::Hs, lbl_not_str);
-        a.mov_imm64(MJ_SCR4, 4);
-        a.tst_w(MJ_SCR3, MJ_SCR4);
-        a.b_cond(Cond::Ne, lbl_ret);
-        a.b(lbl_inc_rc);
-        a.bind(lbl_not_str);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
-        a.b_cond(Cond::Eq, lbl_inc_rc);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, lbl_c_clone);
-        a.bind(lbl_inc_rc);
-        a.ldr(MJ_SCR4, RET1, 0);
-        a.add_imm(MJ_SCR4, MJ_SCR4, 1);
-        a.str(MJ_SCR4, RET1, 0);
-        a.bind(lbl_ret);
-        a.ret();
-        a.bind(lbl_c_clone);
-        emit_stub_call_c_two_ret(&mut a, jit_zval_clone_raw as *const () as usize);
-        a.ret();
-    }
-
-    a.bind(lbl_stub_drop);
-    #[cfg(feature = "jit-profile")]
-    a.region("release", None);
-    {
-        let lbl_dec_rc = a.label();
-        let lbl_c_drop = a.label();
-        let lbl_ret = a.label();
-        a.uxtb(MJ_SCR0, ARG0);
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        let lbl_not_str = a.label();
-        a.b_cond(Cond::Hs, lbl_not_str);
-        a.mov_imm64(MJ_SCR1, 4);
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, lbl_ret);
-        a.b(lbl_dec_rc);
-        a.bind(lbl_not_str);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-        a.b_cond(Cond::Eq, lbl_dec_rc);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, lbl_c_drop);
-        a.ldr_w(MJ_SCR1, ARG1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-        a.cbz_w(MJ_SCR1, lbl_c_drop);
-        a.bind(lbl_dec_rc);
-        a.ldr(MJ_SCR1, ARG1, 0);
-        a.cmp_imm(MJ_SCR1, 1);
-        a.b_cond(Cond::Eq, lbl_c_drop);
-        a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
-        a.str(MJ_SCR1, ARG1, 0);
-        a.bind(lbl_ret);
-        a.mov_imm64(RET0, 0);
-        a.ret();
-        a.bind(lbl_c_drop);
-        a.mov(ARG2, MJ_VM);
-        let drop_fn = if mode.is_frameless() {
-            jit_zval_drop_raw_frameless as *const () as usize
-        } else {
-            jit_zval_drop_raw_framed as *const () as usize
-        };
-        emit_stub_call_c_void(&mut a, drop_fn);
-        a.ret();
-    }
+    #[cfg(target_arch = "x86_64")]
+    emit_refcount_stubs(
+        &mut a,
+        abi,
+        mode.is_frameless(),
+        lbl_stub_clone,
+        lbl_stub_drop,
+    );
 
     // ---- Exit Epilogues ----------------------------------------------------
     a.bind(lbl_exit_return);
@@ -5930,6 +5877,8 @@ fn emit_method_code(
     #[cfg(feature = "jit-profile")]
     a.region("return", None);
     a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
+    // Interpreter exits already carry the resume IP in RET0.
+    a.bind(lbl_exit_interp);
     a.mov(RET1, MJ_TIMEOUT);
     a.emit_func_epilogue(frame_size);
 
@@ -5958,14 +5907,7 @@ fn emit_method_code(
     }
     a.bind(lbl_exit_frame_done_no_cleanup);
     a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
-    a.mov(RET1, MJ_TIMEOUT);
-    a.emit_func_epilogue(frame_size);
-
-    a.bind(lbl_exit_interp);
-    #[cfg(feature = "jit-profile")]
-    a.region("slow", None);
-    a.mov(RET1, MJ_TIMEOUT);
-    a.emit_func_epilogue(frame_size);
+    a.b(lbl_exit_interp);
 
     #[cfg(feature = "jit-profile")]
     {
@@ -5987,6 +5929,151 @@ fn emit_method_code(
         pinned_names,
         cold_sites,
     ))
+}
+
+/// The release bridge drains destructors only in framed code. Keep separate
+/// sets for the two modes, including truth tests that consume a temporary.
+#[cfg(target_arch = "aarch64")]
+pub(super) struct MethodStubs {
+    retain: usize,
+    release: usize,
+    truth: [usize; 2],
+}
+
+#[cfg(target_arch = "aarch64")]
+fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> {
+    let cache = &vm.jit_code.method_stubs[usize::from(frameless)];
+    if let Some(stubs) = cache.get() {
+        return Some(stubs);
+    }
+    let abi = ZvalAbi::get();
+    let mut a = Assembler::new();
+    let retain = a.label();
+    let release = a.label();
+    emit_refcount_stubs(&mut a, abi, frameless, retain, release);
+    let borrowed = a.label();
+    let consumed = a.label();
+    for (entry, drop_tmp) in [(borrowed, None), (consumed, Some(release))] {
+        a.bind(entry);
+        #[cfg(feature = "jit-profile")]
+        a.region("guard", None);
+        // The caller passes the slot address in X0 and its tag in MJ_SCR0.
+        // Use slot zero of that view, preserving the real base and BL link
+        // across calls to the string, array and release bridges.
+        a.stp_pre(MJ_SLOTS, Reg::Lr, SP, -32);
+        a.mov(MJ_SLOTS, ARG0);
+        let yes = a.label();
+        let no = a.label();
+        let miss = a.label();
+        emit_non_bool_truth_branch(&mut a, abi, 0, drop_tmp, yes, no, miss);
+        for (label, result) in [(yes, 1), (no, 0), (miss, 2)] {
+            a.bind(label);
+            a.mov_imm64(RET0, result);
+            a.ldp_post(MJ_SLOTS, Reg::Lr, SP, 32);
+            a.ret();
+        }
+    }
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
+    let (code, offsets) = a.finish_with_labels(&[retain, release, borrowed, consumed])?;
+    let (base, _size) = emit_code(code)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish_stubs(
+        base,
+        _size,
+        if frameless {
+            "frameless-stubs"
+        } else {
+            "framed-stubs"
+        },
+    );
+    let addr = |i: usize| base.addr() + offsets[i] as usize;
+    Some(cache.get_or_init(|| MethodStubs {
+        retain: addr(0),
+        release: addr(1),
+        truth: [addr(2), addr(3)],
+    }))
+}
+
+fn emit_refcount_stubs(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    frameless: bool,
+    lbl_stub_clone: Label,
+    lbl_stub_drop: Label,
+) {
+    a.bind(lbl_stub_clone);
+    #[cfg(feature = "jit-profile")]
+    a.region("retain", None);
+    {
+        let lbl_inc_rc = a.label();
+        let lbl_c_clone = a.label();
+        let lbl_ret = a.label();
+        a.uxtb(MJ_SCR3, RET0);
+        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+        let lbl_not_str = a.label();
+        a.b_cond(Cond::Hs, lbl_not_str);
+        a.mov_imm64(MJ_SCR4, 4);
+        a.tst_w(MJ_SCR3, MJ_SCR4);
+        a.b_cond(Cond::Ne, lbl_ret);
+        a.b(lbl_inc_rc);
+        a.bind(lbl_not_str);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
+        a.b_cond(Cond::Eq, lbl_inc_rc);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, lbl_c_clone);
+        a.bind(lbl_inc_rc);
+        a.ldr(MJ_SCR4, RET1, 0);
+        a.add_imm(MJ_SCR4, MJ_SCR4, 1);
+        a.str(MJ_SCR4, RET1, 0);
+        a.bind(lbl_ret);
+        a.ret();
+        a.bind(lbl_c_clone);
+        emit_stub_call_c_two_ret(a, jit_zval_clone_raw as *const () as usize);
+        a.ret();
+    }
+
+    a.bind(lbl_stub_drop);
+    #[cfg(feature = "jit-profile")]
+    a.region("release", None);
+    {
+        let lbl_dec_rc = a.label();
+        let lbl_c_drop = a.label();
+        let lbl_ret = a.label();
+        a.uxtb(MJ_SCR0, ARG0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        let lbl_not_str = a.label();
+        a.b_cond(Cond::Hs, lbl_not_str);
+        a.mov_imm64(MJ_SCR1, 4);
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, lbl_ret);
+        a.b(lbl_dec_rc);
+        a.bind(lbl_not_str);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Eq, lbl_dec_rc);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, lbl_c_drop);
+        a.ldr_w(MJ_SCR1, ARG1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+        a.cbz_w(MJ_SCR1, lbl_c_drop);
+        a.bind(lbl_dec_rc);
+        a.ldr(MJ_SCR1, ARG1, 0);
+        a.cmp_imm(MJ_SCR1, 1);
+        a.b_cond(Cond::Eq, lbl_c_drop);
+        a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
+        a.str(MJ_SCR1, ARG1, 0);
+        a.bind(lbl_ret);
+        a.mov_imm64(RET0, 0);
+        a.ret();
+        a.bind(lbl_c_drop);
+        a.mov(ARG2, MJ_VM);
+        let drop_fn = if frameless {
+            jit_zval_drop_raw_frameless as *const () as usize
+        } else {
+            jit_zval_drop_raw_framed as *const () as usize
+        };
+        emit_stub_call_c_void(a, drop_fn);
+        a.ret();
+    }
 }
 
 /// Emit tight inline cleanup loop resetting `MJ_SLOTS[0..num_slots]` to `Zval::Undef`
@@ -7750,6 +7837,40 @@ fn emit_leaf_context(
     a.b_cond(Cond::Eq, ready);
 }
 
+/// Only cache code with a verified frame layout. A full vector on the
+/// first probe must not disable native checks for the rest of the request.
+#[cfg(target_arch = "aarch64")]
+fn leaf_context_stub(vm: &Vm<'_>) -> Option<usize> {
+    let cache = &vm.jit_code.leaf_context;
+    if let Some(&entry) = cache.get() {
+        return Some(entry);
+    }
+    super::abi::frame_offsets(&vm.frames)?;
+    let mut a = Assembler::new();
+    #[cfg(feature = "jit-profile")]
+    a.region("guard", None);
+    let ready = a.label();
+    let check = a.label();
+    emit_leaf_context(&mut a, vm, &super::abi::SIGNAL_GUARD, ready, check);
+    a.bind(check);
+    // Tail-call the authoritative check with the caller's link and SP.
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(
+        CALL_TMP,
+        super::abi::jit_leaf_context as *const () as usize as u64,
+    );
+    a.br(CALL_TMP);
+    a.bind(ready);
+    a.mov_imm64(RET0, 1);
+    a.ret();
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
+    let (entry, _size) = emit_code(a.finish()?)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish_stubs(entry, _size, "leaf-context");
+    Some(*cache.get_or_init(|| entry.addr()))
+}
+
 fn emit_leaf_guard(
     a: &mut Assembler,
     _vm: &Vm<'_>,
@@ -7769,13 +7890,15 @@ fn emit_leaf_guard(
     } else {
         let ready = checked.unwrap_or_else(|| a.label());
         #[cfg(target_arch = "aarch64")]
-        {
-            let check = a.label();
-            emit_leaf_context(a, _vm, &super::abi::SIGNAL_GUARD, ready, check);
-            a.bind(check);
+        let stub = leaf_context_stub(_vm);
+        #[cfg(target_arch = "x86_64")]
+        let stub = None;
+        if let Some(entry) = stub {
+            a.call_abs(CALL_TMP, entry);
+        } else {
+            a.mov(ARG0, MJ_VM);
+            a.call_abs(CALL_TMP, super::abi::jit_leaf_context as *const () as usize);
         }
-        a.mov(ARG0, MJ_VM);
-        a.call_abs(CALL_TMP, super::abi::jit_leaf_context as *const () as usize);
         a.cbz(RET0, miss);
         a.bind(ready);
         emit_leaf_capacity(a, slots, miss);
@@ -7793,34 +7916,35 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
     lbl_stub_clone: Label,
     pinned_tables: &mut PinnedTables,
 ) {
-    // Load receiver pointer into `SP + OFF_CV_OBJ` (if method call).
+    // Class guards use SCR0 and SCR3. Keep the receiver in SCR1 until
+    // the selected arm reads its properties. Only a local receiver that
+    // needs GC bookkeeping must survive a clone or subtype bridge.
     match leaf.receiver {
         UserCallReceiver::None => {}
         UserCallReceiver::This => {
             a.cbz(MJ_THIS, slow_init);
-            a.str(MJ_THIS, SP, OFF_CV_OBJ);
+            a.mov(MJ_SCR1, MJ_THIS);
         }
         UserCallReceiver::Cv(obj_cv) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
             a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
             a.b_cond(Cond::Ne, slow_init);
-            a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
-            a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+            a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, obj_cv, MJ_SCR3);
+            a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_rc_delta as u16);
             if SPECULATIVE {
-                // The enclosing call may still abort and replay from INIT.
-                // Do not publish a new GC root during speculation.
-                a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_gc_idx_off);
-                a.cbz_w(MJ_SCR1, slow_init);
+                // An aborted argument must not publish a new GC root.
+                a.ldr_w(MJ_SCR0, MJ_SCR1, abi.zobj_gc_idx_off);
+                a.cbz_w(MJ_SCR0, slow_init);
+            } else {
+                a.str(MJ_SCR1, SP, OFF_CV_OBJ);
             }
-            a.str(MJ_SCR0, SP, OFF_CV_OBJ);
         }
         _ => unreachable!(),
     }
 
     let lbl_done = a.label();
     if leaf.receiver != UserCallReceiver::None {
-        a.ldr(MJ_SCR0, SP, OFF_CV_OBJ);
-        a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+        a.ldr(MJ_SCR0, MJ_SCR1, abi.zobj_ce_off);
         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
     }
 
@@ -7831,8 +7955,12 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             slow_init
         };
         if let Some(ce_id) = arm.ce_id {
-            a.mov_imm64(MJ_SCR3, ce_id as u64);
-            a.cmp_w(MJ_SCR0, MJ_SCR3);
+            if ce_id < 4096 {
+                a.cmp_w_imm(MJ_SCR0, ce_id as u16);
+            } else {
+                a.mov_imm64(MJ_SCR3, ce_id as u64);
+                a.cmp_w(MJ_SCR0, MJ_SCR3);
+            }
             a.b_cond(Cond::Ne, lbl_next);
         }
         match &arm.body {
@@ -7849,7 +7977,6 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                 required_tag_mask,
                 return_class,
             } => {
-                a.ldr(MJ_SCR1, SP, OFF_CV_OBJ);
                 a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_flags_off);
                 a.mov_imm64(MJ_SCR3, BLOCKED_OBJ_FLAGS as u64);
                 a.tst_w(MJ_SCR2, MJ_SCR3);
@@ -12550,10 +12677,9 @@ fn emit_virtual_user_call(
     // No nested argument evaluation remains once the reservation starts.
     let hdr = stack_header(a, MJ_SCR0);
     let old_sp = MJ_SAVED_SP.unwrap_or(MJ_SCR1);
-    a.ldr(old_sp, hdr, 0);
+    a.ldp_slot(old_sp, MJ_SCR4, hdr, 0, MJ_SCR3); // sp, cap
     a.ldr(MJ_SCR2, SP, OFF_ARGV); // callee_num_slots
     a.add(MJ_SCR3, old_sp, MJ_SCR2); // new_sp = old_sp + callee_num_slots
-    a.ldr(MJ_SCR4, hdr, 8); // cap
     a.cmp(MJ_SCR3, MJ_SCR4);
     a.b_cond(Cond::Hi, lbl_abort_post_closure);
     // Check the entry, depth and contiguous stack capacity even on a
@@ -12676,8 +12802,16 @@ fn emit_virtual_user_call(
     // Pass the caller continuation so materialization can publish its call site.
     a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
     a.mov(ARG0, MJ_VM);
-    a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
-    a.ldr(ARG2, SP, OFF_CALLEE_THIS);
+    #[cfg(target_arch = "aarch64")]
+    {
+        const { assert!(OFF_CALLEE_SLOTS + 8 == OFF_CALLEE_THIS) };
+        a.ldp(ARG1, ARG2, SP, OFF_CALLEE_SLOTS as i32);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
+        a.ldr(ARG2, SP, OFF_CALLEE_THIS);
+    }
     a.mov(ARG3, MJ_TIMEOUT);
     let mut info = super::abi::pack_frameless_call(
         ucall.do_ip + 1,
@@ -15676,6 +15810,34 @@ fn emit_slot_truth_branch(
     a.b(lbl_false);
 
     a.bind(lbl_not_bool);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let stubs = a.truth_stubs.expect("method truth stubs");
+        a.slot_addr(ARG0, MJ_SLOTS, slot_idx);
+        a.call_abs(CALL_TMP, stubs[usize::from(drop_tmp.is_some())]);
+        a.cmp_imm(RET0, 1);
+        a.b_cond(Cond::Hi, slow);
+        a.b_cond(Cond::Eq, lbl_true);
+        a.b(lbl_false);
+    }
+    #[cfg(target_arch = "x86_64")]
+    emit_non_bool_truth_branch(a, abi, slot_idx, drop_tmp, lbl_true, lbl_false, slow);
+}
+
+fn emit_non_bool_truth_branch(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    slot_idx: u32,
+    drop_tmp: Option<Label>,
+    lbl_true: Label,
+    lbl_false: Label,
+    slow: Label,
+) {
+    // The shared stub reserves its own scratch word above the saved pair.
+    #[cfg(target_arch = "aarch64")]
+    const SCRATCH: u32 = 16;
+    #[cfg(target_arch = "x86_64")]
+    const SCRATCH: u32 = OFF_SCRATCH_ZVAL;
     let lbl_not_null = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
     a.b_cond(Cond::Ne, lbl_not_null);
@@ -15728,11 +15890,11 @@ fn emit_slot_truth_branch(
     a.mov(ARG1, MJ_SCR2);
     a.call_abs(CALL_TMP, jit_str_len1_truthy as *const () as usize);
     if let Some(lbl_stub_drop) = drop_tmp {
-        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.str(RET0, SP, SCRATCH);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
         a.bl(lbl_stub_drop);
         emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(RET0, SP, SCRATCH);
     }
     a.cbnz(RET0, lbl_true);
     a.b(lbl_false);
@@ -15750,11 +15912,11 @@ fn emit_slot_truth_branch(
     }
     a.call_abs(CALL_TMP, jit_arr_is_nonempty as *const () as usize);
     if let Some(lbl_stub_drop) = drop_tmp {
-        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.str(RET0, SP, SCRATCH);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
         a.bl(lbl_stub_drop);
         emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(RET0, SP, SCRATCH);
     }
     a.cbnz(RET0, lbl_true);
     a.b(lbl_false);

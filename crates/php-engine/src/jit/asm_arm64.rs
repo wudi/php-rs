@@ -134,6 +134,13 @@ impl Cond {
 pub(crate) struct Label(usize);
 
 #[derive(Clone, Copy)]
+enum Target {
+    Unbound,
+    Local(usize),
+    Call(usize),
+}
+
+#[derive(Clone, Copy)]
 enum FixupKind {
     B,
     Bl,
@@ -199,9 +206,10 @@ pub(crate) struct Assembler {
     pub(super) profile: super::profile::Map,
     code: Vec<u32>,
     calls: Vec<(usize, usize)>,
-    labels: Vec<Option<usize>>,
+    labels: Vec<Target>,
     fixups: Vec<Fixup>,
     byte_comparison: Option<Label>,
+    pub(super) truth_stubs: Option<[usize; 2]>,
     failed: bool,
 }
 
@@ -220,6 +228,7 @@ impl Assembler {
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
             byte_comparison: None,
+            truth_stubs: None,
             failed: false,
         }
     }
@@ -236,13 +245,21 @@ impl Assembler {
 
     pub(crate) fn label(&mut self) -> Label {
         let id = self.labels.len();
-        self.labels.push(None);
+        self.labels.push(Target::Unbound);
         Label(id)
     }
 
     pub(crate) fn bind(&mut self, label: Label) {
-        debug_assert!(self.labels[label.0].is_none());
-        self.labels[label.0] = Some(self.code.len());
+        debug_assert!(matches!(self.labels[label.0], Target::Unbound));
+        self.labels[label.0] = Target::Local(self.code.len());
+    }
+
+    /// A shared routine has no local offset. Only BL can reference it,
+    /// using the same range checks and veneers as other external calls.
+    pub(super) fn call_label(&mut self, addr: usize) -> Label {
+        let id = self.labels.len();
+        self.labels.push(Target::Call(addr));
+        Label(id)
     }
 
     /// Resolve local branches, leaving external calls for arena placement.
@@ -257,11 +274,15 @@ impl Assembler {
         }
         let mut offsets = Vec::with_capacity(labels.len());
         for l in labels {
-            let pos = self.labels[l.0]?;
+            let Target::Local(pos) = self.labels[l.0] else {
+                return None;
+            };
             offsets.push((pos * 4) as u32);
         }
         for fix in &self.fixups {
-            let target = self.labels[fix.label]?;
+            let Target::Local(target) = self.labels[fix.label] else {
+                return None;
+            };
             let diff = target as isize - fix.pos as isize;
             let insn = match fix.kind {
                 FixupKind::B => {
@@ -333,6 +354,10 @@ impl Assembler {
     }
 
     pub(crate) fn bl(&mut self, label: Label) {
+        if let Target::Call(addr) = self.labels[label.0] {
+            self.call_abs(Reg::X16, addr);
+            return;
+        }
         let pos = self.code.len();
         self.emit(0);
         self.fixups.push(Fixup {

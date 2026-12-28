@@ -168,6 +168,10 @@ fn acquire() -> CodeLease {
 /// let short-lived functions release their bytecode and request charges early.
 pub(crate) struct RequestCode {
     _lease: CodeLease,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) method_stubs: [std::cell::OnceCell<super::method_jit::MethodStubs>; 2],
+    #[cfg(target_arch = "aarch64")]
+    pub(super) leaf_context: std::cell::OnceCell<usize>,
     owners: RefCell<Vec<crate::opcode::WeakOpArray>>,
 }
 
@@ -175,6 +179,10 @@ impl RequestCode {
     pub(crate) fn new() -> Self {
         Self {
             _lease: acquire(),
+            #[cfg(target_arch = "aarch64")]
+            method_stubs: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            leaf_context: Default::default(),
             owners: RefCell::new(Vec::new()),
         }
     }
