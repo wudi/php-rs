@@ -605,22 +605,20 @@ impl KernelVec<crate::zval::Zval> {
 
 impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
     /// Drop-free O(1) clear when the caller guarantees every slot holds a
-    /// hole or non-owning inline scalar `Zval` (`Undef`, `Null`, `Bool`, `Long`, `Double`).
+    /// hole, non-owning inline scalar or permanent string.
     #[inline(always)]
     pub(crate) fn clear_scalars_no_drop(&mut self) {
-        debug_assert!(self.as_slice().iter().all(|slot| {
-            slot.is_hole()
-                || matches!(
-                    &**slot,
-                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-                )
-        }));
+        debug_assert!(
+            self.as_slice()
+                .iter()
+                .all(|slot| slot.is_hole() || inert_slot(slot))
+        );
         self.len = 0;
     }
 
     /// Bulk-copy a packed scalar-only slot vector with a single `memcpy` and
     /// zero per-element branching. Caller guarantees every slot is an inline
-    /// scalar or hole (never `Repr::Read` or an owning `Zval`).
+    /// scalar, permanent string or hole (never `Repr::Read` or an owning `Zval`).
     #[inline]
     pub(crate) fn clone_packed_scalars_memcpy(&self, capacity: usize) -> Self {
         debug_assert!(capacity >= self.len);
@@ -662,7 +660,7 @@ impl KernelVec<crate::array::Bucket> {
         debug_assert!(
             buckets
                 .iter()
-                .all(|b| b.val.is_hole() || scalar_slot(&b.val))
+                .all(|b| b.val.is_hole() || inert_slot(&b.val))
         );
         let release_key = |key: Option<super::string::CountedString<'_>>| {
             if let Some(key) = key {

@@ -462,9 +462,8 @@ impl ArrayBody {
     /// have been stored in this table, or a mutable value slot escaped.
     /// Allows `ArrayBody::drop` to skip checking for deep children.
     const MAY_HAVE_NESTED_ARR: u8 = 8;
-    /// Conservative flag: set whenever a non-scalar `Zval` (or promoted `Read`
-    /// slot) may have been stored in this table. Allows scalar-only arrays to
-    /// skip `Zval::clone` dispatch and O(N) packed drop glue.
+    /// A value or promoted slot may need a release. Permanent strings
+    /// can use the same bulk copy and clear paths as numbers.
     const MAY_HAVE_OWNED_VAL: u8 = 16;
     /// Set once `ArraySlot::read()` promotes any key or value slot to `Repr::Read(Rc<T>)`.
     /// When clear, every slot is guaranteed `Repr::Inline` or `Repr::Hole`, enabling bulk `memcpy` copy.
@@ -487,6 +486,7 @@ impl ArrayBody {
         match v {
             Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => 0,
             Zval::Ref(_) => Self::VALUE_FLAGS,
+            Zval::Str(text) if text.counted().is_none() => 0,
             Zval::Str(_) => Self::MAY_HAVE_OWNED_VAL,
             Zval::Arr(_) => {
                 Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL | Self::MAY_HAVE_COMPLEX_VAL
@@ -691,6 +691,10 @@ impl Drop for ArrayBody {
             // Keep the allocation alive through the last string release.
             // A hash bucket always releases its key before its value.
             match &mut self.data {
+                // A single string needs no iterator or suffix guard.
+                ArrayData::Packed(slots) if slots.len() == 1 => {
+                    slots.pop().unwrap().release_plain();
+                }
                 ArrayData::Packed(slots) => {
                     for slot in std::mem::take(slots) {
                         slot.release_plain();
@@ -3511,6 +3515,36 @@ mod escaping_bucket_tests {
         assert!(owner.try_remove_zstr_releasable(&key, |_| true));
         assert_eq!(owner.used(), 20);
         assert_eq!(snapshot.len(), 14);
+    }
+
+    #[test]
+    fn permanent_strings_copy_inline_until_a_counted_write() {
+        let _request = crate::RequestGuard::begin();
+        let owned = ZStr::from_slice(b"owned");
+        for mixed in [false, true] {
+            let mut table = ZArray::from_list(vec![
+                Zval::Str(ZStr::one_byte(0xff)),
+                Zval::Null,
+                Zval::Str(ZStr::empty()),
+            ]);
+            let position = if mixed {
+                let key = ZStr::one_byte(b'k');
+                table.set(Key::Str(key.clone()), Zval::Str(ZStr::interned_empty()));
+                table.find_zstr_pos(&key).unwrap()
+            } else {
+                0
+            };
+            table.remove(&Key::Int(1));
+            let read = table.read_entry_at(position).unwrap();
+            assert!(!table.body.borrow().has_flag(ArrayBody::MAY_HAVE_OWNED_VAL));
+            let mut copy = table.clone();
+            copy.set(Key::Int(0), Zval::Str(ZStr::interned(owned.rc())));
+            assert!(copy.body.borrow().has_flag(ArrayBody::MAY_HAVE_OWNED_VAL));
+            assert_eq!(owned.rc_count(), 2);
+            drop(copy);
+            assert_eq!(owned.rc_count(), 1);
+            assert!(matches!(read.value(), Zval::Str(s) if s.counted().is_none()));
+        }
     }
 
     #[test]

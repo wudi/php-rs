@@ -22,6 +22,7 @@ impl ArrayPayload for crate::zval::Zval {
             Self::Undef | Self::Null | Self::Bool(_) | Self::Long(_) | Self::Double(_) => {
                 Some(self.clone())
             }
+            Self::Str(text) if text.counted().is_none() => Some(self.clone()),
             _ => None,
         }
     }
@@ -36,6 +37,7 @@ impl ArrayPayload for crate::array::Key {
     fn inline_snapshot(&self) -> Option<Self> {
         match self {
             Self::Int(i) => Some(Self::Int(*i)),
+            Self::Str(text) if text.counted().is_none() => Some(self.clone()),
             Self::Str(_) => None,
         }
     }

@@ -1326,23 +1326,18 @@ impl<'e> Compiler<'e> {
             match arrow_body {
                 Some(e) => {
                     self.line = e.line;
+                    let expression_start = self.next_op();
                     let v = if by_ref && Self::is_variable(e) {
                         self.compile_fetch_ref(e)?
                     } else {
                         self.compile_expr(e)?
                     };
-                    let mut v = v;
                     let is_gen = self.cur().is_generator;
-                    if self.cur().has_return_type && !is_gen {
-                        let rt = self.cur().return_type.clone().unwrap();
-                        if rt.is_void() {
-                            // arrow fn with void type: value discarded
-                        } else if !rt.is_mixed() {
-                            let t = self.new_tmp();
-                            self.emit(Opcode::VerifyReturnType, v, Operand::Unused, t);
-                            v = t;
-                        }
-                    }
+                    let v = if is_gen {
+                        v
+                    } else {
+                        self.verify_return_value(v, expression_start, by_ref)
+                    };
                     let code = if is_gen {
                         Opcode::GeneratorReturn
                     } else if by_ref {
@@ -1367,14 +1362,14 @@ impl<'e> Compiler<'e> {
                         && !f.is_generator
                         && f.return_type.as_ref().is_some_and(|t| !t.is_void());
                     if needs_verify {
-                        // falls off the end: VERIFY_RETURN_TYPE with no value
+                        // Falling off the end throws. There is no value
+                        // to coerce and no result slot to reserve.
                         self.line = end_line;
-                        let t = self.new_tmp();
                         self.emit(
                             Opcode::VerifyReturnType,
                             Operand::Unused,
                             Operand::Unused,
-                            t,
+                            Operand::Unused,
                         );
                     }
                     self.emit_return_null(end_line);

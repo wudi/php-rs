@@ -1327,6 +1327,35 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// Inspect the emitted literal or the logical TMP's producers before
+    /// slot allocation. A by-reference TMP still needs its runtime check.
+    pub(super) fn verify_return_value(
+        &mut self,
+        value: Operand,
+        start: usize,
+        by_ref: bool,
+    ) -> Operand {
+        let f = self.cur();
+        let Some(rt) = &f.return_type else {
+            return value;
+        };
+        if !f.has_return_type || rt.is_void() || rt.is_mixed() {
+            return value;
+        }
+        let exact = match value {
+            Operand::Const(i) => rt.accepts_scalar(f.literals[i as usize].ty()),
+            Operand::Tmp(_) if !by_ref => {
+                super::slots::result_fits(&f.ops[start..], value, rt.mask)
+            }
+            _ => false,
+        };
+        if exact {
+            value
+        } else {
+            self.emit_tmp(Opcode::VerifyReturnType, value, Operand::Unused)
+        }
+    }
+
     fn compile_return(&mut self, e: Option<&Expr>, line: u32) -> CResult<()> {
         let f = self.cur();
         let is_gen = f.is_generator;
@@ -1370,6 +1399,7 @@ impl<'e> Compiler<'e> {
                 );
             }
         }
+        let expression_start = self.next_op();
         let mut val = match e {
             None => self.lit(Zval::Null),
             Some(e) => {
@@ -1384,31 +1414,8 @@ impl<'e> Compiler<'e> {
                 }
             }
         };
-        // A constant-foldable expression has no runtime value changes between
-        // compilation and return.  Read its type from the literal already
-        // emitted into this op array; evaluating literal_value here would
-        // clone (and, for arrays, allocate) the whole constant again.
-        let literal_return_type_ok = match (e, val) {
-            (Some(_), Operand::Const(i)) => self
-                .cur()
-                .literals
-                .get(i as usize)
-                .map(Zval::ty)
-                .zip(self.cur().return_type.as_ref())
-                .is_some_and(|(ty, rt)| rt.accepts_scalar(ty)),
-            _ => false,
-        };
-        if self.cur().has_return_type
-            && !is_gen
-            && let Some(rt) = &self.cur().return_type
-            && !rt.is_void()
-            && !rt.is_mixed()
-            && !literal_return_type_ok
-        {
-            // VERIFY_RETURN_TYPE produces the (possibly coerced) value
-            let t = self.new_tmp();
-            self.emit(Opcode::VerifyReturnType, val, Operand::Unused, t);
-            val = t;
+        if !is_gen {
+            val = self.verify_return_value(val, expression_start, by_ref);
         }
         // run finally blocks / free loop vars before returning
         let has_finally = self

@@ -1,6 +1,7 @@
 //! Reuse temporary storage whose lifetime ends with an explicit take.
 
 use crate::opcode::{NewLive, Op, OpArray, Opcode, Operand};
+use crate::types::mask;
 use smallvec::{SmallVec, smallvec};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -121,6 +122,7 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
     use Opcode::*;
     match (code, operand) {
         (Assign, 1) => true,
+        (RopeInit | Coalesce, 0) | (RopeAdd, 1) => true,
         // A packed call argument may fold intervening class constants
         // and build the array at SEND. Keep each folded input distinct.
         (AddArrayElement, 0) if previous == Some(FetchClassConstant) => false,
@@ -157,6 +159,9 @@ fn produces_temporary(code: Opcode) -> bool {
     matches!(
         code,
         InitArray
+            | RopeInit
+            | Coalesce
+            | JmpSet
             | FetchObjR
             | FetchObjIs
             | FetchDimR
@@ -195,37 +200,66 @@ fn produces_temporary(code: Opcode) -> bool {
     )
 }
 
-/// Opcodes whose result is always a plain scalar (`Bool`/`Long`/`Null`), never
-/// holding heap storage or invoking a destructor when overwritten or unwound.
-fn produces_scalar_temporary(code: Opcode) -> bool {
+/// Result types guaranteed on normal completion. Arithmetic can be
+/// overloaded by extension objects, so its result is deliberately unknown.
+fn scalar_result(code: Opcode) -> Option<u32> {
     use Opcode::*;
-    matches!(
-        code,
+    match code {
         IsIdentical
-            | IsNotIdentical
-            | IsEqual
-            | IsNotEqual
-            | IsSmaller
-            | IsSmallerOrEqual
-            | Spaceship
-            | BoolNot
-            | Bool
-            | BoolXor
-            | JmpZEx
-            | JmpNzEx
-            | TypeCheck
-            | IssetIsEmptyCv
-            | IssetIsEmptyThis
-            | IssetIsEmptyVar
-            | IssetIsEmptyStaticProp
-            | IssetIsEmptyDimObj
-            | IssetIsEmptyPropObj
-            | ArrayKeyExists
-            | FuncNumArgs
-            | InstanceOf
-            | Strlen
-            | Count
-    )
+        | IsNotIdentical
+        | IsEqual
+        | IsNotEqual
+        | IsSmaller
+        | IsSmallerOrEqual
+        | BoolNot
+        | Bool
+        | BoolXor
+        | JmpZEx
+        | JmpNzEx
+        | TypeCheck
+        | IssetIsEmptyCv
+        | IssetIsEmptyThis
+        | IssetIsEmptyVar
+        | IssetIsEmptyStaticProp
+        | IssetIsEmptyDimObj
+        | IssetIsEmptyPropObj
+        | ArrayKeyExists
+        | InstanceOf => Some(mask::BOOL),
+        Spaceship | FuncNumArgs | Strlen | Count => Some(mask::LONG),
+        _ => None,
+    }
+}
+
+/// Check every writer before physical slot reuse. A short circuit can
+/// bypass the final instruction, and a nullsafe edge may write null.
+pub(super) fn result_fits(ops: &[Op], value: Operand, accepted: u32) -> bool {
+    use super::expr::*;
+    use Opcode::*;
+
+    let mut defined = false;
+    for op in ops.iter().rev().filter(|op| op.result == value) {
+        let result = match op.code {
+            RopeInit | RopeAdd | Concat => mask::STRING,
+            InitArray | AddArrayElement | AddArrayUnpack => mask::ARRAY,
+            Cast => match op.ext {
+                CAST_LONG => mask::LONG,
+                CAST_DOUBLE => mask::DOUBLE,
+                CAST_STRING => mask::STRING,
+                CAST_ARRAY => mask::ARRAY,
+                CAST_OBJECT => mask::OBJECT,
+                _ => return false,
+            },
+            code => match scalar_result(code) {
+                Some(result) => result,
+                None => return false,
+            },
+        };
+        if result & accepted != result {
+            return false;
+        }
+        defined = true;
+    }
+    defined
 }
 
 pub(super) fn reuse_temporaries(oa: &mut OpArray) {
@@ -280,6 +314,11 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         blocks[ip] = block;
         for (operand, value) in [op.op1, op.op2].into_iter().enumerate() {
             if let Operand::Tmp(slot) = value {
+                // ROPE_ADD reads and writes its accumulator in place. Its
+                // interpolation input is a separate, consuming read.
+                if op.code == Opcode::RopeAdd && operand == 0 && value == op.result {
+                    continue;
+                }
                 let temp = &mut temps[(slot - cvs) as usize];
                 temp.pinned |= temp.read.replace(ip).is_some();
                 temp.taken = takes_operand(op.code, operand, previous);
@@ -289,29 +328,35 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
             if let Some(start) = temp.definition {
-                // Each append mutates the original array temporary in place.
-                // Keep it live from INIT_ARRAY through the final consumer,
-                // including all key and value expressions in between.
-                if oa.ops[start].code == Opcode::InitArray
-                    && matches!(op.code, Opcode::AddArrayElement | Opcode::AddArrayUnpack)
-                    && temp.read.is_none()
+                // Keep an array or string builder live through all of its
+                // inputs until the first consumer of the finished value.
+                let first = &oa.ops[start];
+                if temp.read.is_none()
+                    && matches!(
+                        (first.code, op.code),
+                        (
+                            Opcode::InitArray,
+                            Opcode::AddArrayElement | Opcode::AddArrayUnpack
+                        ) | (Opcode::RopeInit, Opcode::RopeAdd)
+                    )
                 {
                     continue;
                 }
-                // For && and || the taken edge writes the same boolean as
-                // the final BOOL on the other edge. Keep the entire interval
-                // live, including any nested conditions on the right.
-                let first = &oa.ops[start];
-                temp.short_circuit = matches!(first.code, Opcode::JmpZEx | Opcode::JmpNzEx)
-                    && op.code == Opcode::Bool
-                    && first.jmp as usize == ip + 1;
+                // Both paths define the same result. Keep the whole
+                // interval live, including the fallback expression.
+                temp.short_circuit = first.jmp as usize == ip + 1
+                    && matches!(
+                        (first.code, op.code),
+                        (Opcode::JmpZEx | Opcode::JmpNzEx, Opcode::Bool)
+                            | (Opcode::Coalesce | Opcode::JmpSet, Opcode::QmAssign)
+                    );
                 temp.pinned |= !temp.short_circuit;
             } else {
                 temp.definition = Some(ip);
             }
             // Arithmetic on extension objects may itself produce an owner.
-            temp.scalar_only = produces_scalar_temporary(op.code);
-            if !temp.scalar_only && !produces_temporary(op.code) {
+            temp.scalar_only = scalar_result(op.code).is_some();
+            if !temp.scalar_only && !temp.short_circuit && !produces_temporary(op.code) {
                 temp.pinned = true;
             }
         }
@@ -902,6 +947,56 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_and_fallback_slots_are_bounded() {
+        let body = r#"$x = $a[0] ?? $a[1]; $y = $x ?: $a[2]; $v = "[$x:{$a[3]}:$y]";"#;
+        let file = compile_generated(format!(
+            "<?php function f($a) {{ {} return $v; }}",
+            body.repeat(64)
+        ));
+        let oa = file.functions[0].op_array().unwrap();
+        // Four locals plus at most two live operands and one result.
+        assert!(oa.num_slots <= 7, "{} slots", oa.num_slots);
+        for op in &oa.ops {
+            match op.code {
+                Opcode::RopeAdd => {
+                    assert_eq!(op.op1, op.result);
+                    assert_ne!(op.op2, op.result);
+                }
+                Opcode::Coalesce | Opcode::JmpSet => {
+                    assert_ne!(op.op1, op.result);
+                    assert_eq!(oa.ops[op.jmp as usize - 1].result, op.result);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn exact_returns_skip_checks_only_when_all_paths_fit() {
+        let file = compile_generated(
+            r#"<?php
+            function yes($a): bool { return $a && $a[0] === 1; }
+            function row($a): array { return [$a, ...$a]; }
+            function text($a): string { return "value=$a"; }
+            function compare($a): int { return $a <=> 1; }
+            function narrow($a): true { return $a === 1; }
+            function widen($a): float { return (int)$a; }
+            function fallback($a): string { return $a ?? 'x'; }
+            function &alias($a): bool { return $a !== null; }
+            function dynamic($a): int { return $a + 1; }"#
+                .to_owned(),
+        );
+        for (index, function) in file.functions.iter().enumerate() {
+            let oa = function.op_array().unwrap();
+            let checked = oa
+                .ops
+                .iter()
+                .any(|op| op.code == Opcode::VerifyReturnType && !op.op1.is_unused());
+            assert_eq!(checked, index >= 4, "function {index}");
+        }
+    }
+
+    #[test]
     fn literal_return_proof_does_not_erase_missing_return_or_coercion() {
         let file = compile_generated(
             "<?php function exact(): int { return 7; }
@@ -911,6 +1006,8 @@ mod tests {
                 .to_owned(),
         );
         let body = |i: usize| file.functions[i].op_array().unwrap();
+        assert_eq!(body(0).num_slots, 0);
+        assert_eq!(body(2).num_slots, 0);
         assert!(matches!(
             body(0).constant_return(),
             Some(crate::zval::Zval::Long(7))
