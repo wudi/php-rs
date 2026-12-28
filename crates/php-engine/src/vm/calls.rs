@@ -66,6 +66,14 @@ impl Frame {
     }
 }
 
+/// Fixed inputs can be copied directly from the validated SEND buffer.
+/// The internal frame still owns the original arguments through reentry.
+enum CallbackInputs {
+    Map([Zval; 2]),
+    Filter([Zval; 3]),
+    Replace([Zval; 3], i64, i64),
+}
+
 impl Call {
     /// A supplied variadic tail has no defaults to materialize. Reuse the
     /// fixed signature checks, but recheck parser overrides at the actual
@@ -138,6 +146,38 @@ impl Call {
             return (!self.args[i + 1..].iter().any(Zval::is_undef)).then_some(i);
         }
         Some(n)
+    }
+
+    #[inline]
+    fn callback_inputs(&self) -> Option<CallbackInputs> {
+        use crate::builtins::{array, pcre};
+        use crate::func::BuiltinFn;
+
+        let handler = self.func.builtin_handler()?;
+        match &*self.args {
+            [cb, input] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
+                Some(CallbackInputs::Map([cb.deref(), input.deref()]))
+            }
+            [input, cb, mode]
+                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) =>
+            {
+                Some(CallbackInputs::Filter([
+                    input.deref(),
+                    cb.deref(),
+                    mode.deref(),
+                ]))
+            }
+            [regex, cb, subject, Zval::Long(limit), _, Zval::Long(flags)]
+                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
+            {
+                Some(CallbackInputs::Replace(
+                    [regex.deref(), cb.deref(), subject.deref()],
+                    *limit,
+                    *flags,
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// A surplus scalar has no destructor or reference identity. Keep it
@@ -2922,7 +2962,7 @@ impl Vm<'_> {
                     && let Some(value) = self.checked_builtin_result(call, method.take())
                 {
                     // Unused results retire before the arguments. As in
-                    // run_builtin_frame, argument release cannot add GC roots.
+                    // finish_builtin_frame, argument release cannot add GC roots.
                     // A scalar result may also have allocated an output array.
                     let value = (!crate::mem::overflow_pending())
                         .then_some(value)
@@ -2965,6 +3005,11 @@ impl Vm<'_> {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let n = call.args.len();
         let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+        let inputs = if checked == Some(n) && !deferred_defaults {
+            call.callback_inputs()
+        } else {
+            None
+        };
         let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
         let idx = self.frames.len();
         self.frames.push_with(init);
@@ -2975,7 +3020,26 @@ impl Vm<'_> {
             self.frames.pop();
             return;
         }
-        self.run_builtin_frame(fi, idx, ret, unused, false, None);
+        let result = match inputs {
+            Some(CallbackInputs::Map(values)) => crate::builtins::array::map_single(self, values),
+            Some(CallbackInputs::Filter(values)) => {
+                crate::builtins::array::filter_values(self, values)
+            }
+            Some(CallbackInputs::Replace(values, limit, flags)) => {
+                // Only the optional count is writable. Read its live slot
+                // after the last callback, including on exceptional return.
+                let count = (n > 4).then(|| self.frames[idx].args.share());
+                crate::builtins::pcre::replace_callback_values(
+                    self,
+                    values,
+                    limit,
+                    flags,
+                    count.as_ref(),
+                )
+            }
+            None => self.invoke_builtin_handler(idx),
+        };
+        self.finish_builtin_frame(fi, idx, (ret, unused), false, None, result);
     }
 
     #[inline(never)]
@@ -3544,7 +3608,15 @@ impl Vm<'_> {
                         return None;
                     }
                 }
-                self.run_builtin_frame(fi, idx, ret, unused, nested, call.is_ctor.then_some(&func))
+                let result = self.invoke_builtin_handler(idx);
+                self.finish_builtin_frame(
+                    fi,
+                    idx,
+                    (ret, unused),
+                    nested,
+                    call.is_ctor.then_some(&func),
+                    result,
+                )
             }
             FuncBody::None => {
                 self.plain_error(format!(
@@ -3613,40 +3685,25 @@ impl Vm<'_> {
         }
     }
 
-    /// Both entry paths have installed the frame and completed ZPP. Keep
+    #[inline]
+    fn invoke_builtin_handler(&mut self, idx: usize) -> Zval {
+        let frame = &mut self.frames[idx];
+        let handler = frame.func.builtin_handler().unwrap();
+        let mut args = frame.args.share();
+        handler(self, &mut args)
+    }
+
+    /// All handlers return with the internal frame still visible. Keep
     /// the interrupt checks and release order identical for both paths.
-    fn run_builtin_frame(
+    fn finish_builtin_frame(
         &mut self,
         fi: usize,
         idx: usize,
-        ret: Operand,
-        unused: bool,
+        (ret, unused): (Operand, bool),
         nested: bool,
         ctor_func: Option<&FuncRef>,
+        r: Zval,
     ) -> Option<Zval> {
-        use crate::builtins::{array, pcre};
-        use crate::func::BuiltinFn;
-
-        let frame = &self.frames[idx];
-        let h = frame.func.builtin_handler().unwrap();
-        // These handlers consume a fixed snapshot and never write arguments.
-        // Keep the internal frame for reentry, but skip the shared argument
-        // view and indirect call. The snapshot owns every value across PHP.
-        let r = if std::ptr::fn_addr_eq(h, array::array_map as BuiltinFn) && frame.args.len() == 2 {
-            let values = frame.args.deref_prefix();
-            array::map_single(self, values)
-        } else if std::ptr::fn_addr_eq(h, array::array_filter as BuiltinFn) {
-            let values = frame.args.deref_prefix();
-            array::filter_values(self, values)
-        } else if std::ptr::fn_addr_eq(h, pcre::preg_replace_callback as BuiltinFn)
-            && frame.num_args == 3
-        {
-            let values = frame.args.deref_prefix();
-            pcre::replace_callback_values(self, values, -1, 0, None)
-        } else {
-            let mut args = self.frames[idx].args.share();
-            h(self, &mut args)
-        };
         // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
         // call, with its frame still on the stack for the trace. An
         // earlier queued OOM is reported here, not before the call.
@@ -5490,6 +5547,39 @@ impl Vm<'_> {
         } else {
             self.slot_pool
                 .frame_with_args(oa.num_slots as usize, args.map(Zval::unref))
+        };
+        // Synchronous method clients own their receiver. Use the pending
+        // call ABI so a side exit transfers that owner into the nested frame
+        // exactly once. A declined entry reuses the same initialized locals.
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let (o, func, slots) = if slots.is_on_stack()
+            && !func.returns_ref()
+            && func.hook.is_none()
+            && self.const_expr_loc.is_none()
+            && self.can_omit_prefix_frame()
+            && crate::jit::enabled()
+        {
+            let mut call = Call::new(func);
+            call.called_scope = Some(o.ce().clone());
+            call.this = Some(o);
+            call.args = slots;
+            call.args.clamp_frame_len(n as usize);
+            match oa
+                .jit()
+                .try_call_pending(self, &mut call, &oa, scope.as_ref())
+            {
+                crate::jit::FramelessCallOutcome::Returned(value) => return Some(value),
+                crate::jit::FramelessCallOutcome::Unwound => return None,
+                crate::jit::FramelessCallOutcome::Skipped(()) => {
+                    call.args.resize_undef(oa.num_slots as usize);
+                    (call.this.unwrap(), call.func, call.args)
+                }
+            }
+        } else {
+            (o, func, slots)
         };
         let entry = if n == 0 {
             0

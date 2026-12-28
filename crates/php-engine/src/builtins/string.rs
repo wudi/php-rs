@@ -2821,27 +2821,6 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
     if !(2..STRTR_LARGE_MAP).contains(&n) {
         return None;
     }
-    // Borrow two or three replacements directly. Walk the live buckets
-    // once and skip building the 256-byte index, even after deletions.
-    if n <= 3 {
-        let dense = map.used() == n;
-        let next = |i| if dense { i } else { map.valid_pos(i) };
-        let first = next(0);
-        return with_byte_rule(map, first, |a| {
-            let second = next(first + 1);
-            with_byte_rule(map, second, |b| {
-                if n == 2 {
-                    translate_small_map(input, [a, b], |bytes| memchr::memchr2(a.0, b.0, bytes))
-                } else {
-                    with_byte_rule(map, next(second + 1), |c| {
-                        translate_small_map(input, [a, b, c], |bytes| {
-                            memchr::memchr3(a.0, b.0, c.0, bytes)
-                        })
-                    })
-                }
-            })
-        });
-    }
     let mut keys = [0u8; STRTR_LARGE_MAP];
     let mut count = 0;
     map.try_for_each_entry(|k, v| {
@@ -2858,6 +2837,35 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
     .ok()?;
     let src = input.as_bytes();
     let keys = &keys[..count];
+    // Small maps need only their keys on a miss. Validate the live rules
+    // under one table borrow and fetch replacements only for actual hits.
+    // A deleted bucket never contributes to a rule's ordinal.
+    if let [a, b, tail @ ..] = keys
+        && tail.len() <= 1
+    {
+        let find = |bytes: &[u8]| match tail.first() {
+            Some(c) => memchr::memchr3(*a, *b, *c, bytes),
+            None => memchr::memchr2(*a, *b, bytes),
+        };
+        let Some(first) = find(src) else {
+            return Some(Zval::Str(input.clone()));
+        };
+        let rule = |byte| {
+            if *a == byte {
+                1
+            } else if *b == byte {
+                2
+            } else if tail.first() == Some(&byte) {
+                3
+            } else {
+                0
+            }
+        };
+        let Some(next) = find(&src[first + 1..]) else {
+            return translate_single(src, map, first, rule(src[first]) - 1);
+        };
+        return translate_multiple::<4>(src, map, rule, first, first + 1 + next);
+    }
     let table = byte_rule_index(keys);
     let changed = |b| table[usize::from(b)] != 0;
     let Some(first) = first_translation(src, changed) else {
@@ -2871,7 +2879,13 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
             usize::from(table[usize::from(src[first])]) - 1,
         );
     };
-    translate_multiple(src, map, &table, first, first + 1 + next)
+    translate_multiple::<STRTR_LARGE_MAP>(
+        src,
+        map,
+        |byte| table[usize::from(byte)] as usize,
+        first,
+        first + 1 + next,
+    )
 }
 
 fn byte_rule_index(keys: &[u8]) -> [u8; 256] {
@@ -2880,49 +2894,6 @@ fn byte_rule_index(keys: &[u8]) -> [u8; 256] {
         table[usize::from(key)] = (i + 1) as u8;
     }
     table
-}
-
-// The projection only reads bytes and builds the output string. No
-// conversion, diagnostic or user code can run while a bucket is borrowed.
-#[inline]
-fn with_byte_rule(
-    map: &ZArray,
-    index: usize,
-    apply: impl FnOnce((u8, &ZStr)) -> Option<Zval>,
-) -> Option<Zval> {
-    map.query_entry_at(index, |key, value| {
-        let (Key::Str(key), Zval::Str(text)) = (key, value) else {
-            return None;
-        };
-        let [byte] = key.as_bytes() else { return None };
-        apply((*byte, text))
-    })?
-}
-
-#[inline]
-fn translate_small_map<const N: usize>(
-    input: &ZStr,
-    rules: [(u8, &ZStr); N],
-    find: impl Fn(&[u8]) -> Option<usize>,
-) -> Option<Zval> {
-    let src = input.as_bytes();
-    let Some(first) = find(src) else {
-        return Some(Zval::Str(input.clone()));
-    };
-    let replacement = |byte| {
-        rules
-            .iter()
-            .find(|(key, _)| *key == byte)
-            .map(|(_, text)| *text)
-    };
-    let first_text = replacement(src[first])?;
-    let Some(next) = find(&src[first + 1..]) else {
-        return Some(replace_substring(src, first_text, first as i64, Some(1)));
-    };
-    let hits = std::iter::once((first, first_text)).chain(
-        (first + 1 + next..src.len()).filter_map(|pos| replacement(src[pos]).map(|s| (pos, s))),
-    );
-    translate_hits(src, hits)
 }
 
 fn translate_single(src: &[u8], map: &ZArray, first: usize, rule: usize) -> Option<Zval> {
@@ -2938,15 +2909,15 @@ fn translate_single(src: &[u8], map: &ZArray, first: usize, rule: usize) -> Opti
 // Keep the replacement handles and the output allocation off the miss path.
 // Only measure and copy original input spans, never rescan replacement bytes.
 #[inline(never)]
-fn translate_multiple(
+fn translate_multiple<const N: usize>(
     src: &[u8],
     map: &ZArray,
-    index: &[u8; 256],
+    index: impl Fn(u8) -> usize + Copy,
     first: usize,
     second: usize,
 ) -> Option<Zval> {
-    debug_assert!(map.len() < STRTR_LARGE_MAP);
-    let mut values: [Option<ZStr>; STRTR_LARGE_MAP] = [const { None }; STRTR_LARGE_MAP];
+    debug_assert!(map.len() < N);
+    let mut values: [Option<ZStr>; N] = [const { None }; N];
     let mut i = 0;
     map.for_each_entry(|_, v| {
         let Zval::Str(s) = v else { unreachable!() };
@@ -2955,11 +2926,7 @@ fn translate_multiple(
     });
     let hits = std::iter::once(first)
         .chain(second..src.len())
-        .filter_map(|pos| {
-            values[usize::from(index[usize::from(src[pos])])]
-                .as_ref()
-                .map(|v| (pos, v))
-        });
+        .filter_map(|pos| values[index(src[pos])].as_ref().map(|v| (pos, v)));
     translate_hits(src, hits)
 }
 
