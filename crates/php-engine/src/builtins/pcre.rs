@@ -2048,7 +2048,7 @@ fn get_backref(r: &[u8], w: usize) -> Option<(usize, usize)> {
 
 enum Repl<'a> {
     Str(&'a [u8]),
-    Func(crate::vm::calls::FixedCallback<'a, 1>, i64),
+    Func(crate::vm::calls::CallbackInvoker<'a, 1>, i64),
 }
 
 /// Keep short literal and callback output local until the final length is
@@ -2221,12 +2221,12 @@ fn replace_impl(
                             walk_last = c;
                         }
                     }
-                    Repl::Func(callback, flags) => {
+                    Repl::Func(invoke, flags) => {
                         let r = if num_subpats == 1
                             && mark.is_none()
                             && flags & PREG_OFFSET_CAPTURE == 0
                             && let Some(value) =
-                                vm.transform_single_capture(callback, &s[ov[0]..ov[1]])
+                                vm.transform_single_capture(invoke.callback(), &s[ov[0]..ov[1]])
                         {
                             Some(value)
                         } else {
@@ -2239,7 +2239,7 @@ fn replace_impl(
                                 mark,
                                 *flags,
                             );
-                            vm.invoke_fixed_callback(callback, [Zval::arr(a)])
+                            invoke.invoke(vm, [Zval::arr(a)])
                         };
                         let r = match r {
                             Some(Zval::Str(st)) => Some(st),
@@ -2509,7 +2509,7 @@ pub(crate) fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // named argument gaps) can contain a count reference. Avoid promoting a
     // default null to an escaping read on every replacement.
     let supplied = vm.frame().num_args;
-    let [regex, cb, subject] = args.deref_prefix();
+    let inputs = args.deref_prefix();
     let limit = if supplied > 3 {
         long_arg(args, 3, -1)
     } else {
@@ -2520,6 +2520,17 @@ pub(crate) fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
+    replace_callback_values(vm, inputs, limit, flags, (supplied > 4).then_some(args))
+}
+
+// Only the optional output needs the live argument store after reentry.
+pub(crate) fn replace_callback_values(
+    vm: &mut Vm,
+    [regex, cb, subject]: [Zval; 3],
+    limit: i64,
+    flags: i64,
+    count: Option<&CallArgs>,
+) -> Zval {
     let mut fallback = None;
     let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
         return Zval::Null;
@@ -2527,9 +2538,9 @@ pub(crate) fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut rc = 0usize;
     // One binding for every subject. Only the callback declaration and
     // scope are shared, each match still gets its own captures and call.
-    let repl = Repl::Func(callback, flags);
+    let repl = Repl::Func(callback.invoker(), flags);
     let r = preg_replace_func_impl(vm, &regex, &repl, &subject, limit, &mut rc);
-    if supplied > 4 {
+    if let Some(args) = count {
         args.write_reference(4, Zval::Long(rc as i64));
     }
     r
@@ -2561,7 +2572,7 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
             return Zval::Null;
         };
-        let repl = Repl::Func(callback, flags);
+        let repl = Repl::Func(callback.invoker(), flags);
         let r = preg_replace_func_impl(vm, &Zval::Str(re.clone()), &repl, &subject, limit, &mut rc);
         if r.is_null() {
             return Zval::Null;

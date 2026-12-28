@@ -313,6 +313,30 @@ struct CallbackBinding<'a> {
     closure: Option<&'a ZObj>,
 }
 
+/// A fixed callback can process many rows or matches. Cache only facts
+/// about its binding, never the current VM state or an argument owner.
+pub(crate) struct CallbackInvoker<'a, const N: usize> {
+    callback: &'a FixedCallback<'a, N>,
+    binding: CallbackBinding<'a>,
+    transform: Option<(Option<u32>, crate::func::FastBuiltin)>,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    frameless_scope: bool,
+}
+
+impl<const N: usize> CallbackInvoker<'_, N> {
+    #[inline]
+    pub(crate) fn invoke(&self, vm: &mut Vm, args: [Zval; N]) -> Option<Zval> {
+        vm.invoke_bound_callback(self, args)
+    }
+
+    pub(crate) fn callback(&self) -> &FixedCallback<'_, N> {
+        self.callback
+    }
+}
+
 impl<const N: usize> FixedCallback<'_, N> {
     #[inline]
     fn binding(&self) -> CallbackBinding<'_> {
@@ -345,7 +369,7 @@ impl<const N: usize> FixedCallback<'_, N> {
     /// The binding borrows the resolved owners, never the VM or a bucket.
     /// Keep it across rows, but recheck interrupts and stack space on entry.
     #[inline]
-    pub(crate) fn invoker(&self) -> impl Fn(&mut Vm, [Zval; N]) -> Option<Zval> + '_ {
+    pub(crate) fn invoker(&self) -> CallbackInvoker<'_, N> {
         let binding = self.binding();
         let transform = binding.body.and_then(|oa| {
             if N == 1
@@ -359,7 +383,21 @@ impl<const N: usize> FixedCallback<'_, N> {
                 None
             }
         });
-        move |vm, args| vm.invoke_bound_callback(self, &binding, transform, args)
+        CallbackInvoker {
+            callback: self,
+            binding,
+            transform,
+            // Materialization reconstructs the called scope from the
+            // receiver or declaration. Forwarded scopes need a real frame.
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            frameless_scope: binding.this.is_some()
+                || binding.called_scope.is_none()
+                || binding.called_scope.as_ref().map(|c| c.id)
+                    == binding.scope.as_ref().map(|s| s.id),
+        }
     }
 
     pub(crate) fn resolved_call(&self) -> Option<&Call> {
@@ -3586,7 +3624,7 @@ impl Vm<'_> {
         nested: bool,
         ctor_func: Option<&FuncRef>,
     ) -> Option<Zval> {
-        use crate::builtins::array;
+        use crate::builtins::{array, pcre};
         use crate::func::BuiltinFn;
 
         let frame = &self.frames[idx];
@@ -3600,6 +3638,11 @@ impl Vm<'_> {
         } else if std::ptr::fn_addr_eq(h, array::array_filter as BuiltinFn) {
             let values = frame.args.deref_prefix();
             array::filter_values(self, values)
+        } else if std::ptr::fn_addr_eq(h, pcre::preg_replace_callback as BuiltinFn)
+            && frame.num_args == 3
+        {
+            let values = frame.args.deref_prefix();
+            pcre::replace_callback_values(self, values, -1, 0, None)
         } else {
             let mut args = self.frames[idx].args.share();
             h(self, &mut args)
@@ -5194,22 +5237,21 @@ impl Vm<'_> {
         callback: &FixedCallback<'_, N>,
         args: [Zval; N],
     ) -> Option<Zval> {
-        callback.invoker()(self, args)
+        callback.invoker().invoke(self, args)
     }
 
     fn invoke_bound_callback<const N: usize>(
         &mut self,
-        callback: &FixedCallback<'_, N>,
-        binding: &CallbackBinding<'_>,
-        transform: Option<(Option<u32>, crate::func::FastBuiltin)>,
+        invoker: &CallbackInvoker<'_, N>,
         args: [Zval; N],
     ) -> Option<Zval> {
+        let binding = &invoker.binding;
         let func = binding.func;
         if let Some(oa) = binding.body
             && self.can_invoke_direct_user()
         {
             let fi = self.frames.len() - 1;
-            if let Some((key, builtin)) = transform
+            if let Some((key, builtin)) = invoker.transform
                 && let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
                 && binding.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
                 && let Some(result) =
@@ -5221,11 +5263,7 @@ impl Vm<'_> {
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
-            let args = if binding.this.is_some()
-                || binding.called_scope.is_none()
-                || binding.called_scope.as_ref().map(|c| c.id)
-                    == binding.scope.as_ref().map(|s| s.id)
-            {
+            let args = if invoker.frameless_scope {
                 let closure_ptr = binding.closure.map_or(0, |c| c.as_ptr() as usize);
                 match oa.jit().try_call_frameless_args(
                     self,
@@ -5245,7 +5283,7 @@ impl Vm<'_> {
             };
             return self.invoke_fixed_frame(*binding, oa, args);
         }
-        self.invoke_callback_fallback(callback, args)
+        self.invoke_callback_fallback(invoker.callback, args)
     }
 
     // Only the general SEND path needs an owned Call and its unwind cleanup.

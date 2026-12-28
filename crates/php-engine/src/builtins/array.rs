@@ -11,7 +11,7 @@ use super::{arg, has_arg};
 use crate::array::{ArrayEntries, ArraySnapshot, CursorPositions, Key, ZArray};
 use crate::owned_vec::{OwnedRows, OwnedVec};
 use crate::vm::Vm;
-use crate::vm::calls::FixedCallback;
+use crate::vm::calls::{CallbackInvoker, FixedCallback};
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -712,7 +712,7 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
 
 #[inline]
 fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
-    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
+    let Some(value) = a.query_entry_at(0, |_, value| value.deref()) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
     let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
@@ -763,7 +763,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         }
         // Read each live value immediately before its callback. A pending
         // write during suspension can leave holes in the original range.
-        let invoke = callback.invoker();
+        let invoker = callback.invoker();
         let mut position = start;
         while position < n {
             let Some((next, _, value)) = a.next_valid_entry(position, false) else {
@@ -773,7 +773,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
                 break;
             }
             position = next;
-            let Some(r) = invoke(vm, [value]) else {
+            let Some(r) = invoker.invoke(vm, [value]) else {
                 return Zval::Null;
             };
             out.push(r);
@@ -781,7 +781,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         return Zval::arr(out);
     }
     let mut out = ZArray::with_capacity(n);
-    let invoke = callback.invoker();
+    let invoker = callback.invoker();
     for position in 0..a.used() {
         let input = if by_ref {
             a.entry_at(position)
@@ -792,7 +792,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         let Some((key, value)) = input else {
             continue;
         };
-        let Some(r) = invoke(vm, [value]) else {
+        let Some(r) = invoker.invoke(vm, [value]) else {
             return Zval::Null;
         };
         out.set(key.clone(), r);
@@ -824,6 +824,27 @@ fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
     if n != 0 && crate::mem::demand_raw(table_request(n as u64, true)) {
         return Zval::Null;
     }
+    // The row width never changes, even after a shorter input runs out.
+    // Resolve the scope and invocation mode once for fixed-width callbacks.
+    enum Mapper<'a> {
+        Zip,
+        Pair(CallbackInvoker<'a, 2>),
+        Triple(CallbackInvoker<'a, 3>),
+        Wide(&'a crate::vm::Call),
+    }
+    let (pair, triple);
+    let mapper = match (&call, arrays.len()) {
+        (None, _) => Mapper::Zip,
+        (Some(c), 2) => {
+            pair = vm.fixed_callback(c);
+            Mapper::Pair(pair.invoker())
+        }
+        (Some(c), 3) => {
+            triple = vm.fixed_callback(c);
+            Mapper::Triple(triple.invoker())
+        }
+        (Some(c), _) => Mapper::Wide(c),
+    };
     let mut out = ZArray::with_capacity(n);
     let mut positions = OwnedVec::from_exact_iter(std::iter::repeat_n(0, arrays.len()));
     for _ in 0..n {
@@ -844,19 +865,14 @@ fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
                     Zval::Null
                 })
         });
-        let value = match &call {
-            None => Zval::arr(ZArray::from_exact_values(row)),
-            Some(c) => {
-                let result = match row.len() {
-                    2 => vm.invoke_call_fixed::<2>(c, std::array::from_fn(|_| row.next().unwrap())),
-                    3 => vm.invoke_call_fixed::<3>(c, std::array::from_fn(|_| row.next().unwrap())),
-                    _ => vm.invoke_call_row(c, row),
-                };
-                let Some(value) = result else {
-                    return Zval::Null;
-                };
-                value
-            }
+        let value = match &mapper {
+            Mapper::Zip => Some(Zval::arr(ZArray::from_exact_values(row))),
+            Mapper::Pair(cb) => cb.invoke(vm, std::array::from_fn(|_| row.next().unwrap())),
+            Mapper::Triple(cb) => cb.invoke(vm, std::array::from_fn(|_| row.next().unwrap())),
+            Mapper::Wide(c) => vm.invoke_call_row(c, row),
+        };
+        let Some(value) = value else {
+            return Zval::Null;
         };
         out.push(value);
     }
@@ -930,9 +946,9 @@ fn has_direct_references(a: &ZArray) -> bool {
 }
 
 enum FilterCallback<'a> {
-    Value(FixedCallback<'a, 1>),
-    Key(FixedCallback<'a, 1>),
-    Both(FixedCallback<'a, 2>),
+    Value(CallbackInvoker<'a, 1>),
+    Key(CallbackInvoker<'a, 1>),
+    Both(CallbackInvoker<'a, 2>),
 }
 
 /// The caller excluded complex values and bounded the table size. NAN
@@ -964,7 +980,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
         && a.has_only_scalars()
         && let Some(callback) = vm.closure_callback(&cb, false)
     {
-        return filter_packed(vm, &a, &callback, 0, out);
+        return filter_packed(vm, &a, &callback.invoker(), 0, out);
     }
     filter_general(vm, &a, &cb, mode, out)
 }
@@ -973,16 +989,15 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
 fn filter_packed(
     vm: &mut Vm,
     a: &ZArray,
-    cb: &FixedCallback<'_, 1>,
+    invoker: &CallbackInvoker<'_, 1>,
     mut pos: usize,
     mut out: ZArray,
 ) -> Zval {
-    let invoke = cb.invoker();
     // Physical positions are the integer keys, even across holes.
     // Preserve the original value owner while the callback runs.
     while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
         pos = next;
-        let Some(r) = invoke(vm, [value.clone()]) else {
+        let Some(r) = invoker.invoke(vm, [value.clone()]) else {
             return Zval::Null;
         };
         let Some(keep) = filter_result(vm, &r) else {
@@ -1028,25 +1043,29 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         return Zval::arr(out);
     }
     let mut fallback = None;
-    let callback = match mode {
-        1 => vm
-            .resolve_fixed_callback(cb, &mut fallback)
-            .map(FilterCallback::Both),
-        2 => vm
-            .resolve_fixed_callback(cb, &mut fallback)
-            .map(FilterCallback::Key),
-        _ => vm
-            .resolve_fixed_callback(cb, &mut fallback)
-            .map(FilterCallback::Value),
-    };
-    let Some(callback) = callback else {
-        return Zval::Null;
+    let (unary, both);
+    let callback = if mode == 1 {
+        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback) else {
+            return Zval::Null;
+        };
+        both = cb;
+        FilterCallback::Both(both.invoker())
+    } else {
+        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback) else {
+            return Zval::Null;
+        };
+        unary = cb;
+        if mode == 2 {
+            FilterCallback::Key(unary.invoker())
+        } else {
+            FilterCallback::Value(unary.invoker())
+        }
     };
     #[cfg(not(target_os = "wasi"))]
     if vm.fiber_yielder().is_none() && !has_direct_references(a) {
         let resolved = match &callback {
-            FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.resolved_call(),
-            FilterCallback::Both(cb) => cb.resolved_call(),
+            FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.callback().resolved_call(),
+            FilterCallback::Both(cb) => cb.callback().resolved_call(),
         };
         let mut pos = if let Some(call) = resolved {
             if mode != 1
@@ -1078,11 +1097,9 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;
             let result = match &callback {
-                FilterCallback::Value(cb) => vm.invoke_fixed_callback(cb, [value.clone()]),
-                FilterCallback::Key(cb) => vm.invoke_fixed_callback(cb, [key_zv.clone()]),
-                FilterCallback::Both(cb) => {
-                    vm.invoke_fixed_callback(cb, [value.clone(), key_zv.clone()])
-                }
+                FilterCallback::Value(cb) => cb.invoke(vm, [value.clone()]),
+                FilterCallback::Key(cb) => cb.invoke(vm, [key_zv.clone()]),
+                FilterCallback::Both(cb) => cb.invoke(vm, [value.clone(), key_zv.clone()]),
             };
             let Some(r) = result else { return Zval::Null };
             let Some(keep) = filter_result(vm, &r) else {
@@ -1101,9 +1118,9 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
     }
     for (entry, key, value) in a.filter_inputs(mode != 2) {
         let result = match &callback {
-            FilterCallback::Key(cb) => vm.invoke_fixed_callback(cb, [key_zval(&key)]),
-            FilterCallback::Both(cb) => vm.invoke_fixed_callback(cb, [value, key_zval(&key)]),
-            FilterCallback::Value(cb) => vm.invoke_fixed_callback(cb, [value]),
+            FilterCallback::Key(cb) => cb.invoke(vm, [key_zval(&key)]),
+            FilterCallback::Both(cb) => cb.invoke(vm, [value, key_zval(&key)]),
+            FilterCallback::Value(cb) => cb.invoke(vm, [value]),
         };
         let Some(r) = result else { return Zval::Null };
         let Some(keep) = filter_result(vm, &r) else {
@@ -1132,11 +1149,12 @@ fn array_reduce(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let callback = vm.fixed_callback(&call);
+    let invoker = callback.invoker();
     for position in 0..a.used() {
         let Some(value) = a.query_entry_at(position, |_, value| value.deref()) else {
             continue;
         };
-        let Some(r) = vm.invoke_fixed_callback(&callback, [acc, value]) else {
+        let Some(r) = invoker.invoke(vm, [acc, value]) else {
             return Zval::Null;
         };
         acc = r;
@@ -1999,12 +2017,14 @@ fn find_impl(vm: &mut Vm, args: &CallArgs, want: u8) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
+    let callback = vm.fixed_callback(&call);
+    let invoker = callback.invoker();
     for entry in a.entry_cursors() {
         let Some(k) = entry.key_read() else { continue };
         let Some(cargs) = entry.query(|_, v| [v.deref(), key_zval(&k)]) else {
             continue;
         };
-        let Some(r) = vm.invoke_call_fixed(&call, cargs) else {
+        let Some(r) = invoker.invoke(vm, cargs) else {
             return Zval::Null;
         };
         let t = truthy(&r);
