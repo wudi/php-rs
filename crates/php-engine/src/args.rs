@@ -34,15 +34,19 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Leave a final owner in place for guarded release. In particular,
-        // a temporary callback need not be moved out and then restored.
+        // Permanent strings have no owner. Interned views of counted
+        // strings still need their ordinary release.
+        if matches!(
+            slot,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) || matches!(slot, Zval::Str(s) if s.counted().is_none())
+        {
+            std::mem::forget(std::mem::take(slot));
+            continue;
+        }
+        // Leave the first final owner that can run user cleanup in
+        // place. Dispatch counted payloads directly after the guard.
         match slot {
-            Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                // Scalar slots have no owner to dispatch through drop glue.
-                std::mem::forget(std::mem::take(slot));
-                continue;
-            }
             Zval::Str(_) => {}
             Zval::Obj(o) if o.refcount() > 1 => {}
             Zval::Ref(r) if r.refcount() > 1 => {}
@@ -51,9 +55,11 @@ fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
             _ => return &mut values[i..],
         }
         match std::mem::take(slot) {
+            Zval::Str(s) => drop(s),
+            Zval::Arr(a) => drop(a),
             Zval::Obj(o) => o.drop_borrow(),
             Zval::Ref(r) => r.drop_borrow(),
-            value => drop(value),
+            _ => unreachable!(),
         }
     }
     &mut []
@@ -82,6 +88,11 @@ fn clear_builtin_owners(values: &mut [Zval]) {
         // A temporary callback can be the first of two owners. Array
         // drop glue retires both in order even if the first drop unwinds.
         [first, last] => drop([std::mem::take(first), std::mem::take(last)]),
+        [first, second, last] => drop([
+            std::mem::take(first),
+            std::mem::take(second),
+            std::mem::take(last),
+        ]),
         _ => crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {}),
     });
 }
@@ -302,6 +313,9 @@ impl Arguments {
     /// RefCell borrow. Shared stores must keep their identity and contents.
     #[inline]
     pub(crate) fn retire_builtin(mut self, pool: &mut Vec<Self>) {
+        if self.storage.is_none() {
+            return;
+        }
         if pool.len() < 16 && self.clear_exclusive::<true>() {
             pool.push(self);
         } else {
@@ -1201,6 +1215,21 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert_eq!(tail.refcount(), 1);
         assert!(matches!(*first, Zval::Long(1)));
+    }
+
+    #[test]
+    fn builtin_cleanup_distinguishes_permanent_and_counted_strings() {
+        let _request = crate::RequestGuard::begin();
+        let counted = ZStr::from_slice(b"counted");
+        let mut values = [
+            Zval::Long(1),
+            Zval::Str(ZStr::interned_empty()),
+            Zval::Str(ZStr::interned(counted.rc())),
+        ];
+        assert_eq!(counted.rc_count(), 2);
+        assert!(clear_builtin_values(&mut values));
+        assert!(values.iter().all(Zval::is_undef));
+        assert_eq!(counted.rc_count(), 1);
     }
 
     #[test]

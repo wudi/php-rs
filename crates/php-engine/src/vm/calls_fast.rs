@@ -207,16 +207,31 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
                 match b.len() {
                     0 => true,
                     1 => a[0] == b[0],
-                    2..=3 => a[..2] == b[..2] && a.last() == b.last(),
-                    4..=7 => a[..4] == b[..4] && a.last_chunk::<4>() == b.last_chunk::<4>(),
-                    8..=16 => a[..8] == b[..8] && a.last_chunk::<8>() == b.last_chunk::<8>(),
+                    2..=3 => (a[..2] == b[..2]) & (a.last() == b.last()),
+                    4..=8 => (a[..4] == b[..4]) & (a.last_chunk::<4>() == b.last_chunk::<4>()),
+                    9..=16 => (a[..8] == b[..8]) & (a.last_chunk::<8>() == b.last_chunk::<8>()),
                     _ => a[..8] == b[..8] && a[8..] == b[8..],
                 }
             }
+            // The array iterator borrows the packed slots once. Reject
+            // unequal cached hashes without hashing unindexed values or
+            // fetching their byte buffers. A hash hit still compares bytes.
             let bytes = text.as_bytes();
+            let hash = text.cached_array_hash();
             let equal = |s: &ZStr| {
-                ZStr::ptr_eq(s, text)
-                    || (s.len() == bytes.len() && equal_bytes(s.as_bytes(), bytes))
+                if ZStr::ptr_eq(s, text) {
+                    return true;
+                }
+                if s.len() != bytes.len() {
+                    return false;
+                }
+                if hash != 0 {
+                    let candidate = s.cached_array_hash();
+                    if candidate != 0 && candidate != hash {
+                        return false;
+                    }
+                }
+                equal_bytes(s.as_bytes(), bytes)
             };
             Some(search(array, builtin, |value| match value {
                 Zval::Str(s) => equal(s),
@@ -935,21 +950,7 @@ impl Vm<'_> {
         builtin: FastBuiltin,
         input: crate::zval::Ty,
     ) -> Option<()> {
-        let [param] = func.params.as_slice() else {
-            return None;
-        };
-        if param.by_ref
-            || param.default.is_some()
-            || param.variadic
-            || param
-                .ty
-                .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(input))
-            || func
-                .ret_type
-                .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::String))
-        {
+        if !Self::accepts_transform_input(func, input) {
             return None;
         }
         self.check_leaf_frame(fi, func, result)?;
@@ -3114,19 +3115,22 @@ impl Vm<'_> {
         };
         let end = ip + site.len() - 1;
         let nargs = sends.len();
-        if (3..=6).contains(&nargs)
-            && func.name.as_bytes() == b"preg_replace_callback"
-            && self.bundled_function_semantics(&func)
-            && let Some(value) = self.replacement_without_callback(fi, sends)
-        {
-            self.finish_direct_result(fi, end, call, value);
-            return true;
-        }
+        let Some(builtin) = func.fast_builtin() else {
+            if (3..=6).contains(&nargs)
+                && func.name.as_bytes() == b"preg_replace_callback"
+                && self.bundled_function_semantics(&func)
+                && let Some(value) = self.replacement_without_callback(fi, sends)
+            {
+                self.finish_direct_result(fi, end, call, value);
+                return true;
+            }
+            return self.try_adjacent_positional_builtin(fi, end, call, func, sends);
+        };
         // adjacent_call_end checked the argument order and restricted
         // sources to locals and constants. Only SEND_VAR_EX can supply
         // the writable output of this builtin.
-        if (3..=5).contains(&nargs)
-            && func.fast_builtin() == Some(FastBuiltin::PregMatch)
+        if builtin == FastBuiltin::PregMatch
+            && (3..=5).contains(&nargs)
             && sends[2].code == Opcode::SendVarEx
             && let Operand::Cv(matches_cv) = sends[2].op1
             && self.sandbox.is_none()
@@ -3191,9 +3195,6 @@ impl Vm<'_> {
             }
         }
         let frame = &self.frames[fi];
-        let Some(builtin) = func.fast_builtin() else {
-            return self.try_adjacent_positional_builtin(fi, end, call, func, sends);
-        };
         if nargs > 5
             || self.sandbox.is_some()
             || !func.accepts_positional_values(nargs)
@@ -3861,19 +3862,18 @@ impl Vm<'_> {
             && args.len() <= 5
             && (!self.timer.armed() || !self.timer.expired())
         {
-            // Borrow the supplied prefix without initializing spare slots.
+            // Validate each operand as its address is collected. A
+            // reference or missing argument still needs normal dispatch.
+            let plain = |v: &Zval| !matches!(v, Zval::Undef | Zval::Ref(_));
             let refs: &[&Zval] = match args {
                 [] => &[],
-                [a] => &[a],
-                [a, b] => &[a, b],
-                [a, b, c] => &[a, b, c],
-                [a, b, c, d] => &[a, b, c, d],
-                [a, b, c, d, e] => &[a, b, c, d, e],
-                _ => unreachable!(),
+                [a] if plain(a) => &[a],
+                [a, b] if plain(a) && plain(b) => &[a, b],
+                [a, b, c] if plain(a) && plain(b) && plain(c) => &[a, b, c],
+                [a, b, c, d] if args.iter().all(plain) => &[a, b, c, d],
+                [a, b, c, d, e] if args.iter().all(plain) => &[a, b, c, d, e],
+                _ => return None,
             };
-            if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
-                return None;
-            }
             if let Some(value) = self.eval_fast_fused_builtin(builtin, refs) {
                 return Some(value);
             }
