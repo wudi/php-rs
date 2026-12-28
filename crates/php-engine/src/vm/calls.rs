@@ -148,6 +148,35 @@ impl Call {
         Some(n)
     }
 
+    /// A bound closure and one array satisfy both positional parameters.
+    /// A map without captures can still be a bulk string transform, so
+    /// leave it to the checked evaluator before committing to a frame.
+    #[inline]
+    fn framed_array_callback(&self) -> bool {
+        use crate::builtins::array;
+        use crate::func::BuiltinFn;
+
+        let FuncBody::Builtin(handler) = self.func.body else {
+            return false;
+        };
+        let (callback, map) = match &*self.args {
+            [Zval::Obj(cb), Zval::Arr(_)]
+                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) =>
+            {
+                (cb, true)
+            }
+            [Zval::Arr(_), Zval::Obj(cb)]
+                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) =>
+            {
+                (cb, false)
+            }
+            _ => return false,
+        };
+        self.func.plain_builtin_arity(2)
+            && matches!(&*callback.extra.borrow(), crate::object::Extra::Closure(c)
+                if !map || c.func.op_array().is_some_and(|oa| !oa.statics.is_empty()))
+    }
+
     /// A checked handler can read omitted scalar options straight from its
     /// declaration. Keep only supplied arguments in the visible frame, so
     /// there are no padding slots to write, share or retire after reentry.
@@ -2981,6 +3010,10 @@ impl Vm<'_> {
                 && self.sandbox.is_none()
                 && self.bundled_function_semantics(&call.func)
             {
+                if call.framed_array_callback() {
+                    self.enter_positional_builtin(fi, op.result, unused, Some(2));
+                    return;
+                }
                 // A fully checked call has had no opportunity to reenter PHP.
                 // Discard the resolved method before any coercion or handler.
                 let mut method = None;
