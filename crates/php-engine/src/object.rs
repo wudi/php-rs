@@ -305,20 +305,8 @@ impl ObjectProps {
             [] => Self::Empty,
             [a] => Self::from_one(copy(a)),
             [a, b] => Self::from_two(copy(a), copy(b)),
-            many => Self::map_heap(many, copy),
+            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(copy))),
         }
-    }
-
-    /// Reserve the destination before acquiring each owner. The initializer
-    /// can write the copy directly to its slot, and on unwind the vector
-    /// owns exactly the completed prefix.
-    #[inline]
-    fn map_heap(values: &[Zval], copy: impl Fn(&Zval) -> Zval) -> Self {
-        let mut slots = OwnedVec::with_capacity(values.len());
-        for value in values {
-            slots.push_with(|| copy(value));
-        }
-        Self::Heap(slots)
     }
 
     #[inline(always)]
@@ -346,7 +334,7 @@ impl ObjectProps {
             Self::Empty => Self::Empty,
             Self::One([a]) => Self::from_one(copy(a)),
             Self::Two([a, b]) => Self::from_two(copy(a), copy(b)),
-            Self::Heap(values) => Self::map_heap(values, copy),
+            Self::Heap(values) => Self::Heap(OwnedVec::from_exact_iter(values.iter().map(copy))),
         }
     }
 
@@ -1000,6 +988,17 @@ impl Drop for ZObject {
     }
 }
 
+impl ObjectProps {
+    /// All owners have already been released in declaration order.
+    #[inline]
+    fn discard_cleared(self) {
+        match self {
+            Self::Heap(mut values) => values.clamp_frame_len(0),
+            inline => std::mem::forget(inline),
+        }
+    }
+}
+
 impl ZObject {
     #[inline]
     fn release_properties(&mut self) {
@@ -1025,8 +1024,7 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        let props = std::mem::take(self.props.get_mut());
-        self.release_declared_properties(props);
+        self.release_final_slots();
         self.release_extra();
     }
 
@@ -1038,41 +1036,37 @@ impl ZObject {
         }
     }
 
-    /// Final release and collection both detach the table before a typed
-    /// source search can inspect the other owners of the same declaration.
+    /// Final strong release has already made this object impossible to
+    /// upgrade. Retire its slots in place, including during a typed-source
+    /// search. The collector instead detaches the table while it holds the
+    /// object alive.
     #[inline]
-    pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
-        match props {
+    fn release_final_slots(&mut self) {
+        let props = self.props.get_mut();
+        // Retire small inline tables locally. Wide tables can release every
+        // owner in one pass without probing for a non-reentrant prefix.
+        let first = match props {
             ObjectProps::Empty => return,
-            ObjectProps::Heap(values) => return Self::release_slot_owners(&self.ce, values),
-            ObjectProps::One(_) | ObjectProps::Two(_) => {}
-        }
-        let first = crate::kernel::vec::reset_property_prefix(&mut props);
+            ObjectProps::Heap(_) => 0,
+            _ => crate::kernel::vec::reset_property_prefix(props),
+        };
         if first < props.len() {
-            crate::kernel::vec::reset_slot_owners::<false>(&mut props[first..], |offset, r| {
-                if let Some(info) = self.ce.slots.get(first + offset) {
-                    release_property_source(r, info);
-                }
-            });
+            Self::release_slot_owners(&self.ce, &mut props[first..], first);
         }
-        // Only inert inline slots remain.
-        std::mem::forget(props);
+        std::mem::take(props).discard_cleared();
     }
 
-    /// Consume the backing buffer without writing Undef over each owner.
-    /// The iterator drops any unvisited suffix if a release unwinds.
-    fn release_slot_owners(ce: &ClassEntry, slots: OwnedVec<Zval>) {
-        for (index, value) in slots.into_iter().enumerate() {
-            match value {
-                Zval::Obj(owner) if owner.gc_idx.get() != 0 => owner.drop_borrow(),
-                Zval::Ref(reference) => {
-                    if let Some(info) = ce.slots.get(index) {
-                        release_property_source(&reference, info);
-                    }
-                }
-                _ => {}
+    pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
+        Self::release_slot_owners(&self.ce, &mut props, 0);
+        props.discard_cleared();
+    }
+
+    fn release_slot_owners(ce: &ClassEntry, slots: &mut [Zval], first: usize) {
+        crate::kernel::vec::reset_slot_owners::<false>(slots, |offset, reference| {
+            if let Some(info) = ce.slots.get(first + offset) {
+                release_property_source(reference, info);
             }
-        }
+        });
     }
 }
 

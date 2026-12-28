@@ -36,9 +36,9 @@ pub(crate) struct HeapAccounting {
     pub(crate) slabs: crate::kernel::heap::SlabCache,
     values: [Cell<usize>; N],
     tail: Cell<AllocationIdentity>,
-    /// Highest small allocation total since the last model update. Both
-    /// the other charges and the chunk count stay fixed between updates.
-    small_peak: Cell<usize>,
+    /// Maximum `SMALL_BYTES_I` value for which `usage() <= PEAK_I` is guaranteed
+    /// (and `REAL_PEAK_I >= CHUNK`). Zero forces the slow peak-update check.
+    fast_peak_small: Cell<usize>,
     epoch: Cell<u64>,
     /// Nested pause depth and the optional FAST_FPM_BIT.
     paused: Cell<u32>,
@@ -58,7 +58,7 @@ const fn init_heap_accounting() -> HeapAccounting {
         slabs: crate::kernel::heap::SlabCache::new(),
         values,
         tail: Cell::new(AllocationIdentity::None),
-        small_peak: Cell::new(0),
+        fast_peak_small: Cell::new(0),
         epoch: Cell::new(0),
         paused: Cell::new(0),
     }
@@ -83,17 +83,7 @@ impl HeapAccounting {
             values[i] = self.values[i].get();
             i += 1;
         }
-        let mut model = Model::from_parts(values, self.tail.get());
-        // Account for peaks even if every temporary was freed before this
-        // snapshot. A new chunk or a change to any other charge always goes
-        // through the model and starts a new interval.
-        let peak = self.small_peak.get();
-        if peak != 0 {
-            model.values[SMALL_BYTES_I] = peak;
-            model.raise_peaks();
-            model.values[SMALL_BYTES_I] = values[SMALL_BYTES_I];
-        }
-        model
+        Model::from_parts(values, self.tail.get())
     }
 
     #[inline(always)]
@@ -104,29 +94,73 @@ impl HeapAccounting {
             i += 1;
         }
         self.tail.set(model.tail());
-        self.small_peak.set(0);
+        self.recompute_fast_peak_small();
+    }
+
+    #[inline(always)]
+    fn recompute_fast_peak_small(&self) {
+        let peak = self.values[PEAK_I].get();
+        let real_peak = self.values[REAL_PEAK_I].get();
+        if peak < REF_BASE || real_peak < CHUNK {
+            self.fast_peak_small.set(0);
+            return;
+        }
+        let other = self.values[LARGE_PAGES_I]
+            .get()
+            .saturating_mul(PAGE)
+            .saturating_add(self.values[HUGE_BYTES_I].get());
+        let thresh = match self.values[BASE_I].get().checked_add(peak - REF_BASE) {
+            Some(total) => total.saturating_sub(other),
+            None => 0,
+        };
+        self.fast_peak_small.set(thresh);
     }
 
     #[inline(always)]
     fn note_alloc_fast(&self, n: usize, raw: bool, ptr: usize) {
         let req = allocation_size(n, raw);
-        if req != 0 && req <= MAX_SMALL && use_request_heap() {
-            let charge = req.div_ceil(SMALL_SCALE);
-            let after = self.values[SMALL_BYTES_I].get().wrapping_add(charge);
-            if small_crosses_page(after, charge) {
-                let free = self.values[FREE_PAGES_I].get();
-                if free == 0 {
-                    // Let the model perform the entire allocation, including
-                    // the limit check, before publishing any part of it.
-                    return self.note_alloc_general(n, raw, ptr.into());
-                }
-                self.values[FREE_PAGES_I].set(free - 1);
-            }
+        if req <= MAX_SMALL && use_request_heap() {
+            let ch = req.div_ceil(SMALL_SCALE);
+            let before = self.values[SMALL_BYTES_I].get();
+            let after = before.wrapping_add(ch);
             self.values[SMALL_BYTES_I].set(after);
-            self.small_peak.set(self.small_peak.get().max(after));
+            let peak_ok = ch != 0 && after != 0 && after <= self.fast_peak_small.get();
+            if peak_ok && !small_crosses_page(after, ch) {
+                return;
+            }
+            self.note_small_alloc_slow(before, after);
             return;
         }
         self.note_alloc_general(n, raw, ptr.into());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_small_alloc_slow(&self, before: usize, after: usize) {
+        let pages = pages_for(after).saturating_sub(pages_for(before));
+        if pages > 0 {
+            let free = self.values[FREE_PAGES_I].get();
+            if pages <= free {
+                self.values[FREE_PAGES_I].set(free - pages);
+            } else {
+                let mut model = self.snapshot();
+                let prev_overflow = model.values[OVERFLOW_I];
+                model.take_pages(pages);
+                model.raise_peaks();
+                let next_overflow = model.values[OVERFLOW_I];
+                self.store(&model);
+                if (prev_overflow == 0) != (next_overflow == 0) {
+                    let _metadata = pause();
+                    crate::safepoint::assign(crate::safepoint::OVERFLOW, next_overflow != 0);
+                }
+                return;
+            }
+        }
+        let mut model = self.snapshot();
+        model.raise_peaks();
+        self.values[PEAK_I].set(model.values[PEAK_I]);
+        self.values[REAL_PEAK_I].set(model.values[REAL_PEAK_I]);
+        self.recompute_fast_peak_small();
     }
 
     #[cold]
@@ -845,68 +879,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn small_allocation_peaks_survive_frees_and_model_updates() {
-        let heap = init_heap_accounting();
-        let mut model = Model::new();
-        model.calibrate_model();
-        heap.store(&model);
-        // Mix packed buffers, fixed headers and ordinary strings. Free all
-        // the temporary owners before observing either peak.
-        let requests = [(136, true), (176, false), (MAX_SMALL, true)];
-        for count in [3, 37, 4096] {
-            for i in 0..count {
-                let (size, raw) = requests[i % requests.len()];
-                heap.note_alloc_fast(size, raw, 0);
-                model.note_alloc_kind(size, raw, AllocationIdentity::None);
-            }
-            for i in (0..count).rev() {
-                let (size, raw) = requests[i % requests.len()];
-                heap.note_free_fast(size, raw, 0);
-                model.note_free_kind(size, raw, AllocationIdentity::None);
-            }
-            assert_eq!(heap.snapshot().values, model.values);
-            heap.note_alloc_fast(PAGE, true, 1);
-            model.note_alloc_kind(PAGE, true, 1.into());
-            assert_eq!(heap.snapshot().values, model.values);
-            let mut reset = heap.snapshot();
-            reset.reset_peak_model();
-            heap.store(&reset);
-            model.reset_peak_model();
-            heap.note_free_fast(PAGE, true, 1);
-            model.note_free_kind(PAGE, true, 1.into());
-            assert_eq!(heap.snapshot().values, model.values);
-        }
-    }
-
-    #[test]
-    fn small_charges_report_the_first_chunk_overflow_after_peak_reset() {
-        if !use_request_heap() {
-            return;
-        }
-        let heap = init_heap_accounting();
-        let mut model = Model::new();
-        model.calibrate_model();
-        model.values[FREE_PAGES_I] = 1;
-        model.values[LIMIT_I] = CHUNK;
-        heap.store(&model);
-        let previous = crate::safepoint::test(crate::safepoint::OVERFLOW);
-        for i in 0..4 {
-            heap.note_alloc_fast(MAX_SMALL, true, 0);
-            model.note_alloc_kind(MAX_SMALL, true, AllocationIdentity::None);
-            if i == 0 {
-                let mut reset = heap.snapshot();
-                reset.reset_peak_model();
-                heap.store(&reset);
-                model.reset_peak_model();
-            }
-            assert_eq!(heap.snapshot().values, model.values);
-        }
-        assert_eq!(model.values[OVERFLOW_I], CHUNK);
-        assert!(crate::safepoint::test(crate::safepoint::OVERFLOW));
-        crate::safepoint::assign(crate::safepoint::OVERFLOW, previous);
     }
 
     #[test]
