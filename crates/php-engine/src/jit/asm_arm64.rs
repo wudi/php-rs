@@ -601,6 +601,14 @@ impl Assembler {
         self.emit(0x7100_0000 | ((imm12 as u32) << 10) | (rn.code() << 5) | Reg::SpZr.code());
     }
 
+    /// Set NE for a tag below the limit except for one excluded tag.
+    /// CCMP Wn, #excluded, #4, LO sets Z on an out-of-range input.
+    pub(super) fn cmp_tag_except(&mut self, tag: Reg, limit: u16, excluded: u32) {
+        debug_assert!(excluded < 32);
+        self.cmp_w_imm(tag, limit);
+        self.emit(0x7a40_0804 | (excluded << 16) | ((Cond::Lo as u32) << 12) | (tag.code() << 5));
+    }
+
     pub(crate) fn cmp_w(&mut self, rn: Reg, rm: Reg) {
         self.emit(0x6b00_0000 | (rm.code() << 16) | (rn.code() << 5) | Reg::SpZr.code());
     }

@@ -3244,7 +3244,7 @@ pub(super) struct ShortCall {
 ///
 /// # Safety
 /// The first N argument pointers are live. Each move denotes a distinct
-/// writable TMP. The result is a separate, initialized scratch slot.
+/// writable TMP. The result is a separate, write-only scratch slot.
 pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
     vm: &mut Vm<'_>,
     fi: usize,
@@ -3640,7 +3640,8 @@ unsafe fn run_direct_frame(
 }
 
 /// Both entry paths must finish at the original caller. The caller owns
-/// the initialized output slot for the entire synchronous call.
+/// output storage for the entire synchronous call. It need not be
+/// initialized on paths that only read it after METHOD_EXIT_RETURN.
 #[inline(always)]
 unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval) -> usize {
     if vm.exception.is_some()
@@ -3652,8 +3653,6 @@ unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval
     {
         return METHOD_EXIT_FRAME_DONE;
     }
-    // Both normal and committed calls start with an empty scratch slot.
-    debug_assert!(unsafe { (*out).is_undef() });
     unsafe { out.write(value) };
     METHOD_EXIT_RETURN
 }

@@ -2861,13 +2861,7 @@ fn emit_method_code(
                         // recompilation with a fixed receiver guard.
                         if temporary || cached.is_some() || !mode.is_frameless() {
                             emit_cached_property_read(
-                                &mut a,
-                                abi,
-                                obj_idx,
-                                temporary,
-                                site,
-                                lbl_stub_clone,
-                                loaded,
+                                &mut a, abi, obj_idx, temporary, site, loaded,
                             );
                         }
                         a.mov(ARG0, MJ_VM);
@@ -4120,7 +4114,7 @@ fn emit_method_code(
                     && let Some(plan) = PackedList::analyze(vm, oa, scope_id, abi, ip)
                 {
                     list_end = plan.end;
-                    plan.emit(&mut a, abi, op_labels[list_end], lbl_stub_clone);
+                    plan.emit(&mut a, abi, op_labels[list_end]);
                 }
                 if let Operand::Tmp(dst) = op.result
                     && is_readable_op(container)
@@ -4391,7 +4385,6 @@ fn emit_method_code(
                                 op_labels[op.jmp as usize],
                                 slow,
                                 dtor_exit,
-                                lbl_stub_clone,
                                 lbl_stub_drop,
                             );
                             emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, None);
@@ -6013,9 +6006,7 @@ fn emit_refcount_stubs(
         a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
         let lbl_not_str = a.label();
         a.b_cond(Cond::Hs, lbl_not_str);
-        a.mov_imm64(MJ_SCR4, 4);
-        a.tst_w(MJ_SCR3, MJ_SCR4);
-        a.b_cond(Cond::Ne, lbl_ret);
+        a.tbnz(MJ_SCR3, 2, lbl_ret);
         a.b(lbl_inc_rc);
         a.bind(lbl_not_str);
         a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
@@ -6044,9 +6035,7 @@ fn emit_refcount_stubs(
         a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
         let lbl_not_str = a.label();
         a.b_cond(Cond::Hs, lbl_not_str);
-        a.mov_imm64(MJ_SCR1, 4);
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, lbl_ret);
+        a.tbnz(MJ_SCR0, 2, lbl_ret);
         a.b(lbl_dec_rc);
         a.bind(lbl_not_str);
         a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
@@ -8039,10 +8028,18 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                         a.cbz_w(MJ_SCR4, slow_init);
                         a.bind(plain);
                     }
-                    let lbl_cloned = a.label();
-                    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_cloned));
-                    a.bl(lbl_stub_clone);
-                    a.bind(lbl_cloned);
+                    if let Some(tags) = required_tag_mask {
+                        let object = u32::from(return_class.is_some()) << abi.tag_obj;
+                        emit_retain_plain(a, abi, tags | object);
+                    } else if *non_null {
+                        emit_retain_plain(a, abi, plain_tag_mask(abi));
+                    } else {
+                        // A mixed return can still contain a resource.
+                        let cloned = a.label();
+                        a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(cloned));
+                        a.bl(lbl_stub_clone);
+                        a.bind(cloned);
+                    }
                     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
                 } else {
                     // Discarding an owned result can notify the collector.
@@ -10966,9 +10963,43 @@ fn emit_fe_scan(
     a.branch_tag(MJ_SCR2, mask, MJ_SCR4, OutsideMask(fallback));
 }
 
-/// SCR5 still points to the bucket value. Only a string key needs the clone
-/// stub and a spill. Validate key storage before committing the iterator.
-fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label, clone: Label) {
+/// Retain a value in RET0/RET1 after a guard has restricted its tag to
+/// scalars, strings, arrays and objects. Only SCR4 is clobbered. A 32-bit
+/// variable shift or bit test uses the low five bits of the tag word.
+fn emit_retain_plain(a: &mut Assembler, abi: &ZvalAbi, tags: u32) {
+    debug_assert_eq!(tags & !plain_tag_mask(abi), 0);
+    // String flag bit 2 denotes permanent storage. Every other owner in
+    // this set has a verified strong count at offset zero of its payload.
+    let counted = tags & (0x0f0f | (1 << abi.tag_arr) | (1 << abi.tag_obj));
+    if counted == 0 {
+        return;
+    }
+    #[cfg(feature = "jit-profile")]
+    let start = a.byte_offset();
+    let done = a.label();
+    if tags & !0xffff == 0 {
+        a.tbnz(RET0, 2, done);
+    } else if counted != tags {
+        a.mov_imm64(MJ_SCR4, u64::from(counted));
+        #[cfg(target_arch = "aarch64")]
+        {
+            a.lsrv_w(MJ_SCR4, MJ_SCR4, RET0);
+            a.tbz(MJ_SCR4, 0, done);
+        }
+        #[cfg(target_arch = "x86_64")]
+        a.test_bit_zero(MJ_SCR4, RET0, done);
+    }
+    a.ldr(MJ_SCR4, RET1, 0);
+    a.add_imm(MJ_SCR4, MJ_SCR4, 1);
+    a.str(MJ_SCR4, RET1, 0);
+    a.bind(done);
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "retain");
+}
+
+/// Validate the key before committing the iterator. Inline retention keeps
+/// the next position in SCR1 and the bucket value address in SCR5 live.
+fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
     if abi.bucket_key_minus_val > 0 {
         a.add_imm(MJ_SCR3, MJ_SCR5, abi.bucket_key_minus_val as u16);
     } else {
@@ -10983,11 +11014,7 @@ fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label, clone: 
     a.b_cond(Cond::Hs, fallback);
     // The inline string key has the same representation as Zval::Str.
     a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
-    a.str(MJ_SCR5, SP, OFF_ARGV);
-    a.str(MJ_SCR1, SP, OFF_ARGV + 8);
-    a.bl(clone);
-    a.ldr(MJ_SCR5, SP, OFF_ARGV);
-    a.ldr(MJ_SCR1, SP, OFF_ARGV + 8);
+    emit_retain_plain(a, abi, 0xffff);
     a.b(ready);
     a.bind(integer);
     a.mov_imm64(RET0, abi.raw_long_tag_word);
@@ -11008,7 +11035,6 @@ fn emit_fe_fetch_inline(
     end: Label,
     slow: Label,
     dtor_exit: Label,
-    clone: Label,
     drop_slot: Label,
 ) {
     let done = a.label();
@@ -11044,7 +11070,7 @@ fn emit_fe_fetch_inline(
             a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
             emit_fe_scan(a, abi, 5, allow_read, allow_ref, exhausted, fallback);
             if matches!(key, Operand::Tmp(_)) {
-                emit_fe_bucket_key(a, abi, fallback, clone);
+                emit_fe_bucket_key(a, abi, fallback);
             }
         } else {
             a.b(fallback);
@@ -11072,11 +11098,7 @@ fn emit_fe_fetch_inline(
             a.stp_slot(RET0, RET1, MJ_SLOTS, k, MJ_SCR3);
         }
         a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR3);
-        let owned = a.label();
-        a.uxtb(MJ_SCR3, RET0);
-        a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(owned));
-        a.bl(clone);
-        a.bind(owned);
+        emit_retain_plain(a, abi, plain_tag_mask(abi));
         emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, drop_slot, dtor_exit);
         a.b(done);
 
@@ -11839,7 +11861,7 @@ fn temporary_send_mask(args: &[VirtualArg]) -> u8 {
 
 /// Emit the framed fallback after all replay guards. Only the general
 /// packet can represent a committed call with temporaries to clean up.
-fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, line: u32) -> u8 {
+fn emit_framed_call(a: &mut Assembler, ucall: &VirtualUserCall, line: u32) -> u8 {
     if let Some(site) = ucall.arms.first().and_then(|arm| arm.short_call) {
         // A receiver outside the compiled arm can resolve to a different
         // framed target. Only that path supplied a FuncRef in the packet.
@@ -11849,7 +11871,6 @@ fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, l
             a.cbnz(MJ_SCR0, label);
             label
         });
-        a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
         if ucall.arms.len() == 1 {
@@ -11886,15 +11907,15 @@ fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, l
             let done = a.label();
             a.b(done);
             a.bind(dynamic);
-            emit_framed_packet(a, abi, ucall, line);
+            emit_framed_packet(a, ucall, line);
             a.bind(done);
         }
         return 0;
     }
-    emit_framed_packet(a, abi, ucall, line)
+    emit_framed_packet(a, ucall, line)
 }
 
-fn emit_framed_packet(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, line: u32) -> u8 {
+fn emit_framed_packet(a: &mut Assembler, ucall: &VirtualUserCall, line: u32) -> u8 {
     // Framed callers have no inline iterators. The packet and its
     // argument pointers fit entirely below the saved called scope.
     use super::abi::FramedCallTarget;
@@ -11936,7 +11957,6 @@ fn emit_framed_packet(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall,
         | ((ucall.do_ip + 1) as u64);
     a.mov_imm64(MJ_SCR0, packed);
     a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
-    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
     a.mov(ARG0, MJ_VM);
     load_fi_or_depth(a, ARG1);
     a.add_imm(ARG2, SP, OFF_FE_ITERS as u16);
@@ -12745,17 +12765,34 @@ fn emit_virtual_user_call(
         a.sub_imm(MJ_SCR3, MJ_SCR3, (ucall.args.len() * 16) as u16);
         a.str(MJ_SCR3, SP, EXTRA_BASE);
     }
+    // On AArch64 SCR0 holds the reservation across inline sends. On
+    // x86-64 it aliases RET0. A general literal clone can call the VM.
+    let mut slots_live = cfg!(target_arch = "aarch64") && !may_have_extra;
     for (idx, &arg) in ucall.args.iter().enumerate() {
         match arg {
-            VirtualArg::Op(op) => {
-                emit_read_owned_value(a, abi, literals, op, RET0, RET1, lbl_stub_clone)
+            VirtualArg::Op(Operand::Cv(slot)) => {
+                a.ldp_slot(RET0, RET1, MJ_SLOTS, slot, MJ_SCR3);
+                emit_retain_plain(a, abi, plain_tag_mask(abi));
             }
             VirtualArg::ThisProp(slot) => {
-                emit_clone_slot(a, abi, MJ_THIS_PROPS, slot as u32, lbl_stub_clone)
+                a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
+                emit_retain_plain(a, abi, plain_tag_mask(abi));
+            }
+            VirtualArg::Op(op) => {
+                if let Operand::Const(i) = op
+                    && !is_inline_literal_copyable(&literals[i as usize])
+                {
+                    slots_live = false;
+                }
+                emit_read_owned_value(a, abi, literals, op, RET0, RET1, lbl_stub_clone)
             }
             VirtualArg::Arithmetic { .. }
             | VirtualArg::Defaulted { .. }
             | VirtualArg::ThisDim { .. } => unreachable!(),
+        }
+        if slots_live {
+            a.stp_slot(RET0, RET1, MJ_SCR0, idx as u32, MJ_SCR4);
+            continue;
         }
         a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
         if may_have_extra {
@@ -13042,7 +13079,19 @@ fn emit_virtual_user_call(
                     a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
                 }
             }
-            let move_mask = emit_framed_call(a, abi, ucall, do_op.line);
+            // A direct bridge writes the result only on success. If the
+            // bridge takes all temporary sends, no cleanup can observe
+            // scratch or change status between return and publication.
+            let direct_return = ucall.nested_user_call.is_none()
+                && receiver_tmp.is_none()
+                && ucall
+                    .produced_tmps
+                    .iter()
+                    .all(|&t| ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))));
+            if !direct_return {
+                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
+            }
+            let move_mask = emit_framed_call(a, ucall, do_op.line);
             if ucall.nested_user_call.is_none() {
                 if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
                     let lbl_fd_new_ok = a.label();
@@ -13071,8 +13120,17 @@ fn emit_virtual_user_call(
                 a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
                 a.bind(taken);
             }
-            a.str(RET0, SP, OFF_ARGV + 8);
-            a.b(lbl_post_call);
+            if direct_return {
+                // A miss has already branched to replay. On unwind the
+                // bridge owns any discarded result, so skip scratch cleanup.
+                const { assert!(METHOD_EXIT_RETURN == usize::MAX) };
+                a.adds_imm(RET0, RET0, 1);
+                a.b_cond(Cond::Eq, lbl_call_ok);
+                a.b(lbl_unwind_drop_done);
+            } else {
+                a.str(RET0, SP, OFF_ARGV + 8);
+                a.b(lbl_post_call);
+            }
         }
         if is_dynamic_closure {
             a.bind(lbl_abort_post_closure);
@@ -14476,7 +14534,7 @@ impl PackedList {
         })
     }
 
-    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, done: Label, clone: Label) {
+    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, done: Label) {
         let miss = a.label();
         if let Some(owner) = self.owner {
             a.cbz(MJ_THIS_PROPS, miss);
@@ -14517,14 +14575,10 @@ impl PackedList {
             a.b_cond(Cond::Hs, miss);
             a.branch_tag(MJ_SCR0, w.tags, MJ_SCR1, OutsideMask(miss));
         }
-        // Only plain values reach the inline clone stub. It preserves
-        // MJ_SCR5 and cannot call the VM or invalidate the view.
+        // Retaining a guarded element preserves the packed view in SCR5.
         for w in &self.writes {
-            if w.tags & !abi.scalar_tag_mask == 0 {
-                a.ldp_slot(RET0, RET1, MJ_SCR5, w.index, MJ_SCR3);
-            } else {
-                emit_clone_slot(a, abi, MJ_SCR5, w.index, clone);
-            }
+            a.ldp_slot(RET0, RET1, MJ_SCR5, w.index, MJ_SCR3);
+            emit_retain_plain(a, abi, w.tags);
             a.stp_slot(RET0, RET1, w.base, w.dst, MJ_SCR3);
         }
         a.b(done);
@@ -14788,7 +14842,6 @@ fn emit_cached_property_read(
     receiver: u32,
     temporary: bool,
     site: *const super::abi::PropertyReadSite,
-    clone: Label,
     loaded: Label,
 ) {
     use super::abi::{PROPERTY_READ_LINES, PropertyReadSite};
@@ -14836,10 +14889,7 @@ fn emit_cached_property_read(
     a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR4);
     a.uxtb(MJ_SCR3, RET0);
     a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(miss));
-    let store = a.label();
-    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(store));
-    a.bl(clone);
-    a.bind(store);
+    emit_retain_plain(a, abi, plain_tag_mask(abi));
     a.str(RET0, SP, OFF_SCRATCH_ZVAL);
     a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
     a.b(loaded);
@@ -15293,6 +15343,17 @@ impl Assembler {
         debug_assert!(tag != scratch);
         let first = mask.trailing_zeros();
         let width = mask.count_ones();
+        // Plain values commonly fill a prefix of the tag space except for
+        // Undef. Compare both bounds without loading and shifting a bitmap.
+        #[cfg(target_arch = "aarch64")]
+        if width > 1 && first == 0 && width + 1 == 32 - mask.leading_zeros() {
+            self.cmp_tag_except(tag, (width + 1) as u16, mask.trailing_ones());
+            match branch {
+                InMask(target) => self.b_cond(Cond::Ne, target),
+                OutsideMask(target) => self.b_cond(Cond::Eq, target),
+            }
+            return;
+        }
         let cond = if width == 1 {
             self.cmp_w_imm(tag, first as u16);
             Cond::Eq
@@ -16399,6 +16460,81 @@ fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_retain_updates_only_counted_payloads() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = Vm::new();
+        let abi = ZvalAbi::get();
+        for tags in [
+            plain_tag_mask(abi),
+            0xffff,
+            1 << abi.tag_obj,
+            (1 << abi.tag_null) | (1 << abi.tag_arr),
+            1 << abi.tag_long,
+        ] {
+            let mut a = Assembler::new();
+            a.mov(RET0, ARG0);
+            a.mov(RET1, ARG1);
+            emit_retain_plain(&mut a, abi, tags);
+            a.ret();
+            let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+            // SAFETY: the leaf only reads and increments the supplied count.
+            let retain: extern "C" fn(u64, &mut usize) -> u64 =
+                unsafe { std::mem::transmute(entry) };
+            for tag in 0..32 {
+                if tags & (1 << tag) == 0 {
+                    continue;
+                }
+                let mut count = 7;
+                let word = 0x1234_5678_9abc_de00 | u64::from(tag);
+                assert_eq!(retain(word, &mut count), word);
+                let owned = if tag < abi.str_tag_limit {
+                    tag & 4 == 0
+                } else {
+                    tag == abi.tag_arr || tag == abi.tag_obj
+                };
+                assert_eq!(count, 7 + usize::from(owned));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn native_tag_guards_exclude_one_tag_and_the_upper_tail() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = Vm::new();
+        for mask in [
+            plain_tag_mask(ZvalAbi::get()),
+            0x7ffd,
+            0xffff_fffe,
+            0xbfff_ffff,
+        ] {
+            for inside in [false, true] {
+                let mut a = Assembler::new();
+                let taken = a.label();
+                let branch = if inside {
+                    InMask(taken)
+                } else {
+                    OutsideMask(taken)
+                };
+                a.branch_tag(ARG0, mask, MJ_SCR0, branch);
+                assert_eq!(a.pos(), 3);
+                a.mov_imm64(RET0, 0);
+                a.ret();
+                a.bind(taken);
+                a.mov_imm64(RET0, 1);
+                a.ret();
+                let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+                // SAFETY: this leaf accepts one integer in X0 and returns a boolean word.
+                let run: extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(entry) };
+                for tag in 0..=255 {
+                    let member = tag < 32 && mask & (1 << tag) != 0;
+                    assert_eq!(run(tag), u32::from(member == inside));
+                }
+            }
+        }
+    }
 
     #[cfg(target_arch = "aarch64")]
     #[test]
