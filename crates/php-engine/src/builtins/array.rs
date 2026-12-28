@@ -360,23 +360,36 @@ fn array_merge_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-/// A pending call still owns both tables. A mutable temporary with no
-/// replacements can be returned directly, preserving its cursor and aliases.
+/// A pending call still owns both tables. Only a mutable temporary can
+/// receive replacements in place (array.c:4300).
 pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
-    if second.is_empty() && ArrayHandle::strong_count(first) == 1 && !first.is_immutable() {
-        return Zval::Arr(first.clone());
+    if ArrayHandle::strong_count(first) == 1 && !first.is_immutable() {
+        if second.is_empty() {
+            return Zval::Arr(first.clone());
+        }
+        // No external bucket locations or displaced destructors can
+        // observe a partially updated table. Keep source references intact.
+        if first.has_only_scalars()
+            && ArrayHandle::weak_count(first) == 0
+            && !std::ptr::eq(&**first, second)
+        {
+            replace_entries(first, second);
+            return Zval::Arr(first.clone());
+        }
     }
-    let mut out = (**first).clone();
-    replace_entries(&mut out, second);
+    let out = (**first).clone();
+    if !second.is_empty() {
+        replace_entries(&out, second);
+    }
     Zval::arr(out)
 }
 
-fn replace_entries(out: &mut ZArray, source: &ZArray) {
-    source.for_each_entry(|k, v| out.set(k.clone(), v.clone()));
+fn replace_entries(out: &ZArray, source: &ZArray) {
+    source.for_each_entry(|k, v| drop(out.native_replace(k.clone(), v.clone())));
 }
 
 pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let mut out = match args.copy_value(0) {
+    let out = match args.copy_value(0) {
         Some(Zval::Arr(first)) => {
             // array.c:4300 can reuse a mutable temporary. With no entries
             // to replace, the frame and this local are its only owners.
@@ -395,7 +408,7 @@ pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // preserve numeric keys and reference wrappers when copying values.
     for i in 1..args.len() {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
-            replace_entries(&mut out, &a);
+            replace_entries(&out, &a);
         }
     }
     Zval::arr(out)
@@ -479,22 +492,16 @@ fn array_change_key_case(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = arr(args, 0);
     let upper = l(args, 1, 0) != 0;
     let mut out = ZArray::new();
-    for (k, v) in a.iter() {
-        match &*k {
-            Key::Int(_) => {
-                out.set(k.clone(), v.clone());
-            }
-            Key::Str(s) => {
-                let mut b = s.as_bytes().to_vec();
-                if upper {
-                    b.make_ascii_uppercase();
-                } else {
-                    b.make_ascii_lowercase();
-                }
-                out.set(Key::from_zstr(&ZStr::new(b)), v.clone());
-            }
-        }
-    }
+    // ASCII case conversion cannot turn a string key into an integer.
+    // Collisions overwrite the value at the first key's original position.
+    a.for_each_entry(|k, v| {
+        let key = match k {
+            Key::Int(i) => Key::Int(*i),
+            Key::Str(s) if upper => Key::Str(s.ascii_uppercase()),
+            Key::Str(s) => Key::Str(s.to_ascii_lowercase()),
+        };
+        out.set(key, v.clone());
+    });
     Zval::arr(out)
 }
 
@@ -829,15 +836,24 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zv
 #[inline]
 fn take_list_argument<'a>(vm: &Vm, index: usize, a: &'a mut ArrayHandle) -> Option<&'a mut ZArray> {
     let args = &vm.frame().args;
-    if ArrayHandle::strong_count(a) != 2
-        || a.is_immutable()
-        || !a.has_only_scalars()
-        || !matches!(args.copy_value(index), Some(Zval::Arr(input)) if ArrayHandle::ptr_eq(&input, a))
-    {
+    if a.is_immutable() || !a.has_only_scalars() || !matches_list_argument(args, index, a) {
         return None;
     }
     drop(args.take(index));
     ArrayHandle::get_mut(a)
+}
+
+/// Check the frame slot without acquiring another array owner.
+#[inline]
+fn matches_list_argument(args: &CallArgs, index: usize, a: &ArrayHandle) -> bool {
+    let mut remaining = index;
+    args.matching_prefix(index + 1, |arg| {
+        if remaining != 0 {
+            remaining -= 1;
+            return true;
+        }
+        matches!(arg, Zval::Arr(input) if ArrayHandle::ptr_eq(input, a))
+    }) == index + 1
 }
 
 #[inline]
@@ -847,7 +863,8 @@ fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, mut a: ArrayHandle, val
     };
     // Recheck the layout after reentry. A singleton hash or a removed
     // tail need not have the cursor and append index of a fresh list.
-    if a.is_packed()
+    if ArrayHandle::strong_count(&a) == 2
+        && a.is_packed()
         && a.used() == 1
         && a.ip() == 0
         && a.next_index() == 1
@@ -1111,10 +1128,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
             && a.is_list()
-            && vm.frame().args.matching_prefix(
-                1,
-                |arg| matches!(arg, Zval::Arr(input) if ArrayHandle::ptr_eq(input, &a)),
-            ) == 1
+            && matches_list_argument(&vm.frame().args, 0, &a)
         {
             return filter_list(vm, a, &invoker);
         }
@@ -1129,7 +1143,9 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 fn filter_list(vm: &mut Vm, mut a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
     for pos in 0..len {
-        let value = indexed_argument(&a, pos).expect("dense temporary list");
+        let value = a
+            .query_entry_at(pos, |_, value| crate::kernel::vec::clone_slot(value))
+            .expect("dense temporary list");
         let Some(result) = invoker.invoke(vm, [value]) else {
             return Zval::Null;
         };
@@ -1142,11 +1158,12 @@ fn filter_list(vm: &mut Vm, mut a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>
             // its storage and restore the append index of the fresh result.
             if pos != 0
                 && pos + 1 == len
+                && ArrayHandle::strong_count(&a) == 2
                 && let Some(out) = take_list_argument(vm, 0, &mut a)
             {
                 drop(out.remove_at(pos));
                 out.set_next_free(pos as i64);
-                out.reset_ip();
+                out.set_ip(0);
                 return Zval::Arr(a);
             }
             let out = filter_list_prefix(&a, pos);
@@ -2726,12 +2743,22 @@ fn sort_source_unchanged(a: &ZArray, source: &[(Key, Zval)]) -> bool {
 /// Integer keys have a total order in both regular and numeric mode.
 /// No comparison can enter PHP, so the table stays exclusively borrowed.
 fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
+    // For short dense tables the live ordinal is the physical position.
+    // Sort just this permutation and transfer each value once, in order.
+    let mut order = [(0i64, 0usize); 16];
+    let dense = a.len() == a.used();
+    let short = dense && a.len() <= order.len();
+    let mut count = 0;
     let mut previous = None;
     let mut ordered = true;
     let integers = a.try_for_each_entry(|key, value| {
         let Key::Int(key) = key else { return Err(()) };
         if matches!(value, Zval::Indirect(_)) {
             return Err(());
+        }
+        if short {
+            order[count] = (*key, count);
+            count += 1;
         }
         if let Some(prev) = previous {
             ordered &= if reverse { prev > *key } else { prev < *key };
@@ -2754,19 +2781,28 @@ fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
         let mut out = ZArray::from_unique_str_keys(a.len(), []);
         let next = a.next_index();
         out.inherit_rebuilt_identity(a, true);
-        // take_entries reserves by physical size. Avoid a temporary
-        // allocation for every deleted bucket in a sparse table.
-        let mut entries = if a.len() == a.used() {
-            a.take_entries()
+        let rank = |i: i64| if reverse { !i } else { i };
+        if short {
+            order[..count].sort_by_key(|&(key, _)| rank(key));
+            for &(key, pos) in &order[..count] {
+                let value = a.replace_at(pos, Zval::Null).into_value();
+                out.set(Key::Int(key), value);
+            }
         } else {
-            a.map_entries_owned(|key, value| (key.clone(), value.clone()))
-        };
-        entries.sort_by_key(|(key, _)| {
-            let Key::Int(i) = key else { unreachable!() };
-            if reverse { !*i } else { *i }
-        });
-        for (key, value) in entries {
-            out.set(key, value);
+            // take_entries reserves by physical size. Avoid a temporary
+            // allocation for every deleted bucket in a sparse table.
+            let mut entries = if dense {
+                a.take_entries()
+            } else {
+                a.map_entries_owned(|key, value| (key.clone(), value.clone()))
+            };
+            entries.sort_by_key(|(key, _)| {
+                let Key::Int(i) = key else { unreachable!() };
+                rank(*i)
+            });
+            for (key, value) in entries {
+                out.set(key, value);
+            }
         }
         // A deleted high key may still determine the append index.
         out.set_next_free(next);
@@ -3467,6 +3503,29 @@ fn php_array_intersect(
     Zval::arr(out)
 }
 
+/// Key-only comparisons never enter PHP. Probe each peer without
+/// promoting its buckets and copy only values that survive the selection.
+fn select_keys(vm: &mut Vm, args: &CallArgs, intersect: bool) -> Zval {
+    let select = |first: &ZArray, others: &[ArrayHandle]| {
+        let mut out = ZArray::new();
+        first.for_each_entry(|key, value| {
+            if others.iter().all(|a| a.contains_key(key) == intersect) {
+                out.set(key.clone(), dup_value(value));
+            }
+        });
+        Zval::arr(out)
+    };
+    if args.len() == 2
+        && let [Zval::Arr(a), Zval::Arr(b)] = args.deref_prefix()
+    {
+        return select(&a, &[b]);
+    }
+    let Some(arrays) = set_arrays(vm, args, args.len()) else {
+        return Zval::Null;
+    };
+    select(&arrays[0], &arrays[1..])
+}
+
 fn diff_key_lookup(vm: &mut Vm, args: &CallArgs, nargs: usize, data: KeyDataCmp) -> Zval {
     let data_call = match &data {
         KeyDataCmp::User(i) => match set_user_cb(vm, args, *i) {
@@ -3493,7 +3552,6 @@ fn diff_key_lookup(vm: &mut Vm, args: &CallArgs, nargs: usize, data: KeyDataCmp)
                     r == 0
                 }
                 (None, KeyDataCmp::Internal) => cmp_data_string(vm, &v, &ov) == 0,
-                (None, KeyDataCmp::None) => true,
                 (None, KeyDataCmp::User(_)) => unreachable!(),
             };
             if eq {
@@ -3510,8 +3568,6 @@ fn diff_key_lookup(vm: &mut Vm, args: &CallArgs, nargs: usize, data: KeyDataCmp)
 
 /// The data comparison `php_array_intersect_key` / `php_array_diff_key` do.
 enum KeyDataCmp {
-    /// `*_COMP_DATA_NONE`: the key alone decides.
-    None,
     /// `*_COMP_DATA_INTERNAL`: `zval_compare` (the string compare).
     Internal,
     /// `*_COMP_DATA_USER`: the callback at this argument position.
@@ -3553,7 +3609,7 @@ fn intersect_key_lookup(vm: &mut Vm, args: &CallArgs, nargs: usize, data: KeyDat
                     }
                     r == 0
                 }
-                _ => true,
+                (None, KeyDataCmp::User(_)) => unreachable!(),
             };
             if !same {
                 ok = false;
@@ -3643,7 +3699,7 @@ fn diff_arrays(vm: &mut Vm, args: &CallArgs) -> Option<Vec<ArrayHandle>> {
     set_arrays(vm, args, args.len())
 }
 fn array_diff_key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    diff_key_lookup(vm, a, a.len(), KeyDataCmp::None)
+    select_keys(vm, a, false)
 }
 fn array_diff_assoc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     diff_key_lookup(vm, a, a.len(), KeyDataCmp::Internal)
@@ -3668,7 +3724,7 @@ fn array_intersect(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     php_array_intersect(vm, a, a.len(), 1, None, None)
 }
 fn array_intersect_key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    intersect_key_lookup(vm, a, a.len(), KeyDataCmp::None)
+    select_keys(vm, a, true)
 }
 fn array_intersect_assoc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // INTERSECT_COMP_DATA_INTERNAL through php_array_intersect_key: the data
