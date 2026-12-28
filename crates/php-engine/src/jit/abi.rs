@@ -2023,27 +2023,29 @@ enum PendingDispatch {
 #[inline]
 fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch {
     use crate::func::acc;
-    use crate::vm::fflags;
     let Some(call) = vm.frames[fi].calls.last() else {
         return PendingDispatch::General;
     };
     let Some(oa) = call.func.op_array() else {
         return PendingDispatch::General;
     };
+    // These also disqualify the VM's positional user path.
+    if call.has_named
+        || call.named.is_some()
+        || call.magic_name.is_some()
+        || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+        || !oa.auto_globals.is_empty()
+    {
+        return PendingDispatch::General;
+    }
     let jit = oa.jit();
     let native = jit.frameless_entry.get() != 0;
     if (!native && jit.method_entry.get() == 0)
         || (!call.is_ctor && !matches!(jit.func_state.get(), super::FuncState::Unsupported))
-        || call.has_named
-        || call.named.is_some()
-        || call.magic_name.is_some()
         || call.closure.is_some()
         || call.dynamic
-        || call.func.flags
-            & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::RETURN_REFERENCE)
-            != 0
+        || call.func.flags & acc::RETURN_REFERENCE != 0
         || oa.is_generator
-        || !oa.auto_globals.is_empty()
         || !call.args.is_on_stack()
         || call.args.capacity() != oa.num_slots as usize
         || call.args.len() > call.func.num_params()
@@ -2071,10 +2073,38 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
             unused
                 || matches!(op.result, Operand::Tmp(i) if vm.frames[fi].slots[i as usize].is_undef())
         };
-    let (mut call, entry) = if can_omit {
-        // A frameless call can reenter PHP. Detach its owners first and
-        // recheck the published framed entry only if it declines the call.
-        let mut call = vm.frames[fi].calls.pop().unwrap();
+    // Resolve before detaching the call. A scope miss or refresh must leave
+    // the reservation in place. Frameless entry can change the publication.
+    let entry = if can_omit {
+        None
+    } else {
+        let Some(entry) = jit.fast_method_entry(call.func.scope) else {
+            return PendingDispatch::User;
+        };
+        Some(entry)
+    };
+    enter_reserved_method(vm, fi, op, oa, scope, entry, unused)
+}
+
+/// Only a reserved user frame needs space for the detached Call and
+/// frameless return packet. Builtins finish on the dispatcher's stack.
+#[inline(never)]
+fn enter_reserved_method(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    op: &Op,
+    oa: crate::opcode::OpArrayRef,
+    scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+    entry: Option<super::method_jit::MethodEntryFn>,
+    unused: bool,
+) -> PendingDispatch {
+    use crate::vm::fflags;
+    let mut call = vm.frames[fi].calls.pop().unwrap();
+    let entry = if let Some(entry) = entry {
+        entry
+    } else {
+        // A frameless call can reenter PHP. Recheck the published framed
+        // entry only if it declines the call.
         match oa
             .jit()
             .try_call_pending(vm, &mut call, &oa, scope.as_ref())
@@ -2102,14 +2132,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
             vm.frames[fi].calls.push(call);
             return PendingDispatch::User;
         };
-        (call, entry)
-    } else {
-        // Resolve while the call is still pending. A refresh or scope miss
-        // leaves the original reservation in place for normal VM dispatch.
-        let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
-            return PendingDispatch::User;
-        };
-        (vm.frames[fi].calls.pop().unwrap(), entry)
+        entry
     };
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
@@ -2142,7 +2165,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
     );
     #[cfg(test)]
     super::TEST_PREPARED_METHODS.set(super::TEST_PREPARED_METHODS.get() + 1);
-    run_pending_entry(vm, fi + 1, &oa, entry);
+    run_pending_entry(vm, fi + 1, &oa, entry, start);
     PendingDispatch::Entered
 }
 
@@ -2180,7 +2203,8 @@ fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
     // Keep the code alive across reentry and match the execution depth
     // seen by nested calls, including destructors run during frame teardown.
     let oa = oa.clone();
-    run_pending_entry(vm, fi, &oa, entry);
+    let start = frame.ip;
+    run_pending_entry(vm, fi, &oa, entry, start);
 }
 
 fn run_pending_entry(
@@ -2188,13 +2212,13 @@ fn run_pending_entry(
     fi: usize,
     oa: &crate::opcode::OpArrayRef,
     entry: super::method_jit::MethodEntryFn,
+    start: u32,
 ) {
-    let start = vm.frames[fi].ip as usize;
     let mut countdown = crate::timer::POLL_INTERVAL;
     vm.depth += 1;
     match oa
         .jit()
-        .run_compiled_method(vm, fi, entry, start, &mut countdown)
+        .run_compiled_method(vm, fi, entry, start as usize, &mut countdown)
     {
         Some(super::MethodRunOutcome::Returned(output)) => {
             #[cfg(test)]
@@ -2356,10 +2380,13 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
         }
     } else if is_tmp {
         let slot = unsafe { &mut *src };
-        match slot {
-            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return 0,
-            _ => std::mem::replace(slot, Zval::Undef),
+        if matches!(slot, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+            return 0;
         }
+        // Move the complete slot straight to its reservation without
+        // merging the temporary with the cloned and by-reference cases.
+        call.push_positional(&mut state.slot_pool, std::mem::take(slot));
+        return 1;
     } else {
         // A literal send borrows immutable op-array storage.
         match unsafe { &*src } {
@@ -2477,11 +2504,13 @@ pub(super) extern "C" fn jit_send_closure(
     // diagnoses explicit captures and can invoke an error handler.
     if !accepts_closure
         || !frame.slots[site.tmp].is_undef()
-        || site.captures.iter().any(|&(src, _)| {
-            matches!(
-                frame.slots[src],
-                Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)
-            )
+        || site.captures.len() != site.func.op_array().unwrap().statics.len()
+        || site.captures.iter().enumerate().any(|(i, &(src, dst))| {
+            i != dst
+                || matches!(
+                    frame.slots[src],
+                    Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)
+                )
         })
         || vm.timer.armed()
         || crate::builtins::pcntl::asynchronous_interrupts_enabled()
@@ -2490,27 +2519,9 @@ pub(super) extern "C" fn jit_send_closure(
         return SlowOpResult { next_ip, status };
     }
 
-    let closure = vm.create_closure_for_send(fi, &site.func);
+    let closure = vm.create_closure_for_send(fi, &site.func, &site.captures);
     if vm.jit_has_pending_events() {
-        // Allocation committed. Publish the owner before handling an event,
-        // leaving the original BIND_LEXICAL and SEND available for resumption.
-        vm.frames[fi].slots[site.tmp] = Zval::Obj(closure);
-        return finish_committed_op(vm, fi, ip);
-    }
-    let state: &mut crate::vm::VmState = vm;
-    let frame = &mut state.frames[fi];
-    if !site.captures.is_empty() {
-        let extra = closure.extra.borrow();
-        let crate::object::Extra::Closure(data) = &*extra else {
-            unreachable!()
-        };
-        let mut statics = data.statics.borrow_mut();
-        for &(src, dst) in &site.captures {
-            // The declaration preallocated each bound static as Undef.
-            debug_assert!(statics[dst].is_undef());
-            let value = crate::kernel::vec::clone_slot(&frame.slots[src]);
-            std::mem::forget(std::mem::replace(&mut statics[dst], value));
-        }
+        return finish_closure_declaration(vm, fi, site, closure);
     }
     let send = ip + 1 + site.captures.len();
     // A pinned builtin starts with an empty argument list. Fill both
@@ -2539,7 +2550,8 @@ pub(super) extern "C" fn jit_send_closure(
         std::mem::forget(std::mem::replace(&mut call.args, args));
         growth
     } else {
-        let call = frame.calls.last_mut().unwrap();
+        let state: &mut crate::vm::VmState = vm;
+        let call = state.frames[fi].calls.last_mut().unwrap();
         let grow = call.args.len() == call.args.capacity();
         call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
         if grow && vm.jit_has_pending_events() {
@@ -2573,6 +2585,25 @@ pub(super) extern "C" fn jit_send_closure(
         next_ip: send + 1,
         status: 0,
     }
+}
+
+/// An allocation event belongs to DECLARE, before any BIND_LEXICAL.
+/// The original CVs still own every speculative copy. Release those copies
+/// without queuing GC roots before a handler can change the source slots.
+#[cold]
+fn finish_closure_declaration(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ClosureSend,
+    closure: ZObj,
+) -> SlowOpResult {
+    if !site.captures.is_empty() {
+        Vm::closure_data(&closure, |data| {
+            crate::vm::gc::suppress_roots(|| data.statics.borrow_mut().fill(Zval::Undef));
+        });
+    }
+    vm.frames[fi].slots[site.tmp] = Zval::Obj(closure);
+    finish_committed_op(vm, fi, site.declaration)
 }
 
 /// Transfer a positional prefix or tail without entering the dispatcher
@@ -3403,16 +3434,17 @@ unsafe fn call_fixed(
     // Carry the receiver's frame flags with the owner across compilation
     // and slot allocation. The frame installer need not decode the site again.
     use crate::vm::fflags;
+    let caller = &mut vm.frames[fi];
     let (this, flags) = match site.receiver {
         ShortReceiver::None => (None, 0),
         ShortReceiver::This => {
-            let Some(receiver) = vm.frames[fi].this.as_ref() else {
+            let Some(receiver) = caller.this.as_ref() else {
                 return 0;
             };
             (Some(receiver.clone()), fflags::BORROWED_THIS)
         }
         ShortReceiver::Local(i) | ShortReceiver::Constructor(i) => {
-            let Zval::Obj(receiver) = &vm.frames[fi].slots[i as usize] else {
+            let Zval::Obj(receiver) = &caller.slots[i as usize] else {
                 return 0;
             };
             let flags = if matches!(site.receiver, ShortReceiver::Constructor(_)) {
@@ -3425,7 +3457,7 @@ unsafe fn call_fixed(
         ShortReceiver::Temporary(i) => {
             // All guards have passed. Transfer this owner exactly once, even
             // when the return value will reuse the receiver's slot.
-            let slot = &mut vm.frames[fi].slots[i as usize];
+            let slot = &mut caller.slots[i as usize];
             if !matches!(slot, Zval::Obj(_)) {
                 return 0;
             }
@@ -3435,6 +3467,9 @@ unsafe fn call_fixed(
             (Some(receiver), 0)
         }
     };
+    // No guard can replay INIT once the receiver has transferred. Publish
+    // the resume point while the caller is still borrowed.
+    caller.ip = site.resume;
     let oa = &site.oa;
     oa.jit()
         .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
@@ -3454,11 +3489,9 @@ unsafe fn call_fixed(
             std::mem::forget(std::mem::replace(dst, copy));
         }
     }
-    let frames = &mut vm.frames;
-    frames[fi].ip = site.resume;
     // Capture the count by value so short calls keep their constant
     // arity through slot initialization and frame growth.
-    frames.push_with(move || {
+    vm.frames.push_with(move || {
         DirectFrame {
             func: &site.func,
             oa,
@@ -4770,21 +4803,7 @@ unsafe fn jit_call_builtin_must_complete(
         .map(|&v| if v.is_undef() { Zval::Null } else { v.clone() })
         .collect();
     match vm.invoke_call(crate::vm::Call::new(func.clone()), args) {
-        Some(r) => {
-            if vm.exception.is_some()
-                || vm.exiting
-                || vm.bailout
-                || vm.abandoning
-                || vm.delayed_oom.is_some()
-                || crate::mem::overflow_pending()
-                || crate::builtins::pcntl::interrupt_pending()
-            {
-                drop(r);
-                return 2;
-            }
-            unsafe { out.write(r) };
-            1
-        }
+        Some(r) => unsafe { finish_builtin_direct(vm, r, out) },
         None => 2,
     }
 }
@@ -4845,25 +4864,21 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         }
         _ => {}
     }
+    // Both evaluators require plain arguments. A failed fast evaluation
+    // leaves the borrowed inputs intact for the handler's type checks.
+    if raw_args
+        .iter()
+        .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+    {
+        if must_complete {
+            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+        }
+        return 0;
+    }
     if let Some(fb) = func.fast_builtin()
-        && !raw_args
-            .iter()
-            .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
         && let Some(r) = vm.eval_fast_fused_builtin(fb, raw_args)
     {
-        if vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-            || crate::mem::overflow_pending()
-            || crate::builtins::pcntl::interrupt_pending()
-        {
-            drop(r);
-            return 2;
-        }
-        unsafe { out.write(r) };
-        return 1;
+        return unsafe { finish_builtin_direct(vm, r, out) };
     }
     let Some(h) = func.builtin_handler() else {
         if must_complete {
@@ -4878,12 +4893,6 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         return 0;
     }
     for (v, p) in raw_args.iter().zip(&func.params) {
-        if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-            if must_complete {
-                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
-            }
-            return 0;
-        }
         if let Some(ty) = &p.ty
             && !ty.accepts_scalar(v.ty())
         {
@@ -4905,12 +4914,17 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
     } else {
         crate::vm::gc::suppress_roots(|| drop(call_args));
     }
+    unsafe { finish_builtin_direct(vm, r, out) }
+}
+
+#[inline]
+unsafe fn finish_builtin_direct(vm: &Vm<'_>, r: Zval, out: *mut Zval) -> usize {
     if vm.exception.is_some()
         || vm.exiting
         || vm.bailout
         || vm.abandoning
         || vm.delayed_oom.is_some()
-        || crate::mem::overflow_pending()
+        || vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
         || crate::builtins::pcntl::interrupt_pending()
     {
         drop(r);
@@ -5078,7 +5092,7 @@ fn eval_borrowed_builtin(
     if !matches!(
         val,
         Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-    ) && crate::safepoint::test(crate::safepoint::OVERFLOW)
+    ) && vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
     {
         drop(val);
         return 0;
@@ -5606,7 +5620,6 @@ impl FetchList {
 /// the first list read, with the original row and key still in their slots.
 /// Return 3 when the list assignments are complete. FREE still owns the row.
 pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &FetchList) -> usize {
-    use crate::vm::execute::slot_is_safe_overwrite;
     let f = &plan.fetch;
     let result = fetch_framed::<false, false>(vm, fi, f.iter, f.dst, f.key, true);
     if result != 0
@@ -5617,31 +5630,51 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
         return result;
     }
     let slots = &mut vm.frames[fi].slots;
+    // Keep the maximum-width staging array off the pair path.
+    let [a, b] = &*plan.columns else {
+        return fetch_list_columns(slots, plan);
+    };
     let Zval::Arr(row) = &slots[f.dst as usize] else {
         return 0;
     };
-    // A later miss must leave earlier destinations untouched. Only stage
-    // values whose speculative release cannot enqueue a root or run PHP.
-    let read = |&(index, tmp, dst): &(u32, u32, u32)| {
-        if !slots[tmp as usize].is_undef() || !slot_is_safe_overwrite(&slots[dst as usize]) {
-            return None;
-        }
-        row.query_int(i64::from(index), |v| {
-            (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| v.clone())
-        })?
+    let Some(left) = read_list_column(slots, row, *a) else {
+        return 0;
     };
-    // Keep a pair in locals instead of initializing and retiring the
-    // maximum-width staging array for every row.
-    if let [a, b] = &*plan.columns {
-        let Some(left) = read(a) else { return 0 };
-        let Some(right) = read(b) else { return 0 };
-        overwrite_scalar_slot(&mut slots[a.2 as usize], left);
-        overwrite_scalar_slot(&mut slots[b.2 as usize], right);
-        return 3;
+    let Some(right) = read_list_column(slots, row, *b) else {
+        return 0;
+    };
+    overwrite_scalar_slot(&mut slots[a.2 as usize], left);
+    overwrite_scalar_slot(&mut slots[b.2 as usize], right);
+    3
+}
+
+// A later miss must leave earlier destinations untouched. Only stage
+// values whose speculative release cannot enqueue a root or run PHP.
+#[inline]
+fn read_list_column(
+    slots: &[Zval],
+    row: &ZArray,
+    (index, tmp, dst): (u32, u32, u32),
+) -> Option<Zval> {
+    use crate::vm::execute::slot_is_safe_overwrite;
+    if !slots[tmp as usize].is_undef() || !slot_is_safe_overwrite(&slots[dst as usize]) {
+        return None;
     }
+    row.query_int(i64::from(index), |v| {
+        (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| v.clone())
+    })?
+}
+
+#[inline(never)]
+fn fetch_list_columns(slots: &mut [Zval], plan: &FetchList) -> usize {
+    let Zval::Arr(row) = &slots[plan.fetch.dst as usize] else {
+        return 0;
+    };
     let mut values = [const { Zval::Undef }; FetchList::LIMIT];
     for (column, value) in plan.columns.iter().zip(&mut values) {
-        let Some(copy) = read(column) else { return 0 };
+        let Some(copy) = read_list_column(slots, row, *column) else {
+            return 0;
+        };
         *value = copy;
     }
     for (&(_, _, dst), value) in plan.columns.iter().zip(values) {

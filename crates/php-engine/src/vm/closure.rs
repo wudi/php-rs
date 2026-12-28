@@ -249,24 +249,34 @@ impl Vm<'_> {
         self.declared_closure(fi, &f, |vm, func| vm.initial_statics(func, false))
     }
 
-    /// The fused SEND planner excludes ordinary static initializers. Leave
-    /// every capture undefined until the allocation event check has passed.
+    /// The fused SEND planner excludes ordinary static initializers. The
+    /// caller has checked that every capture is a defined value in bind order.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    pub(crate) fn create_closure_for_send(&mut self, fi: usize, f: &FuncRef) -> ZObj {
-        self.declared_closure(fi, f, |_, func| {
-            let body = func.op_array().expect("closure declaration");
-            debug_assert!(body.statics.iter().all(|slot| slot.bound));
-            if body.statics.is_empty() {
+    pub(crate) fn create_closure_for_send(
+        &mut self,
+        fi: usize,
+        f: &FuncRef,
+        captures: &[(usize, usize)],
+    ) -> ZObj {
+        self.declared_closure(fi, f, |vm, func| {
+            debug_assert!(func.op_array().is_some_and(|body| {
+                body.statics.len() == captures.len() && body.statics.iter().all(|slot| slot.bound)
+            }));
+            if captures.is_empty() {
                 // No BIND_LEXICAL or BIND_STATIC can write this table.
                 // Only the empty storage is shared, never the closure object.
                 return func.statics.clone();
             }
-            let mut slots = ValueBuffer::with_capacity(body.statics.len());
-            slots.resize_undef(body.statics.len());
-            Statics::new(slots)
+            let slots = &vm.frames[fi].slots;
+            let values = crate::args::ArgumentValues::from_exact_iter(
+                captures
+                    .iter()
+                    .map(|&(src, _)| crate::kernel::vec::clone_slot(&slots[src])),
+            );
+            Statics::new(ValueBuffer::from_values(values))
         })
     }
 
@@ -301,6 +311,7 @@ impl Vm<'_> {
         })
     }
 
+    #[inline]
     fn scoped_closure_func(
         &mut self,
         f: &FuncRef,
@@ -310,8 +321,18 @@ impl Vm<'_> {
             && f.flags & acc::CLOSURE != 0
             && (target_scope.is_none() || f.flags & acc::PUBLIC != 0)
         {
-            f.clone()
-        } else if let Some(sid) = target_scope {
+            return f.clone();
+        }
+        self.resolve_closure_scope(f, target_scope)
+    }
+
+    #[inline(never)]
+    fn resolve_closure_scope(
+        &mut self,
+        f: &FuncRef,
+        target_scope: Option<crate::class::ClassId>,
+    ) -> FuncRef {
+        if let Some(sid) = target_scope {
             let key = (std::ptr::from_ref(&**f) as usize, sid);
             if let Some(cached) = self.scoped_closure_cache.get(&key) {
                 cached.clone()
