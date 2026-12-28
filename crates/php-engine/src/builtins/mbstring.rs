@@ -63,8 +63,34 @@ fn bad_subst(m: Mode) -> Option<u32> {
     }
 }
 
+// Resolve common canonical names at compile time so changes to the
+// generated table's order cannot silently select a different encoding.
+macro_rules! canonical {
+    ($name:literal) => {
+        &mb_tables::ENCODINGS[const {
+            let mut i = 0;
+            while !matches!(mb_tables::ENCODINGS[i].name.as_bytes(), $name) {
+                i += 1;
+            }
+            i
+        }]
+    };
+}
+
 /// `mbfl_name2encoding_ex`: canonical name, then MIME name, then aliases.
+#[inline]
 pub fn lookup(name: &[u8]) -> Option<Enc> {
+    match name.len() {
+        5 if name.eq_ignore_ascii_case(b"UTF-8") => Some(utf8()),
+        4 if name.eq_ignore_ascii_case(b"UTF8") => Some(utf8()),
+        5 if name.eq_ignore_ascii_case(b"ASCII") => Some(canonical!(b"ASCII")),
+        4 if name.eq_ignore_ascii_case(b"8bit") => Some(canonical!(b"8bit")),
+        10 if name.eq_ignore_ascii_case(b"ISO-8859-1") => Some(canonical!(b"ISO-8859-1")),
+        _ => lookup_table(name),
+    }
+}
+
+fn lookup_table(name: &[u8]) -> Option<Enc> {
     // the table is sorted by lowercased name: binary search, comparing
     // case-insensitively without allocating or hashing
     let i = ENCODING_MAP
@@ -179,7 +205,19 @@ fn get_encoding(vm: &mut Vm, name: &[u8], argno: usize) -> Option<Enc> {
 }
 
 fn utf8() -> Enc {
-    lookup(b"UTF-8").unwrap()
+    canonical!(b"UTF-8")
+}
+
+#[test]
+fn common_encodings_match_lookup_table() {
+    for (name, enc) in ENCODING_MAP.iter() {
+        for spelling in [name.clone(), name.to_ascii_uppercase()] {
+            assert!(
+                std::ptr::eq(lookup(spelling.as_bytes()).unwrap(), *enc),
+                "{spelling}"
+            );
+        }
+    }
 }
 
 /// `MBFL_ENCTYPE_GL_UNSAFE`: encodings flex cannot scan in place because
@@ -280,8 +318,8 @@ pub fn current(vm: &Vm) -> Enc {
 /// The encoding argument of the function `name`; None means a ValueError
 /// was raised.
 fn enc_arg(vm: &mut Vm, a: &CallArgs, idx: usize, argno: usize) -> Option<Enc> {
-    match a.get(idx).as_deref() {
-        Some(Zval::Str(s)) => get_encoding(vm, s.as_bytes(), argno),
+    match a.string_value(idx) {
+        Some(s) => get_encoding(vm, s.as_bytes(), argno),
         _ => Some(current(vm)),
     }
 }
@@ -3558,9 +3596,14 @@ fn cp950_units(s: &[u8]) -> Vec<Unit> {
                 out.push(unit(BAD, start, 2));
                 continue;
             }
-            let i = (c as usize - 0xA1) * 157 + c2 as usize
-                - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
-            let mut w = tbl_at(&mb_tables::BIG5_UCS, i);
+            // CP950 also accepts private-use leads below Big5's first row.
+            let mut w = if c >= 0xA1 {
+                let i = (c as usize - 0xA1) * 157 + c2 as usize
+                    - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
+                tbl_at(&mb_tables::BIG5_UCS, i)
+            } else {
+                0
+            };
             if in_cp950_pua(c, c2) {
                 let sv = ((c as u32) << 8) | c2 as u32;
                 let row = mb_tables::CP950_PUA
@@ -8528,20 +8571,34 @@ fn mb_strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// A PHP UTF-8 flag can also cover mbstring output containing surrogates.
 /// Count non-continuation bytes without constructing an unchecked Rust str.
 fn utf8_strlen(st: &ZStr) -> usize {
-    if st.known_utf8() {
-        // Each byte beginning with 10 contributes one set bit at its
-        // high position. No carries cross byte boundaries.
-        let (words, tail) = st.as_bytes().as_chunks::<8>();
-        let continuations = words
-            .iter()
-            .map(|word| {
-                let bits = u64::from_ne_bytes(*word);
-                (bits & !(bits << 1) & 0x8080_8080_8080_8080).count_ones() as usize
-            })
-            .sum::<usize>();
-        return st.len() - continuations - tail.iter().filter(|&&b| (b as i8) < -64).count();
+    if !st.known_utf8() {
+        if st.is_ascii() {
+            return st.len();
+        }
+        // Share validation with subsequent checks on this byte owner.
+        if !st.check_utf8() {
+            return malformed_utf8_len(st);
+        }
     }
-    utf8_byte_slice_len(st)
+    // Each byte beginning with 10 contributes one set bit at its
+    // high position. No carries cross byte boundaries.
+    let (words, tail) = st.as_bytes().as_chunks::<8>();
+    let continuations = words
+        .iter()
+        .map(|word| {
+            let bits = u64::from_ne_bytes(*word);
+            (bits & !(bits << 1) & 0x8080_8080_8080_8080).count_ones() as usize
+        })
+        .sum::<usize>();
+    st.len() - continuations - tail.iter().filter(|&&b| (b as i8) < -64).count()
+}
+
+// Like mb_utf8_to_wchar, each invalid chunk consumes the longest valid
+// prefix of an incomplete sequence, or one invalid lead.
+fn malformed_utf8_len(st: &[u8]) -> usize {
+    st.utf8_chunks()
+        .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
+        .sum()
 }
 
 fn utf8_byte_slice_len(st: &[u8]) -> usize {
@@ -8550,7 +8607,7 @@ fn utf8_byte_slice_len(st: &[u8]) -> usize {
     }
     match std::str::from_utf8(st) {
         Ok(text) => text.chars().count(),
-        Err(_) => utf8_units(st).len(),
+        Err(_) => malformed_utf8_len(st),
     }
 }
 
@@ -10989,10 +11046,7 @@ pub(crate) fn fast_utf8_query(
     encoding: Option<&ZStr>,
     check: bool,
 ) -> Option<Zval> {
-    // mb_check_encoding updates the last codec even with an omitted encoding.
-    if !can_use_utf8(vm, encoding)
-        || (check && vm.ext.mb_last_encoding.as_deref() != Some(b"UTF-8"))
-    {
+    if !can_use_utf8(vm, encoding) {
         return None;
     }
     Some(if check {
@@ -12024,20 +12078,9 @@ pub(crate) fn char_bytes(enc: Enc, b: u8) -> usize {
 }
 
 fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let enc = match a.get(1).as_deref() {
-        Some(Zval::Str(s)) if !s.is_empty() => match lookup(s.as_bytes()) {
-            Some(e) => e,
-            None => {
-                vm.value_error(format!(
-                    "mb_check_encoding(): Argument #2 ($encoding) must be a valid encoding, \"{}\" given",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
-                return Zval::Bool(false);
-            }
-        },
-        _ => current(vm),
+    let Some(enc) = enc_arg(vm, a, 1, 2) else {
+        return Zval::Bool(false);
     };
-    deprecate_codec(vm, enc);
     fn walk(vm: &mut Vm, arr: &ArrayHandle, enc: Enc, seen: &mut Vec<usize>) -> bool {
         if vm.stack_overflow() {
             return false;
@@ -12083,19 +12126,15 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         seen.pop();
         ok
     }
-    match a.first().as_deref() {
+    match a.deref_value(0) {
         None | Some(Zval::Null) => {
             vm.deprecated(
                 "mb_check_encoding(): Calling mb_check_encoding() without argument is deprecated",
             );
             Zval::Bool(vm.ext.mb_illegal_chars == 0)
         }
-        Some(Zval::Str(s)) => Zval::Bool(valid_str(enc, s)),
-        Some(Zval::Arr(arr)) => {
-            let mut seen = Vec::new();
-            let arr = arr.clone();
-            Zval::Bool(walk(vm, &arr, enc, &mut seen))
-        }
+        Some(Zval::Str(s)) => Zval::Bool(valid_str(enc, &s)),
+        Some(Zval::Arr(arr)) => Zval::Bool(walk(vm, &arr, enc, &mut Vec::new())),
         _ => Zval::Bool(true),
     }
 }

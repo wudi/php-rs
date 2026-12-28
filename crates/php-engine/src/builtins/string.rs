@@ -3574,9 +3574,16 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     let first = bytes.first_chunk::<N>().unwrap();
-    let last = bytes.last_chunk::<N>().unwrap();
     let translate = |b: u8| map[usize::from(b)];
     let left = first.map(translate);
+    if bytes.len() == N {
+        return if left == *first {
+            input.clone()
+        } else {
+            ZStr::from_slice(&left)
+        };
+    }
+    let last = bytes.last_chunk::<N>().unwrap();
     let right = last.map(translate);
     if (left == *first) & (right == *last) {
         return input.clone();
@@ -3591,8 +3598,10 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
 fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     match bytes.len() {
-        4..=8 => return translate_short::<4>(input, map),
-        9..=16 => return translate_short::<8>(input, map),
+        1 => return translate_short::<1>(input, map),
+        2..=3 => return translate_short::<2>(input, map),
+        4..=7 => return translate_short::<4>(input, map),
+        8..=16 => return translate_short::<8>(input, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first

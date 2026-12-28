@@ -1049,7 +1049,7 @@ impl<'a> MatchData<'a> {
         count: i32,
         saved: Option<&'m [usize; SHORT_OFFSETS]>,
         need_mark: bool,
-    ) -> (&'m [usize], Option<Vec<u8>>) {
+    ) -> (&'m [usize], Option<&'m [u8]>) {
         match saved {
             Some(ov) => (&ov[..count as usize * 2], None),
             None => (self.ov(count), if need_mark { self.mark() } else { None }),
@@ -1071,15 +1071,16 @@ impl<'a> MatchData<'a> {
     fn has_mark(&self) -> bool {
         !unsafe { pcre2_get_mark_8(self.md) }.is_null()
     }
-    fn mark(&self) -> Option<Vec<u8>> {
+    fn mark(&self) -> Option<&[u8]> {
         let p = unsafe { pcre2_get_mark_8(self.md) };
         if p.is_null() {
             return None;
         }
-        // the mark is preceded by its length code unit
+        // The mark and its preceding length byte belong to the compiled
+        // pattern retained by this match data. Copy once into the PHP string.
         unsafe {
             let len = *p.sub(1) as usize;
-            Some(std::slice::from_raw_parts(p, len).to_vec())
+            Some(std::slice::from_raw_parts(p, len))
         }
     }
 }
@@ -1620,43 +1621,51 @@ pub(crate) fn fast_preg_match_matches(
     {
         return None;
     }
-    let (pce, context, options, index, cached) = with_cached_pattern(vm, regex, |g, pce| {
+    // Return only native offsets under the thread-local borrow. Neither a
+    // miss nor a whole match needs to carry a pattern owner out of the cache.
+    enum Probe {
+        Miss,
+        Whole(u8, u8),
+        Groups(Rc<Pce>, ShortCaptures),
+        Search(Rc<Pce>, *mut pcre2_match_context_8, u32, Option<MatchSlot>),
+    }
+    let probe = with_cached_pattern(vm, regex, |g, pce| {
         let options = if pce.utf() && !subject.is_ascii() {
             0
         } else {
             PCRE2_NO_UTF_CHECK
         };
         let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize);
-        let cached = cached.map(|r| r.for_captures(pce));
-        let context = match cached {
-            Some(ShortResult::Miss | ShortResult::Captures(_)) => None,
-            _ => Some(g.context()),
-        };
-        Some((pce.clone(), context, options, index, cached))
+        Some(match cached.map(|r| r.for_captures(pce)) {
+            Some(ShortResult::Miss) => Probe::Miss,
+            Some(ShortResult::Captures(hit))
+                if hit.len == 2
+                    && (pce.capture_count == 0 || flags & PREG_UNMATCHED_AS_NULL == 0) =>
+            {
+                Probe::Whole(hit.offsets[0], hit.offsets[1])
+            }
+            Some(ShortResult::Captures(hit)) => Probe::Groups(pce.clone(), hit),
+            _ => Probe::Search(pce.clone(), g.context(), options, index),
+        })
     })?;
-    // Release the thread-local borrow before allocating PHP values. A
-    // predicate hit without offsets still needs a real capture match.
-    let captures = |ov: &[usize], mark| {
-        let names = (pce.name_count > 0).then(|| pce.subpats_table());
-        let result = subpat_array(
-            vm,
-            subject,
-            ov,
-            names,
-            pce.capture_count as usize + 1,
-            mark,
-            flags,
-        );
-        Some((Zval::Long(1), result))
-    };
-    match cached {
-        Some(ShortResult::Miss) => return Some((Zval::Long(0), ZArray::new())),
-        Some(ShortResult::Captures(hit)) => {
-            return captures(&hit.expand()[..usize::from(hit.len)], None);
+    let (pce, context, options, index) = match probe {
+        Probe::Miss => return Some((Zval::Long(0), ZArray::new())),
+        Probe::Whole(a, b) => {
+            return Some((
+                Zval::Long(1),
+                whole_match(subject, a.into(), b.into(), flags),
+            ));
         }
-        _ => {}
-    }
-    let mut m = Matcher::with_context(&pce, subject, context?);
+        Probe::Groups(pce, hit) => {
+            let ov = &hit.expand()[..usize::from(hit.len)];
+            return Some((
+                Zval::Long(1),
+                subpat_array(vm, subject, ov, &pce, None, flags),
+            ));
+        }
+        Probe::Search(pce, context, options, index) => (pce, context, options, index),
+    };
+    let mut m = Matcher::with_context(&pce, subject, context);
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
@@ -1681,7 +1690,10 @@ pub(crate) fn fast_preg_match_matches(
     {
         remember(ShortResult::Captures(hit));
     }
-    captures(ov, mark)
+    Some((
+        Zval::Long(1),
+        subpat_array(vm, subject, ov, &pce, mark, flags),
+    ))
 }
 
 impl<'a> Matcher<'a> {
@@ -1906,31 +1918,43 @@ fn matched_pair(s: &[u8], a: usize, b: usize) -> Zval {
 }
 
 #[inline]
+fn whole_match(s: &[u8], a: usize, b: usize, flags: i64) -> ZArray {
+    ZArray::from_exact_values(std::iter::once_with(|| {
+        if flags & PREG_OFFSET_CAPTURE != 0 {
+            matched_pair(s, a, b)
+        } else {
+            substr(s, a, b)
+        }
+    }))
+}
+
+#[inline]
 fn subpat_array(
     vm: &Vm,
     s: &[u8],
     ov: &[usize],
-    names: Option<&CaptureNames>,
-    num_subpats: usize,
-    mark: Option<Vec<u8>>,
+    pce: &Pce,
+    mark: Option<&[u8]>,
     flags: i64,
 ) -> ZArray {
-    // Capture zero always participated. Build its bucket and optional
-    // offset pair directly when no other entries will be published. Each
-    // invocation gets fresh arrays that can escape through the callback.
+    // Capture zero always participated. Omitted trailing groups need
+    // neither a name table nor extra buckets unless nulls are requested.
     if let [a, b] = *ov
         && mark.is_none()
-        && (num_subpats == 1 || flags & PREG_UNMATCHED_AS_NULL == 0)
+        && (pce.capture_count == 0 || flags & PREG_UNMATCHED_AS_NULL == 0)
     {
-        return ZArray::from_exact_values(std::iter::once_with(|| {
-            if flags & PREG_OFFSET_CAPTURE != 0 {
-                matched_pair(s, a, b)
-            } else {
-                substr(s, a, b)
-            }
-        }));
+        return whole_match(s, a, b, flags);
     }
-    capture_groups(vm, s, ov, names, num_subpats, mark, flags)
+    let names = (pce.name_count > 0).then(|| pce.subpats_table());
+    capture_groups(
+        vm,
+        s,
+        ov,
+        names,
+        pce.capture_count as usize + 1,
+        mark,
+        flags,
+    )
 }
 
 fn capture_groups(
@@ -1939,7 +1963,7 @@ fn capture_groups(
     ov: &[usize],
     names: Option<&CaptureNames>,
     num_subpats: usize,
-    mark: Option<Vec<u8>>,
+    mark: Option<&[u8]>,
     flags: i64,
 ) -> ZArray {
     let count = ov.len() / 2;
@@ -1984,7 +2008,7 @@ fn capture_groups(
         ht.push(v);
     }
     if let Some(m) = mark {
-        ht.set(Key::Str(ZStr::from("MARK")), Zval::Str(ZStr::new(m)));
+        ht.set(Key::Str(ZStr::from("MARK")), Zval::Str(ZStr::from_slice(m)));
     }
     ht
 }
@@ -2096,11 +2120,6 @@ fn match_impl(
         return Zval::Bool(false);
     }
     let num_subpats = pce.capture_count as usize + 1;
-    let names = if subpats.is_some() && pce.name_count > 0 {
-        Some(pce.subpats_table())
-    } else {
-        None
-    };
     let mut matched: i64 = 0;
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut match_sets: Option<Vec<ZArray>> =
@@ -2162,7 +2181,7 @@ fn match_impl(
                             if let Some(mk) = mark {
                                 marks
                                     .get_or_insert_with(ZArray::new)
-                                    .set(Key::Int(matched - 1), Zval::Str(ZStr::new(mk)));
+                                    .set(Key::Int(matched - 1), Zval::Str(ZStr::from_slice(mk)));
                             }
                             for set in sets.iter_mut().take(num_subpats).skip(cnt) {
                                 if offset_capture {
@@ -2180,11 +2199,11 @@ fn match_impl(
                                 }
                             }
                         } else {
-                            let rs = subpat_array(vm, subject, ov, names, num_subpats, mark, flags);
+                            let rs = subpat_array(vm, subject, ov, pce, mark, flags);
                             result.push(Zval::arr(rs));
                         }
                     } else {
-                        result = subpat_array(vm, subject, ov, names, num_subpats, mark, flags);
+                        result = subpat_array(vm, subject, ov, pce, mark, flags);
                         break 'outer;
                     }
                 }
@@ -2223,6 +2242,7 @@ fn match_impl(
     }
     if let Some(sp) = subpats {
         if let Some(sets) = match_sets {
+            let names = (pce.name_count > 0).then(|| pce.subpats_table());
             for (i, set) in sets.into_iter().enumerate() {
                 let w = Zval::arr(set);
                 if let Some(Some(n)) = names.map(|n| &n.groups[i]) {
@@ -2398,10 +2418,6 @@ fn replace_impl(
     replace_count: &mut usize,
 ) -> Option<ZStr> {
     let num_subpats = pce.capture_count as usize + 1;
-    let names = match repl {
-        Repl::Func(..) if pce.name_count > 0 => Some(pce.subpats_table()),
-        _ => None,
-    };
     let s: &[u8] = subject;
     let slen = s.len();
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
@@ -2477,7 +2493,7 @@ fn replace_impl(
                         {
                             replacement_text(vm, value)
                         } else {
-                            let a = subpat_array(vm, s, ov, names, num_subpats, mark, *flags);
+                            let a = subpat_array(vm, s, ov, pce, mark, *flags);
                             let value = invoke.invoke(vm, [Zval::arr(a)]);
                             let text = value.and_then(|v| replacement_text(vm, v));
                             // Both the callback and __toString can change limits
@@ -2773,12 +2789,9 @@ pub(crate) fn replace_callback_values(
     // Keep the subject owner through reentry just as the array path does.
     let repl = Repl::Func(callback.invoker(), flags);
     let r = match (&regex, &subject) {
-        (Zval::Str(pattern), Zval::Str(text)) => {
-            let text = text.clone();
-            get_compiled(vm, pattern)
-                .and_then(|pce| replace_impl(vm, &pce, &text, &repl, limit_of(limit), &mut rc))
-                .map_or(Zval::Null, Zval::Str)
-        }
+        (Zval::Str(pattern), Zval::Str(text)) => get_compiled(vm, pattern)
+            .and_then(|pce| replace_impl(vm, &pce, text, &repl, limit_of(limit), &mut rc))
+            .map_or(Zval::Null, Zval::Str),
         _ => preg_replace_func_impl(vm, &regex, &repl, &subject, limit, &mut rc),
     };
     if let Some(args) = count {

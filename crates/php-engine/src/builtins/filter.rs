@@ -132,24 +132,29 @@ type FilterResult = Result<(), ()>;
 /// filter.c passes `charset = NULL`.
 struct Ctx {
     flags: i64,
-    options: Option<ZArray>,
+    // An array handle keeps ordinary options stable across reentry. An
+    // explicit PHP reference stays live for subsequent recursive elements.
+    options: Option<Zval>,
 }
 
-/// `FETCH_LONG_OPTION`
-fn opt_long(o: &Option<ZArray>, name: &[u8]) -> Option<i64> {
-    o.as_ref().and_then(|a| a.query_str(name, to_long))
-}
+impl Ctx {
+    fn option<T>(&self, name: &[u8], read: impl FnOnce(&Zval) -> T) -> Option<T> {
+        match self.options.as_ref()? {
+            Zval::Arr(a) => a.query_str(name, read),
+            Zval::Ref(r) => match r.get() {
+                Zval::Arr(a) => a.query_str(name, read),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 
-/// `FETCH_DOUBLE_OPTION`
-fn opt_double(o: &Option<ZArray>, name: &[u8]) -> Option<f64> {
-    o.as_ref().and_then(|a| a.query_str(name, to_double))
-}
-
-/// `FETCH_STRING_OPTION`/`FETCH_STR_OPTION`: a non-string entry is not set.
-fn opt_str(o: &Option<ZArray>, name: &[u8]) -> Option<ZStr> {
-    match o.as_ref().and_then(|a| a.get_str(name)).map(|v| v.deref()) {
-        Some(Zval::Str(s)) => Some(s),
-        _ => None,
+    /// `FETCH_STRING_OPTION`/`FETCH_STR_OPTION`: a non-string entry is not set.
+    fn opt_str(&self, name: &[u8]) -> Option<ZStr> {
+        match self.option(name, Zval::deref)? {
+            Zval::Str(s) => Some(s),
+            _ => None,
+        }
     }
 }
 
@@ -383,16 +388,10 @@ fn php_filter_email(_vm: &mut Vm, _ctx: &Ctx, value: &mut Zval) -> FilterResult 
 }
 
 fn php_filter_url(_vm: &mut Vm, _ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    // section 5 of rfc 1738: SAFE EXTRA NATIONAL PUNCTUATION RESERVED
-    let mut allowed = Vec::from(LOWALPHA);
-    allowed.extend_from_slice(HIALPHA);
-    allowed.extend_from_slice(DIGIT);
-    allowed.extend_from_slice(b"$-_.+");
-    allowed.extend_from_slice(b"!*'(),");
-    allowed.extend_from_slice(b"{}|\\^~[]`");
-    allowed.extend_from_slice(b"<>#%\"");
-    allowed.extend_from_slice(b";/?:@&=");
-    map_apply(value, &allowed);
+    // The combined RFC 1738 allowlist covers exactly 0x21 through 0x7e.
+    if let Zval::Str(s) = value {
+        *s = ZStr::new(s.iter().copied().filter(u8::is_ascii_graphic).collect());
+    }
     Ok(())
 }
 
@@ -498,8 +497,8 @@ fn parse_radix(s: &[u8], radix: u64) -> Option<i64> {
 }
 
 fn php_filter_int(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    let min_range = opt_long(&ctx.options, b"min_range");
-    let max_range = opt_long(&ctx.options, b"max_range");
+    let min_range = ctx.option(b"min_range", to_long);
+    let max_range = ctx.option(b"max_range", to_long);
     let Zval::Str(sv) = value else {
         return Ok(());
     };
@@ -588,7 +587,7 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
     let s = trim_default(sv.as_bytes());
 
     let mut dec_sep = b'.';
-    if let Some(d) = opt_str(&ctx.options, b"decimal") {
+    if let Some(d) = ctx.opt_str(b"decimal") {
         if d.len() != 1 {
             let f = vm.current_function_name();
             vm.value_error(format!(
@@ -598,7 +597,7 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
         }
         dec_sep = d.as_bytes()[0];
     }
-    let tsd_sep: ZStr = match opt_str(&ctx.options, b"thousand") {
+    let tsd_sep: ZStr = match ctx.opt_str(b"thousand") {
         Some(t) if t.is_empty() => {
             let f = vm.current_function_name();
             vm.value_error(format!("{f}(): \"thousand\" option must not be empty"));
@@ -607,8 +606,8 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
         Some(t) => t,
         None => ZStr::from_slice(b"',."),
     };
-    let min_range = opt_double(&ctx.options, b"min_range");
-    let max_range = opt_double(&ctx.options, b"max_range");
+    let min_range = ctx.option(b"min_range", to_double);
+    let max_range = ctx.option(b"max_range", to_double);
 
     // Rebuild the number with '.' as the decimal point, rejecting a thousands
     // separator that is not exactly between digit groups.
@@ -701,7 +700,7 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
 }
 
 fn php_filter_validate_regexp(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    let Some(regexp) = opt_str(&ctx.options, b"regexp") else {
+    let Some(regexp) = ctx.opt_str(b"regexp") else {
         let f = vm.current_function_name();
         vm.value_error(format!("{f}(): \"regexp\" option is missing"));
         return validation_failed(vm, ctx, value);
@@ -802,20 +801,17 @@ fn is_valid_ipv6_hostname(s: &[u8]) -> bool {
 }
 
 fn php_filter_validate_url(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    let old_len = match value {
-        Zval::Str(s) => s.len(),
-        _ => return Ok(()),
+    let Zval::Str(s) = value else {
+        return Ok(());
     };
-    // php_filter_validate_url first runs php_filter_url; a changed length means
-    // characters the RFC forbids, which is a validation failure
-    let _ = php_filter_url(vm, ctx, value);
-    match value {
-        Zval::Str(s) if s.len() == old_len => {}
-        _ => return validation_failed(vm, ctx, value),
+    // Validation fails if sanitizing would remove any byte. Check this
+    // before reading parser options, without building a sanitized buffer.
+    if !s.iter().all(u8::is_ascii_graphic) {
+        return validation_failed(vm, ctx, value);
     }
 
     // the default parser is "parse_url"; an unknown class name has no parser
-    let parser_is_parse_url = match opt_str(&ctx.options, b"uri_parser_class") {
+    let parser_is_parse_url = match ctx.opt_str(b"uri_parser_class") {
         None => true,
         Some(name) => {
             let name = name.as_bytes();
@@ -831,9 +827,6 @@ fn php_filter_validate_url(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
         }
     };
 
-    let Zval::Str(s) = value else {
-        return Ok(());
-    };
     let Some(u) = super::string::url_parse(s.as_bytes()) else {
         return validation_failed(vm, ctx, value);
     };
@@ -871,6 +864,8 @@ fn php_filter_validate_url(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
     {
         return validation_failed(vm, ctx, value);
     }
+    // filter_map_apply returns a fresh string even when all bytes survive.
+    *s = ZStr::from_slice(s);
     Ok(())
 }
 
@@ -1144,9 +1139,6 @@ fn php_filter_validate_ip(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRes
     };
     let s = sv.as_bytes();
     let is_v6 = s.contains(&b':');
-    if !is_v6 && !s.contains(&b'.') {
-        return validation_failed(vm, ctx, value);
-    }
     // both flags set means either format is fine
     let both = ctx.flags & IPV4 != 0 && ctx.flags & IPV6 != 0;
     if !both && ctx.flags & IPV4 != 0 && is_v6 {
@@ -1156,19 +1148,24 @@ fn php_filter_validate_ip(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRes
         return validation_failed(vm, ctx, value);
     }
 
+    let check_range = ctx.flags & (GLOBAL_RANGE | NO_PRIV_RANGE | NO_RES_RANGE) != 0;
     let mut ip = [0i32; 8];
-    let status = if is_v6 {
-        if !validate_ipv6(s, Some(&mut ip)) {
-            return validation_failed(vm, ctx, value);
-        }
+    let valid = if is_v6 {
+        validate_ipv6(s, check_range.then_some(&mut ip))
+    } else {
+        validate_ipv4(s, check_range.then_some(&mut ip))
+    };
+    if !valid {
+        return validation_failed(vm, ctx, value);
+    }
+    if !check_range {
+        return Ok(());
+    }
+    let (handled, global, reserved, private) = if is_v6 {
         ipv6_status(&ip)
     } else {
-        if !validate_ipv4(s, Some(&mut ip)) {
-            return validation_failed(vm, ctx, value);
-        }
         ipv4_status(&ip)
     };
-    let (handled, global, reserved, private) = status;
     if !handled {
         return Ok(()); // no special block
     }
@@ -1189,7 +1186,7 @@ fn php_filter_validate_mac(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
         return Ok(());
     };
     let input = sv.as_bytes();
-    let exp_separator = opt_str(&ctx.options, b"separator");
+    let exp_separator = ctx.opt_str(b"separator");
     if let Some(ref sep) = exp_separator
         && sep.len() != 1
     {
@@ -1227,10 +1224,7 @@ fn php_filter_validate_mac(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
 
 /// `php_filter_callback`
 fn php_filter_callback(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    let cb = ctx
-        .options
-        .as_ref()
-        .and_then(|a| a.query_int(0, Zval::clone));
+    let cb = ctx.options.as_ref().map(Zval::deref);
     if !cb.as_ref().is_some_and(|cb| vm.is_callable(cb, None)) {
         let f = vm.current_function_name();
         vm.type_error(format!("{f}(): Option must be a valid callback"));
@@ -1279,8 +1273,8 @@ fn apply_default_option(value: &mut Zval, ctx: &Ctx) {
     } else {
         matches!(value, Zval::Bool(false))
     };
-    if failed && let Some(d) = ctx.options.as_ref().and_then(|a| a.get_str(b"default")) {
-        *value = d.clone();
+    if failed && let Some(d) = ctx.option(b"default", Zval::clone) {
+        *value = d;
     }
 }
 
@@ -1313,11 +1307,13 @@ fn zval_filter(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) {
     }
 
     // convert_to_string
-    let Some(s) = vm.to_zstr(&value.deref()) else {
-        *value = Zval::Null;
-        return;
-    };
-    *value = Zval::Str(s);
+    if !matches!(value, Zval::Str(_)) {
+        let Some(s) = vm.to_zstr(value) else {
+            *value = Zval::Null;
+            return;
+        };
+        *value = Zval::Str(s);
+    }
     let copy_for_throwing = (ctx.flags & THROW_ON_FAILURE != 0).then(|| match value {
         Zval::Str(s) => s.clone(),
         _ => ZStr::empty(),
@@ -1377,7 +1373,7 @@ fn filter_call(
     mut filter_flags: i64,
     options_arg_num: usize,
 ) {
-    let mut options: Option<ZArray> = None;
+    let mut options = None;
     match filter_args_ht {
         None => {
             if filter != -1 {
@@ -1390,22 +1386,22 @@ fn filter_call(
             }
         }
         Some(ht) => {
-            if let Some(o) = ht.get_str(b"filter") {
-                filter = to_long(&o);
+            if let Some(id) = ht.query_str(b"filter", to_long) {
+                filter = id;
             }
-            if let Some(opt) = ht.query_str(b"options", Zval::deref) {
-                if filter != CALLBACK {
-                    if let Zval::Arr(a) = &opt {
-                        options = Some((**a).clone());
-                    }
-                } else {
-                    // FILTER_CALLBACK's options value is the callable itself
-                    options = Some(ZArray::from_entries(vec![(Key::Int(0), opt)]));
+            if let Some(opt) = ht.query_str(b"options", Zval::clone) {
+                if filter == CALLBACK {
+                    // The option itself is the callable, including array callables.
+                    options = Some(opt);
                     filter_flags = 0;
+                } else if matches!(opt, Zval::Arr(_))
+                    || matches!(&opt, Zval::Ref(r) if matches!(*r.borrow(), Zval::Arr(_)))
+                {
+                    options = Some(opt);
                 }
             }
-            if let Some(o) = ht.get_str(b"flags") {
-                filter_flags = to_long(&o);
+            if let Some(flags) = ht.query_str(b"flags", to_long) {
+                filter_flags = flags;
                 if filter_flags & (REQUIRE_ARRAY | FORCE_ARRAY) == 0 {
                     filter_flags |= REQUIRE_SCALAR;
                 }
@@ -1473,7 +1469,7 @@ fn filter_call(
     }
     if filter_flags & FORCE_ARRAY != 0 {
         let tmp = std::mem::replace(filtered, Zval::Null);
-        *filtered = Zval::arr(ZArray::from_list(vec![tmp]));
+        *filtered = Zval::arr(ZArray::from_exact_values(std::iter::once(tmp)));
     }
 }
 
@@ -1509,7 +1505,7 @@ fn filter_array_handler(
         let mut nval = crate::array::unref_copy(&tmp);
         let elm = elm.deref();
         let (ht, long) = match &elm {
-            Zval::Arr(a) => (Some((**a).clone()), 0),
+            Zval::Arr(a) => (Some(a.as_ref()), 0),
             other => {
                 let id = to_long(other);
                 if !id_exists(id) {
@@ -1519,7 +1515,7 @@ fn filter_array_handler(
                 (None, id)
             }
         };
-        filter_call(vm, &mut nval, -1, ht.as_ref(), long, REQUIRE_SCALAR, 2);
+        filter_call(vm, &mut nval, -1, ht, long, REQUIRE_SCALAR, 2);
         if vm.exception.is_some() {
             return None;
         }
@@ -1600,8 +1596,8 @@ fn filter_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     } else {
         FILTER_DEFAULT
     };
-    let (filter_args_ht, filter_args_long) = match arg(a, 3).deref() {
-        Zval::Arr(arr) => (Some((*arr).clone()), 0),
+    let (filter_args_ht, filter_args_long) = match arg(a, 3) {
+        Zval::Arr(arr) => (Some(arr), 0),
         v => (None, to_long(&v)),
     };
 
@@ -1656,7 +1652,7 @@ fn filter_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm,
         &mut ret,
         filter,
-        filter_args_ht.as_ref(),
+        filter_args_ht.as_deref(),
         filter_args_long,
         REQUIRE_SCALAR,
         4,
@@ -1670,8 +1666,8 @@ fn filter_var(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     } else {
         FILTER_DEFAULT
     };
-    let (filter_args_ht, filter_args_long) = match arg(a, 2).deref() {
-        Zval::Arr(arr) => (Some((*arr).clone()), 0),
+    let (filter_args_ht, filter_args_long) = match arg(a, 2) {
+        Zval::Arr(arr) => (Some(arr), 0),
         v => (None, to_long(&v)),
     };
     if !id_exists(filter) {
@@ -1684,7 +1680,7 @@ fn filter_var(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm,
         &mut ret,
         filter,
-        filter_args_ht.as_ref(),
+        filter_args_ht.as_deref(),
         filter_args_long,
         REQUIRE_SCALAR,
         3,
@@ -1697,8 +1693,8 @@ fn filter_input_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (op_ht, op_long) = if !has_arg(a, 1) {
         (None, FILTER_DEFAULT)
     } else {
-        match arg(a, 1).deref() {
-            Zval::Arr(arr) => (Some((*arr).clone()), 0),
+        match arg(a, 1) {
+            Zval::Arr(arr) => (Some(arr), 0),
             v => (None, to_long(&v)),
         }
     };
@@ -1716,7 +1712,7 @@ fn filter_input_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(input)) = input else {
         return Zval::Null;
     };
-    filter_array_handler(vm, &input, op_ht.as_ref(), op_long, add_empty).unwrap_or(Zval::Null)
+    filter_array_handler(vm, &input, op_ht.as_deref(), op_long, add_empty).unwrap_or(Zval::Null)
 }
 
 fn filter_var_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1726,8 +1722,8 @@ fn filter_var_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (op_ht, op_long) = if !has_arg(a, 1) {
         (None, FILTER_DEFAULT)
     } else {
-        match arg(a, 1).deref() {
-            Zval::Arr(arr) => (Some((*arr).clone()), 0),
+        match arg(a, 1) {
+            Zval::Arr(arr) => (Some(arr), 0),
             v => (None, to_long(&v)),
         }
     };
@@ -1737,7 +1733,7 @@ fn filter_var_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.warn(format!("{f}(): Unknown filter with ID {op_long}"));
         return Zval::Bool(false);
     }
-    filter_array_handler(vm, &input, op_ht.as_ref(), op_long, add_empty).unwrap_or(Zval::Null)
+    filter_array_handler(vm, &input, op_ht.as_deref(), op_long, add_empty).unwrap_or(Zval::Null)
 }
 
 fn filter_list(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
