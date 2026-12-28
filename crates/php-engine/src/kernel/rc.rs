@@ -56,6 +56,38 @@ pub(crate) struct KernelWeak<T> {
     _marker: PhantomData<RcInner<T>>,
 }
 
+/// Unpublished storage. A large payload can stay in its original owner
+/// through allocation and move directly into the reserved slot.
+pub(crate) struct RcSlot<T>(NonNull<RcInner<T>>);
+
+impl<T> Drop for RcSlot<T> {
+    fn drop(&mut self) {
+        // SAFETY: the slot has no initialized fields or published handles.
+        unsafe { free_rc_inner(self.0) };
+    }
+}
+
+impl<T> RcSlot<T> {
+    #[inline(always)]
+    pub(crate) fn write(self, value: T) -> KernelRc<T> {
+        let ptr = self.0;
+        // SAFETY: reserve_on acquired aligned storage for one RcInner<T>.
+        // Transfer it to the first strong owner after initializing all fields.
+        unsafe {
+            ptr.as_ptr().write(RcInner {
+                strong: Cell::new(1),
+                weak: Cell::new(1),
+                value,
+            });
+        }
+        std::mem::forget(self);
+        KernelRc {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
 impl<T> KernelRc<T> {
     #[inline]
     pub(crate) fn new(value: T) -> Self {
@@ -66,24 +98,18 @@ impl<T> KernelRc<T> {
     /// when separating an existing owner. Always acquire fresh storage.
     #[inline(always)]
     pub(crate) fn new_on(value: T, heap: Option<&HeapAccounting>) -> Self {
+        Self::reserve_on(heap).write(value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve_on(heap: Option<&HeapAccounting>) -> RcSlot<T> {
         assert!(
             align_of::<RcInner<T>>() <= 8,
             "KernelRc requires align <= 8"
         );
         let bytes = size_of::<RcInner<T>>();
         let (raw, _bin, _cap) = unsafe { alloc_storage_from::<true>(bytes, heap) };
-        let ptr = raw.cast::<RcInner<T>>();
-        unsafe {
-            ptr.as_ptr().write(RcInner {
-                strong: Cell::new(1),
-                weak: Cell::new(1),
-                value,
-            });
-        }
-        Self {
-            ptr,
-            _marker: PhantomData,
-        }
+        RcSlot(raw.cast())
     }
 
     #[inline(always)]
@@ -475,6 +501,25 @@ impl<T> Drop for KernelWeak<T> {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn unused_reservation_returns_the_slot_without_dropping_a_payload() {
+        struct Payload(Rc<Cell<usize>>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let slot = KernelRc::<Payload>::reserve_on(None);
+        let address = slot.0;
+        drop(slot);
+        let owner = KernelRc::reserve_on(None).write(Payload(drops.clone()));
+        assert_eq!(owner.ptr, address);
+        assert_eq!(drops.get(), 0);
+        drop(owner);
+        assert_eq!(drops.get(), 1);
+    }
 
     #[test]
     fn rc_strong_weak_and_make_mut_work() {

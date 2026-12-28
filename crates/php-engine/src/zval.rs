@@ -249,7 +249,7 @@ impl ZStr {
             *self = suffix.clone();
         } else if !suffix.is_empty() {
             let valid = self.is_valid_utf8() && suffix.is_valid_utf8();
-            self.0.extend_from_slice(suffix.as_bytes());
+            self.0.append_handle(&suffix.0);
             self.0.set_metadata(u8::from(valid));
         }
     }

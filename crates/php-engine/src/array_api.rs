@@ -114,7 +114,7 @@ impl ArrayStorage {
     pub(super) fn index_heap(&mut self) -> Option<crate::kernel::vec::IndexHeap> {
         match &self.inline.get_mut().data {
             ArrayData::Hash(_, index) => index.slab_heap(),
-            ArrayData::Packed(_) => None,
+            ArrayData::Packed(slots) => crate::kernel::vec::IndexHeap::from_packed(slots),
         }
     }
 

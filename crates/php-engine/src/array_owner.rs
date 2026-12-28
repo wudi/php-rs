@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 use super::ZArray;
 use crate::kernel::boxed::KernelBox;
 use crate::kernel::rc::{ChargedRc, KernelRc, KernelWeak, SlabCharged};
+use crate::kernel::vec::IndexHeap;
 use crate::mem::{self, HeapAccounting};
 
 // Preserve the PHP heap model's header charges independently of the
@@ -86,12 +87,10 @@ pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 impl ArrayHandle {
     #[inline]
     pub fn new(mut table: ZArray) -> Self {
-        // Mixed tables already have a probe buffer on this worker. Use
-        // its heap for both the header charge and the physical Rc slot.
-        match table.body.index_heap() {
-            Some(heap) => Self::new_on(heap.accounting(), || table),
-            None => Self::new_with(|| table),
-        }
+        // Reuse the packed slots' or probe buffer's worker for both
+        // the header charge and the physical Rc slot.
+        let heap = table.body.index_heap().unwrap_or_else(IndexHeap::current);
+        Self::new_on(heap.accounting(), || table)
     }
 
     #[inline]
@@ -114,7 +113,8 @@ impl ArrayHandle {
         let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
         let allocation = ArrayHeader::charge(heap);
         let table = build();
-        let owner = KernelRc::new_on(ArrayData { table, allocation }, Some(heap));
+        let slot = KernelRc::reserve_on(Some(heap));
+        let owner = slot.write(ArrayData { table, allocation });
         #[cfg(test)]
         observation.attach(KernelRc::as_ptr(&owner) as usize);
         Self(ChargedRc::new(owner))
@@ -376,12 +376,41 @@ mod tests {
     }
 
     #[test]
-    fn mixed_header_uses_current_charge_even_with_an_old_probe_buffer() {
+    fn packed_heap_tracks_the_allocation_across_growth_and_escape() {
+        use crate::array_storage::ArraySlot;
+
+        let limit = crate::kernel::heap::MAX_SMALL_SIZE / size_of::<ArraySlot<Zval>>();
+        let mut table = ZArray::new();
+        assert!(table.body.index_heap().is_none());
+        table.push(Zval::Null);
+        let heap = table.body.index_heap().unwrap();
+        mem::with_heap(|current| assert!(std::ptr::eq(heap.accounting(), current)));
+        table.remove_at(0);
+        assert!(table.body.index_heap().is_some());
+
+        let mut full = ZArray::from_list(vec![Zval::Null; limit]);
+        assert!(full.body.index_heap().is_some());
+        full.push(Zval::Null);
+        assert!(full.body.index_heap().is_none());
+        assert_eq!(ArrayHandle::new(full).len(), limit + 1);
+
+        let mut shared = ZArray::from_list(vec![Zval::Null]);
+        let _token = shared.escaping_bucket_token(0);
+        assert!(shared.body.index_heap().is_none());
+        assert_eq!(ArrayHandle::new(shared).len(), 1);
+    }
+
+    #[test]
+    fn headers_use_current_charges_even_with_old_array_storage() {
         use crate::array::Key;
-        for raw in [false, true] {
+        for (packed, raw) in [(true, false), (true, true), (false, false), (false, true)] {
             mem::reset_request();
             let mut table = ZArray::new();
-            table.set(Key::from("field"), Zval::Long(1));
+            if packed {
+                table.push(Zval::Long(1));
+            } else {
+                table.set(Key::from("field"), Zval::Long(1));
+            }
             assert!(table.body.index_heap().is_some());
             mem::reset_request();
             mem::calibrate();

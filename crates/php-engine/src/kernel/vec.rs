@@ -1257,15 +1257,38 @@ pub(crate) struct KernelU64Buf {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KernelU64Buf>() == 16);
 
-/// A thread-local allocator recovered before moving an index into a new
+/// A thread-local allocator recovered before moving storage into a new
 /// array. It carries no request epoch and cannot travel between workers.
 pub(crate) struct IndexHeap(NonNull<crate::mem::HeapAccounting>);
 
 impl IndexHeap {
     #[inline(always)]
+    pub(crate) fn current() -> Self {
+        crate::mem::with_heap(|heap| Self(NonNull::from(heap)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_packed(
+        slots: &crate::owned_vec::OwnedVec<crate::array_storage::ArraySlot<Zval>>,
+    ) -> Option<Self> {
+        type Slot = crate::array_storage::ArraySlot<Zval>;
+        const { assert!(align_of::<Slot>() <= 8) };
+        // Only Zval vectors can use the VM stack. Slot vectors grow
+        // monotonically, so their capacity identifies slab storage even
+        // after deleting the last element or growing within bin padding.
+        if !(1..=super::heap::MAX_SMALL_SIZE / size_of::<Slot>()).contains(&slots.capacity()) {
+            return None;
+        }
+        // SAFETY: the vector retains the slab throughout this lookup.
+        Some(Self(unsafe {
+            super::heap::packed_slab_accounting(slots.as_ptr().addr())
+        }))
+    }
+
+    #[inline(always)]
     pub(crate) fn accounting(&self) -> &crate::mem::HeapAccounting {
-        // SAFETY: only a slab header can supply this pointer. Its accounting
-        // key has no destructor and outlives every index on this thread.
+        // SAFETY: both constructors point to the same destructor-free
+        // accounting key, which outlives every array on this thread.
         unsafe { self.0.as_ref() }
     }
 }

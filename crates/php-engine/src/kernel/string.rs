@@ -236,22 +236,22 @@ impl CountedString<'_> {
         #[inline(never)]
         unsafe fn free_last(ptr: NonNull<PhpStringHeader>) {
             // SAFETY: the last non-static owner still holds the allocation.
-            let header = unsafe { ptr.as_ref() };
-            if header.bin == BUFFER_BIN {
+            let bin = unsafe { ptr.as_ref().bin };
+            if (bin as usize) < NUM_BINS {
+                // SAFETY: the bin alone identifies the physical slot. Slab
+                // strings have no individual request charge or size prefix.
+                unsafe { super::heap::free_slab(ptr.cast(), bin) };
+            } else if bin == BUFFER_BIN {
                 // SAFETY: from_buffer stored the Box pointer with the header
                 // at offset zero. This is its last strong owner.
                 unsafe { drop(Box::from_raw(ptr.cast::<BufferedString>().as_ptr())) };
-                return;
-            }
-            if header.bin == LARGE_BIN {
+            } else {
+                debug_assert_eq!(bin, LARGE_BIN);
                 // SAFETY: only alloc_large_string produces this tag. Its
                 // prefix records the complete aligned allocation size.
                 let base = unsafe { ptr.cast::<u8>().sub(LARGE_PREFIX) };
                 let total = unsafe { base.cast::<usize>().read() };
                 unsafe { free_bytes(base, LARGE_BIN, total) };
-            } else {
-                // SAFETY: this is the last counted owner of a slab slot.
-                unsafe { free_bytes(ptr.cast(), header.bin, HEADER_SIZE + header.cap as usize) };
             }
         }
 
@@ -259,10 +259,12 @@ impl CountedString<'_> {
         crate::vm_profile::count(|c| &c.string_drops);
         let header = self.0.header();
         let remaining = header.rc.get() - 1;
-        header.rc.set(remaining);
         if remaining == 0 {
-            // SAFETY: this consumed the last count of a non-static string.
+            // Strings have no weak observers. The free list immediately
+            // overwrites the count on the last slab release.
             unsafe { free_last(self.0.ptr) };
+        } else {
+            header.rc.set(remaining);
         }
     }
 }
@@ -454,16 +456,25 @@ impl StringHandle {
         Self::alloc_with_spans(left, right, 0, None)
     }
 
+    // A static or transferred prefix has no slab. On a detach the suffix
+    // can still supply the allocator, just as for a fresh concatenation.
+    #[inline(always)]
+    fn concat_source<'a>(&'a self, suffix: Option<&'a Self>) -> Option<&'a Self> {
+        if (self.header().bin as usize) < NUM_BINS {
+            Some(self)
+        } else {
+            suffix
+        }
+    }
+
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        // A permanent prefix has no slab. The other operand can still
-        // supply the worker's allocator without a thread-local lookup.
-        let source = if (left.header().bin as usize) < NUM_BINS {
-            left
-        } else {
-            right
-        };
-        Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, Some(source))
+        Self::alloc_with_spans(
+            left.as_bytes(),
+            right.as_bytes(),
+            0,
+            left.concat_source(Some(right)),
+        )
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -650,17 +661,22 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, suffix: &[u8]) {
-        self.append(suffix, false);
+        self.append(suffix, false, None);
+    }
+
+    #[inline]
+    pub(crate) fn append_handle(&mut self, suffix: &Self) {
+        self.append(suffix.as_bytes(), false, Some(suffix));
     }
 
     /// Concat requests exact growth for memory-limit accounting.
     #[inline]
     pub(crate) fn extend_exact(&mut self, suffix: &[u8]) {
-        self.append(suffix, true);
+        self.append(suffix, true, None);
     }
 
     #[inline]
-    fn append(&mut self, suffix: &[u8], exact: bool) {
+    fn append(&mut self, suffix: &[u8], exact: bool, owner: Option<&Self>) {
         if suffix.is_empty() {
             return;
         }
@@ -672,7 +688,12 @@ impl StringHandle {
         if let Err(capacity) = self.prepare_in_place(new_len, exact) {
             // Initialize both spans before releasing the old owner. The
             // suffix may borrow another view of the same string.
-            *self = Self::alloc_with_spans(self.as_bytes(), suffix, capacity, Some(self));
+            *self = Self::alloc_with_spans(
+                self.as_bytes(),
+                suffix,
+                capacity,
+                self.concat_source(owner),
+            );
             return;
         }
         if let Some(owner) = self.exclusive_buffer() {
@@ -869,6 +890,25 @@ mod tests {
     }
 
     #[test]
+    fn detached_append_uses_a_slab_suffix_with_a_non_slab_prefix() {
+        let suffix = StringHandle::from_slice(b"\0end");
+        for prefix in [
+            StringHandle::static_byte(b'x'),
+            StringHandle::new(b"prefix".to_vec()),
+        ] {
+            let count = prefix.rc_count();
+            let mut result = prefix.clone();
+            let source = result.concat_source(Some(&suffix)).unwrap();
+            assert!(StringHandle::ptr_eq(source, &suffix));
+            let expected = [prefix.as_bytes(), suffix.as_bytes()].concat();
+            result.append_handle(&suffix);
+            assert_eq!(result.as_bytes(), expected);
+            assert_eq!(suffix.rc_count(), 1);
+            assert_eq!(prefix.rc_count(), count);
+        }
+    }
+
+    #[test]
     fn detached_append_keeps_aliased_bytes_and_invalidates_content_metadata() {
         let _request = crate::RequestGuard::begin();
         for original in [
@@ -882,7 +922,11 @@ mod tests {
                 let suffix = original.as_bytes();
                 let expected = suffix.repeat(2);
                 let hash = original.cached_hash();
-                result.append(suffix, exact);
+                if exact {
+                    result.extend_exact(suffix);
+                } else {
+                    result.append_handle(&original);
+                }
                 assert_eq!(result.as_bytes(), expected);
                 assert_eq!(original.as_bytes(), &expected[..suffix.len()]);
                 assert_eq!(original.cached_hash(), hash);

@@ -160,6 +160,10 @@ impl RequestHeap {
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
+        // Packed vectors expose a slice of their slot, whose borrow does
+        // not include the chunk header. Retain the allocation's provenance
+        // for the independent header lookup in packed_slab_accounting.
+        raw.expose_provenance();
         unsafe {
             (raw as *mut ChunkHeader).write(ChunkHeader {
                 heap: self as *mut RequestHeap,
@@ -315,6 +319,15 @@ unsafe fn chunk_header(ptr: NonNull<u8>) -> ChunkHeader {
     unsafe { *base.cast::<ChunkHeader>() }
 }
 
+/// SAFETY: address must belong to a live packed slab on this thread.
+#[inline(always)]
+pub(super) unsafe fn packed_slab_accounting(address: usize) -> NonNull<crate::mem::HeapAccounting> {
+    let base = ptr::with_exposed_provenance::<ChunkHeader>(address & !(CHUNK_SIZE - 1));
+    // SAFETY: carve_chunk_bytes exposed the aligned allocation and wrote
+    // the worker's destructor-free accounting pointer before handing it out.
+    unsafe { NonNull::new_unchecked((*base).accounting.cast_mut()) }
+}
+
 /// SAFETY: when the tag identifies a slab, the pointer must refer to
 /// a live slot on this thread. Other storage has no chunk header.
 #[inline(always)]
@@ -442,16 +455,22 @@ pub(crate) unsafe fn free_bytes(ptr: NonNull<u8>, bin: u8, cap: usize) {
 #[inline(always)]
 pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
     if bin != LARGE_BIN {
-        let b = bin as usize;
-        let heap = unsafe { chunk_header(ptr).heap };
-        if !heap.is_null() {
-            unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
-        } else {
-            free_retired_slot();
-        }
-        return;
+        unsafe { free_slab(ptr, bin) };
+    } else {
+        unsafe { free_large(ptr, cap) };
     }
-    unsafe { free_large(ptr, cap) }
+}
+
+/// SAFETY: ptr must own a live slot of this bin on the current thread.
+#[inline(always)]
+pub(super) unsafe fn free_slab(ptr: NonNull<u8>, bin: u8) {
+    debug_assert!((bin as usize) < NUM_BINS);
+    let heap = unsafe { chunk_header(ptr).heap };
+    if !heap.is_null() {
+        unsafe { (*heap).free_bin(ptr.as_ptr(), bin as usize) };
+    } else {
+        free_retired_slot();
+    }
 }
 
 #[cold]
