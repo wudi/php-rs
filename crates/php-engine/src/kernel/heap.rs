@@ -94,6 +94,9 @@ struct Bin {
     live: usize,
 }
 
+// Keep each free-list head and count within two machine words.
+const _: () = assert!(size_of::<Bin>() == 2 * size_of::<usize>());
+
 struct RequestHeap {
     bins: [Bin; NUM_BINS],
     bump_cur: [*mut u8; NUM_BINS],

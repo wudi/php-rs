@@ -124,7 +124,9 @@ impl HeapAccounting {
             let before = self.values[SMALL_BYTES_I].get();
             let after = before.wrapping_add(ch);
             self.values[SMALL_BYTES_I].set(after);
-            let peak_ok = ch != 0 && after != 0 && after <= self.fast_peak_small.get();
+            // One unsigned range check for 1..=fast_peak_small. A zero
+            // threshold still forces the full peak calculation.
+            let peak_ok = ch != 0 && after.wrapping_sub(1) < self.fast_peak_small.get();
             if peak_ok && !small_crosses_page(after, ch) {
                 return;
             }
@@ -188,15 +190,11 @@ impl HeapAccounting {
         if req <= MAX_SMALL {
             let ch = req.div_ceil(SMALL_SCALE);
             let before = self.values[SMALL_BYTES_I].get();
-            if ch <= before {
-                let after = before - ch;
-                self.values[SMALL_BYTES_I].set(after);
-                if small_crosses_page(before, ch) {
-                    let free = self.values[FREE_PAGES_I].get();
-                    self.values[FREE_PAGES_I].set(free.wrapping_add(1));
-                }
-            } else {
-                self.values[SMALL_BYTES_I].set(0);
+            self.values[SMALL_BYTES_I].set(before.saturating_sub(ch));
+            // A clamped debit releases no page in the heap model.
+            if small_crosses_page(before, ch) && ch <= before {
+                let free = self.values[FREE_PAGES_I].get();
+                self.values[FREE_PAGES_I].set(free.wrapping_add(1));
             }
             if let AllocationIdentity::Physical(tail) = self.tail.get()
                 && tail.get() == ptr
@@ -905,6 +903,24 @@ mod tests {
                     usize::from(small_crosses_page(total, charge)),
                     pages_for(total) - pages_for(total - charge)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn clamped_small_frees_do_not_return_a_page() {
+        let heap = init_heap_accounting();
+        let epoch = heap.request_epoch();
+        for raw in [false, true] {
+            let size = 128;
+            let charge = charged(size, raw);
+            for before in [0, 1, charge - 1, charge, charge + 1] {
+                let mut model = Model::new();
+                model.values[SMALL_BYTES_I] = before;
+                heap.store(&model);
+                heap.note_tracked_buffer_free_on(epoch, 1, size, raw);
+                model.note_free_kind(size, raw, 1.into());
+                assert_eq!(heap.snapshot().values, model.values);
             }
         }
     }

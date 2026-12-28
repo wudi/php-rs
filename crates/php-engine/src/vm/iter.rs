@@ -345,50 +345,18 @@ impl Vm<'_> {
                     return;
                 }
                 if native && Self::is_generator(&o) {
-                    // generator_get_iterator: by-ref iteration needs the
-                    // generator function itself to yield by reference
-                    if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
-                        self.throw_error(
-                            "Exception",
-                            "You can only iterate a generator by-reference if it declared that it yields by-reference",
-                        );
+                    let Some((h, state)) = self.rewind_foreach_generator(&o, by_ref) else {
                         return;
-                    }
-                    // rewind is legal while the generator is still at its first
-                    // yield; `advanced` is set only by next/send/throw
-                    if Self::gen_state(&o) == GenState::Finished {
-                        self.throw_error(
-                            "Exception",
-                            "Cannot traverse an already closed generator",
-                        );
-                        return;
-                    }
-                    let h = IterHandle::take();
-                    if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced_peek(&o)
-                    {
-                        self.throw_error(
-                            "Exception",
-                            "Cannot rewind a generator that was already run",
-                        );
-                        return;
-                    }
-                    self.gen_ensure_initialized(&o);
-                    if self.exception.is_some() {
-                        return;
-                    }
-                    if Self::gen_state(&o) == GenState::Finished {
+                    };
+                    if state == GenState::Finished {
                         self.frames[fi].ip = op.jmp;
                         return;
                     }
-                    self.set_iter(
-                        fi,
-                        slot,
-                        FeIter::Gen {
-                            obj: o,
-                            first: true,
-                            h,
-                        },
-                    );
+                    self.set_iter_with(fi, slot, || FeIter::Gen {
+                        obj: o,
+                        first: true,
+                        h,
+                    });
                     return;
                 }
                 if native && crate::builtins::classobj::is_weakmap(&o) {
@@ -458,7 +426,10 @@ impl Vm<'_> {
                     );
                     return;
                 }
-                if o.ce().is_subclass_of_name(b"traversable") {
+                // Iterator already implies Traversable. Keep native prechecks
+                // ahead of both direct and aggregate iterator setup.
+                let direct = o.ce().is_subclass_of_name(b"iterator");
+                if direct || o.ce().is_subclass_of_name(b"traversable") {
                     // `date_object_period_get_iterator`: no by-reference iteration
                     if native
                         && by_ref
@@ -507,54 +478,29 @@ impl Vm<'_> {
                     if native && crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
                         return;
                     }
-                    let Some(it) = self.get_iterator(&o) else {
+                    let resolved = if direct {
+                        Some(o.clone())
+                    } else {
+                        self.resolve_non_iterator(o.clone())
+                    };
+                    let Some(it) = resolved else {
                         return;
                     };
                     // An aggregate may return an iterator of a different class.
                     let native = it.ce().has_internal_handlers;
-                    // generator_get_iterator: a generator must declare
-                    // by-reference yields to be iterated by reference
                     if native && Self::is_generator(&it) {
-                        if by_ref && !Self::gen_yields_by_ref(&it) {
-                            self.throw_error(
-                                "Exception",
-                                "You can only iterate a generator by-reference if it declared that it yields by-reference",
-                            );
+                        let Some((h, state)) = self.rewind_foreach_generator(&it, by_ref) else {
                             return;
-                        }
-                        if Self::gen_state(&it) == GenState::Finished {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot traverse an already closed generator",
-                            );
-                            return;
-                        }
-                        // generator_get_iterator allocates before rewind
-                        // can resume the generator and create its first value.
-                        let h = IterHandle::take();
-                        if Self::gen_state(&it) != GenState::Created
-                            && Self::gen_mark_advanced_peek(&it)
-                        {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot rewind a generator that was already run",
-                            );
-                            return;
-                        }
-                        self.gen_ensure_initialized(&it);
-                        if Self::gen_state(&it) == GenState::Finished {
+                        };
+                        if state == GenState::Finished {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
-                        self.set_iter(
-                            fi,
-                            slot,
-                            FeIter::Gen {
-                                obj: it,
-                                first: true,
-                                h,
-                            },
-                        );
+                        self.set_iter_with(fi, slot, || FeIter::Gen {
+                            obj: it,
+                            first: true,
+                            h,
+                        });
                         return;
                     }
                     if native && crate::builtins::classes::native_iter_spl_array(&it) {
@@ -619,15 +565,11 @@ impl Vm<'_> {
                     if self.exception.is_some() {
                         return;
                     }
-                    self.set_iter(
-                        fi,
-                        slot,
-                        FeIter::Iter {
-                            obj: it,
-                            first: true,
-                            h,
-                        },
-                    );
+                    self.set_iter_with(fi, slot, || FeIter::Iter {
+                        obj: it,
+                        first: true,
+                        h,
+                    });
                     return;
                 }
                 // plain object: visible properties
@@ -830,45 +772,55 @@ impl Vm<'_> {
         let Operand::Tmp(slot) = op.op1 else {
             return false;
         };
-        let pos = {
-            let iters = self.frames[fi].iters();
-            if iters.last().is_some_and(|(s, _)| *s == slot) {
-                iters.len() - 1
-            } else if let Some(p) = iters.iter().rposition(|(s, _)| *s == slot) {
-                p
-            } else {
-                self.frames[fi].ip = op.jmp;
-                return true;
-            }
+        let frame = &mut self.frames[fi];
+        let Some(cold) = frame.cold.as_deref_mut() else {
+            frame.ip = op.jmp;
+            return true;
         };
+        let iters = &mut cold.iters;
+        let Some(pos) = iters.iter().rposition(|(s, _)| *s == slot) else {
+            frame.ip = op.jmp;
+            return true;
+        };
+        let cursor = &mut iters[pos].1;
         if op.code == Opcode::FeFetchR {
             let want_key = !op.result.is_unused();
-            if let Some(cold) = self.frames[fi].cold.as_deref_mut()
-                && let FeIter::Arr { arr, pos: idx } = &mut cold.iters[pos].1
-            {
-                let Some((next, key, value)) = arr.next_valid_entry(*idx, want_key) else {
-                    self.frames[fi].ip = op.jmp;
-                    return true;
-                };
-                *idx = next;
-                return self.store_foreach_value(fi, op, key, value);
-            }
-            if let Some(cold) = self.frames[fi].cold.as_deref_mut()
-                && let FeIter::SplArr {
+            match cursor {
+                FeIter::Arr { arr, pos: idx } => {
+                    let Some((next, key, value)) = arr.next_valid_entry(*idx, want_key) else {
+                        frame.ip = op.jmp;
+                        return true;
+                    };
+                    *idx = next;
+                    return self.store_foreach_value(fi, op, key, value);
+                }
+                FeIter::SplArr {
                     obj,
                     by_ref: false,
                     first,
                     ..
-                } = &mut cold.iters[pos].1
-                && let Some(entry) =
-                    crate::builtins::spl_array::try_fetch_array(obj, first, want_key)
-            {
-                let Some((key, value)) = entry else {
-                    self.frames[fi].ip = op.jmp;
-                    return true;
-                };
-                return self.store_foreach_value(fi, op, key, value);
+                } => {
+                    if let Some(entry) =
+                        crate::builtins::spl_array::try_fetch_array(obj, first, want_key)
+                    {
+                        let Some((key, value)) = entry else {
+                            frame.ip = op.jmp;
+                            return true;
+                        };
+                        return self.store_foreach_value(fi, op, key, value);
+                    }
+                }
+                FeIter::Gen { obj, first, .. } if *first => {
+                    if let Some((key, value)) = Self::gen_first_buffered(obj, want_key) {
+                        *first = false;
+                        self.store_foreach_value(fi, op, key, value);
+                        // Preserve the first fetch's normal event boundary.
+                        return false;
+                    }
+                }
+                _ => {}
             }
+            // Parked advancement needs a shared borrow of the VM.
             if let FeIter::Gen {
                 obj, first: false, ..
             } = &self.frames[fi].iters()[pos].1
@@ -914,11 +866,17 @@ impl Vm<'_> {
             }
         }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
-        // the iterator may have been freed by user code (rare): reinsert by slot
+        // Reentry may have moved or removed the reserved slot.
         let iters = &mut self.frames[fi].cold_mut().iters;
-        match iters.iter().position(|(s, _)| *s == slot) {
-            Some(p) => iters[p].1 = it,
-            None => iters.push((slot, it)),
+        if let Some((id, cursor @ FeIter::Fetching)) = iters.get_mut(pos)
+            && *id == slot
+        {
+            *cursor = it;
+        } else {
+            match iters.iter().position(|(s, _)| *s == slot) {
+                Some(p) => iters[p].1 = it,
+                None => iters.push((slot, it)),
+            }
         }
         let Some((k, v)) = item else {
             if self.exception.is_none() {
