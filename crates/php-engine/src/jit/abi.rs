@@ -2371,23 +2371,25 @@ pub(super) struct ClosureTail {
 }
 
 impl ClosureTail {
-    /// The closure SEND has already committed. Keep the same pending call
-    /// for a plain CV and only borrow the VM again for a unary transform.
-    /// Return whether the final SEND needs an allocation event check.
-    #[inline]
-    fn send(&self, vm: &mut Vm<'_>, fi: usize) -> Option<bool> {
-        let frame = &mut vm.frames[fi];
-        let call = frame.calls.last_mut()?;
+    /// Evaluate only the non-reentrant subset of a positional SEND. A
+    /// rejected tail leaves the closure accepted by the preceding SEND.
+    #[inline(always)]
+    fn argument(
+        &self,
+        vm: &Vm<'_>,
+        fi: usize,
+        target: &crate::func::Func,
+        index: usize,
+    ) -> Option<Zval> {
+        let frame = &vm.frames[fi];
         let value = &frame.slots[self.cv as usize];
-        if call.func.arg_by_ref(call.args.len())
+        if target.arg_by_ref(index)
             || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
         {
             return None;
         }
         let Some((builtin, tmp)) = self.transform else {
-            let grow = call.args.len() == call.args.capacity();
-            call.args.push(crate::kernel::vec::clone_slot(value));
-            return Some(grow);
+            return Some(crate::kernel::vec::clone_slot(value));
         };
         if !frame.slots[tmp as usize].is_undef()
             || vm.sandbox.is_some()
@@ -2395,10 +2397,19 @@ impl ClosureTail {
         {
             return None;
         }
-        let value = &vm.frames[fi].slots[self.cv as usize];
-        let result = vm.eval_fast_fused_builtin(builtin, &[value])?;
-        vm.frames[fi].calls.last_mut().unwrap().args.push(result);
-        Some(true)
+        vm.eval_fast_fused_builtin(builtin, &[value])
+    }
+
+    /// A pending call may already own earlier arguments. Report whether
+    /// the last push could grow its buffer, or leave SEND to the VM.
+    #[inline(never)]
+    fn send_pending(&self, vm: &mut Vm<'_>, fi: usize) -> Option<bool> {
+        let pending = vm.frames[fi].calls.last()?;
+        let value = self.argument(vm, fi, &pending.func, pending.args.len())?;
+        let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
+        let grow = args.len() == args.capacity();
+        args.push(value);
+        Some(grow)
     }
 }
 
@@ -2487,31 +2498,39 @@ pub(super) extern "C" fn jit_send_closure(
         }
     }
     let send = ip + 1 + site.captures.len();
-    let call = frame.calls.last_mut().unwrap();
-    // A pinned builtin always starts with this SEND. Fill the first slot
-    // before publishing the buffer, using Call::reserve_builtin_args' size.
-    // A VM stack reservation cannot charge the request or invoke PHP.
-    if let Some(target) = &site.target
+    // A pinned builtin starts with an empty argument list. Fill both
+    // slots in one stack reservation and publish it before polling events.
+    // The unary evaluator only borrows the VM and cannot call PHP.
+    let tail = site.tail.as_ref();
+    debug_assert!(tail.is_none() || site.invoke.is_some());
+    let tail_growth = if let Some(target) = &site.target
         && let Some(mut values) =
             crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
     {
-        debug_assert_eq!(call.args.capacity(), 0);
         values.push(Zval::Obj(closure));
+        let growth = tail.and_then(|t| {
+            values.push(t.argument(vm, fi, target, 1)?);
+            Some(false)
+        });
+        let call = vm.frames[fi].calls.last_mut().unwrap();
+        debug_assert_eq!(call.args.capacity(), 0);
         call.args = crate::value_buffer::ValueBuffer::from_values(values);
+        growth
     } else {
+        let call = frame.calls.last_mut().unwrap();
         let grow = call.args.len() == call.args.capacity();
         call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
         if grow && vm.jit_has_pending_events() {
             return finish_committed_op(vm, fi, send);
         }
-    }
+        tail.and_then(|t| t.send_pending(vm, fi))
+    };
     #[cfg(test)]
     super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
     if let Some((call_ip, call)) = &site.invoke {
-        if let Some(tail) = &site.tail {
-            // The closure is already owned by the pending call. A guard
-            // failure resumes at the following argument, never at DECLARE.
-            let Some(may_allocate) = tail.send(vm, fi) else {
+        if let Some(tail) = tail {
+            // Both paths have published the closure, even on a tail miss.
+            let Some(grew) = tail_growth else {
                 return SlowOpResult {
                     next_ip: send + 1,
                     status: 0,
@@ -2519,7 +2538,7 @@ pub(super) extern "C" fn jit_send_closure(
             };
             #[cfg(test)]
             super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
-            if may_allocate && vm.jit_has_pending_events() {
+            if (grew || tail.transform.is_some()) && vm.jit_has_pending_events() {
                 return finish_committed_op(vm, fi, call_ip - 1);
             }
         }
@@ -3617,14 +3636,12 @@ unsafe fn run_direct_frame(
         && vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
         && let Some(fast_fn) = jit.fast_method_entry(scope_id)
     {
-        // A new VM starts with Null. Preserve that sentinel for its
-        // caller, but keep Undef as the child's interpreter result.
-        let saved_nested = if matches!(vm.nested_ret, Zval::Null) {
-            vm.nested_ret = Zval::Undef;
-            Zval::Null
-        } else {
-            Zval::Undef
-        };
+        // Only the two empty sentinels can reach this path. Carry one
+        // bit across native entry instead of keeping a saved owner live.
+        let restore_null = matches!(vm.nested_ret, Zval::Null);
+        if restore_null {
+            std::mem::forget(std::mem::take(&mut vm.nested_ret));
+        }
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -3633,6 +3650,11 @@ unsafe fn run_direct_frame(
             entry as usize,
             &mut timeout_countdown,
         );
+        let saved_nested = if restore_null {
+            Zval::Null
+        } else {
+            Zval::Undef
+        };
         direct_frame_result(vm, child_fi, oa, saved_nested, outcome)
     } else {
         run_direct_fallback(vm, child_fi, oa, entry)
@@ -3676,10 +3698,13 @@ fn direct_frame_result(
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
             }
-            // The native result already owns its value. Restore the caller
-            // after reentrant destructors and only drop a live VM result.
-            if !saved_nested.is_undef() || !vm.nested_ret.is_undef() {
-                drop(std::mem::replace(&mut vm.nested_ret, saved_nested));
+            // Only reentrant execution can leave an interpreter result
+            // here. Restore the caller first, then retire any live owner.
+            let nested = std::mem::replace(&mut vm.nested_ret, saved_nested);
+            if nested.is_undef() {
+                std::mem::forget(nested);
+            } else {
+                drop(nested);
             }
             return value;
         }
@@ -5603,15 +5628,11 @@ fn commit_fetch(
     value: Zval,
     dst_is_tmp: bool,
 ) {
-    // A walk over objects can keep the CV's tag in place. The earlier
-    // can_release_slot guard proved the old handle is shared and buffered.
-    if let Zval::Obj(previous) = value_dst
-        && let Zval::Obj(next) = value
-    {
-        std::mem::replace(previous, next).drop_borrow();
-    } else {
-        replace_fetch_value(value_dst, value, dst_is_tmp);
-    }
+    // Install the whole slot in one move. The old owner is already
+    // guarded, so its release does not depend on the incoming tag. Only
+    // a reference bound to a CV needs a separate read of the referent.
+    let value = if dst_is_tmp { value } else { value.unref() };
+    release_guarded_slot(std::mem::replace(value_dst, value));
     if let Some(dst) = key_dst {
         overwrite_fetch_scalar(dst, key);
     }
@@ -5626,17 +5647,6 @@ fn overwrite_fetch_scalar(dst: &mut Zval, value: Zval) {
         Zval::Str(text) => drop(text),
         scalar => std::mem::forget(scalar),
     }
-}
-
-#[inline(always)]
-fn replace_fetch_value(value_dst: &mut Zval, value: Zval, dst_is_tmp: bool) {
-    // Transfer the whole slot first. Only a reference fetched into a CV
-    // needs a second write, before releasing the old owner and binding the key.
-    let old = std::mem::replace(value_dst, value);
-    if !dst_is_tmp && let Zval::Ref(reference) = value_dst {
-        *value_dst = reference.get();
-    }
-    release_guarded_slot(old);
 }
 
 /// The caller checked can_release_slot and has not run PHP since then.
