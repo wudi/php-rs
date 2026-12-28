@@ -189,14 +189,16 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if args.len() == 2
         && let [Zval::Arr(left), Zval::Arr(right)] = args.deref_prefix()
     {
-        let count = left.len() as u64 + right.len() as u64;
+        let left_len = left.len();
+        let right_len = right.len();
+        let count = left_len as u64 + right_len as u64;
         if count >= HT_MAX_SIZE {
             return merge_size_error(vm);
         }
-        if left.is_empty() && merge_preserves_keys(&right) {
+        if left_len == 0 && merge_preserves_keys(&right) {
             return Zval::Arr(right);
         }
-        if right.is_empty() && merge_preserves_keys(&left) {
+        if right_len == 0 && merge_preserves_keys(&left) {
             return Zval::Arr(left);
         }
         let mut out = ZArray::with_capacity(count as usize);
@@ -249,7 +251,7 @@ pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
     // can fill its final slot without entering the bulk unpack loop.
     if input.used() == 1
         && input.query_entry_at(0, |key, value| {
-            key.is_int() && out.push_reserved(|| crate::array::unref_copy(value))
+            key.is_int() && out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value))
         }) == Some(true)
     {
         return;
@@ -751,24 +753,29 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     if cb.is_null() {
         return Zval::Arr(a);
     }
-    // Only a multi-row packed transform needs a full Call for bulk
-    // evaluation. Other by-value closures can use their binding directly.
+    if !matches!(cb, Zval::Obj(_)) {
+        return map_call(vm, &cb, a);
+    }
+    // Binding a closure cannot reenter PHP. Reuse the live count for the
+    // bulk transform check and dispatch, but recount after general resolution.
+    let n = a.len();
     if let Some(callback) = vm.closure_callback(&cb, |body| {
-        matches!(
-            body.leaf_plan(),
-            crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
-        ) && a.len() > 1
+        n > 1
+            && matches!(
+                body.leaf_plan(),
+                crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+            )
             && a.is_packed()
-            && a.is_list()
+            && a.used() == n
     }) {
         // Direct closures have by-value parameters. A single bucket at
         // key zero needs neither a result builder nor a general Call.
-        if a.len() == 1
+        if n == 1
             && let Some(value) = indexed_argument(&a, 0)
         {
             return map_one(vm, &callback, a, value);
         }
-        return map_bound(vm, a, &callback);
+        return map_bound(vm, a, &callback, n);
     }
     map_call(vm, &cb, a)
 }
@@ -779,7 +786,8 @@ fn map_call(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     let Some(call) = prepare_cb(vm, cb) else {
         return Zval::Null;
     };
-    map_bound(vm, a, &vm.fixed_callback(&call))
+    let n = a.len();
+    map_bound(vm, a, &vm.fixed_callback(&call), n)
 }
 
 /// The dimension reader copies strings and integers directly and dereferences
@@ -796,9 +804,10 @@ fn packed_argument(a: &ZArray, position: usize) -> Option<Zval> {
     a.query_entry_at(position, |_, value| value.deref())
 }
 
-#[inline]
-fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zval {
-    let n = a.len();
+// Keep the general result builder and builtin evaluator off the stack
+// when a directly bound closure maps a single value.
+#[inline(never)]
+fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>, n: usize) -> Zval {
     if n == 0 {
         // PHP returns the input, including its next free integer key.
         return Zval::Arr(a);

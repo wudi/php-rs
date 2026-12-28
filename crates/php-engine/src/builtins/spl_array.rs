@@ -742,18 +742,34 @@ pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
 
 /// Read through the same live-bucket cursor as foreach. A deletion may
 /// expose a successor, but only next() advances the saved position.
+#[inline]
 fn current_bucket(vm: &mut Vm, o: &ZObj, need_key: bool) -> Option<(Zval, Zval)> {
     let pos = {
         let extra = o.extra.borrow();
         let d = array_data(&extra)?;
         let pos = d.cursor.initialized.then(|| d.cursor.position());
-        if let (Some(a), Some(pos)) = (d.direct_array(), pos) {
-            return a.cursor_entry(pos, false, need_key).1;
+        if let Some(pos) = pos {
+            if let Some(a) = d.direct_array() {
+                return a.cursor_entry(pos, false, need_key).1;
+            }
+            if let Some((_, entry)) = fetch_view(o, d, pos, false, need_key) {
+                return entry;
+            }
         }
         pos
     };
-    // Rewind can register a view on another owner. Release the native
-    // borrow before resolving that store or initializing lazy properties.
+    current_from_store(vm, o, pos, need_key)
+}
+
+// Rewind can register a view on another owner. Release the native borrow
+// before resolving that store or initializing lazy properties.
+#[inline(never)]
+fn current_from_store(
+    vm: &mut Vm,
+    o: &ZObj,
+    pos: Option<usize>,
+    need_key: bool,
+) -> Option<(Zval, Zval)> {
     let pos = pos.unwrap_or_else(|| it_rewind(o));
     match store(o) {
         Store::Arr(_, a) => a.cursor_entry(pos, false, need_key).1,
