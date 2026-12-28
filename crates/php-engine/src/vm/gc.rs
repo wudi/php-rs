@@ -212,9 +212,9 @@ impl RootBuffer {
 
     /// gc_link_unused keeps the high-water mark and reuses holes LIFO.
     #[inline]
-    fn remove(&mut self, index: usize) {
+    fn remove(&mut self, index: usize, matches_owner: impl FnOnce(&Root) -> bool) {
         if let Some(slot) = self.slots.get_mut(index - 1)
-            && !matches!(slot, Root::Unused(_))
+            && matches_owner(slot)
         {
             *slot = Root::Unused(self.first_unused);
             self.first_unused = index;
@@ -411,6 +411,20 @@ fn drain_overflow() {
 /// unused. The hole stays where it is (`gc_link_unused`); compaction, not
 /// removal, is what slides a later root into it.
 pub fn remove_root(idx: &Cell<u32>) {
+    remove_root_if(idx, |root| !matches!(root, Root::Unused(_)));
+}
+
+/// Validate the weak owner where the index is consumed. An old index must
+/// never unlink a later occupant, even across a request reset.
+pub(crate) fn remove_object_root(object: &ZObject) {
+    remove_root_if(
+        &object.gc_idx,
+        |root| matches!(root, Root::Obj(weak) if std::ptr::eq(weak.as_ptr(), object)),
+    );
+}
+
+#[inline]
+fn remove_root_if(idx: &Cell<u32>, matches_owner: impl FnOnce(&Root) -> bool) {
     let i = idx.replace(0) as usize;
     if i == 0 {
         return;
@@ -420,7 +434,7 @@ pub fn remove_root(idx: &Cell<u32>) {
         let Ok(mut roots) = roots.try_borrow_mut() else {
             return;
         };
-        roots.remove(i);
+        roots.remove(i, matches_owner);
     });
 }
 
@@ -966,6 +980,13 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
                         // trace modes visit it without running callbacks.
                         Extra::Native(data)
                             if data.is::<crate::builtins::spl_array::SplArrayData>() => {}
+                        // The built-in weak reference holds only a weak handle.
+                        // Its tracer cannot invalidate other nodes' saved edges.
+                        // It can still be a map key, checked below.
+                        Extra::Native(_)
+                            if o.ce.builtin.is_some_and(|builtin| {
+                                std::ptr::eq(builtin, &crate::builtins::classobj::WEAK_REFERENCE)
+                            }) => {}
                         // A map's tracer is empty. Its conditional edges are
                         // processed separately by the key and map walks.
                         Extra::Native(data)
@@ -1452,12 +1473,14 @@ impl Collector {
         stack.push(root);
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
-            if let Some(links) = self.graph.weak_links(k) {
-                self.scan_black_weak(k, links, stack);
-            }
             let edges = if let Some(edges) = work.white.as_ref().and_then(|s| s.scanned(k)) {
+                // A saved trace excludes both WeakMap roles. Any tracer that
+                // could register another map invalidates earlier ranges.
                 edges
             } else {
+                if let Some(links) = self.graph.weak_links(k) {
+                    self.scan_black_weak(k, links, stack);
+                }
                 work.edges.clear();
                 if children(&self.graph, k, &mut work.edges) == Trace::Unstable
                     && let Some(white) = &mut work.white
@@ -2854,6 +2877,20 @@ mod request_reset_tests {
         reset();
         assert_eq!([push(), push()], [1, 2]);
         reset();
+    }
+
+    #[test]
+    fn stale_object_root_does_not_evict_a_reused_slot() {
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let stale = ZObj::new(ce.clone(), vec![], Extra::None);
+        let live = ZObj::new(ce, vec![], Extra::None);
+        live.note_possible_root();
+        stale.gc_idx.set(live.gc_idx.get());
+        drop(stale);
+        assert_eq!(status().3, 1);
+        drop(live);
+        assert_eq!(status().3, 0);
     }
 
     #[test]

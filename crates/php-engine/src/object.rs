@@ -742,6 +742,19 @@ impl Store {
         }
     }
 
+    // Fresh handles have no identity serial. Keep table growth and its
+    // allocation cleanup off the reuse path shared by objects and iterators.
+    #[inline(never)]
+    fn append_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
+        if self.objects.is_empty() {
+            self.objects.push_retained(None); // handle zero is reserved
+        }
+        let handle = self.objects.len();
+        debug_assert!(handle >= self.serials.len());
+        self.objects.push_retained(owner);
+        handle as u32
+    }
+
     /// A previous request's Vm can drop objects after `reset_store()` cleared
     /// `objects`, leaving their handles in `free`. Discard those instead of
     /// indexing an empty vec (object.rs:249).
@@ -973,10 +986,10 @@ impl Drop for ZObject {
             return;
         }
         let result = STORE.try_with(|state| {
-            // Only request-local registrations need an identity check before
-            // cleanup. reset_store marks surviving objects FREE_CALLED.
-            if (self.gc_idx.get() != 0
-                || flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0)
+            // Root removal checks the buffer's own weak identity. Only
+            // handle-based cleanup needs a store lookup before retirement.
+            // reset_store marks surviving objects FREE_CALLED.
+            if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0
                 && let Ok(store) = state.handles.try_borrow()
                 && !store.owns_handle(self)
             {
@@ -1030,7 +1043,7 @@ impl ZObject {
         }
         // `objects_store_del` removes the object from the GC root buffer
         if has_gc {
-            crate::vm::gc::remove_root(&self.gc_idx);
+            crate::vm::gc::remove_object_root(self);
         }
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
@@ -1202,19 +1215,10 @@ impl ZObj {
     fn register_handle(weak: KernelWeak<ZObject>) -> u32 {
         STORE.with(|s| {
             let mut s = s.handles.borrow_mut();
-            let handle = match s.pop_free() {
-                Some(h) => {
-                    s.objects[h as usize] = Some(weak);
-                    h
-                }
-                None => {
-                    if s.objects.is_empty() {
-                        s.objects.push_retained(None); // handle 0 is never used
-                    }
-                    s.objects.push_retained(Some(weak));
-                    (s.objects.len() - 1) as u32
-                }
+            let Some(handle) = s.pop_free() else {
+                return s.append_handle(Some(weak));
             };
+            s.objects[handle as usize] = Some(weak);
             if let Some(serial) = s.serials.get_mut(handle as usize) {
                 *serial = 0;
             }
@@ -1505,16 +1509,7 @@ impl IterHandle {
     pub fn take() -> IterHandle {
         IterHandle(STORE.with(|s| {
             let mut s = s.handles.borrow_mut();
-            match s.pop_free() {
-                Some(h) => h,
-                None => {
-                    if s.objects.is_empty() {
-                        s.objects.push_retained(None);
-                    }
-                    s.objects.push_retained(None);
-                    (s.objects.len() - 1) as u32
-                }
-            }
+            s.pop_free().unwrap_or_else(|| s.append_handle(None))
         }))
     }
 }
