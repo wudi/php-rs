@@ -362,6 +362,38 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         }
     }
 
+    // Keep temporaries inside an open call distinct until its DO_FCALL so
+    // fused virtual-call lowering can evaluate every argument's intermediate
+    // ops before reading the sent slots. Release at `do_ip - 1` so DO_FCALL's
+    // own result may still reuse a consumed argument slot (e.g. f($x->get())).
+    let mut call_release: SmallVec<[usize; 32]> = smallvec![0; oa.ops.len()];
+    let mut open_calls: SmallVec<[(usize, bool); 8]> = SmallVec::new();
+    for (ip, op) in oa.ops.iter().enumerate() {
+        match op.code {
+            Opcode::InitFcallByName
+            | Opcode::InitNsFcallByName
+            | Opcode::InitDynamicCall
+            | Opcode::InitUserCall
+            | Opcode::InitMethodCall
+            | Opcode::InitStaticMethodCall => open_calls.push((ip, false)),
+            Opcode::New => open_calls.push((ip, true)),
+            Opcode::DoFcall | Opcode::CallableConvert => {
+                if let Some((init_ip, is_new)) = open_calls.pop() {
+                    if is_new && !open_calls.is_empty() {
+                        continue;
+                    }
+                    let release = ip.saturating_sub(1);
+                    for slot in &mut call_release[init_ip + 1..ip] {
+                        if *slot == 0 {
+                            *slot = release;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut next = cvs;
     let mut mapping: SmallVec<[u32; 8]> = smallvec![0; temp_count];
     // The two pools own disjoint physical slots. An intervening scalar may
@@ -399,6 +431,7 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
             next += 1;
             continue;
         };
+        let release = end.max(call_release[start]).max(call_release[end]);
         if temp.scalar_only {
             // Only the last use of each scalar slot matters. Intervals are
             // closed because the result cannot overwrite either input.
@@ -412,7 +445,7 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
                 next += 1;
                 slot
             };
-            scalars.push(Reverse((end, *dest)));
+            scalars.push(Reverse((release, *dest)));
             continue;
         }
 
@@ -428,10 +461,10 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
             depth -= 1;
         }
         if depth == owners.len() {
-            owners.push((next, end));
+            owners.push((next, release));
             next += 1;
         } else {
-            owners[depth].1 = end;
+            owners[depth].1 = release;
         }
         *dest = owners[depth].0;
         depth += 1;
@@ -944,6 +977,72 @@ mod tests {
         assert_ne!(slots[0], slots[2048]);
         assert_ne!(slots[1024], slots[2048]);
         assert!(oa.num_slots < 16);
+    }
+
+    #[test]
+    fn call_arguments_keep_distinct_slots_until_do_fcall() {
+        let file = compile_generated(
+            r#"<?php
+            function f($fn, $a, $b, $k) {
+                $r1 = $fn($a[$k] ?? null, $b[$k] ?? null, $a[$k] === 1, $b[$k] === 2);
+                $r2 = $fn($a[$k] ?? null, $b[$k] ?? null, $a[$k] === 1, $b[$k] === 2);
+                return [$r1, $r2];
+            }
+            function g($x) {
+                return substr($x->get(), 4);
+            }"#
+            .to_owned(),
+        );
+        let oa = file.functions[0].op_array().unwrap();
+        let mut current = Vec::new();
+        let mut calls = 0;
+        for op in &oa.ops {
+            match op.code {
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                    if let Operand::Tmp(slot) = op.op1 {
+                        assert!(
+                            !current.contains(&slot),
+                            "duplicate temporary slot {slot} within one call"
+                        );
+                        current.push(slot);
+                    }
+                }
+                Opcode::DoFcall => {
+                    assert_eq!(current.len(), 4);
+                    current.clear();
+                    calls += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(calls, 2);
+        // Sequential calls still reuse argument slots once the first DoFcall finishes.
+        assert!(
+            oa.num_slots <= 16,
+            "unexpected slot growth: {}",
+            oa.num_slots
+        );
+
+        // Single-argument nested builtin still allows DoFcall to reuse the sent slot.
+        let g = file.functions[1].op_array().unwrap();
+        let send_tmp = g
+            .ops
+            .iter()
+            .find_map(|op| {
+                (matches!(
+                    op.code,
+                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                ) && matches!(op.op1, Operand::Tmp(_)))
+                .then_some(op.op1)
+            })
+            .unwrap();
+        let outer_do = g
+            .ops
+            .iter()
+            .rev()
+            .find(|op| op.code == Opcode::DoFcall)
+            .unwrap();
+        assert_eq!(outer_do.result, send_tmp);
     }
 
     #[test]
