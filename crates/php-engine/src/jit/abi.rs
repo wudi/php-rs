@@ -2983,42 +2983,39 @@ pub(crate) extern "C" fn jit_replace_miss<const LEAF: bool>(
     1
 }
 
+/// Dynamic properties require the VM's table rebuild and reference separation.
+#[inline]
+fn plain_clone_allowed(o: &ZObject) -> bool {
+    let ce = &o.ce;
+    !ce.has_internal_handlers
+        && !ce.is_enum()
+        && ce.magic.clone.is_none()
+        && !ce.builtin.is_some_and(|b| b.no_clone)
+        && o.flags.get() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) == 0
+        && o.extra
+            .try_borrow()
+            .is_ok_and(|e| matches!(*e, crate::object::Extra::None))
+        && o.dyn_props.try_borrow().is_ok_and(|props| props.is_none())
+}
+
 /// Fast `Clone` of a plain object directly from `*const ZObject` (`clone $this`).
 pub(crate) unsafe extern "C" fn jit_clone_this_obj(
     this_ptr: *const ZObject,
     out_slot: *mut Zval,
 ) -> usize {
-    if this_ptr.is_null() {
+    let Some(o) = (unsafe { this_ptr.as_ref() }) else {
         return 0;
-    }
-    let o = unsafe { &*this_ptr };
-    let ce = &o.ce;
-    if ce.has_internal_handlers
-        || ce.is_enum()
-        || ce.magic.clone.is_some()
-        || ce.builtin.is_some_and(|b| b.no_clone)
-        || o.flags.get() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0
-        || !o
-            .extra
-            .try_borrow()
-            .is_ok_and(|e| matches!(*e, crate::object::Extra::None))
-    {
+    };
+    if !plain_clone_allowed(o) {
         return 0;
     }
     let Ok(props) = o.props.try_borrow() else {
         return 0;
     };
-    let Ok(dyn_props) = o.dyn_props.try_borrow() else {
-        return 0;
-    };
-    if dyn_props.is_some() {
-        return 0;
-    }
     let cloned_props =
         crate::object::ObjectProps::from_exact_iter(props.iter().map(Vm::separate_clone_prop));
     drop(props);
-    drop(dyn_props);
-    let n = ZObj::new_owned(ce.clone(), cloned_props, crate::object::Extra::None);
+    let n = ZObj::new_owned(o.ce.clone(), cloned_props, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 0;
     }
@@ -3035,35 +3032,12 @@ pub(crate) unsafe extern "C" fn jit_clone_plain_obj(
     let Zval::Obj(o) = (unsafe { &*src_slot }) else {
         return 0;
     };
-    let ce = &o.ce;
-    if ce.has_internal_handlers
-        || ce.is_enum()
-        || ce.magic.clone.is_some()
-        || ce.builtin.is_some_and(|b| b.no_clone)
-        || o.flags() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0
-        || !o
-            .extra
-            .try_borrow()
-            .is_ok_and(|e| matches!(*e, crate::object::Extra::None))
-    {
+    if !plain_clone_allowed(o) || o.props.try_borrow().is_err() {
         return 0;
     }
-    let Ok(props) = o.props.try_borrow() else {
-        return 0;
-    };
-    let Ok(dyn_props) = o.dyn_props.try_borrow() else {
-        return 0;
-    };
-    // Dynamic properties need the VM's property-table rebuild, including
-    // reference separation. Leave the source untouched on that slow path.
-    if dyn_props.is_some() {
-        return 0;
-    }
-    let cloned_props =
-        crate::object::ObjectProps::from_exact_iter(props.iter().map(Vm::separate_clone_prop));
-    drop(props);
-    drop(dyn_props);
-    let n = ZObj::new_owned(ce.clone(), cloned_props, crate::object::Extra::None);
+    // No callback can invalidate the borrow check. Copy and mark retained
+    // references in the same pass as the VM's ordinary object clone.
+    let n = o.clone_with_extra(crate::object::Extra::None);
     n.clone_slot_flags_from(o);
     n.set_flag(o.flags() & (oflags::HAS_UNSET_PROP | oflags::PROPS_FROZEN));
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
@@ -3522,44 +3496,31 @@ struct DirectFrame<'a> {
 impl DirectFrame<'_> {
     #[inline(always)]
     fn push(self, vm: &mut Vm<'_>, slots: crate::value_buffer::ValueBuffer) {
-        let Self {
-            func,
-            oa,
-            scope,
-            this,
-            entry,
-            argc,
-            implicit_this,
-            is_ctor,
-            line,
-        } = self;
-        let called_scope = this
-            .as_ref()
-            .map(|o| o.ce().clone())
-            .or_else(|| scope.clone());
-
-        // Finish the frame in the initializer. Publishing an empty receiver
-        // and assigning it through a second vector lookup would require
-        // checking the old owners again after possible buffer growth.
-        vm.frames.push_with(|| {
+        // Capture the metadata by value. Resolve the called scope after
+        // any buffer growth, alongside the other frame owners.
+        vm.frames.push_with(move || {
             let mut frame = crate::vm::Frame::with_slots_and_scope(
-                func.clone(),
-                Some(oa.clone()),
+                self.func.clone(),
+                Some(self.oa.clone()),
                 slots,
-                scope,
+                self.scope,
             );
-            frame.ip = entry;
-            frame.num_args = argc;
-            frame.this = this;
-            frame.called_scope = called_scope;
+            frame.called_scope = self
+                .this
+                .as_ref()
+                .map(|o| o.ce().clone())
+                .or_else(|| frame.scope.clone());
+            frame.ip = self.entry;
+            frame.num_args = self.argc;
+            frame.this = self.this;
             frame.flags |= crate::vm::fflags::NESTED;
-            if implicit_this {
+            if self.implicit_this {
                 frame.flags |= crate::vm::fflags::BORROWED_THIS;
             }
-            if is_ctor {
+            if self.is_ctor {
                 frame.flags |= crate::vm::fflags::CTOR;
             }
-            frame.call_line = line;
+            frame.call_line = self.line;
             frame
         });
     }
@@ -3599,16 +3560,16 @@ unsafe fn run_direct_frame(
             &mut timeout_countdown,
         )
     };
-    let value = match outcome {
+    let direct = match outcome {
         Some(super::MethodRunOutcome::Returned(output)) => {
             let used = (oa.num_slots - output.untouched) as usize;
             vm.pop_or_recycle_frame_used(child_fi, used);
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
             }
-            output.value
+            Some(output.value)
         }
-        Some(super::MethodRunOutcome::FrameDone) => std::mem::take(&mut vm.nested_ret),
+        Some(super::MethodRunOutcome::FrameDone) => None,
         resume => {
             if let Some(super::MethodRunOutcome::ResumeAt(next_ip)) = resume
                 && vm.frames.len() > child_fi
@@ -3616,10 +3577,13 @@ unsafe fn run_direct_frame(
                 vm.frames[child_fi].ip = next_ip as u32;
             }
             vm.execute(child_fi);
-            std::mem::take(&mut vm.nested_ret)
+            None
         }
     };
-    vm.nested_ret = saved_nested;
+    // A VM return occupies nested_ret. Restore the caller in the same
+    // exchange, after any destructors that may themselves enter the VM.
+    let nested = std::mem::replace(&mut vm.nested_ret, saved_nested);
+    let value = direct.unwrap_or(nested);
     unsafe { finish_direct_call(vm, fi, out, value) }
 }
 
@@ -5408,11 +5372,24 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     dst_is_tmp: bool,
 ) -> usize {
     let frame = &mut vm.frames[fi];
-    if !crate::vm::execute::can_release_slot(&frame.slots[dst as usize]) {
-        return 2;
-    }
+    // Keep the validated destinations through a callback-free step. The
+    // reentrant SPL path resolves them again after running user code.
     let keyed = BIND_KEY || key_slot != u32::MAX;
-    if keyed && !crate::vm::execute::slot_is_safe_overwrite(&frame.slots[key_slot as usize]) {
+    let (value_dst, key_dst) = if keyed {
+        let Ok([value, key]) = frame
+            .slots
+            .get_disjoint_mut([dst as usize, key_slot as usize])
+        else {
+            return 2;
+        };
+        if !crate::vm::execute::slot_is_safe_overwrite(key) {
+            return 2;
+        }
+        (value, Some(key))
+    } else {
+        (&mut frame.slots[dst as usize], None)
+    };
+    if !crate::vm::execute::can_release_slot(value_dst) {
         return 2;
     }
     let Some(cold) = frame.cold.as_deref_mut() else {
@@ -5424,14 +5401,13 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     if *id != iter_tmp {
         return 2;
     }
-    let key_dst = keyed.then_some(key_slot);
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
             *pos = next;
-            commit_fetch(&mut frame.slots, dst, key_dst, key, value, dst_is_tmp);
+            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -5458,7 +5434,7 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 }
                 return 1;
             };
-            commit_fetch(&mut frame.slots, dst, key_dst, key, value, dst_is_tmp);
+            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
         }
         _ => return 2,
     }
@@ -5470,17 +5446,19 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
 /// the displaced key and an empty value still inside it.
 #[inline(always)]
 fn commit_fetch(
-    slots: &mut [Zval],
-    dst: u32,
-    key_dst: Option<u32>,
+    value_dst: &mut Zval,
+    key_dst: Option<&mut Zval>,
     key: Zval,
     value: Zval,
     dst_is_tmp: bool,
 ) {
-    // Destructuring keeps the element wrapper. CV assignment strips it
-    // before releasing the old owner, and precedes the key assignment.
-    let value = if dst_is_tmp { value } else { value.unref() };
-    match std::mem::replace(&mut slots[dst as usize], value) {
+    // Transfer the whole slot first. Only a reference fetched into a CV
+    // needs a second write, before releasing the old owner and binding the key.
+    let old = std::mem::replace(value_dst, value);
+    if !dst_is_tmp && let Zval::Ref(reference) = value_dst {
+        *value_dst = reference.get();
+    }
+    match old {
         // No callback ran after can_release_slot checked the GC entry.
         Zval::Obj(obj) => obj.drop_borrow(),
         Zval::Arr(array) => drop(array),
@@ -5488,8 +5466,8 @@ fn commit_fetch(
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
         other => drop(other),
     }
-    if let Some(index) = key_dst {
-        match std::mem::replace(&mut slots[index as usize], key) {
+    if let Some(dst) = key_dst {
+        match std::mem::replace(dst, key) {
             Zval::Str(text) => drop(text),
             Zval::Undef | Zval::Long(_) => {}
             other => drop(other),
