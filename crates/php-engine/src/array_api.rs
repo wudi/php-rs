@@ -1268,6 +1268,29 @@ impl ZArray {
         drop(visit);
     }
 
+    /// GC still counts the array itself. Only its outgoing edges can be
+    /// skipped when no slot could hold an object, array or reference.
+    /// Holes project to Undef, which the GC visitor already ignores.
+    #[inline]
+    pub(crate) fn for_each_gc_value(&self, mut visit: impl FnMut(&Zval)) {
+        let body = self.body.borrow();
+        if !body.has_flag(ArrayBody::MAY_HAVE_COMPLEX_VAL) {
+            return;
+        }
+        match &body.data {
+            ArrayData::Packed(slots) => {
+                for slot in slots {
+                    visit(slot);
+                }
+            }
+            ArrayData::Hash(buckets, _) => {
+                for bucket in buckets {
+                    visit(&bucket.val);
+                }
+            }
+        }
+    }
+
     /// A reference's contents can change independently of the table. Only
     /// cache the absence of references, never their current GC eligibility.
     /// As for for_each_entry, the visitor must not reenter PHP.

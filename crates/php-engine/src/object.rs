@@ -294,7 +294,7 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
-        Self::map_slice(slice, clone_slot)
+        Self::map_slice(slice, clone_default_slot)
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -310,7 +310,10 @@ impl ObjectProps {
     }
 
     #[inline(always)]
-    pub(crate) fn from_exact_iter(mut iter: impl ExactSizeIterator<Item = Zval>) -> Self {
+    pub(crate) fn from_exact_iter(iter: impl ExactSizeIterator<Item = Zval>) -> Self {
+        // Mark only references retained after any per-slot separation.
+        // This also covers constructors that move an existing vector.
+        let mut iter = iter.inspect(ZObj::mark_shared_source);
         match iter.len() {
             0 => Self::Empty,
             1 => Self::One([iter.next().unwrap()]),
@@ -325,7 +328,8 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn copy_values(&self) -> Self {
-        Self::from_slice(self)
+        // A lazy initialization snapshot belongs to the same instance.
+        Self::map_slice(self, clone_slot)
     }
 
     #[cfg(test)]
@@ -1064,10 +1068,14 @@ impl ZObj {
         Self::new_owned(ce, ObjectProps::from_exact_iter(props.into_iter()), extra)
     }
 
+    /// Property builders mark shared sources during the copy. Any later
+    /// replacement must also mark a reference before installing the table.
     pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
-        for value in props.iter() {
-            Self::mark_shared_source(value);
-        }
+        debug_assert!(
+            props.iter().all(|value| {
+                !matches!(value, Zval::Ref(r) if !r.0.allocation.may_share_source())
+            })
+        );
         Self::allocate(ce, props, extra)
     }
 
@@ -1141,7 +1149,7 @@ impl ZObj {
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
         let props = {
             let defaults = ce.defaults.borrow();
-            ObjectProps::map_slice(&defaults, clone_default_slot)
+            ObjectProps::from_slice(&defaults)
         };
         Self::allocate(ce, props, Extra::None)
     }
@@ -1604,6 +1612,28 @@ mod tests {
     }
 
     #[test]
+    fn prepared_tables_mark_references_in_inline_and_heap_slots() {
+        let _request = crate::RequestGuard::begin();
+        for count in [1, 2, 3, 9] {
+            for from_iter in [false, true] {
+                let shared = ZRef::new(Zval::Long(8));
+                let mut props = vec![Zval::Null; count];
+                props[count - 1] = Zval::Ref(shared.clone());
+                let table = if from_iter {
+                    ObjectProps::from_exact_iter(props.iter().map(Vm::separate_clone_prop))
+                } else {
+                    ObjectProps::from_slice(&props)
+                };
+                assert!(shared.0.allocation.may_share_source());
+                let object = ZObj::new_owned(bare_object().ce.clone(), table, Extra::None);
+                assert_eq!(shared.refcount(), 3);
+                drop(object);
+                assert_eq!(shared.refcount(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn cloned_slots_separate_sole_references_and_mark_retained_sources() {
         let _request = crate::RequestGuard::begin();
         for count in [2, 3, 4, 5, 10] {
@@ -1613,7 +1643,8 @@ mod tests {
             props[count - 1] = Zval::Ref(shared.clone());
             let object = ZObj::allocate(
                 bare_object().ce.clone(),
-                ObjectProps::from_slice(&props),
+                // Model the original table before any copy marks its sources.
+                ObjectProps::map_slice(&props, clone_slot),
                 Extra::None,
             );
             drop(props);

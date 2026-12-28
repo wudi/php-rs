@@ -596,7 +596,7 @@ impl ArrayBody {
                             }),
                         )
                     };
-                    ArrayData::Hash(copy, ix.clone())
+                    ArrayData::Hash(copy, ix.duplicate(inserting))
                 }
             }
         };

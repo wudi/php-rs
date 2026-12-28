@@ -3712,7 +3712,8 @@ impl Vm<'_> {
         // the native state is not cloneable (a `CurlHandle` duphandles)
         #[cfg(feature = "ext-curl")]
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
-            let n = ZObj::new_owned(ce.clone(), o.props.borrow().copy_values(), e);
+            let props = crate::object::ObjectProps::from_slice(&o.props.borrow());
+            let n = ZObj::new_owned(ce.clone(), props, e);
             n.clone_slot_flags_from(o);
             if o.flags() & crate::object::oflags::HAS_UNSET_PROP != 0 {
                 n.set_flag(crate::object::oflags::HAS_UNSET_PROP);

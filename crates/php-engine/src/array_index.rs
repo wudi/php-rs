@@ -35,18 +35,22 @@ pub(super) struct Vacancy {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HashIndex>() == 24);
 
-impl Clone for HashIndex {
+impl HashIndex {
+    /// A known insertion will write a probe slot immediately unless it
+    /// rehashes into a fresh buffer. Avoid sharing just to detach again.
     #[inline]
-    fn clone(&self) -> Self {
+    pub(super) fn duplicate(&self, inserting: bool) -> Self {
         Self {
-            slots: self.slots.clone_buf(),
+            slots: if inserting && !self.needs_rehash() {
+                self.slots.copy_buf()
+            } else {
+                self.slots.clone_buf()
+            },
             live: self.live,
             used: self.used,
         }
     }
-}
 
-impl HashIndex {
     /// A first insertion has no collisions, tombstones or previous buckets.
     #[inline]
     pub(super) fn singleton(hash: u64) -> Self {
@@ -369,6 +373,42 @@ impl HashIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloned_probe_chains_detach_on_either_owners_first_write() {
+        let _request = crate::RequestGuard::begin();
+        for capacity in [4, 8, 127, 767, 1535, 2048] {
+            let mut source = HashIndex::with_capacity(capacity);
+            for pos in 0..5 {
+                source.insert_unique(7, pos);
+            }
+            source.remove(7, |&pos| pos == 1);
+            let mut left = source.duplicate(false);
+            let mut right = left.duplicate(false);
+            let original = source.slots.as_slice().as_ptr();
+            if source.slot_count() < 2048 {
+                assert_eq!(original, left.slots.as_slice().as_ptr());
+                assert_eq!(original, right.slots.as_slice().as_ptr());
+            } else {
+                assert_ne!(original, left.slots.as_slice().as_ptr());
+            }
+            let inserting = source.duplicate(true);
+            assert_ne!(original, inserting.slots.as_slice().as_ptr());
+            left.insert_unique(7, 5);
+            assert_ne!(original, left.slots.as_slice().as_ptr());
+            source.remove(7, |&pos| pos == 2);
+            assert_eq!(source.find(7, |&pos| pos == 2), None);
+            assert_eq!(right.find(7, |&pos| pos == 2), Some(2));
+            assert_eq!(right.find(7, |&pos| pos == 5), None);
+            assert_eq!(left.find(7, |&pos| pos == 5), Some(5));
+            drop(source);
+            drop(left);
+            let ptr = right.slots.as_slice().as_ptr();
+            right.clear();
+            assert_eq!(ptr, right.slots.as_slice().as_ptr());
+            assert_eq!(right.first_candidate(7), None);
+        }
+    }
 
     #[test]
     fn write_probe_finds_existing_keys_past_holes_and_survives_growth() {

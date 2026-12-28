@@ -6,6 +6,7 @@
 //! whether the storage uses a slab, a large block or an over-aligned layout.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
@@ -1207,14 +1208,54 @@ pub(crate) struct KernelU64Buf {
 const _: () = assert!(size_of::<KernelU64Buf>() == 16);
 
 impl KernelU64Buf {
+    // Probe slots contain only hashes and bucket positions. A separating
+    // array write can keep sharing them until it changes the key set or
+    // moves a bucket. Slabs have a one-word prefix for the owner count.
+    // Keep large allocations private so their request charges and layouts
+    // remain independent, including the largest exact-fit slab.
+    const PREFIX: usize = size_of::<u64>();
+    const MAX_SHARED_LEN: usize = (super::heap::MAX_SMALL_SIZE - Self::PREFIX) / size_of::<u64>();
+
+    // Return raw storage. Construct the slice owner only after initializing
+    // every word, either by filling the table or copying an existing one.
+    #[inline]
+    fn allocate_words(len: NonZeroU32) -> (NonNull<u64>, u8) {
+        let bytes = (len.get() as usize)
+            .checked_mul(size_of::<u64>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .expect("array hash index capacity overflow");
+        let shared = len.get() as usize <= Self::MAX_SHARED_LEN;
+        let size = if shared { bytes + Self::PREFIX } else { bytes };
+        // SAFETY: the slab and large allocators both provide u64 alignment.
+        let (raw, bin, _) = unsafe { alloc_bytes(size) };
+        let mut ptr = raw.cast::<u64>();
+        if shared {
+            // SAFETY: the prefix is disjoint from the following len words.
+            unsafe {
+                raw.cast::<Cell<usize>>().as_ptr().write(Cell::new(1));
+                ptr = ptr.add(1);
+            }
+        }
+        (ptr, bin)
+    }
+
+    #[inline(always)]
+    fn owners(&self) -> Option<&Cell<usize>> {
+        if self.len() > Self::MAX_SHARED_LEN {
+            return None;
+        }
+        // SAFETY: allocate_words initialized this prefix for exactly these lengths.
+        // The thread-local handle keeps it live and slices exclude the count.
+        Some(unsafe { self.ptr.sub(1).cast::<Cell<usize>>().as_ref() })
+    }
+
     #[inline]
     pub(crate) fn new_filled(len: u32, fill: u64) -> Self {
         let count = NonZeroU32::new(len).expect("hash index requires probe slots");
-        let bytes = (len as usize) * size_of::<u64>();
-        let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
-        let ptr = raw.cast::<u64>();
-        unsafe {
-            slice::from_raw_parts_mut(ptr.as_ptr(), len as usize).fill(fill);
+        let (ptr, bin) = Self::allocate_words(count);
+        // SAFETY: the allocation reserves exactly this many probe words.
+        for i in 0..len as usize {
+            unsafe { ptr.as_ptr().add(i).write(fill) };
         }
         Self {
             ptr,
@@ -1225,12 +1266,28 @@ impl KernelU64Buf {
 
     #[inline]
     pub(crate) fn clone_buf(&self) -> Self {
-        let bytes = self.len() * size_of::<u64>();
-        let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
-        let ptr = raw.cast::<u64>();
-        unsafe {
-            ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len());
+        if let Some(owners) = self.owners() {
+            owners.set(
+                owners
+                    .get()
+                    .checked_add(1)
+                    .expect("too many hash index owners"),
+            );
+            Self {
+                ptr: self.ptr,
+                len: self.len,
+                bin: self.bin,
+            }
+        } else {
+            self.copy_buf()
         }
+    }
+
+    #[inline]
+    pub(crate) fn copy_buf(&self) -> Self {
+        let (ptr, bin) = Self::allocate_words(self.len);
+        // SAFETY: the new allocation is disjoint and has the same length.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len()) };
         Self {
             ptr,
             len: self.len,
@@ -1250,7 +1307,17 @@ impl KernelU64Buf {
 
     #[inline(always)]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u64] {
+        if self.owners().is_some_and(|owners| owners.get() != 1) {
+            self.detach();
+        }
+        // SAFETY: the slots now have exactly one owner. Its exclusive
+        // borrow prevents another clone for the lifetime of this slice.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
+    }
+
+    #[inline(never)]
+    fn detach(&mut self) {
+        *self = self.copy_buf();
     }
 }
 
@@ -1258,7 +1325,16 @@ impl Drop for KernelU64Buf {
     #[inline]
     fn drop(&mut self) {
         let bytes = self.len() * size_of::<u64>();
-        unsafe { free_bytes(self.ptr.cast(), self.bin, bytes) };
+        if let Some(owners) = self.owners() {
+            if owners.get() > 1 {
+                owners.set(owners.get() - 1);
+                return;
+            }
+            // SAFETY: this is the last owner of the prefixed allocation.
+            unsafe { free_bytes(self.ptr.sub(1).cast(), self.bin, bytes + Self::PREFIX) };
+        } else {
+            unsafe { free_bytes(self.ptr.cast(), self.bin, bytes) };
+        }
     }
 }
 

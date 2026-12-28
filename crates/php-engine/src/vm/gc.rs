@@ -89,10 +89,7 @@ impl GcScratch {
                 continue;
             }
             owner.gc_idx.set(0);
-            entries.push((
-                Identity::Obj(KernelRc::as_ptr(&owner)),
-                Some(WeakNode::Obj(WeakZObj::from_rc(&owner))),
-            ));
+            entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(&owner))));
             self.roots.push(owner);
         }
     }
@@ -576,8 +573,18 @@ enum Color {
     Done,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NodeKind {
+    Obj,
+    Arr,
+    Ref,
+}
+
 struct Node {
     rc: isize,
+    // Typed holds outlive the weak registry. Keep the dispatch tag beside
+    // the color so teardown needs neither an address nor a graph lookup.
+    kind: NodeKind,
     color: Color,
     /// Position in the corresponding typed hold vector during destruction.
     hold: usize,
@@ -597,6 +604,22 @@ enum StrongNode {
 }
 
 impl WeakNode {
+    fn identity(&self) -> Identity {
+        match self {
+            Self::Obj(value) => Identity::Obj(value.as_ptr()),
+            Self::Arr(value) => Identity::Arr(value.as_ptr()),
+            Self::Ref(value) => Identity::Ref(value.as_ptr()),
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self {
+            Self::Obj(_) => NodeKind::Obj,
+            Self::Arr(_) => NodeKind::Arr,
+            Self::Ref(_) => NodeKind::Ref,
+        }
+    }
+
     fn strong_count(&self) -> isize {
         match self {
             Self::Obj(value) => value.strong_count() as isize,
@@ -624,7 +647,9 @@ struct Registry {
     // of gc_mark. Afterwards only held garbage has a stable address.
     after_callbacks: bool,
     indices: FastHashMap<Identity, Key>,
-    entries: Vec<(Identity, Option<WeakNode>)>,
+    // The weak handle already identifies the allocation. Only callbacks
+    // need a separate address index for the remaining held garbage.
+    entries: Vec<Option<WeakNode>>,
 }
 
 #[derive(Default)]
@@ -649,10 +674,10 @@ impl Graph {
             indices, entries, ..
         } = &mut *self.registry.borrow_mut();
         let key = *indices.entry(id).or_insert_with(|| {
-            entries.push((id, None));
+            entries.push(None);
             entries.len() - 1
         });
-        let slot = &mut entries[key].1;
+        let slot = &mut entries[key];
         if slot.is_none() {
             *slot = Some(handle());
         }
@@ -665,16 +690,17 @@ impl Graph {
         if mark != u32::MAX {
             return mark as Key;
         }
-        let id = Identity::Obj(KernelRc::as_ptr(value));
         let mut registry = self.registry.borrow_mut();
         let key = registry.entries.len();
         if registry.after_callbacks || key >= u32::MAX as usize {
             drop(registry);
-            return self.remember(id, || WeakNode::Obj(WeakZObj::from_rc(value)));
+            return self.remember(Identity::Obj(KernelRc::as_ptr(value)), || {
+                WeakNode::Obj(WeakZObj::from_rc(value))
+            });
         }
         registry
             .entries
-            .push((id, Some(WeakNode::Obj(WeakZObj::from_rc(value)))));
+            .push(Some(WeakNode::Obj(WeakZObj::from_rc(value))));
         value.gc_mark.set(key as u32);
         key
     }
@@ -691,21 +717,16 @@ impl Graph {
         })
     }
 
-    fn identity(&self, key: Key) -> Identity {
-        self.registry.borrow().entries[key].0
-    }
-
     #[inline]
     fn strong_count(&self, key: Key) -> isize {
         self.registry.borrow().entries[key]
-            .1
             .as_ref()
             .map_or(0, WeakNode::strong_count)
     }
 
     #[inline]
     fn upgrade(&self, key: Key) -> Option<StrongNode> {
-        self.registry.borrow().entries[key].1.as_ref()?.upgrade()
+        self.registry.borrow().entries[key].as_ref()?.upgrade()
     }
 
     fn holds_object(&self, object: &ZObj) -> bool {
@@ -725,7 +746,7 @@ impl Graph {
         indices.clear();
         for (key, node) in nodes.iter().enumerate() {
             if matches!(node, Some(node) if node.color == Color::Dead) {
-                indices.insert(entries[key].0, key);
+                indices.insert(entries[key].as_ref().unwrap().identity(), key);
             }
         }
         drop(registry);
@@ -734,14 +755,14 @@ impl Graph {
 
     fn clear(&self) {
         // Weak arrays affect Rc::make_mut. Drop all weak handles before
-        // callbacks and before freeing garbage, retaining only slot identities.
+        // callbacks and before freeing garbage. Keep indices stable on reentry.
         self.registry.borrow_mut().clear_handles();
     }
 }
 
 impl Registry {
     fn clear_handles(&mut self) {
-        for (_, handle) in &mut self.entries {
+        for handle in &mut self.entries {
             if !self.after_callbacks
                 && let Some(WeakNode::Obj(weak)) = handle
                 && let Some(object) = weak.upgrade()
@@ -883,7 +904,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                         zval_key(graph, &v, out);
                     }
                     if let Some(d) = o.dyn_props.borrow().as_ref() {
-                        d.for_each_entry(|_, value| zval_key(graph, value, out));
+                        d.for_each_gc_value(|value| zval_key(graph, value, out));
                     }
                     return false;
                 }
@@ -898,7 +919,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                 }
                 let dynamic = o.dyn_props.borrow();
                 if let Some(d) = dynamic.as_ref() {
-                    d.for_each_entry(|_, value| zval_key(graph, value, out));
+                    d.for_each_gc_value(|value| zval_key(graph, value, out));
                 }
                 let stable = hidden_data_slot.is_none() && dynamic.is_none();
                 drop(dynamic);
@@ -913,7 +934,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                         || !crate::builtins::classobj::has_registered_maps());
             }
             StrongNode::Arr(array) => {
-                array.for_each_entry(|_, value| zval_key(graph, value, out));
+                array.for_each_gc_value(|value| zval_key(graph, value, out));
             }
             StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), out),
         }
@@ -944,8 +965,7 @@ fn extra_children(graph: &Graph, o: &ZObject, out: &mut Vec<Key>, visible: bool)
             }
             match &g.delegate {
                 Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
-                    zval_key(graph, &Zval::Arr(arr.clone()), out);
-                    // the clone above is temporary; count the real holder only
+                    arr_key(graph, arr, out);
                 }
                 Some(crate::vm::generator::Delegate::Gen(o))
                 | Some(crate::vm::generator::Delegate::Iter { obj: o, .. }) => {
@@ -975,7 +995,7 @@ fn destroy_children(graph: &Graph, k: Key, out: &mut Vec<Key>) {
             }
             if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0 {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    d.for_each_entry(|_, value| zval_key(graph, value, out));
+                    d.for_each_gc_value(|value| zval_key(graph, value, out));
                 }
                 for v in o.props.borrow().iter() {
                     zval_key(graph, v, out);
@@ -1023,7 +1043,7 @@ impl Graph {
             return None;
         }
         let registry = self.registry.borrow();
-        let Some(WeakNode::Obj(weak)) = &registry.entries[k].1 else {
+        let Some(WeakNode::Obj(weak)) = &registry.entries[k] else {
             return None;
         };
         let object = weak.upgrade()?;
@@ -1139,11 +1159,16 @@ impl Collector {
         if self.nodes.len() <= k {
             self.nodes.resize_with(k + 1, || None);
         }
-        self.nodes[k].get_or_insert_with(|| Node {
-            rc: self.graph.strong_count(k),
-            color: Color::Black,
-            hold: usize::MAX,
-            extra_root: false,
+        self.nodes[k].get_or_insert_with(|| {
+            let registry = self.graph.registry.borrow();
+            let handle = registry.entries[k].as_ref().expect("registered GC node");
+            Node {
+                rc: handle.strong_count(),
+                kind: handle.kind(),
+                color: Color::Black,
+                hold: usize::MAX,
+                extra_root: false,
+            }
         })
     }
 
@@ -1338,7 +1363,7 @@ impl Collector {
             // The trial count is no longer needed. Count actual releases
             // separately once all temporary root holds have gone away.
             n.rc = 0;
-            if !matches!(self.graph.identity(k), Identity::Ref(_)) {
+            if n.kind != NodeKind::Ref {
                 count += 1;
             }
             garbage.push(k);
@@ -1412,7 +1437,7 @@ impl Collector {
                     }
                 }
                 node.color = Color::Done;
-                if matches!(self.graph.identity(key), Identity::Obj(_)) {
+                if node.kind == NodeKind::Obj {
                     stack.push(Release::Finish(node.hold));
                 }
                 if let Some(snapshot) = &work.strong {
@@ -1818,9 +1843,7 @@ impl Vm<'_> {
             }
             let removed_count = garbage
                 .iter()
-                .filter(|k| {
-                    removed.contains(k) && !matches!(c.graph.identity(**k), Identity::Ref(_))
-                })
+                .filter(|k| removed.contains(k) && c.get(**k).unwrap().kind != NodeKind::Ref)
                 .count();
             garbage.retain(|k| !removed.contains(k));
             // what survives this pass is no longer garbage
@@ -1931,9 +1954,10 @@ impl Vm<'_> {
         let mut trash_extra: Vec<Extra> = Vec::new();
         crate::object::set_no_dtors(true);
         for k in &garbage {
-            let index = c.get(*k).unwrap().hold;
-            match c.graph.identity(*k) {
-                Identity::Obj(_) => {
+            let node = c.get(*k).unwrap();
+            let index = node.hold;
+            match node.kind {
+                NodeKind::Obj => {
                     let o = held_objs[index].as_ref().unwrap();
                     o.flags
                         .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
@@ -1948,13 +1972,13 @@ impl Vm<'_> {
                         trash_extra.push(ex);
                     }
                 }
-                Identity::Arr(_) => {
+                NodeKind::Arr => {
                     let owner = &held_arrays[index];
                     // Release detached ownership at the original position in
                     // destruction order, after the storage borrow has ended.
                     drop(Zval::arr(owner.detach_for_gc()));
                 }
-                Identity::Ref(_) => {
+                NodeKind::Ref => {
                     drop(held_refs[index].val.replace(Zval::Null));
                 }
             }
@@ -2437,6 +2461,7 @@ mod request_reset_tests {
         let key = graph.object(held.rc());
         let other = graph.object(live.rc());
         let dead = Node {
+            kind: NodeKind::Obj,
             color: Color::Dead,
             rc: 0,
             hold: 0,
@@ -2487,6 +2512,7 @@ mod request_reset_tests {
         let first = graph.array(&kept);
         let second = graph.array(&live);
         let dead = Node {
+            kind: NodeKind::Arr,
             color: Color::Dead,
             rc: 0,
             hold: 0,
