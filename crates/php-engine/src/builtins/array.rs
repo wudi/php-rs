@@ -697,13 +697,13 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     if cb.is_null() {
         return Zval::Arr(a);
     }
-    // A singleton needs no row cursor, prefix evaluator or general Call
-    // storage when the closure already owns its captured variables.
+    // A singleton has no bulk prefix to evaluate. Even a stateless user
+    // closure can go straight from its binding to the one invocation.
     if matches!(cb, Zval::Obj(_))
         && a.len() == 1
         && a.is_packed()
         && a.used() == 1
-        && let Some(callback) = vm.capturing_callback(&cb)
+        && let Some(callback) = vm.closure_callback(&cb, false)
     {
         return map_one(vm, &a, &callback);
     }
@@ -763,6 +763,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         }
         // Read each live value immediately before its callback. A pending
         // write during suspension can leave holes in the original range.
+        let invoke = callback.invoker();
         let mut position = start;
         while position < n {
             let Some((next, _, value)) = a.next_valid_entry(position, false) else {
@@ -772,7 +773,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
                 break;
             }
             position = next;
-            let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
+            let Some(r) = invoke(vm, [value]) else {
                 return Zval::Null;
             };
             out.push(r);
@@ -780,6 +781,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         return Zval::arr(out);
     }
     let mut out = ZArray::with_capacity(n);
+    let invoke = callback.invoker();
     for position in 0..a.used() {
         let input = if by_ref {
             a.entry_at(position)
@@ -790,7 +792,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         let Some((key, value)) = input else {
             continue;
         };
-        let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
+        let Some(r) = invoke(vm, [value]) else {
             return Zval::Null;
         };
         out.set(key.clone(), r);
@@ -960,7 +962,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
         && a.is_packed()
         && vm.fiber_yielder().is_none()
         && a.has_only_scalars()
-        && let Some(callback) = vm.capturing_callback(&cb)
+        && let Some(callback) = vm.closure_callback(&cb, false)
     {
         return filter_packed(vm, &a, &callback, 0, out);
     }
@@ -975,11 +977,12 @@ fn filter_packed(
     mut pos: usize,
     mut out: ZArray,
 ) -> Zval {
+    let invoke = cb.invoker();
     // Physical positions are the integer keys, even across holes.
     // Preserve the original value owner while the callback runs.
     while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
         pos = next;
-        let Some(r) = vm.invoke_fixed_callback(cb, [value.clone()]) else {
+        let Some(r) = invoke(vm, [value.clone()]) else {
             return Zval::Null;
         };
         let Some(keep) = filter_result(vm, &r) else {

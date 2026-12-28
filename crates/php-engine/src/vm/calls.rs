@@ -303,6 +303,7 @@ pub(crate) enum FixedCallback<'a, const N: usize> {
     },
 }
 
+#[derive(Clone, Copy)]
 struct CallbackBinding<'a> {
     func: &'a FuncRef,
     body: Option<&'a crate::opcode::OpArrayRef>,
@@ -339,6 +340,26 @@ impl<const N: usize> FixedCallback<'_, N> {
                 closure: Some(closure),
             },
         }
+    }
+
+    /// The binding borrows the resolved owners, never the VM or a bucket.
+    /// Keep it across rows, but recheck interrupts and stack space on entry.
+    #[inline]
+    pub(crate) fn invoker(&self) -> impl Fn(&mut Vm, [Zval; N]) -> Option<Zval> + '_ {
+        let binding = self.binding();
+        let transform = binding.body.and_then(|oa| {
+            if N == 1
+                && oa.statics.is_empty()
+                && binding.func.flags & acc::FAKE_CLOSURE == 0
+                && let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } =
+                    oa.leaf_plan()
+            {
+                Some((key, builtin))
+            } else {
+                None
+            }
+        });
+        move |vm, args| vm.invoke_bound_callback(self, &binding, transform, args)
     }
 
     pub(crate) fn resolved_call(&self) -> Option<&Call> {
@@ -3046,10 +3067,26 @@ impl Vm<'_> {
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
                     && can_omit() =>
             {
+                let (limit, count, flags) = match tail {
+                    [] => (-1, None, 0),
+                    [Zval::Long(limit)] => (*limit, None, 0),
+                    [Zval::Long(limit), Zval::Ref(r), rest @ ..]
+                        if !r.has_sources()
+                            && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
+                    {
+                        let flags = match rest {
+                            [] => 0,
+                            [Zval::Long(flags)] => *flags,
+                            _ => return None,
+                        };
+                        (*limit, Some(r), flags)
+                    }
+                    _ => return None,
+                };
                 // Only a transform needs the function. A plain miss still
                 // validates the callback, including visibility and binding.
                 let transform = |target: &FuncRef| {
-                    if tail.is_empty() && subject.len() <= pcre::SHORT_SUBJECT {
+                    if flags == 0 && limit != 0 && subject.len() <= pcre::SHORT_SUBJECT {
                         self.capture_transform(target)
                     } else {
                         None
@@ -3072,28 +3109,17 @@ impl Vm<'_> {
                     }
                     _ => return None,
                 };
-                let result = if let Some(builtin) = builtin {
-                    pcre::cached_callback_replace(self, pattern, subject, builtin)?
+                let (result, replaced) = if let Some(builtin) = builtin {
+                    pcre::cached_callback_replace(self, pattern, subject, builtin, limit)?
                 } else {
-                    let count = match tail {
-                        [] | [Zval::Long(_)] => None,
-                        [Zval::Long(_), Zval::Ref(r)]
-                        | [Zval::Long(_), Zval::Ref(r), Zval::Long(_)]
-                            if !r.has_sources()
-                                && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
-                        {
-                            Some(r)
-                        }
-                        _ => return None,
-                    };
                     if !pcre::replacement_misses(self, pattern, subject) {
                         return None;
                     }
-                    if let Some(r) = count {
-                        r.set(Zval::Long(0));
-                    }
-                    Zval::Str(subject.clone())
+                    (Zval::Str(subject.clone()), 0)
                 };
+                if let Some(r) = count {
+                    r.set(Zval::Long(replaced as i64));
+                }
                 // The framed handler releases its resolved closure before
                 // argument teardown suppresses insertion of new GC roots.
                 if let Zval::Obj(o) = callback
@@ -3133,7 +3159,19 @@ impl Vm<'_> {
         {
             return None;
         }
-        // The wrapper and its target are fixed for this non-reentrant loop.
+        // Resolve the string operation once. Every row is an exact string,
+        // so it needs neither argument classification nor general dispatch.
+        use crate::builtins::string::{url_decode_string, url_encode};
+        use crate::func::FastBuiltin;
+        let transform: fn(&ZStr) -> ZStr = match builtin {
+            FastBuiltin::Strtolower => ZStr::to_ascii_lowercase,
+            FastBuiltin::Strtoupper => ZStr::ascii_uppercase,
+            FastBuiltin::Rawurldecode => |s| url_decode_string(s, false),
+            FastBuiltin::Urldecode => |s| url_decode_string(s, true),
+            FastBuiltin::Rawurlencode => |s| ZStr::from_buffer(url_encode(s, true)),
+            FastBuiltin::Urlencode => |s| ZStr::from_buffer(url_encode(s, false)),
+            _ => return None,
+        };
         // Initialize the final buckets in order. On a miss finish initializing
         // the private table with nulls and discard it before normal dispatch.
         let mut complete = true;
@@ -3148,7 +3186,7 @@ impl Vm<'_> {
                     {
                         return None;
                     }
-                    self.eval_fast_fused_builtin(builtin, &[value])
+                    Some(Zval::Str(transform(text)))
                 })
             {
                 return result;
@@ -5077,12 +5115,13 @@ impl Vm<'_> {
         FixedCallback::Resolved { call, body, scope }
     }
 
-    /// Capturing closures cannot use the stateless map/filter prefix
-    /// evaluators. Resolve them directly into the reusable callback.
+    /// A closure already owns its binding. Only build a general Call for
+    /// stateless closures when a bulk evaluator might consume the prefix.
     #[inline]
-    pub(crate) fn capturing_callback<const N: usize>(
+    pub(crate) fn closure_callback<const N: usize>(
         &self,
         value: &Zval,
+        check_prefix: bool,
     ) -> Option<FixedCallback<'static, N>> {
         let Zval::Obj(closure) = value else {
             return None;
@@ -5091,11 +5130,13 @@ impl Vm<'_> {
         let crate::object::Extra::Closure(c) = &*extra else {
             return None;
         };
+        // Require by-value parameters even when no prefix evaluator runs.
+        let body = Self::positional_user_body(&c.func, N)?;
         if c.fake
             || c.magic_name.is_some()
             || c.extra_named
-            || Self::positional_user_body(&c.func, N)?.statics.is_empty()
             || N > c.func.num_params() + 1
+            || (check_prefix && body.statics.is_empty())
         {
             return None;
         }
@@ -5118,7 +5159,7 @@ impl Vm<'_> {
         value: &Zval,
         fallback: &'a mut Option<Call>,
     ) -> Option<FixedCallback<'a, N>> {
-        if let Some(callback) = self.capturing_callback(value) {
+        if let Some(callback) = self.closure_callback(value, true) {
             return Some(callback);
         }
         self.resolve_callback_call(value, fallback)
@@ -5147,23 +5188,30 @@ impl Vm<'_> {
 
     /// Each invocation still owns its frame and receiver, including while
     /// suspended in a fiber. An ineligible row follows ordinary SEND rules.
+    #[inline]
     pub(crate) fn invoke_fixed_callback<const N: usize>(
         &mut self,
         callback: &FixedCallback<'_, N>,
         args: [Zval; N],
     ) -> Option<Zval> {
-        let binding = callback.binding();
+        callback.invoker()(self, args)
+    }
+
+    fn invoke_bound_callback<const N: usize>(
+        &mut self,
+        callback: &FixedCallback<'_, N>,
+        binding: &CallbackBinding<'_>,
+        transform: Option<(Option<u32>, crate::func::FastBuiltin)>,
+        args: [Zval; N],
+    ) -> Option<Zval> {
         let func = binding.func;
         if let Some(oa) = binding.body
             && self.can_invoke_direct_user()
         {
             let fi = self.frames.len() - 1;
-            if oa.statics.is_empty()
+            if let Some((key, builtin)) = transform
                 && let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
-                && let crate::opcode::LeafPlan::StringUnaryTransform { key, builtin } =
-                    oa.leaf_plan()
                 && binding.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
-                && func.flags & acc::FAKE_CLOSURE == 0
                 && let Some(result) =
                     self.string_transform_leaf(fi, func, Operand::Unused, key, builtin, value)
             {
@@ -5195,7 +5243,7 @@ impl Vm<'_> {
             } else {
                 args
             };
-            return self.invoke_fixed_frame(binding, oa, args);
+            return self.invoke_fixed_frame(*binding, oa, args);
         }
         self.invoke_callback_fallback(callback, args)
     }
