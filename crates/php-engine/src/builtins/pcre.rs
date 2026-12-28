@@ -180,26 +180,25 @@ impl ByteClass {
             return false;
         }
         match subject.len() {
-            0..=7 => self.known_bytes(subject),
             8..=16 => {
                 let example = &self.examples[subject.len() - 8];
                 let ends = subject_ends(subject);
-                if example.get() == ends {
-                    return true;
-                }
-                if !self.known_bytes(subject) {
-                    return false;
-                }
-                example.set(ends);
-                true
+                example.get() == ends || self.update_example(example, ends, subject)
             }
+            0..=7 => self.known_bytes(subject),
             _ => self.check_blocks(subject, |saved, block| {
-                if saved.get() == *block {
-                    return true;
-                }
-                self.update_block(saved, block)
+                saved.get() == *block || self.update_block(saved, block)
             }),
         }
+    }
+
+    #[inline(never)]
+    fn update_example(&self, example: &Cell<[u64; 2]>, ends: [u64; 2], subject: &[u8]) -> bool {
+        if !self.known_bytes(subject) {
+            return false;
+        }
+        example.set(ends);
+        true
     }
 
     // A changed block is uncommon. Check just the differing span of each
@@ -223,8 +222,8 @@ impl ByteClass {
         true
     }
 
-    // Cover 17..63 bytes with two to four full blocks. Only the tail
-    // overlaps. Each block is a proof on its own even if a later one fails.
+    // Cover 17..63 bytes with two to four full blocks. Each block
+    // is a proof on its own even if a later one fails.
     #[inline]
     fn check_blocks(
         &self,
@@ -232,12 +231,15 @@ impl ByteClass {
         check: impl Fn(&Cell<[u8; 16]>, &[u8; 16]) -> bool,
     ) -> bool {
         debug_assert!((17..64).contains(&subject.len()));
-        let [first, second, third, tail] = &self.blocks[(subject.len() - 17) / 16];
-        let (prefix, _) = subject.as_chunks::<16>();
-        check(first, &prefix[0])
-            && (subject.len() <= 32 || check(second, &prefix[1]))
-            && (subject.len() <= 48 || check(third, &prefix[2]))
-            && check(tail, subject.last_chunk().unwrap())
+        // Align full blocks from the end so only the first 16 bytes can
+        // overlap. Edits beyond that prefix update a single block per byte.
+        let [first, second, third, last] = &self.blocks[(subject.len() - 17) / 16];
+        let (_, suffix) = subject.as_rchunks::<16>();
+        let n = suffix.len();
+        check(first, subject.first_chunk().unwrap())
+            && check(last, &suffix[n - 1])
+            && (subject.len() <= 32 || check(third, &suffix[n - 2]))
+            && (subject.len() <= 48 || check(second, &suffix[n - 3]))
     }
 
     #[inline]
@@ -359,9 +361,15 @@ impl ShortCaptures {
 // eight bytes. Longer keys also compare the saved subject in full.
 const INLINE_SUBJECT: usize = 8;
 
+#[derive(Default)]
+struct MatchSet {
+    // Reject unrelated candidates before touching their owners or offsets.
+    keys: [u64; MATCH_WAYS],
+    entries: [Option<ShortMatch>; MATCH_WAYS],
+}
+
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
-    word: u64,
     search: u32,
     result: ShortResult,
 }
@@ -411,13 +419,13 @@ fn subject_word(subject: &[u8]) -> u64 {
 }
 
 #[inline]
-fn match_set(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
-    let word = word ^ (len as u64).rotate_left(17);
-    // Mix aligned pattern addresses and subject bytes before selecting
-    // the set. The index alone never establishes equality.
-    let pattern = (std::ptr::from_ref(pce) as usize >> 4) ^ start;
-    let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed >> (u64::BITS - MATCH_SETS.ilog2())) as usize
+fn match_key(subject: &[u8], pce: &Pce, search: u32) -> u64 {
+    // For a fixed pattern and search this is a permutation of subject_word:
+    // XOR and multiplication by an odd number both preserve all 64 bits.
+    // Thus the key still identifies inline subjects exactly.
+    let pattern = (std::ptr::from_ref(pce) as usize >> 4) as u64;
+    let word = subject_word(subject) ^ pattern ^ u64::from(search).rotate_left(17);
+    word.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 // Keep the immutable compiled entry borrowed while updating match state.
@@ -435,8 +443,7 @@ struct RecentPattern {
 }
 
 struct MatchState {
-    // Each set fills from the front. A probe never writes to the cache.
-    short_matches: Box<[[Option<ShortMatch>; MATCH_WAYS]]>,
+    short_matches: Box<[MatchSet]>,
     next_way: [u8; MATCH_SETS],
     subjects: Box<[[u8; CACHED_SUBJECT]]>,
     mctx: *mut pcre2_match_context_8,
@@ -1095,15 +1102,15 @@ struct Matcher<'a> {
 /// validating PCRE search and a direct JIT search can have different limits.
 #[derive(Clone, Copy)]
 struct MatchSlot {
-    word: u64,
+    key: u64,
     set: u16,
     way: u8,
     search: u32,
 }
 
 impl MatchState {
-    /// Look for a hit or the first vacant way. Only a full set needs
-    /// the round-robin cursor, which advances when a result is stored.
+    /// Probe the compact keys first. A collision can conceal a later hit,
+    /// so keep looking after a failed identity or full subject comparison.
     /// Inline to fold the zero offset used by predicate and replacement callers.
     #[inline(always)]
     fn probe_match(
@@ -1125,21 +1132,16 @@ impl MatchState {
             u8::from(options == 0),
             self.limit_epoch,
         ]);
-        let word = subject_word(subject);
-        let set = match_set(word, subject.len(), pce, start);
-        let entries = &self.short_matches[set];
+        let key = match_key(subject, pce, search);
+        let set = (key >> (u64::BITS - MATCH_SETS.ilog2())) as usize;
+        let bucket = &self.short_matches[set];
         let mut way = self.next_way[set];
         let mut result = None;
-        for (i, candidate) in entries.iter().enumerate() {
-            let Some(entry) = candidate else {
-                way = i as u8;
-                break;
-            };
-            // Weak reserves the address even after cache eviction. Only
-            // read the offset vector if the caller actually needs captures.
-            if std::ptr::eq(entry.pattern.as_ptr(), pce)
+        for (i, &candidate) in bucket.keys.iter().enumerate() {
+            if candidate == key
+                && let Some(entry) = &bucket.entries[i]
                 && entry.search == search
-                && entry.word == word
+                && std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && (subject.len() <= INLINE_SUBJECT
                     || cached_bytes_equal(
                         &self.subjects[MATCH_WAYS * set + i][..subject.len()],
@@ -1153,7 +1155,7 @@ impl MatchState {
         }
         (
             Some(MatchSlot {
-                word,
+                key,
                 set: set as u16,
                 way,
                 search,
@@ -1165,21 +1167,24 @@ impl MatchState {
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
         let set = usize::from(slot.set);
         let way = usize::from(slot.way);
-        self.next_way[set] = ((way + 1) % MATCH_WAYS) as u8;
+        let bucket = &mut self.short_matches[set];
+        // Updating a capture or run in place must not skip a vacant way.
+        if slot.way == self.next_way[set] {
+            self.next_way[set] = ((way + 1) % MATCH_WAYS) as u8;
+        }
+        bucket.keys[way] = slot.key;
         if subject.len() > INLINE_SUBJECT {
             self.subjects[MATCH_WAYS * set + way][..subject.len()].copy_from_slice(subject);
         }
-        let target = &mut self.short_matches[set][way];
+        let target = &mut bucket.entries[way];
         if let Some(entry) = target
             && std::ptr::eq(entry.pattern.as_ptr(), pce)
         {
-            entry.word = slot.word;
             entry.search = slot.search;
             entry.result = result;
         } else {
             *target = Some(ShortMatch {
                 pattern: pce.identity.clone(),
-                word: slot.word,
                 search: slot.search,
                 result,
             });

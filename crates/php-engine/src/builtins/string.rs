@@ -3352,7 +3352,7 @@ struct Translation {
 // Keep two examples per length so alternating equal-width inputs can
 // reuse their translations. Never retain PHP owners or share changed results.
 struct ShortTranslation {
-    input: [u8; 16],
+    key: [u64; 2],
     output: [u8; 16],
     changed: bool,
 }
@@ -3374,14 +3374,23 @@ impl Translation {
         if !(4..=16).contains(&len) {
             return translate_bytes(input, &self.map);
         }
+        // Both ways have the same width. Load the overlapping ends once
+        // and compare the resulting exact key against either candidate.
+        let key = if len < 8 {
+            [
+                u64::from(u32::from_ne_bytes(*bytes.first_chunk().unwrap())),
+                u64::from(u32::from_ne_bytes(*bytes.last_chunk().unwrap())),
+            ]
+        } else {
+            [
+                u64::from_ne_bytes(*bytes.first_chunk().unwrap()),
+                u64::from_ne_bytes(*bytes.last_chunk().unwrap()),
+            ]
+        };
         let entries = &mut self.recent[len - 1];
-        let entry = match entries
-            .iter()
-            .flatten()
-            .find(|hit| cached_bytes_equal(&hit.input[..len], bytes))
-        {
+        let entry = match entries.iter().flatten().find(|hit| hit.key == key) {
             Some(hit) => hit,
-            None => Self::remember(entries, bytes, &self.map),
+            None => Self::remember(entries, bytes, key, &self.map),
         };
         Zval::Str(if entry.changed {
             ZStr::from_slice(&entry.output[..len])
@@ -3394,19 +3403,18 @@ impl Translation {
     fn remember<'a>(
         entries: &'a mut [Option<ShortTranslation>; 2],
         bytes: &[u8],
+        key: [u64; 2],
         map: &[u8; 256],
     ) -> &'a ShortTranslation {
-        let mut key = [0; 16];
-        copy_short_span(&mut key[..bytes.len()], bytes);
-        let mut output = key;
-        for byte in &mut output[..bytes.len()] {
-            *byte = map[usize::from(*byte)];
+        let mut output = [0; 16];
+        for (dst, &src) in output.iter_mut().zip(bytes) {
+            *dst = map[usize::from(src)];
         }
         entries[1] = entries[0].take();
         entries[0].insert(ShortTranslation {
-            input: key,
+            key,
             output,
-            changed: key != output,
+            changed: output[..bytes.len()] != *bytes,
         })
     }
 }
