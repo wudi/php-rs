@@ -242,7 +242,7 @@ pub(crate) enum DefaultKind {
     Null,
     Undef,
     Unclassified,
-    Inert,
+    Plain,
     General,
 }
 

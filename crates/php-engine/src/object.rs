@@ -21,6 +21,7 @@ use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
+use crate::vm::gc::RootBuffer;
 use crate::zval::{ZRef, ZStr, Zval};
 
 pub type NativeDestructor = fn(&mut Vm, &ZObj);
@@ -314,7 +315,7 @@ impl ObjectProps {
                 Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)))
             }
             DefaultKind::General => Self::from_slice(&defaults),
-            DefaultKind::Inert => Self::map_heap(&defaults, Self::copy_inert_default),
+            DefaultKind::Plain => Self::map_heap(&defaults, Self::copy_plain_default),
             DefaultKind::Unclassified => Self::classify_defaults(ce, &defaults),
         }
     }
@@ -322,27 +323,34 @@ impl ObjectProps {
     #[inline(never)]
     fn classify_defaults(ce: &ClassEntry, defaults: &[Zval]) -> Self {
         ce.default_kind
-            .set(if defaults.iter().all(Self::inert_default) {
-                DefaultKind::Inert
+            .set(if defaults.iter().all(Self::plain_default) {
+                DefaultKind::Plain
             } else {
                 DefaultKind::General
             });
         Self::from_slice(defaults)
     }
 
+    /// Arrays share their COW table even when a nested value is a reference.
+    /// The other plain defaults have no owner to retain.
     #[inline(always)]
-    fn inert_default(value: &Zval) -> bool {
+    fn plain_default(value: &Zval) -> bool {
         matches!(
             value,
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            Zval::Undef
+                | Zval::Null
+                | Zval::Bool(_)
+                | Zval::Long(_)
+                | Zval::Double(_)
+                | Zval::Arr(_)
         ) || matches!(value, Zval::Str(text) if text.counted().is_none())
     }
 
     // A worker can re-evaluate constant expressions in a later request.
     // Keep the ownership check local so a stale hint only costs a slow copy.
     #[inline(always)]
-    fn copy_inert_default(value: &Zval) -> Zval {
-        if Self::inert_default(value) {
+    fn copy_plain_default(value: &Zval) -> Zval {
+        if Self::plain_default(value) {
             clone_slot(value)
         } else {
             Self::copy_owned_default(value)
@@ -814,24 +822,25 @@ impl Store {
         handle as u32
     }
 
-    /// A previous request's Vm can drop objects after `reset_store()` cleared
-    /// `objects`, leaving their handles in `free`. Discard those instead of
-    /// indexing an empty vec (object.rs:249).
+    /// Consume and fill a vacant slot in one lookup. A late release from
+    /// an earlier request can leave a stale handle on the free list.
     #[inline]
-    fn pop_free(&mut self) -> Option<u32> {
-        while self.free_head[0] != 0 {
+    fn insert_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
+        loop {
             let [head, older] = self.free_head;
-            self.free_head = [older, 0];
-            if (head as usize) < self.objects.len() {
-                return Some(head);
+            let handle = if head != 0 {
+                self.free_head = [older, 0];
+                head
+            } else if let Some(handle) = self.free.pop() {
+                handle
+            } else {
+                return self.append_handle(owner);
+            };
+            if let Some(slot @ None) = self.objects.get_mut(handle as usize) {
+                *slot = owner;
+                return handle;
             }
         }
-        while let Some(h) = self.free.pop() {
-            if (h as usize) < self.objects.len() {
-                return Some(h);
-            }
-        }
-        None
     }
 }
 
@@ -853,10 +862,11 @@ pub(crate) fn warm_store() {
     });
 }
 
-// A nested release needs both the handle table and the destructor queue.
-// Keep them in one TLS allocation but borrow each independently. A closure
-// or native payload can release more objects while its handle is reserved.
+// A final release can unlink a root and retire its handle with one TLS
+// lookup. Keep the borrows independent: dropping a property can register
+// new roots or queue destructors while its parent's handle is reserved.
 struct ObjectState {
+    roots: RefCell<RootBuffer>,
     handles: RefCell<Store>,
     dtors: RefCell<Vec<KernelRc<ZObject>>>,
 }
@@ -873,6 +883,7 @@ impl ObjectState {
 
 thread_local! {
     static STORE: ObjectState = const { ObjectState {
+        roots: RefCell::new(RootBuffer::new()),
         handles: RefCell::new(Store {
             objects: OwnedVec::new(),
             serials: Vec::new(),
@@ -889,6 +900,18 @@ thread_local! {
     static DEFERRED_HANDLES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// destructors are not queued during shutdown's final free
     static NO_DTORS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn with_roots<T>(f: impl FnOnce(&RefCell<RootBuffer>) -> T) -> T {
+    STORE.with(|state| f(&state.roots))
+}
+
+#[inline]
+pub(crate) fn try_with_roots<T>(
+    f: impl FnOnce(&RefCell<RootBuffer>) -> T,
+) -> Result<T, std::thread::AccessError> {
+    STORE.try_with(|state| f(&state.roots))
 }
 
 /// A handle to an object (`zval` IS_OBJECT).
@@ -1071,7 +1094,7 @@ impl Drop for ZObject {
                 && matches!(*self.extra.get_mut(), Extra::None)
             {
                 if self.gc_idx.get() != 0 {
-                    crate::vm::gc::remove_object_root(self);
+                    RootBuffer::remove_object(&state.roots, self);
                 }
                 self.release_final_slots(Some(state))
             } else {
@@ -1255,20 +1278,21 @@ impl ZObj {
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
         let props = self.props.borrow().map_values(|value| match value {
-            Zval::Ref(reference) => Self::clone_reference_slot(reference),
+            // Keep the common scalar, string, array and object tags together.
+            Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_) => Self::clone_special_slot(value),
             _ => clone_slot(value),
         });
         Self::allocate(self.ce.clone(), props, extra)
     }
 
     #[cold]
-    fn clone_reference_slot(reference: &ZRef) -> Zval {
-        if reference.refcount() == 1 {
-            clone_default_slot(&reference.borrow())
-        } else {
-            reference.0.allocation.mark_shared_source();
-            Zval::Ref(reference.clone())
+    fn clone_special_slot(value: &Zval) -> Zval {
+        if let Zval::Ref(reference) = value
+            && reference.refcount() == 1
+        {
+            return clone_default_slot(&reference.borrow());
         }
+        clone_default_slot(value)
     }
 
     /// Copy initialized defaults for a class with no native create handler.
@@ -1289,14 +1313,7 @@ impl ZObj {
     // without passing the property table and the whole object by value.
     #[inline(never)]
     fn register_handle(weak: KernelWeak<ZObject>) -> u32 {
-        STORE.with(|s| {
-            let mut s = s.handles.borrow_mut();
-            let Some(handle) = s.pop_free() else {
-                return s.append_handle(Some(weak));
-            };
-            s.objects[handle as usize] = Some(weak);
-            handle
-        })
+        STORE.with(|s| s.handles.borrow_mut().insert_handle(Some(weak)))
     }
 
     #[inline]
@@ -1580,10 +1597,7 @@ pub struct IterHandle(u32);
 
 impl IterHandle {
     pub fn take() -> IterHandle {
-        IterHandle(STORE.with(|s| {
-            let mut s = s.handles.borrow_mut();
-            s.pop_free().unwrap_or_else(|| s.append_handle(None))
-        }))
+        IterHandle(STORE.with(|s| s.handles.borrow_mut().insert_handle(None)))
     }
 }
 
@@ -1645,7 +1659,7 @@ mod tests {
     /// A previous request can push handles into `free` after `reset_store()`
     /// cleared `objects`; reusing one indexed past the vec (object.rs:249).
     #[test]
-    fn pop_free_skips_stale_handles() {
+    fn insert_handle_skips_stale_handles() {
         let mut s = Store {
             objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
             serials: Vec::new(),
@@ -1654,12 +1668,14 @@ mod tests {
             no_reuse: false,
             gc_pending: false,
         };
-        assert_eq!(s.pop_free(), Some(1));
+        assert_eq!(s.insert_handle(None), 1);
         s.push_free(1);
         s.push_free(468);
-        assert_eq!(s.pop_free(), Some(1));
-        assert_eq!(s.pop_free(), Some(2));
-        assert_eq!(s.pop_free(), None);
+        assert_eq!(s.insert_handle(None), 1);
+        assert_eq!(s.insert_handle(Some(KernelWeak::new())), 2);
+        s.push_free(2);
+        assert_eq!(s.insert_handle(None), 3);
+        assert!(s.objects[2].is_some());
     }
 
     struct NativeCycle {
@@ -1724,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn inert_default_hint_survives_reevaluation_with_owners() {
+    fn plain_default_hint_survives_reevaluation_with_owners() {
         let _request = crate::RequestGuard::begin();
         let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
         ce.default_kind.set(DefaultKind::Unclassified);
@@ -1735,13 +1751,14 @@ mod tests {
             Zval::Long(42),
             Zval::Double(1.5),
             Zval::empty_str(),
+            Zval::new_arr(),
         ]);
         drop(ObjectProps::from_defaults(&ce));
-        assert!(ce.default_kind.get() == DefaultKind::Inert);
+        assert!(ce.default_kind.get() == DefaultKind::Plain);
         let copy = ObjectProps::from_defaults(&ce);
         assert!(
             matches!(&copy[..], [Zval::Undef, Zval::Null, Zval::Bool(false),
-            Zval::Long(42), Zval::Double(1.5), Zval::Str(s)] if s.is_empty())
+            Zval::Long(42), Zval::Double(1.5), Zval::Str(s), Zval::Arr(_)] if s.is_empty())
         );
         let text = ZStr::from_slice(b"re-evaluated");
         let reference = ZRef::new(Zval::Long(1));
