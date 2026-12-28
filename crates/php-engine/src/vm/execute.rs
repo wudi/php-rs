@@ -5524,15 +5524,32 @@ impl Vm<'_> {
             .run_compiled_method(self, fi, entry, start, &mut countdown)
         {
             Some(MethodRunOutcome::Returned(output)) => {
-                if self.frames[fi].flags & fflags::CTOR != 0 {
-                    // NEW already published the object in the caller.
-                    drop(output.value);
-                    self.retire_compiled_frame(fi, (oa.num_slots - output.untouched) as usize);
+                let frame = &self.frames[fi];
+                let used = (oa.num_slots - output.untouched) as usize;
+                let ctor = frame.flags & fflags::CTOR != 0;
+                if !ctor && frame.ret_op.is_unused() {
+                    // Discarded results need the pre-pop destructor boundary.
+                    self.deliver_return(fi, fi, oa, output.untouched, output.value);
+                } else {
+                    // The caller is still running native code. There is no
+                    // interpreter continuation or return chain to resolve.
+                    if ctor {
+                        // NEW already published the object in the caller.
+                        drop(output.value);
+                        self.retire_compiled_frame(fi, used);
+                    } else {
+                        let ret = frame.ret_op;
+                        self.retire_compiled_frame(fi, used);
+                        if let Operand::Tmp(dst) | Operand::Cv(dst) = ret {
+                            write_slot_fast(
+                                &mut self.frames[fi - 1].slots[dst as usize],
+                                output.value,
+                            );
+                        }
+                    }
                     if self.safepoint.get() & crate::safepoint::DTORS != 0 {
                         self.run_dtors_safe();
                     }
-                } else {
-                    self.deliver_return(fi, fi, oa, output.untouched, output.value);
                 }
             }
             Some(MethodRunOutcome::ResumeAt(ip)) if self.frames.len() > fi => {
@@ -5571,10 +5588,8 @@ impl Vm<'_> {
                 if self.frames.len() > depth {
                     self.execute(depth);
                 }
-                if self.frames.len() != depth {
-                    return (0, 2);
-                }
-                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                if self.frames.len() == depth && self.safepoint.get() & crate::safepoint::DTORS != 0
+                {
                     self.run_dtors_safe();
                 }
             }
@@ -5588,6 +5603,7 @@ impl Vm<'_> {
             let next_ip = frame.ip as usize;
             if !frame.calls.is_empty()
                 && cursor.timeout_countdown > 1
+                && next_ip == cursor.ip + 1
                 && let Some(next) = cursor.ops.get(next_ip)
                 && matches!(
                     next.code,

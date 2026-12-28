@@ -15,6 +15,9 @@ use crate::zval::{ZRef, ZStr, Zval};
 
 /// Native iterator adapters precede ordinary Iterator method dispatch.
 fn call_iterator_method(vm: &mut Vm, object: &ZObj, name: &[u8]) -> Option<Zval> {
+    if !object.ce().has_internal_handlers {
+        return vm.call_method_by_name(&Zval::Obj(object.clone()), name, Vec::new());
+    }
     if crate::builtins::datetime::is_period_iter(object) {
         return crate::builtins::datetime::period_iter_call(vm, object, name);
     }
@@ -209,10 +212,17 @@ impl super::FrameCold {
 }
 
 impl Vm<'_> {
-    fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
+    // Construct small cursors in their final buffer without passing a full
+    // FeIter through the stack. Remove a previous cursor before publication.
+    #[inline]
+    fn set_iter_with(&mut self, fi: usize, slot: u32, init: impl FnOnce() -> FeIter) {
         let cold = self.frame_cold_mut(fi);
         cold.remove_iter(slot);
-        cold.iters.push((slot, it));
+        cold.iters.push_with(|| (slot, init()));
+    }
+
+    fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
+        self.set_iter_with(fi, slot, || it);
     }
 
     pub(crate) fn op_fe_reset(&mut self, fi: usize, op: &Op) {
@@ -282,15 +292,16 @@ impl Vm<'_> {
                         },
                     );
                 } else {
-                    self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
-                }
-                if !by_ref {
+                    self.set_iter_with(fi, slot, || FeIter::Arr { arr: a, pos: 0 });
                     self.frames[fi].slots[slot as usize] = Zval::Long(0);
                 }
             }
             Zval::Obj(o) => {
+                // User classes inherit this flag from native parents. A plain
+                // class needs no native payload probes before getIterator().
+                let native = o.ce().has_internal_handlers;
                 #[cfg(not(target_os = "wasi"))]
-                if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
+                if native && o.ce().lcname.as_bytes() == b"ffi\\cdata" {
                     if let Some(len) = crate::builtins::ffi::iteration_len(self, &o) {
                         self.set_iter(
                             fi,
@@ -309,7 +320,10 @@ impl Vm<'_> {
                     return;
                 }
                 #[cfg(feature = "ext-parallel")]
-                if o.ce().lcname.as_bytes() == b"parallel\\events" && o.ce().builtin.is_some() {
+                if native
+                    && o.ce().lcname.as_bytes() == b"parallel\\events"
+                    && o.ce().builtin.is_some()
+                {
                     use crate::builtins::parallel::events;
                     if !events::iterator_allowed(self, &o) {
                         return;
@@ -330,7 +344,7 @@ impl Vm<'_> {
                     );
                     return;
                 }
-                if Self::is_generator(&o) {
+                if native && Self::is_generator(&o) {
                     // generator_get_iterator: by-ref iteration needs the
                     // generator function itself to yield by reference
                     if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
@@ -377,7 +391,7 @@ impl Vm<'_> {
                     );
                     return;
                 }
-                if crate::builtins::classobj::is_weakmap(&o) {
+                if native && crate::builtins::classobj::is_weakmap(&o) {
                     // weakmap_get_iterator: its own cursor, by-reference
                     // iteration makes the stored values references
                     if crate::builtins::classobj::iter_len(&o) == 0 {
@@ -396,7 +410,8 @@ impl Vm<'_> {
                     );
                     return;
                 }
-                if crate::builtins::spl_fixed::is_fixed(&o)
+                if native
+                    && crate::builtins::spl_fixed::is_fixed(&o)
                     && !crate::builtins::spl_fixed::overrides(&o, b"getiterator")
                 {
                     // spl_fixedarray_get_iterator: its own cursor, no by-ref
@@ -420,7 +435,7 @@ impl Vm<'_> {
                     );
                     return;
                 }
-                if crate::builtins::pdo::uses_native_iterator(o.ce()) {
+                if native && crate::builtins::pdo::uses_native_iterator(o.ce()) {
                     if by_ref {
                         self.plain_error("An iterator cannot be used with foreach by reference");
                         return;
@@ -445,7 +460,10 @@ impl Vm<'_> {
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
                     // `date_object_period_get_iterator`: no by-reference iteration
-                    if by_ref && crate::builtins::datetime::uses_native_period_iterator(&o) {
+                    if native
+                        && by_ref
+                        && crate::builtins::datetime::uses_native_period_iterator(&o)
+                    {
                         self.throw_error(
                             "Error",
                             "An iterator cannot be used with foreach by reference",
@@ -456,7 +474,8 @@ impl Vm<'_> {
                     // their own iterator, so foreach never creates the visible
                     // InternalIterator `getIterator()` would.
                     #[cfg(feature = "ext-libxml")]
-                    if crate::builtins::dom::nodelist::is_list(&o)
+                    if native
+                        && crate::builtins::dom::nodelist::is_list(&o)
                         && !crate::builtins::dom::nodelist::is_token_list(&o)
                     {
                         if by_ref {
@@ -485,29 +504,17 @@ impl Vm<'_> {
                         );
                         return;
                     }
-                    if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
+                    if native && crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
                         return;
                     }
                     let Some(it) = self.get_iterator(&o) else {
                         return;
                     };
-                    // every object iterator rejects by-reference foreach
-                    // before any user code runs, except SPL's array ones and
-                    // generators, which have their own rule
-                    // (user_it_get_iterator, spl_dllist_get_iterator,
-                    // generator_get_iterator)
-                    if by_ref
-                        && !crate::builtins::classes::native_iter_spl_array(&it)
-                        && !Self::is_generator(&it)
-                        && (crate::builtins::spl_dllist::is_dll(&it)
-                            || it.ce().is_subclass_of_name(b"iterator"))
-                    {
-                        self.plain_error("An iterator cannot be used with foreach by reference");
-                        return;
-                    }
+                    // An aggregate may return an iterator of a different class.
+                    let native = it.ce().has_internal_handlers;
                     // generator_get_iterator: a generator must declare
                     // by-reference yields to be iterated by reference
-                    if Self::is_generator(&it) {
+                    if native && Self::is_generator(&it) {
                         if by_ref && !Self::gen_yields_by_ref(&it) {
                             self.throw_error(
                                 "Exception",
@@ -550,7 +557,7 @@ impl Vm<'_> {
                         );
                         return;
                     }
-                    if crate::builtins::classes::native_iter_spl_array(&it) {
+                    if native && crate::builtins::classes::native_iter_spl_array(&it) {
                         // spl_array_get_iterator: the object's own cursor is
                         // the iteration state (shared with current()/next())
                         crate::builtins::spl_array::it_rewind(&it);
@@ -558,19 +565,25 @@ impl Vm<'_> {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
-                        self.set_iter(
-                            fi,
-                            slot,
-                            FeIter::SplArr {
-                                obj: it,
-                                by_ref,
-                                first: true,
-                                h: IterHandle::take(),
-                            },
-                        );
+                        let h = IterHandle::take();
+                        self.set_iter_with(fi, slot, || FeIter::SplArr {
+                            obj: it,
+                            by_ref,
+                            first: true,
+                            h,
+                        });
                         return;
                     }
-                    if crate::builtins::spl_dllist::native_iter(it.ce()) {
+                    // Only native SPL arrays and reference-yielding generators
+                    // accept by-reference iteration. Reject before rewind().
+                    if by_ref
+                        && ((native && crate::builtins::spl_dllist::is_dll(&it))
+                            || it.ce().is_subclass_of_name(b"iterator"))
+                    {
+                        self.plain_error("An iterator cannot be used with foreach by reference");
+                        return;
+                    }
+                    if native && crate::builtins::spl_dllist::native_iter(it.ce()) {
                         // spl_dllist_it_helper_rewind: its own cursor, not the
                         // object's
                         let Some((cur, pos, flags)) = crate::builtins::spl_dllist::iter_start(&it)
@@ -600,7 +613,7 @@ impl Vm<'_> {
                     // then whatever rewind() allocates. SimpleXML's rewind()
                     // builds the first view, and var_dump prints handles, so
                     // the order is observable.
-                    let h = (!crate::builtins::datetime::is_native_period_iterator(&it))
+                    let h = (!native || !crate::builtins::datetime::is_native_period_iterator(&it))
                         .then(IterHandle::take);
                     call_iterator_method(self, &it, b"rewind");
                     if self.exception.is_some() {

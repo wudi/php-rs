@@ -2292,12 +2292,12 @@ impl Vm<'_> {
         let mut cur = o.clone();
         let mut guard = 0;
         loop {
-            if cur.ce().is_subclass_of_name(b"iterator") || Self::is_generator(&cur) {
+            if cur.ce().is_subclass_of_name(b"iterator") {
                 return Some(cur);
             }
             // This flag includes inherited handlers on user subclasses.
             if cur.ce().has_internal_handlers {
-                if crate::builtins::classes::has_native_iterator(&cur) {
+                if Self::is_generator(&cur) || crate::builtins::classes::has_native_iterator(&cur) {
                     return Some(cur);
                 }
                 if crate::builtins::datetime::uses_native_period_iterator(&cur) {

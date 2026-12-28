@@ -198,11 +198,10 @@ impl HeapAccounting {
             } else {
                 self.values[SMALL_BYTES_I].set(0);
             }
-            if ptr != 0 && self.tail.get() != AllocationIdentity::None {
-                let id: AllocationIdentity = ptr.into();
-                if self.tail.get() == id {
-                    self.tail.set(AllocationIdentity::None);
-                }
+            if let AllocationIdentity::Physical(tail) = self.tail.get()
+                && tail.get() == ptr
+            {
+                self.tail.set(AllocationIdentity::None);
             }
             return;
         }
@@ -251,11 +250,25 @@ impl HeapAccounting {
         old_size: usize,
         raw: bool,
     ) {
-        let current = self.epoch.get();
-        if current == 0 || state_epoch != current {
-            return;
+        if state_epoch != 0 {
+            self.note_tracked_buffer_free_on(state_epoch, old, old_size, raw);
         }
-        self.note_free_fast(old_size, raw, old);
+    }
+
+    /// An unpacked slab ticket already excludes paused allocations. It
+    /// can still belong to an earlier request on the same worker.
+    #[inline(always)]
+    pub(crate) fn note_tracked_buffer_free_on(
+        &self,
+        state_epoch: u64,
+        old: usize,
+        old_size: usize,
+        raw: bool,
+    ) {
+        debug_assert_ne!(state_epoch, 0);
+        if state_epoch == self.epoch.get() {
+            self.note_free_fast(old_size, raw, old);
+        }
     }
 
     #[cold]
@@ -892,6 +905,33 @@ mod tests {
                     usize::from(small_crosses_page(total, charge)),
                     pages_for(total) - pages_for(total - charge)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_buffer_frees_match_model_across_page_and_size_boundaries() {
+        let heap = init_heap_accounting();
+        let epoch = heap.request_epoch();
+        for raw in [false, true] {
+            for size in [
+                1,
+                136,
+                MAX_SMALL - STRING_OVERHEAD,
+                MAX_SMALL,
+                MAX_SMALL + 8,
+            ] {
+                let mut model = Model::new();
+                model.values[SMALL_BYTES_I] = PAGE - 1;
+                model.note_alloc_kind(8, raw, 1.into());
+                model.note_reallocation(1.into(), 8, 2.into(), size, raw);
+                heap.store(&model);
+                heap.note_tracked_buffer_free_on(epoch + 1, 2, size, raw);
+                assert_eq!(heap.snapshot().values, model.values);
+                heap.note_tracked_buffer_free_on(epoch, 2, size, raw);
+                model.note_free_kind(size, raw, 2.into());
+                assert_eq!(heap.snapshot().values, model.values);
+                assert_eq!(heap.tail.get(), model.tail());
             }
         }
     }

@@ -947,26 +947,30 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         // Release before writing the tag so the decrement can reuse the
         // count just checked. Only non-final, callback-free releases may
         // run here. The guarded suffix clears each tag before destruction.
-        if let Zval::Str(text) = slot {
-            if text.counted().is_some() && text.rc_count() == 1 {
-                break;
-            }
-            // SAFETY: a permanent or shared string cannot free its storage.
-            unsafe { ptr::drop_in_place(text) };
-        } else if !scalar_slot(slot) {
-            if let Zval::Arr(array) = slot
-                && crate::array::ArrayHandle::strong_count(array) > 1
-            {
-                // SAFETY: another owner keeps the array alive.
-                unsafe { ptr::drop_in_place(array) };
-            } else if let Zval::Obj(object) = slot
-                && object.is_buffered_and_shared()
-            {
-                // SAFETY: this consumes only the slot's count. No destructor
-                // or root notification can run before the overwrite below.
-                unsafe { ptr::read(object) }.drop_borrow();
-            } else {
-                break;
+        // Permanent string tags adjoin the scalar range. Neither needs
+        // a payload load, even when interleaved with counted strings.
+        if !inert_slot(slot) {
+            match slot {
+                Zval::Str(text) if text.rc_count() > 1 => {
+                    // SAFETY: this counted string retains another owner.
+                    unsafe { ptr::drop_in_place(text) };
+                }
+                Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                    // SAFETY: another owner keeps the array alive.
+                    unsafe { ptr::drop_in_place(array) };
+                }
+                Zval::Obj(object) if object.is_buffered_and_shared() => {
+                    // SAFETY: this consumes only the slot's count. No destructor
+                    // or root notification can run before the overwrite below.
+                    unsafe { ptr::read(object) }.drop_borrow();
+                }
+                Zval::Ref(reference)
+                    if reference.0.gc_idx.get() != 0 && reference.refcount() > 1 =>
+                {
+                    // SAFETY: the reference is already rooted and remains live.
+                    unsafe { ptr::drop_in_place(reference) };
+                }
+                _ => break,
             }
         }
         // SAFETY: the slot was scalar or its non-final release completed
@@ -983,7 +987,13 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
 /// last owner has been cleared even if a destructor unwinds.
 #[inline(never)]
 fn reset_stack_owners(slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
-    reset_slot_owners::<true>(slots, |_, _| {});
+    if let [last] = slots {
+        // No live suffix remains to guard. Keep the reservation through
+        // normal drop glue, including a possible object root notification.
+        drop(std::mem::take(last));
+    } else {
+        reset_slot_owners::<true>(slots, |_, _| {});
+    }
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
@@ -1033,21 +1043,15 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
-        // Handle the string tag range once, before dispatching on the
-        // remaining variants. Its drop distinguishes counted views from
-        // permanent strings without reading a permanent string's header.
-        if let Zval::Str(text) = slot {
-            drop(take_slot_owner!(slot, text));
-            continue;
-        }
-        if scalar_slot(slot) {
+        if inert_slot(slot) {
             if ON_STACK {
-                // SAFETY: scalar slots carry no owned resources.
+                // SAFETY: scalars and permanent strings have no release.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
             continue;
         }
         match slot {
+            Zval::Str(text) => drop(take_slot_owner!(slot, text)),
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
                 let owner = take_slot_owner!(slot, object);
@@ -2060,6 +2064,31 @@ mod tests {
             slots.resize_undef(6, true);
             assert!(slots.iter().all(Zval::is_undef));
         }
+    }
+
+    #[test]
+    fn stack_prefix_leaves_unbuffered_and_final_references_for_cleanup() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZRef;
+
+        let _request = crate::RequestGuard::begin();
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1)]));
+        let weak = ArrayHandle::downgrade(&array);
+        let reference = ZRef::new(Zval::Arr(array));
+        let mut first = [Zval::Ref(reference.clone())];
+        assert_eq!(reset_stack_prefix(&mut first).len(), 1);
+        reset_stack_values(&mut first);
+        assert_ne!(reference.0.gc_idx.get(), 0);
+        let mut aliases = [
+            Zval::Ref(reference.clone()),
+            Zval::Ref(reference),
+            Zval::Undef,
+        ];
+        let last = reset_stack_prefix(&mut aliases);
+        assert!(matches!(last, [Zval::Ref(r)] if r.refcount() == 1));
+        reset_stack_values(last);
+        assert!(aliases.iter().all(Zval::is_undef));
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]

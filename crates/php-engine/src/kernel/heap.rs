@@ -351,14 +351,16 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
     bytes: usize,
     free_info: Option<(u64, usize, bool)>,
 ) {
-    if bin != LARGE_BIN {
+    // This test also bounds the free-list index. Large allocations and
+    // retired chunks never access the active heap's bins.
+    if (bin as usize) < NUM_BINS {
         let header = unsafe { chunk_header(ptr) };
         if !header.heap.is_null() {
             unsafe { (*header.heap).free_bin(ptr.as_ptr(), bin as usize) };
             if let Some((epoch, size, raw)) = free_info {
                 // SAFETY: the accounting key outlives every slab on this thread.
                 unsafe {
-                    (*header.accounting).note_buffer_free_on(
+                    (*header.accounting).note_tracked_buffer_free_on(
                         epoch,
                         ptr.as_ptr() as usize,
                         size,
@@ -391,6 +393,7 @@ unsafe fn release_unpooled_buffer(
     if bin == LARGE_BIN {
         unsafe { free_large(ptr, bytes.next_multiple_of(8)) };
     } else {
+        debug_assert!((bin as usize) < NUM_BINS);
         free_retired_slot();
     }
     if epoch != 0 {
