@@ -364,7 +364,7 @@ impl ShortMatch {
 struct PatternCache {
     entries: FastIndexMap<Vec<u8>, Rc<Pce>>,
     /// Candidate positions in the compiled cache, without retaining PHP strings.
-    recent: [usize; 64],
+    recent: [[usize; 2]; 64],
 }
 
 struct MatchState {
@@ -414,7 +414,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             Globals {
                 patterns: PatternCache {
                     entries: FastIndexMap::default(),
-                    recent: [usize::MAX; 64],
+                    recent: [[usize::MAX; 2]; 64],
                 },
                 matches: MatchState {
                     recent_way: [0; SHORT_MATCH_SLOTS / 2],
@@ -850,7 +850,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     with_g(|g| {
         if g.patterns.entries.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
-            g.patterns.recent.fill(usize::MAX);
+            g.patterns.recent.fill([usize::MAX; 2]);
             g.matches.short_matches.fill_with(|| None);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.patterns.entries.retain(|_, v| {
@@ -1079,17 +1079,35 @@ impl PatternCache {
     /// Pattern delimiters and prefixes often repeat. Use an interior byte
     /// and length to select a candidate, then verify the entire binary key.
     /// Insertions keep indices stable. Eviction clears them before retain.
-    #[inline]
+    #[inline(always)]
     fn lookup(&mut self, regex: &[u8]) -> Option<&Rc<Pce>> {
         let middle = regex.get(regex.len() / 2).copied().unwrap_or(0);
         let slot = (regex.len() ^ usize::from(middle)) % self.recent.len();
-        if let Some((key, pce)) = self.entries.get_index(self.recent[slot])
+        let recent = &mut self.recent[slot];
+        if let Some((key, pce)) = self.entries.get_index(recent[0])
             && key.as_slice() == regex
         {
             return Some(pce);
         }
-        let (index, _, pce) = self.entries.get_full(regex)?;
-        self.recent[slot] = index;
+        Self::lookup_full(&self.entries, regex, recent)
+    }
+
+    // Alternating patterns can share the same length and middle byte.
+    // Promote the second candidate before resorting to a full hash lookup.
+    #[inline(never)]
+    fn lookup_full<'a>(
+        entries: &'a FastIndexMap<Vec<u8>, Rc<Pce>>,
+        regex: &[u8],
+        recent: &mut [usize; 2],
+    ) -> Option<&'a Rc<Pce>> {
+        if let Some((key, pce)) = entries.get_index(recent[1])
+            && key.as_slice() == regex
+        {
+            recent.swap(0, 1);
+            return Some(pce);
+        }
+        let (index, _, pce) = entries.get_full(regex)?;
+        *recent = [index, recent[0]];
         Some(pce)
     }
 }
@@ -1333,6 +1351,19 @@ impl MatchState {
         if let Some(result) = cached {
             return result;
         }
+        self.search_pattern::<KEEP_CAPTURES>(pce, subject, options, class, index)
+    }
+
+    // A cache hit needs no native match data, retry state or offset packing.
+    #[inline(never)]
+    fn search_pattern<const KEEP_CAPTURES: bool>(
+        &mut self,
+        pce: &Pce,
+        subject: &[u8],
+        options: u32,
+        class: Option<&ByteClass>,
+        index: Option<MatchSlot>,
+    ) -> Option<bool> {
         let mut matcher = Matcher::with_context(pce, subject, self.mctx);
         let rc = matcher.first(0, options);
         if rc <= 0 && rc != PCRE2_ERROR_NOMATCH {
@@ -1599,7 +1630,7 @@ pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
-            globals.patterns.recent.fill(usize::MAX);
+            globals.patterns.recent.fill([usize::MAX; 2]);
             globals.matches.short_matches.fill_with(|| None);
         }
     });

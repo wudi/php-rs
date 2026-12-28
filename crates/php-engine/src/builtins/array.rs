@@ -683,74 +683,81 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    if args.len() == 2 {
-        let [cb, input] = args.deref_prefix();
-        let a = match input {
-            Zval::Arr(a) => a,
-            _ => ArrayHandle::new(ZArray::new()),
-        };
-        if cb.is_null() {
-            return Zval::Arr(a);
-        }
-        let mut fallback = None;
-        let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
-            return Zval::Null;
-        };
-        let n = a.len();
-        if n == 0 {
-            return Zval::arr(ZArray::new());
-        }
-        if a.is_packed() && n == a.used() {
-            if n == 1
-                && let Some(value) = a.query_int(0, Zval::deref)
-            {
-                let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
-                    return Zval::Null;
-                };
-                return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
-            }
-            let mut out = ZArray::with_capacity(n);
-            let start = if let Some(call) = callback.resolved_call() {
-                if let Some(builtin) = vm.unary_callback_builtin(call) {
-                    // No PHP callbacks under the table borrow. A coercion or
-                    // interrupt resumes at the first element still unprocessed.
-                    let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
-                        out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
-                        Ok(())
-                    });
-                    out.len()
-                } else {
-                    vm.map_string_prefix(call, &a, &mut out)
-                }
-            } else {
-                0
+    if args.len() != 2 {
+        return array_map_multiple(vm, args);
+    }
+    let [cb, input] = args.deref_prefix();
+    let a = match input {
+        Zval::Arr(a) => a,
+        _ => ArrayHandle::new(ZArray::new()),
+    };
+    if cb.is_null() {
+        return Zval::Arr(a);
+    }
+    let mut fallback = None;
+    let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
+        return Zval::Null;
+    };
+    let n = a.len();
+    if n == 0 {
+        return Zval::arr(ZArray::new());
+    }
+    if a.is_packed() && n == a.used() {
+        if n == 1
+            && let Some(value) = a.query_int(0, Zval::deref)
+        {
+            let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
+                return Zval::Null;
             };
-            if start == n {
-                return Zval::arr(out);
-            }
-            for position in start..n {
-                let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
-                    continue;
-                };
-                let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
-                    return Zval::Null;
-                };
-                out.push(r);
-            }
-            return Zval::arr(out);
+            return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
         }
         let mut out = ZArray::with_capacity(n);
-        for position in 0..a.used() {
-            let Some((key, value)) = a.map_input_at(position) else {
+        let start = if let Some(call) = callback.resolved_call() {
+            if let Some(builtin) = vm.unary_callback_builtin(call) {
+                // No PHP callbacks under the table borrow. A coercion or
+                // interrupt resumes at the first element still unprocessed.
+                let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
+                    out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
+                    Ok(())
+                });
+                out.len()
+            } else {
+                vm.map_string_prefix(call, &a, &mut out)
+            }
+        } else {
+            0
+        };
+        if start == n {
+            return Zval::arr(out);
+        }
+        for position in start..n {
+            let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                 continue;
             };
             let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
                 return Zval::Null;
             };
-            out.set(key.clone(), r);
+            out.push(r);
         }
         return Zval::arr(out);
     }
+    let mut out = ZArray::with_capacity(n);
+    for position in 0..a.used() {
+        let Some((key, value)) = a.map_input_at(position) else {
+            continue;
+        };
+        let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
+            return Zval::Null;
+        };
+        out.set(key.clone(), r);
+    }
+    Zval::arr(out)
+}
+
+// Keep the row cursors, variadic argument buffers and their unwind paths
+// off the native stack of a callback mapping a single input.
+#[inline(never)]
+fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
     let cb = arg(args, 0);
     let arrays: Vec<ArrayHandle> = (1..args.len())
         .map(|i| match arg(args, i) {
@@ -952,6 +959,25 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             0
         };
         if pos == a.used() {
+            return Zval::arr(out);
+        }
+        if let FilterCallback::Value(cb) = &callback
+            && a.is_packed()
+        {
+            // Physical positions are the integer keys, even across holes.
+            // Preserve the original value owner while the callback runs.
+            while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
+                pos = next;
+                let Some(r) = vm.invoke_fixed_callback(cb, [value.clone()]) else {
+                    return Zval::Null;
+                };
+                let Some(keep) = filter_result(vm, &r) else {
+                    return Zval::Null;
+                };
+                if keep {
+                    out.set(Key::Int((next - 1) as i64), value);
+                }
+            }
             return Zval::arr(out);
         }
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {

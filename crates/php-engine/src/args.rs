@@ -203,6 +203,23 @@ impl Arguments {
         }
     }
 
+    /// Inspect the entire store, including any values outside a range view.
+    /// Promoted slots can own displaced versions, so only the original
+    /// contiguous representation can prove that release needs no GC guard.
+    #[inline]
+    pub(crate) fn has_plain_backing(&self) -> bool {
+        self.storage.as_ref().is_none_or(|cell| {
+            cell.try_borrow().is_ok_and(|storage| {
+                storage.slots.is_empty()
+                    && storage.backing.len() <= 8
+                    && storage
+                        .backing
+                        .iter()
+                        .all(crate::vm::execute::slot_is_safe_overwrite)
+            })
+        })
+    }
+
     /// Keep only exclusive metadata. Retire PHP owners in argument order
     /// before releasing the buffer charge, including after promotion.
     pub(crate) fn clear_for_pool(&mut self) -> bool {

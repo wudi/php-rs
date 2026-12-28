@@ -70,6 +70,7 @@ impl Call {
     /// A supplied variadic tail has no defaults to materialize. Reuse the
     /// fixed signature checks, but recheck parser overrides at the actual
     /// arity. Leave conversions and callable validation to the framed parser.
+    #[inline(never)]
     fn plain_variadic_args(&self) -> bool {
         let func = &self.func;
         let n = self.args.len();
@@ -2888,22 +2889,9 @@ impl Vm<'_> {
                 if deferred_defaults {
                     Self::fill_builtin_defaults(&mut self.frames[idx]);
                 }
-                if checked != Some(n) {
-                    let frame = &self.frames[idx];
-                    let strict = frame.flags & fflags::STRICT_CALLER != 0;
-                    let func = frame.func.clone();
-                    let ok = if let Some(start) = checked {
-                        self.coerce_builtin_args(&func, idx, start..n, strict, true)
-                    } else {
-                        crate::builtins::pre_zpp_deprecation(self, &func, n);
-                        self.exception.is_none()
-                            && !self.bailout
-                            && self.prepare_builtin_args(&func, idx, None, strict, true)
-                    };
-                    if !ok {
-                        self.frames.pop();
-                        return;
-                    }
+                if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
+                    self.frames.pop();
+                    return;
                 }
                 self.run_builtin_frame(fi, idx, op.result, unused, false, None);
                 return;
@@ -2919,6 +2907,23 @@ impl Vm<'_> {
             return;
         }
         self.do_call(fi, call, op.result, unused, false);
+    }
+
+    // Keep the function owner and coercion machinery off the stack of
+    // exact calls. The frame can move if a conversion reenters PHP.
+    #[inline(never)]
+    fn finish_positional_checks(&mut self, idx: usize, checked: Option<usize>, n: usize) -> bool {
+        let frame = &self.frames[idx];
+        let strict = frame.flags & fflags::STRICT_CALLER != 0;
+        let func = frame.func.clone();
+        if let Some(start) = checked {
+            self.coerce_builtin_args(&func, idx, start..n, strict, true)
+        } else {
+            crate::builtins::pre_zpp_deprecation(self, &func, n);
+            self.exception.is_none()
+                && !self.bailout
+                && self.prepare_builtin_args(&func, idx, None, strict, true)
+        }
     }
 
     /// These handlers need the complete positional signature check, including
@@ -3553,30 +3558,12 @@ impl Vm<'_> {
         };
         // drop the internal frame in place (the handler left it on
         // top): popping it copies the whole frame out first
-        let ctor = self.frames[idx].ctor_this().cloned();
-        // only a constructor frame keeps its args alive; an extra clone
-        // here would postpone the args' release past `$this`'s
-        let mut call_args = std::mem::take(&mut self.frames[idx].args);
-        let ctor_args = if ctor.is_some() {
-            call_args.take_or_copy_values()
+        if let Some(func) = ctor_func
+            && let Some(receiver) = self.frames[idx].ctor_this().cloned()
+        {
+            self.retire_builtin_ctor(idx, receiver, func);
         } else {
-            ArgumentValues::default()
-        };
-        // `vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
-        // (vm_def.h:4145-4152), and Frame drops `this` before `args`
-        if self.args_pool.len() < 16 {
-            let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
-            if recycled {
-                self.args_pool.push(call_args);
-            } else {
-                crate::vm::gc::suppress_roots(|| drop(call_args));
-            }
-        } else {
-            crate::vm::gc::suppress_roots(|| drop(call_args));
-        }
-        self.frames.truncate(idx);
-        if let (Some(o), Some(func)) = (ctor, ctor_func) {
-            self.assign_promoted_params(&o, func, &ctor_args);
+            self.retire_builtin_frame(idx);
         }
         if self.exception.is_some() || self.exiting || self.bailout {
             return None;
@@ -3589,6 +3576,37 @@ impl Vm<'_> {
         }
         self.set(fi, ret, r);
         None
+    }
+
+    /// Only constructor calls keep argument values past frame retirement.
+    /// Drop the receiver before the saved arguments, as on ordinary return.
+    #[inline(never)]
+    fn retire_builtin_ctor(&mut self, idx: usize, receiver: ZObj, func: &FuncRef) {
+        let args = self.frames[idx].args.take_or_copy_values();
+        self.retire_builtin_frame(idx);
+        self.assign_promoted_params(&receiver, func, &args);
+        drop(receiver);
+    }
+
+    #[inline]
+    fn retire_builtin_frame(&mut self, idx: usize) {
+        // vm_stack_free_args precedes OBJ_RELEASE(call->This). Check the
+        // live store after callbacks, since a handler can replace arguments.
+        let mut args = std::mem::take(&mut self.frames[idx].args);
+        let plain = args.has_plain_backing();
+        let release = || {
+            if self.args_pool.len() < 16 && args.clear_for_pool() {
+                self.args_pool.push(args);
+            } else {
+                drop(args);
+            }
+        };
+        if plain {
+            release();
+        } else {
+            super::gc::suppress_roots(release);
+        }
+        self.frames.truncate(idx);
     }
 
     /// `verify_constructor`'s promoted-parameter assignments for an
@@ -5469,6 +5487,7 @@ impl Vm<'_> {
     /// The handler still resolves the callback from its live arguments after
     /// any later coercions. A normal check drops a receiver copy, which can
     /// register a new GC root, so leave unbuffered receivers to that path.
+    #[inline(never)]
     fn plain_method_target(&self, array: &ZArray) -> Option<FuncRef> {
         if array.len() != 2 {
             return None;
