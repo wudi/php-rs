@@ -1,9 +1,10 @@
 //! Select VM handlers and resume generated code at the first uncommitted opcode.
 
 use super::{
-    ARG0, ARG1, ARG2, Assembler, CALL_TMP, Cond, EmitMode, Label, METHOD_NAME_LOWERCASE, MJ_SCR3,
-    MJ_VM, Op, Opcode, Operand, RET0, RET1, is_readable_op, jit_exec_op_slow, load_fi_or_depth,
-    path_base,
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, EmitMode, Label,
+    METHOD_NAME_LOWERCASE, MJ_SCR3, MJ_VM, Op, Opcode, Operand, RET0, RET1, ScalarOps, SlowSite,
+    bind_fused_interior, emit_operand_ptr, is_readable_op, jit_do_fcall_framed, jit_exec_op_slow,
+    jit_send_positional_framed, load_fi_or_depth, make_slow, path_base,
 };
 
 fn pending_init(op: &Op) -> bool {
@@ -242,5 +243,114 @@ pub(super) fn emit_op_slow(
             a.mov_imm64(ARG2, ip as u64);
             a.b(lbl_dispatch_ip);
         }
+    }
+}
+
+impl ScalarOps<'_> {
+    pub(super) fn send_or_call(
+        &self,
+        a: &mut Assembler,
+        slow_sites: &mut Vec<SlowSite>,
+        ip: usize,
+    ) -> Option<usize> {
+        let ops = &self.oa.ops;
+        let op = &ops[ip];
+        let mode = self.mode;
+        let lbl_dispatch_ip = self.dispatch;
+        let lbl_exit_interp = self.exit_interp;
+        let lbl_exit_frame_done = self.exit_frame_done;
+        match op.code {
+            // Keep consecutive sends and DO_FCALL together in the call-tail
+            // bridge. The first send still needs to reserve argument storage.
+            Opcode::SendVal
+                if !mode.is_frameless()
+                    && op.op2.is_unused()
+                    && op.ext & crate::compile::expr::SEND_ARGS > 1
+                    && matches!(op.op1, Operand::Tmp(_))
+                    && ops.get(ip + 1).is_some_and(|next| {
+                        !matches!(
+                            next.code,
+                            Opcode::SendVal
+                                | Opcode::SendVar
+                                | Opcode::SendVarEx
+                                | Opcode::PathBegin
+                                | Opcode::DoFcall
+                        )
+                    }) =>
+            {
+                let slow = make_slow(a, slow_sites, ip, ip + 1);
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(a, ARG1);
+                a.mov_imm64(ARG2, ip as u64);
+                a.call_abs(
+                    CALL_TMP,
+                    crate::jit::abi::jit_reserved_send as *const () as usize,
+                );
+                a.cbz(RET0, slow);
+            }
+
+            Opcode::DoFcall if !mode.is_frameless() => {
+                // The method's immutable op array outlives its generated code.
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(a, ARG1);
+                a.mov_imm64(ARG2, ip as u64);
+                a.mov_imm64(ARG3, std::ptr::from_ref(op) as u64);
+                a.call_abs(CALL_TMP, jit_do_fcall_framed as *const () as usize);
+                let lbl_cont = a.label();
+                a.cbz(RET0, lbl_cont);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, lbl_exit_frame_done);
+                a.mov_imm64(RET0, (ip + 1) as u64);
+                a.b(lbl_exit_interp);
+                a.bind(lbl_cont);
+            }
+
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                if !mode.is_frameless()
+                    && op.op2.is_unused()
+                    && is_readable_op(op.op1)
+                    && (op.ext & crate::compile::expr::SEND_ARGS) != 0 =>
+            {
+                let argno = (op.ext & crate::compile::expr::SEND_ARGS) as usize;
+                let is_tmp = matches!(op.op1, Operand::Tmp(_));
+                let is_send_var_ex_cv = op.code == Opcode::SendVarEx
+                    && op.ext == argno as u32
+                    && matches!(op.op1, Operand::Cv(_));
+                let packed =
+                    argno | (usize::from(is_tmp) << 24) | (usize::from(is_send_var_ex_cv) << 25);
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(a, ARG1);
+                emit_operand_ptr(a, op.op1, ARG2);
+                a.mov_imm64(ARG3, packed as u64);
+                if let Some(call) = ops.get(ip + 1)
+                    && call.code == Opcode::DoFcall
+                    && !self.targets[ip + 1]
+                {
+                    a.mov_imm64(ARG4, ip as u64);
+                    a.mov_imm64(ARG5, std::ptr::from_ref(call) as u64);
+                    a.call_abs(
+                        CALL_TMP,
+                        crate::jit::abi::jit_send_and_call_framed as *const () as usize,
+                    );
+                    emit_framed_result(
+                        a,
+                        ip + 2,
+                        self.labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                    );
+                    bind_fused_interior(a, mode, slow_sites, self.labels, ip + 1..ip + 2);
+                    return Some(ip + 2);
+                } else {
+                    let slow = make_slow(a, slow_sites, ip, ip + 1);
+                    a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
+                    a.cbz(RET0, slow);
+                }
+            }
+
+            _ => return None,
+        }
+        Some(ip + 1)
     }
 }

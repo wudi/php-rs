@@ -5,7 +5,7 @@ use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3,
     MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, OFF_ARGV, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP,
     Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_quiet_release,
-    emit_retain_pair, emit_retain_plain, emit_store_undef, load_fi_or_depth, plain_tag_mask,
+    emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
 };
 use crate::jit::abi::{jit_fe_fetch_r_inline, jit_fe_finish_inline};
 
@@ -54,15 +54,16 @@ enum Step {
 /// Only Fetched transfers an entry. Retry never advances the cursor.
 extern "C" fn next_pair(
     vm: &mut Vm<'_>,
-    fi: usize,
     iter: u32,
     out: &mut std::mem::MaybeUninit<Entry>,
 ) -> Step {
     use crate::vm::iter::FeIter;
 
+    // The executing frame is the top frame. A bridge that leaves a child
+    // installed exits native dispatch before reaching another fetch.
     let Some((id, cursor)) = vm
         .frames
-        .get_mut(fi)
+        .last_mut()
         .and_then(|frame| frame.cold.as_deref_mut())
         .and_then(|c| c.iters.last_mut())
     else {
@@ -149,9 +150,8 @@ impl Pair {
         const VALUE: i32 = OFF_ARGV as i32 + std::mem::offset_of!(Entry, 1) as i32;
         let no_entry = a.label();
         a.mov(ARG0, MJ_VM);
-        load_fi_or_depth(a, ARG1);
-        a.mov_imm64(ARG2, iter as u64);
-        a.add_imm(ARG3, SP, OFF_ARGV as u16);
+        a.mov_imm64(ARG1, iter as u64);
+        a.add_imm(ARG2, SP, OFF_ARGV as u16);
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
         a.cmp_imm(RET0, Step::End as u16);
         a.b_cond(Cond::Hs, no_entry);
@@ -446,12 +446,12 @@ mod tests {
         vm.frames.push(frame);
         vm.error_handler_call = true;
         let mut out = std::mem::MaybeUninit::uninit();
-        assert!(matches!(next_pair(&mut vm, 0, 8, &mut out), Step::Retry));
-        assert!(matches!(next_pair(&mut vm, 0, 7, &mut out), Step::Fetched));
+        assert!(matches!(next_pair(&mut vm, 8, &mut out), Step::Retry));
+        assert!(matches!(next_pair(&mut vm, 7, &mut out), Step::Fetched));
         // SAFETY: Fetched transfers one initialized key and value to the caller.
         let pair = unsafe { out.assume_init_read() };
         assert!(matches!(pair, (Zval::Long(0), Zval::Long(42))));
-        assert!(matches!(next_pair(&mut vm, 0, 7, &mut out), Step::End));
+        assert!(matches!(next_pair(&mut vm, 7, &mut out), Step::End));
     }
 
     #[test]

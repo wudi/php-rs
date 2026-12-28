@@ -1,24 +1,10 @@
-//! General-Purpose Native Method & Frameless Direct JIT Compiler (AArch64 & x86_64).
+//! Shared method compiler for AArch64 and x86_64.
 //!
-//! Compiles ANY hot PHP function, method, or closure with mixed `Zval` types
-//! directly to native machine code in two complementary modes:
-//!
-//! 1. **Frame-Resident General Method (`CompiledMethod`)**:
-//!    - Supports ANY entry `start_ip` (`0..ops.len()`), including `prepared_entry`
-//!      (skipping `Recv`/`RecvInit`) and resuming after child calls.
-//!    - Executes ALL hot opcodes natively with direct `ZObject` property access,
-//!      constant-folded `FetchClassConstant`, virtualized `FastBuiltin` calls
-//!      (including `PathBegin($this)+PathObj+SendVarEx(Path)` with ZERO `Path`
-//!      and ZERO `ZStr::clone`!), AND direct 7-instruction `VmStack` calls to
-//!      `CompiledFrameless` callees!
-//! 2. **Frameless Direct Method (`CompiledFrameless`)**:
-//!    - Runs directly on `VmStack` slots with **ZERO `Frame` struct**, **ZERO
-//!      `Rc::clone`**, **ZERO `Call` struct**, and **ZERO `reset_slot_owners`**!
-//!    - Published into `OpArrayJit::frameless_entry: Cell<usize>` so all already-
-//!      compiled callers automatically link to it via a single load + `blr`!
-//!    - On any cold slow-path opcode, warning, or exception, lazily materializes
-//!      a real PHP `Frame` at the exact `ip` (`jit_frameless_materialize`) with
-//!      100% PHP 8.5 semantic parity!
+//! A frame-resident entry can resume at any bytecode instruction. A frameless
+//! entry runs on reserved VM slots and publishes its address to compiled
+//! callers. A builtin constructor can expose a temporary caller during
+//! reentry. Side exits rebuild the active chain at the first unconsumed
+//! instruction, including any suspended argument evaluation.
 
 mod arguments;
 mod arithmetic;
@@ -26,6 +12,7 @@ mod array_dim;
 mod array_literal;
 mod array_predicate;
 mod assertions;
+mod assign;
 mod branches;
 mod builtin_call;
 mod builtin_leaf;
@@ -54,6 +41,7 @@ mod iteration;
 mod leaf;
 mod nested_calls;
 mod packed_list;
+mod params;
 mod projection;
 mod prologue;
 mod prop_read;
@@ -229,7 +217,9 @@ impl ColdSites {
                     oa.cached_function(ip as usize).is_some()
                 }
                 Opcode::New => oa.cached_class(ip as usize).is_some_and(|ce| {
-                    ce.plain_instantiation && ce.defaults_ready.get() && ce.statics_ready.get()
+                    (ce.plain_instantiation || constructors::builtin_ctor(&ce).is_some())
+                        && ce.defaults_ready.get()
+                        && ce.statics_ready.get()
                 }),
                 Opcode::RecvInit => self.scope.is_some_and(|id| {
                     op.jmp != 0 && oa.class_constant_cache.get(op.jmp, id).is_some()
@@ -609,8 +599,7 @@ pub(crate) fn compile_method(
     })
 }
 
-/// Compile an eligible `OpArray` to a frameless direct native method that runs
-/// directly on `VmStack` with ZERO `Frame` struct allocation!
+/// Compile a direct entry using the caller’s reserved VM slots.
 pub(crate) fn compile_frameless_method(
     vm: &Vm<'_>,
     func: &FuncRef,
@@ -797,6 +786,7 @@ fn emit_method_code(
         mode,
         has_native_calls,
         needs_header: has_native_calls
+            || (mode.is_frameless() && oa.ops.iter().any(|op| op.code == Opcode::New))
             || inlined_leaf_calls.values().any(|leaf| leaf.max_slots != 0),
         needs_called_scope: virtual_user_calls
             .values()
@@ -837,6 +827,12 @@ fn emit_method_code(
         scope_id,
         expected_this_ce,
         list_end: 0,
+    };
+    let bindings = params::Bindings {
+        control: &scalar_ops,
+        vm,
+        func,
+        scope_id,
     };
     let return_context = type_ops::ReturnContext {
         vm,
@@ -908,204 +904,40 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::Free => {
-                if let Operand::Tmp(t) = op.op1 {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    emit_check_and_drop_slot_safe(&mut a, abi, MJ_SLOTS, t, slow, lbl_stub_drop);
-                    emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::UnsetCv => {
-                if let Operand::Cv(cv) = op.op1 {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                    let lbl_done = a.label();
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Eq, lbl_done);
-                    a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
-                    a.ldp_slot(ARG0, ARG1, MJ_SLOTS, cv, MJ_SCR3);
-                    emit_store_undef(&mut a, abi, MJ_SLOTS, cv);
-                    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
-                    a.bl(lbl_stub_drop);
-                    a.cbnz(RET0, dtor_exit);
-                    a.bind(lbl_done);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::DeclareLambdaFunction => {
-                if !mode.is_frameless()
-                    && let Operand::Tmp(dst) = op.result
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(&mut a, ARG1);
-                    a.mov_imm64(ARG2, op.ext as u64);
-                    a.slot_addr(ARG3, MJ_SLOTS, dst);
-                    a.call_abs(CALL_TMP, jit_declare_lambda_framed as *const () as usize);
-                    a.cbz(RET0, slow);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::BindLexical => {
-                if let (Operand::Tmp(cl_tmp), Operand::Cv(cv)) = (op.op1, op.op2) {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    a.slot_addr(ARG0, MJ_SLOTS, cl_tmp);
-                    a.slot_addr(ARG1, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG2, op.ext as u64);
-                    a.call_abs(CALL_TMP, jit_bind_lexical as *const () as usize);
-                    a.cbz(RET0, slow);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            // Keep consecutive sends and DO_FCALL together in the call-tail
-            // bridge. The first send still needs to reserve argument storage.
-            Opcode::SendVal
-                if !mode.is_frameless()
-                    && op.op2.is_unused()
-                    && op.ext & crate::compile::expr::SEND_ARGS > 1
-                    && matches!(op.op1, Operand::Tmp(_))
-                    && ops.get(ip + 1).is_some_and(|next| {
-                        !matches!(
-                            next.code,
-                            Opcode::SendVal
-                                | Opcode::SendVar
-                                | Opcode::SendVarEx
-                                | Opcode::PathBegin
-                                | Opcode::DoFcall
-                        )
-                    }) =>
+            Opcode::Free
+            | Opcode::UnsetCv
+            | Opcode::DeclareLambdaFunction
+            | Opcode::BindLexical
+            | Opcode::Recv
+            | Opcode::RecvInit
+            | Opcode::RecvVariadic
+            | Opcode::FuncNumArgs
+            | Opcode::BindStatic
+                if let Some(next) = bindings.binding(
+                    &mut a,
+                    &mut slow_sites,
+                    ip,
+                    &mut pinned_tables,
+                    &mut pinned_consts,
+                    &mut cold_sites,
+                ) =>
             {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                a.mov(ARG0, MJ_VM);
-                load_fi_or_depth(&mut a, ARG1);
-                a.mov_imm64(ARG2, ip as u64);
-                a.call_abs(
-                    CALL_TMP,
-                    super::abi::jit_reserved_send as *const () as usize,
-                );
-                a.cbz(RET0, slow);
-                ip += 1;
+                ip = next;
             }
-
-            Opcode::RecvVariadic
-                if let EmitMode::Frameless { meta_ptr, .. } = mode
-                    && op.result == Operand::Cv(func.num_params() as u32) =>
+            Opcode::Assign
+            | Opcode::Cast
+            | Opcode::FetchClassName
+            | Opcode::QmAssign
+            | Opcode::FetchThis
+                if scalar_ops.assignment(&mut a, &mut slow_sites, ip, stubs.ref_store) =>
             {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                a.mov_imm64(ARG0, meta_ptr as u64);
-                a.mov(ARG1, MJ_SLOTS);
-                load_fi_or_depth(&mut a, ARG2);
-                a.call_abs(
-                    CALL_TMP,
-                    super::abi::jit_receive_variadic as *const () as usize,
-                );
-                a.cbz(RET0, slow);
-                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Eq, exit);
                 ip += 1;
             }
-
-            Opcode::Recv | Opcode::RecvInit => {
-                if let Operand::Cv(cv) = op.result
-                    && let Some(param) = func.params.get(cv as usize)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let done = a.label();
-                    if op.code == Opcode::RecvInit
-                        && op.jmp != 0
-                        && scope_id
-                            .is_some_and(|id| oa.class_constant_cache.get(op.jmp, id).is_none())
-                    {
-                        cold_sites.push(ip as u32);
-                    }
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                    // Only a missing argument needs its default. A supplied
-                    // argument can skip even a deferred default expression.
-                    if op.code == Opcode::RecvInit
-                        && let Operand::Const(ci) = op.op2
-                        && let Some(lit) = literals.get(ci as usize)
-                        && (is_inline_literal_copyable(lit) || matches!(lit, Zval::Arr(_)))
-                    {
-                        let present = a.label();
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                        a.b_cond(Cond::Ne, present);
-                        if is_inline_literal_copyable(lit) {
-                            emit_load_const_cloned(&mut a, abi, lit, RET0, RET1, lbl_stub_clone);
-                        } else {
-                            load_lits(&mut a, MJ_SCR3);
-                            a.ldp_slot(RET0, RET1, MJ_SCR3, ci, MJ_SCR4);
-                            a.bl(lbl_stub_clone);
-                        }
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
-                        a.b(done);
-                        a.bind(present);
-                    } else if op.code == Opcode::RecvInit
-                        && op.jmp != 0
-                        && let Some(value) =
-                            cached_lexical_default(oa, scope_id, op, param.ty.as_ref())
-                    {
-                        let present = a.label();
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                        a.b_cond(Cond::Ne, present);
-                        emit_load_const_cloned(&mut a, abi, &value, RET0, RET1, lbl_stub_clone);
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
-                        if matches!(value, Zval::Str(_)) {
-                            pinned_consts.push(value);
-                        }
-                        a.b(done);
-                        a.bind(present);
-                    } else if param.ty.is_none() {
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                        a.b_cond(Cond::Eq, slow);
-                    }
-                    if let Some(ty) = param.ty.as_ref() {
-                        // Both typed guards reject Undef, so a missing required
-                        // argument or deferred default resumes at this receive.
-                        if param.by_ref {
-                            a.slot_addr(ARG0, MJ_SLOTS, cv);
-                            a.mov_imm64(ARG1, ty.mask as u64);
-                            a.call_abs(CALL_TMP, jit_reference_matches as *const () as usize);
-                            a.cbz(RET0, slow);
-                        } else {
-                            let cached_ce = oa
-                                .param_ce_cache
-                                .get(cv as usize)
-                                .map_or(0, std::cell::Cell::get);
-                            let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
-                            emit_guard_loaded_type(
-                                &mut a,
-                                abi,
-                                cv,
-                                ty,
-                                (cached_ce, decl_ce),
-                                slow,
-                                &mut pinned_tables,
-                            );
-                        }
-                    }
-                    a.bind(done);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::DoFcall
+                if let Some(next) = scalar_ops.send_or_call(&mut a, &mut slow_sites, ip) =>
+            {
+                ip = next;
             }
-
             Opcode::AssertCheck => {
                 let target = op.jmp as usize;
                 if target < ops.len() {
@@ -1141,288 +973,8 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::Assign => {
-                if matches!(op.result, Operand::Unused | Operand::Tmp(_))
-                    && let Operand::Cv(dst) = op.op1
-                    && is_readable_op(op.op2)
-                    && (op.result.is_unused() || op.op2 != op.op1)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                    if let Operand::Tmp(res) = op.result
-                        && op.op2 != Operand::Tmp(res)
-                    {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, res, slow);
-                    }
-                    // Keep the checked pair live until both guards succeed.
-                    // A reference destination still needs the original source.
-                    if let Operand::Cv(src) | Operand::Tmp(src) = op.op2 {
-                        a.ldp_slot(RET0, RET1, MJ_SLOTS, src, MJ_SCR3);
-                        a.uxtb(MJ_SCR3, RET0);
-                        a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(slow));
-                    } else {
-                        emit_guard_plain_value(&mut a, abi, literals, op.op2, slow);
-                    }
-                    if op.op2 != op.op1 {
-                        let lbl_not_safe = if op.result.is_unused() {
-                            a.label()
-                        } else {
-                            slow
-                        };
-                        let lbl_assign_done = a.label();
-                        // SCR2 can alias RET1, which still holds the source payload.
-                        a.ldrb_slot(MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
-                        a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-                        a.b_cond(Cond::Eq, lbl_not_safe);
-                        match op.op2 {
-                            Operand::Cv(_) => emit_retain_plain(&mut a, abi, plain_tag_mask(abi)),
-                            Operand::Tmp(src) => emit_store_undef(&mut a, abi, MJ_SLOTS, src),
-                            _ => emit_read_owned_value(
-                                &mut a,
-                                abi,
-                                literals,
-                                op.op2,
-                                RET0,
-                                RET1,
-                                lbl_stub_clone,
-                            ),
-                        }
-                        if let Operand::Tmp(res) = op.result {
-                            a.stp_slot(RET0, RET1, MJ_SLOTS, res, MJ_SCR3);
-                            // Literal guards permit values beyond the plain
-                            // mask. Keep their general clone path.
-                            if matches!(op.op2, Operand::Const(_)) {
-                                let skip = a.label();
-                                a.uxtb(MJ_SCR3, RET0);
-                                a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR1, InMask(skip));
-                                a.bl(lbl_stub_clone);
-                                a.bind(skip);
-                            } else {
-                                emit_retain_plain(&mut a, abi, plain_tag_mask(abi));
-                            }
-                        }
-                        emit_overwrite_slot_and_drop(
-                            &mut a,
-                            abi,
-                            MJ_SLOTS,
-                            dst,
-                            lbl_stub_drop,
-                            dtor_exit,
-                        );
-                        if op.result.is_unused() {
-                            a.b(lbl_assign_done);
-
-                            // Only the destination reference guard branches here.
-                            a.bind(lbl_not_safe);
-                            a.mov(ARG0, MJ_VM);
-                            a.slot_addr(ARG1, MJ_SLOTS, dst);
-                            emit_operand_ptr(&mut a, op.op2, ARG2);
-                            a.mov_imm64(ARG3, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                            a.mov_imm64(ARG4, u64::from(mode.is_frameless()));
-                            a.call_abs(CALL_TMP, stubs.ref_store);
-                            a.cbz(RET0, slow);
-                            a.cmp_imm(RET0, 2);
-                            a.b_cond(Cond::Eq, dtor_exit);
-                            a.bind(lbl_assign_done);
-                        }
-                    }
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::Cast => {
-                if let Operand::Tmp(dst) | Operand::Cv(dst) = op.result
-                    && is_readable_op(op.op1)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let src_is_tmp = matches!(op.op1, Operand::Tmp(_));
-                    let same_tmp = matches!(op.op1, Operand::Tmp(t) if t == dst);
-                    if !same_tmp {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    let done = a.label();
-                    emit_identity_cast(&mut a, op.op1, op.ext, dst, None, done, lbl_stub_clone);
-                    emit_operand_ptr(&mut a, op.op1, ARG0);
-                    a.mov_imm64(ARG1, op.ext as u64);
-                    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_cast_plain::<false> as *const () as usize);
-                    a.cbz(RET0, slow);
-                    if src_is_tmp && let Operand::Tmp(t) = op.op1 {
-                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                        if !same_tmp {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                    }
-                    a.load_scratch(MJ_SCR0, MJ_SCR1);
-                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-                    a.bind(done);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::FetchClassName
-                if let (Operand::Cv(src), Operand::Tmp(dst)) = (op.op1, op.result)
-                    && src != dst =>
-            {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                a.slot_addr(ARG0, MJ_SLOTS, src);
-                a.slot_addr(ARG1, MJ_SLOTS, dst);
-                a.call_abs(CALL_TMP, jit_fetch_class_name as *const () as usize);
-                a.cbz(RET0, slow);
-                ip += 1;
-            }
-
-            // A discarded ??= result still consumes the temporary. Restrict
-            // this to defined scalars and strings so dropping cannot run PHP.
-            Opcode::QmAssign
-                if op.result.is_unused()
-                    && let Operand::Tmp(t) = op.op1 =>
-            {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                let plain = (abi.scalar_tag_mask | 0xffff) & !(1 << abi.tag_undef);
-                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
-                a.branch_tag(MJ_SCR0, plain, MJ_SCR1, OutsideMask(slow));
-                emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                ip += 1;
-            }
-
-            Opcode::QmAssign => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                    emit_guard_plain_value(&mut a, abi, literals, op.op1, slow);
-                    if op.op1 != op.result {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, dst, slow);
-                        emit_read_owned_value(
-                            &mut a,
-                            abi,
-                            literals,
-                            op.op1,
-                            RET0,
-                            RET1,
-                            lbl_stub_clone,
-                        );
-                        emit_overwrite_slot_and_drop(
-                            &mut a,
-                            abi,
-                            MJ_SLOTS,
-                            dst,
-                            lbl_stub_drop,
-                            dtor_exit,
-                        );
-                    }
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
-            Opcode::FetchThis => {
-                if let Operand::Tmp(dst) = op.result {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    a.cbz(MJ_THIS, slow);
-                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    emit_fetch_this_to_slot(&mut a, abi, dst);
-                } else {
-                    scalar_ops.slow(&mut a, ip);
-                }
-                ip += 1;
-            }
-
             Opcode::TypeCheck => {
                 ip = scalar_ops.type_check(&mut a, &mut slow_sites, ip);
-            }
-
-            Opcode::FuncNumArgs if let Operand::Tmp(dst) = op.result => {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                if mode.is_frameless() {
-                    // pack_frameless_call stores the supplied count in bits 32..48,
-                    // including an extra argument but excluding default values.
-                    load_fi_or_depth(&mut a, RET0);
-                    a.lsr_imm(RET0, RET0, 32);
-                    a.and_mask(RET0, RET0, u16::MAX as u64, MJ_SCR1);
-                } else {
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(&mut a, ARG1);
-                    a.call_abs(CALL_TMP, jit_func_num_args as *const () as usize);
-                }
-                a.mov_imm64(RET1, abi.raw_long_tag_word);
-                a.stp_slot(RET1, RET0, MJ_SLOTS, dst, MJ_SCR3);
-                ip += 1;
-            }
-
-            Opcode::DoFcall if !mode.is_frameless() => {
-                // The method's immutable op array outlives its generated code.
-                a.mov(ARG0, MJ_VM);
-                load_fi_or_depth(&mut a, ARG1);
-                a.mov_imm64(ARG2, ip as u64);
-                a.mov_imm64(ARG3, std::ptr::from_ref(op) as u64);
-                a.call_abs(CALL_TMP, jit_do_fcall_framed as *const () as usize);
-                let lbl_cont = a.label();
-                a.cbz(RET0, lbl_cont);
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Eq, lbl_exit_frame_done);
-                a.mov_imm64(RET0, (ip + 1) as u64);
-                a.b(lbl_exit_interp);
-                a.bind(lbl_cont);
-                ip += 1;
-            }
-
-            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                if !mode.is_frameless()
-                    && op.op2.is_unused()
-                    && is_readable_op(op.op1)
-                    && (op.ext & crate::compile::expr::SEND_ARGS) != 0 =>
-            {
-                let argno = (op.ext & crate::compile::expr::SEND_ARGS) as usize;
-                let is_tmp = matches!(op.op1, Operand::Tmp(_));
-                let is_send_var_ex_cv = op.code == Opcode::SendVarEx
-                    && op.ext == argno as u32
-                    && matches!(op.op1, Operand::Cv(_));
-                let packed =
-                    argno | (usize::from(is_tmp) << 24) | (usize::from(is_send_var_ex_cv) << 25);
-                a.mov(ARG0, MJ_VM);
-                load_fi_or_depth(&mut a, ARG1);
-                emit_operand_ptr(&mut a, op.op1, ARG2);
-                a.mov_imm64(ARG3, packed as u64);
-                if let Some(call) = ops.get(ip + 1)
-                    && call.code == Opcode::DoFcall
-                    && !jump_targets[ip + 1]
-                {
-                    a.mov_imm64(ARG4, ip as u64);
-                    a.mov_imm64(ARG5, std::ptr::from_ref(call) as u64);
-                    a.call_abs(
-                        CALL_TMP,
-                        super::abi::jit_send_and_call_framed as *const () as usize,
-                    );
-                    emit_framed_result(
-                        &mut a,
-                        ip + 2,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..ip + 2);
-                    ip += 2;
-                } else {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
-                    a.cbz(RET0, slow);
-                    ip += 1;
-                }
             }
 
             Opcode::FetchConstant | Opcode::FetchClassConstant
@@ -1484,64 +1036,6 @@ fn emit_method_code(
                     drop_slot: lbl_stub_drop,
                 }
                 .emit(&mut a, ip, &mut slow_sites, &mut pinned_tables);
-                ip += 1;
-            }
-
-            Opcode::BindStatic
-                if op.ext
-                    & (crate::compile::stmt::STATIC_INIT_OR_JMP
-                        | crate::compile::stmt::STATIC_ASSIGN_INIT)
-                    == 0
-                    && let Operand::Cv(cv) = op.op1 =>
-            {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, cv, slow);
-                let idx = (op.ext & crate::compile::stmt::STATIC_IDX_MASK) as u64;
-                let bind_ref = u64::from(op.ext & crate::compile::stmt::STATIC_BIND_REF != 0);
-                if let Some((count, references)) =
-                    capture_run(oa, ip, cv, idx as usize, &jump_targets)
-                {
-                    for offset in 1..count {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, cv + offset as u32, slow);
-                    }
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(&mut a, ARG1);
-                    a.slot_addr(ARG2, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG3, idx);
-                    a.mov_imm64(ARG4, count as u64);
-                    a.mov_imm64(ARG5, references);
-                    let helper = if mode.is_frameless() {
-                        super::abi::jit_bind_captures::<true> as *const ()
-                    } else {
-                        super::abi::jit_bind_captures::<false> as *const ()
-                    };
-                    a.call_abs(CALL_TMP, helper as usize);
-                    a.cbz(RET0, slow);
-                    bind_fused_interior(
-                        &mut a,
-                        mode,
-                        &mut slow_sites,
-                        &op_labels,
-                        ip + 1..ip + count,
-                    );
-                    ip += count;
-                    continue;
-                }
-                if mode.is_frameless() {
-                    a.mov(ARG0, MJ_VM);
-                    a.mov_imm64(ARG1, idx);
-                    a.slot_addr(ARG2, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG3, bind_ref);
-                    a.call_abs(CALL_TMP, jit_bind_static_frameless as *const () as usize);
-                } else {
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(&mut a, ARG1);
-                    a.mov_imm64(ARG2, idx);
-                    a.slot_addr(ARG3, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG4, bind_ref);
-                    a.call_abs(CALL_TMP, jit_bind_static_closure as *const () as usize);
-                }
-                a.cbz(RET0, slow);
                 ip += 1;
             }
 

@@ -63,6 +63,24 @@ impl Calls<'_, '_> {
 
         self.emit_prefixes(a, ip, slow_sites, pinned_tables);
 
+        if ops[ip].code == Opcode::New
+            && let Some(plan) = super::constructors::BuiltinConstructor::analyze(
+                oa,
+                ip,
+                self.scope_id,
+                jump_targets,
+            )
+            && let Some(next) = plan.emit(
+                a,
+                self.control,
+                slow_sites,
+                pinned_tables,
+                self.pending_outer.as_deref_mut(),
+            )
+        {
+            return Some(next);
+        }
+
         // Virtualized builtin spans take precedence over user calls.
         if let Some(vcall) = self.builtins.get(&ip) {
             if mode.is_frameless()

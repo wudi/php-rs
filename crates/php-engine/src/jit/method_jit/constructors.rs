@@ -1,4 +1,12 @@
-//! Recognize plain constructors and their declared property initializers.
+//! Plan declared property initializers and direct internal constructor calls.
+
+use super::{
+    ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, CALL_TMP, Cond, EmitMode, FuncRef, MJ_SCR0, MJ_SCR1,
+    MJ_SLOTS, MJ_THIS, MJ_VM, PinnedTables, RET0, ScalarOps, SlowSite, ZvalAbi,
+    emit_guard_scalar_slot, load_fi_or_depth, make_dtor_exit, make_slow, path_base, stack_header,
+};
+use crate::jit::abi;
+use crate::vm::{Call, Frame, fflags};
 
 use super::{
     BLOCKED_OBJ_FLAGS, ClassEntry, ClassId, FuncBody, InitPropsPlan, OpArray, Opcode, Operand, Rc,
@@ -280,10 +288,629 @@ pub(super) extern "C" fn jit_new_property_list(
     1 + usize::from(vm.safepoint.get() != 0)
 }
 
+pub(super) fn builtin_ctor(ce: &ClassEntry) -> Option<&FuncRef> {
+    let native = ce.builtin?;
+    let ctor = ce.magic.ctor.as_ref()?;
+    (ce.flags & (cflags::NOT_INSTANTIABLE | cflags::DEPRECATED) == 0
+        && !native.no_new
+        && native.ctor_error.is_none()
+        && ctor.visibility() == acc::PUBLIC
+        && ctor.flags & (acc::DEPRECATED | acc::ABSTRACT | acc::STATIC) == 0
+        && matches!(ctor.body, FuncBody::Builtin(_)))
+    .then_some(ctor)
+}
+
+enum Input {
+    Method(u32),
+    Local(u32),
+    Literal(u32),
+    Property {
+        owner: ClassId,
+        slot: usize,
+        tmp: Option<u32>,
+    },
+}
+
+pub(super) struct BuiltinConstructor {
+    ip: usize,
+    next: usize,
+    dst: u32,
+    class: ClassId,
+    inputs: Box<[Input]>,
+    meta: usize,
+}
+
+#[repr(usize)]
+enum Status {
+    Miss,
+    Done,
+    Arguments,
+    Send,
+    Events,
+    Unwound,
+}
+
+impl BuiltinConstructor {
+    pub(super) fn analyze(
+        oa: &OpArray,
+        ip: usize,
+        scope: Option<ClassId>,
+        targets: &[bool],
+    ) -> Option<Self> {
+        use crate::compile::expr::{SEND_ARGS, SEND_VAL_EX};
+        let new = &oa.ops[ip];
+        let (Operand::Const(_), Operand::Tmp(dst)) = (new.op1, new.result) else {
+            return None;
+        };
+        let ce = oa.cached_class(ip)?;
+        let ctor = builtin_ctor(&ce)?;
+        let next = new.jmp as usize;
+        let [sends @ .., call] = oa.ops.get(ip + 1..next)? else {
+            return None;
+        };
+        if next >= oa.ops.len()
+            || targets[ip + 1..next].contains(&true)
+            || call.code != Opcode::DoFcall
+            || !call.result.is_unused()
+            || call.ext & crate::compile::stmt::RESULT_UNUSED == 0
+        {
+            return None;
+        }
+        let mut args = sends;
+        let mut inputs = Vec::new();
+        while !args.is_empty() {
+            if inputs.len() == 2 || ctor.arg_by_ref(inputs.len()) {
+                return None;
+            }
+            let (input, send, rest) = match args {
+                [init, inner, send]
+                    if inputs.is_empty()
+                        && init.code == Opcode::InitMethodCall
+                        && init.op1.is_unused()
+                        && matches!(init.op2, Operand::Const(_))
+                        && init.ext & !super::METHOD_NAME_LOWERCASE != 0
+                        && inner.code == Opcode::DoFcall
+                        && inner.ext & crate::compile::stmt::RESULT_UNUSED == 0
+                        && let Operand::Tmp(tmp) = inner.result
+                        && tmp != dst
+                        && send.code == Opcode::SendVarEx
+                        && send.op1 == inner.result
+                        && send.op2.is_unused()
+                        && send.ext == (crate::compile::expr::SEND_FROM_CALL | 1) =>
+                {
+                    inputs.push(Input::Method(tmp));
+                    break;
+                }
+                [read, send, rest @ ..]
+                    if read.code == Opcode::FetchObjR
+                        && read.op1.is_unused()
+                        && read.result == send.op1
+                        && let Operand::Tmp(tmp) = read.result
+                        && tmp != dst =>
+                {
+                    (Self::property(oa, scope?, read.op2, Some(tmp))?, send, rest)
+                }
+                [base, read, send, rest @ ..]
+                    if base.code == Opcode::PathBegin
+                        && base.ext == path_base::THIS
+                        && base.op1.is_unused()
+                        && read.code == Opcode::PathObj
+                        && read.op1 == Operand::Path
+                        && send.code == Opcode::SendVarEx
+                        && send.op1 == Operand::Path =>
+                {
+                    (Self::property(oa, scope?, read.op2, None)?, send, rest)
+                }
+                [send, rest @ ..] => (
+                    match send.op1 {
+                        Operand::Cv(i) => Input::Local(i),
+                        Operand::Const(i) => Input::Literal(i),
+                        _ => return None,
+                    },
+                    send,
+                    rest,
+                ),
+                [] => unreachable!(),
+            };
+            if !matches!(
+                send.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            ) || !send.op2.is_unused()
+                || send.ext & !(SEND_ARGS | SEND_VAL_EX) != 0
+                || send.ext & SEND_ARGS != inputs.len() as u32 + 1
+            {
+                return None;
+            }
+            inputs.push(input);
+            args = rest;
+        }
+        Some(Self {
+            ip,
+            next,
+            dst,
+            class: ce.id,
+            inputs: inputs.into_boxed_slice(),
+            meta: 0,
+        })
+    }
+
+    fn property(oa: &OpArray, owner: ClassId, name: Operand, tmp: Option<u32>) -> Option<Input> {
+        let Operand::Const(i) = name else { return None };
+        let Zval::Str(name) = &oa.literals[i as usize] else {
+            return None;
+        };
+        crate::class::query_class_by_id(owner, |ce| {
+            let prop = ce.props.get(name)?;
+            (!ce.has_internal_property_handlers
+                && !prop.is_static()
+                && !prop.has_hooks()
+                && !prop.is_virtual()
+                && prop.flags & acc::DEPRECATED == 0
+                && (prop.ce == owner || prop.visibility() == acc::PUBLIC))
+                .then_some(Input::Property {
+                    owner,
+                    slot: prop.slot as usize,
+                    tmp,
+                })
+        })?
+    }
+
+    pub(super) fn emit(
+        mut self,
+        a: &mut Assembler,
+        control: &ScalarOps<'_>,
+        sites: &mut Vec<SlowSite>,
+        tables: &mut PinnedTables,
+        pending: Option<&mut Vec<abi::PendingOuter>>,
+    ) -> Option<usize> {
+        let Self { ip, next, dst, .. } = self;
+        let nested = matches!(&*self.inputs, [Input::Method(_)]);
+        if let EmitMode::Frameless { meta_ptr, .. } = control.mode {
+            let pending = pending?;
+            if pending.iter().any(|p| p.resume.contains(&ip)) {
+                return None;
+            }
+            // An argument guard may fail *after* allocation. Restore the
+            // pending receiver from NEW's result without allocating again.
+            let ce = control.oa.cached_class(ip)?;
+            pending.push(abi::PendingOuter {
+                resume: ip + 1..=if nested { next - 2 } else { ip + 1 },
+                func: builtin_ctor(&ce)?.clone(),
+                receiver: abi::PendingReceiver::Constructor(dst),
+                literals: Box::default(),
+            });
+            self.meta = meta_ptr;
+        }
+        let miss = make_slow(a, sites, ip, ip + 1);
+        let args = make_dtor_exit(a, sites, ip + 1);
+        let events = make_dtor_exit(a, sites, next);
+        if control.mode.is_frameless() {
+            // A callback must see every suspended caller. A deeper chain
+            // still needs the ordinary outermost-first materializer.
+            let hdr = stack_header(a, MJ_SCR0);
+            a.ldr(
+                MJ_SCR1,
+                hdr,
+                crate::kernel::stack::VM_STACK_FRAMELESS_TOP_OFFSET,
+            );
+            a.cbnz(MJ_SCR1, miss);
+        }
+        let abi = ZvalAbi::get();
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, miss);
+        for input in &self.inputs {
+            if let Input::Property { tmp: Some(tmp), .. } | Input::Method(tmp) = input {
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, *tmp, MJ_SCR1);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+                a.b_cond(Cond::Ne, miss);
+            }
+        }
+        a.mov(ARG0, MJ_VM);
+        load_fi_or_depth(a, ARG1);
+        a.mov_imm64(ARG2, tables.pin(self) as u64);
+        a.mov(ARG3, MJ_SLOTS);
+        a.mov(ARG4, MJ_THIS);
+        a.call_abs(CALL_TMP, jit_new_builtin as *const () as usize);
+        a.cmp_imm(RET0, Status::Done as u16);
+        a.b_cond(Cond::Eq, control.labels[next]);
+        a.cbz(RET0, miss);
+        a.cmp_imm(RET0, Status::Arguments as u16);
+        a.b_cond(Cond::Eq, args);
+        if nested {
+            let send = make_dtor_exit(a, sites, next - 2);
+            a.cmp_imm(RET0, Status::Send as u16);
+            a.b_cond(Cond::Eq, send);
+        }
+        a.cmp_imm(RET0, Status::Events as u16);
+        a.b_cond(Cond::Eq, events);
+        a.b(control.exit_frame_done);
+        Some(next)
+    }
+
+    fn send(&self, vm: &mut Vm<'_>, fi: usize, call: &mut Call) -> Option<()> {
+        let state: &mut crate::vm::VmState = vm;
+        let caller = &state.frames[fi];
+        // Validate the complete prefix before cloning a single value. No
+        // borrow or extra array owner survives into parameter parsing.
+        let props = if self
+            .inputs
+            .iter()
+            .any(|i| matches!(i, Input::Property { .. }))
+        {
+            let this = caller.this.as_ref()?;
+            if this.flags() & BLOCKED_OBJ_FLAGS != 0 {
+                return None;
+            }
+            Some(this.props.try_borrow().ok()?)
+        } else {
+            None
+        };
+        let mut values = [&Zval::Undef; 2];
+        for (dst, input) in values.iter_mut().zip(&self.inputs) {
+            let v = match *input {
+                Input::Method(_) => unreachable!(),
+                Input::Local(i) => &caller.slots[i as usize],
+                Input::Literal(i) => &caller.oa.as_ref()?.literals[i as usize],
+                Input::Property { owner, slot, .. } => {
+                    let this = caller.this.as_ref()?;
+                    if this.ce().id != owner || this.slot_flag(slot) != 0 {
+                        return None;
+                    }
+                    props.as_ref()?.get(slot)?
+                }
+            };
+            if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+                return None;
+            }
+            *dst = v;
+        }
+        for v in &values[..self.inputs.len()] {
+            call.push_positional(&mut state.slot_pool, (*v).clone());
+        }
+        Some(())
+    }
+
+    // A method result transfers its owner to SEND. Resolve against the live
+    // receiver and lexical scope only after allocation. A declined entry
+    // has not run PHP and can resume at INIT_METHOD_CALL.
+    fn method_argument(&self, vm: &mut Vm<'_>, fi: usize, tmp: u32) -> Status {
+        use crate::jit::FramelessCallOutcome;
+        let frame = &vm.frames[fi];
+        let Some(this) = &frame.this else {
+            return Status::Arguments;
+        };
+        let oa = frame.oa.as_ref().unwrap();
+        let site = oa.ops[self.ip + 1].ext & !super::METHOD_NAME_LOWERCASE;
+        let ce = this.ce();
+        let Some(index) =
+            oa.method_cache
+                .get_scoped(site, ce.id, frame.scope.as_ref().map(|c| c.id))
+        else {
+            return Status::Arguments;
+        };
+        let Some((_, method)) = ce.methods.get_index(index) else {
+            return Status::Arguments;
+        };
+        let Some(body) = method.op_array() else {
+            return Status::Arguments;
+        };
+        if ce.has_internal_handlers
+            || vm.depth >= 24
+            || vm.const_expr_loc.is_some()
+            || method.is_static()
+            || method.hook.is_some()
+            || method.trait_scope.is_some()
+            || method.required != 0
+            || method.returns_ref()
+            || method.flags
+                & (acc::ABSTRACT
+                    | acc::DEPRECATED
+                    | acc::NODISCARD
+                    | acc::CTOR
+                    | acc::CLOSURE
+                    | acc::FAKE_CLOSURE)
+                != 0
+            || !vm.can_enter_direct_call()
+            || !vm.can_omit_prefix_frame()
+        {
+            return Status::Arguments;
+        }
+        let scope = method.scope.map(crate::class::class_by_id);
+        let receiver = this.clone();
+        let method = method.clone();
+        let body = body.clone();
+        let send = self.next - 2;
+        vm.frames[fi].ip = send as u32;
+        // The scoped caller breaks the native link chain. Bound recursive
+        // argument evaluation like other synchronous JIT child entries.
+        vm.depth += 1;
+        let outcome = body.jit().try_call_frameless_sends(
+            vm,
+            fi,
+            send,
+            &method,
+            &body,
+            scope,
+            Some(receiver),
+            true,
+            0,
+            &[],
+        );
+        vm.depth -= 1;
+        match outcome {
+            FramelessCallOutcome::Skipped(receiver) => {
+                if let Some(o) = receiver {
+                    o.drop_borrow();
+                }
+                vm.frames[fi].ip = self.ip as u32 + 1;
+                Status::Arguments
+            }
+            FramelessCallOutcome::Unwound => Status::Send,
+            FramelessCallOutcome::Returned(value) => {
+                if vm.jit_has_pending_events() {
+                    vm.frames[fi].slots[tmp as usize] = value;
+                    Status::Send
+                } else {
+                    let state: &mut crate::vm::VmState = vm;
+                    state.frames[fi]
+                        .calls
+                        .last_mut()
+                        .unwrap()
+                        .push_positional(&mut state.slot_pool, value);
+                    Status::Done
+                }
+            }
+        }
+    }
+
+    fn invoke(&self, vm: &mut Vm<'_>, fi: usize) -> Status {
+        let ce = crate::class::class_by_id(self.class);
+        let ctor = ce.magic.ctor.as_ref().unwrap();
+        vm.frames[fi].ip = self.ip as u32 + 1;
+        let Some(object) = vm.instantiate(&ce) else {
+            return Status::Events;
+        };
+        vm.frames[fi].slots[self.dst as usize] = Zval::Obj(object.clone());
+        let mut call = Call::new(ctor.clone());
+        call.is_ctor = true;
+        call.called_scope = Some(ce);
+        call.this = Some(object);
+        let status = if vm.jit_has_pending_events() {
+            Status::Arguments
+        } else if let [Input::Method(tmp)] = &*self.inputs {
+            vm.push_call(fi, call);
+            let status = self.method_argument(vm, fi, *tmp);
+            if vm.frames.len() != fi + 1 {
+                return Status::Unwound;
+            }
+            call = vm.frames[fi].calls.pop().unwrap();
+            status
+        } else if self.send(vm, fi, &mut call).is_some() {
+            Status::Done
+        } else {
+            Status::Arguments
+        };
+        if !matches!(status, Status::Done) {
+            if self.meta == 0 {
+                vm.push_call(fi, call);
+            } else {
+                // The pending call is reconstructed from the live result.
+                call.this.take().unwrap().drop_borrow();
+            }
+            return status;
+        }
+        vm.frames[fi].ip = self.next as u32;
+        // The scoped builtin arm installs CTOR, the called scope, strictness
+        // and the actual argument count before ZPP or any reentrant code.
+        #[cfg(test)]
+        if self.meta == 0 {
+            FRAMED_CTORS.set(FRAMED_CTORS.get() + 1);
+        } else {
+            FRAMELESS_CTORS.set(FRAMELESS_CTORS.get() + 1);
+        }
+        vm.do_call(fi, call, Operand::Unused, true, false);
+        if vm.frames.len() == fi + 1 && vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+            vm.run_dtors_safe();
+        }
+        if vm.frames.len() != fi + 1 {
+            Status::Unwound
+        } else if vm.jit_has_pending_events() {
+            Status::Events
+        } else {
+            Status::Done
+        }
+    }
+}
+
+/// The native entry owns the complete slot range until this helper returns.
+/// A builtin can inspect its caller (including during object creation), so
+/// expose the activation only for the duration of the call. Move the values
+/// back before resuming native code or taking a committed side exit.
+unsafe extern "C" fn jit_new_builtin(
+    vm: &mut Vm<'_>,
+    info: usize,
+    plan: &BuiltinConstructor,
+    slots: *mut Zval,
+    this: *const ZObject,
+) -> Status {
+    if !vm.can_enter_direct_call()
+        || !vm.can_omit_prefix_frame()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || !crate::mem::has_reference_headroom()
+    {
+        return Status::Miss;
+    }
+    if plan.meta == 0 {
+        return if vm.frames.len() == info + 1 {
+            plan.invoke(vm, info)
+        } else {
+            Status::Unwound
+        };
+    }
+    // SAFETY: the pinned plan and metadata belong to the same live entry.
+    let meta = unsafe { &*(plan.meta as *const abi::FramelessMeta) };
+    let nargs = (info >> 32) as u16 as u32;
+    if meta.func.is_closure()
+        || (info & !abi::BORROWED_THIS) >> 48 != 0
+        || nargs as usize > meta.func.num_params()
+        || vm.active_closure_obj != 0
+    {
+        return Status::Miss;
+    }
+    let fi = vm.frames.len();
+    let owned = vm
+        .jit_pending_receiver
+        .as_ref()
+        .is_some_and(|(p, _)| *p == slots as usize);
+    let receiver = if this.is_null() {
+        None
+    } else if owned {
+        vm.jit_pending_receiver.take().map(|(_, o)| o)
+    } else {
+        // SAFETY: the native caller keeps its receiver alive throughout.
+        let Some(o) = crate::object::object_by_handle(unsafe { (*this).handle }) else {
+            return Status::Miss;
+        };
+        if o.as_ptr() != this {
+            o.drop_borrow();
+            return Status::Miss;
+        }
+        Some(o)
+    };
+    let mut frame = Frame::with_slots_and_scope(
+        meta.func.clone(),
+        Some(meta.oa.clone()),
+        crate::value_buffer::ValueBuffer::undef(meta.num_slots as usize),
+        meta.scope.clone(),
+    );
+    frame.called_scope = receiver
+        .as_ref()
+        .map(|o| o.ce().clone())
+        .or_else(|| meta.scope.clone());
+    frame.this = receiver;
+    frame.num_args = nargs;
+    frame.flags = fflags::NESTED;
+    if info & abi::BORROWED_THIS != 0 {
+        frame.flags |= fflags::BORROWED_THIS;
+    }
+    if let Some(parent) = vm.frames.last_mut() {
+        if info as u32 != 0 {
+            parent.ip = info as u32;
+        }
+        frame.call_line = parent.line();
+    }
+    // SAFETY: the entry reserved exactly num_slots initialized values, with
+    // no extra arguments on this path. No PHP borrow spans the invocation.
+    let locals = unsafe { std::slice::from_raw_parts_mut(slots, meta.num_slots as usize) };
+    frame.slots.swap_with_slice(locals);
+    vm.frames.push(frame);
+    let status = plan.invoke(vm, fi);
+    if vm.frames.len() != fi + 1 {
+        return Status::Unwound;
+    }
+    vm.frames[fi].slots.swap_with_slice(locals);
+    if let Some(o) = vm.frames[fi].this.take() {
+        if owned {
+            vm.jit_pending_receiver = Some((slots as usize, o));
+        } else {
+            o.drop_borrow();
+        }
+    }
+    vm.pop_or_recycle_frame_used(fi, 0);
+    status
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAMED_CTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRAMELESS_CTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 mod tests {
     use super::super::collect_jump_targets;
     use super::*;
+
+    #[test]
+    fn builtin_constructors_preserve_owners_and_caller_frames() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let framed = FRAMED_CTORS.get();
+        let frameless = FRAMELESS_CTORS.get();
+        let script = include_str!("../../../../../tests/cases/jit/r60_jit_arch_constructors.php");
+        assert_eq!(vm.run_direct(script.strip_prefix("<?php").unwrap()), 0);
+        assert_eq!(
+            vm.take_output(),
+            b"180:0:3:2024-01-02
+array(2) packed refcount(2){
+  [0]=>
+  object(stdClass)#2 (0) refcount(4){
+  }
+  [1]=>
+  int(2)
+}
+4722
+__toString/__construct/dated
+2020-07-05
+__construct/fixed
+__construct/fixed
+181:read/viaMethod
+8
+Typed property Collection::$items must not be accessed before initialization
+"
+        );
+        assert!(FRAMED_CTORS.get() - framed > 100);
+        assert!(FRAMELESS_CTORS.get() - frameless > 700);
+        let class = &vm.classes[b"collection".as_slice()];
+        for name in ["viamethod", "emptylist", "fixed", "dated"] {
+            let jit = class.methods[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let crate::jit::FramelessState::Compiled(f) = &*state else {
+                panic!("{name}")
+            };
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn iterable_property_constructor_stays_frameless() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let start = FRAMELESS_CTORS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Items implements IteratorAggregate {
+                private array $items = [3, 5];
+                function getIterator(): Traversable { return new \ArrayIterator($this->items); }
+            }
+            $items = new Items;
+            for ($i = 0; $i < 180; ++$i) {
+                $sum = 0;
+                foreach ($items as $item) $sum += $item;
+            }
+            echo $sum;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"8");
+        assert!(FRAMELESS_CTORS.get() - start > 150);
+        let jit = vm.classes[b"items".as_slice()].methods[b"getiterator".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.frameless_pause.get(), 0);
+        let state = jit.frameless_state.borrow();
+        let crate::jit::FramelessState::Compiled(f) = &*state else {
+            panic!("missing native entry")
+        };
+        assert_eq!(f.meta.exit_score.get(), 0);
+    }
 
     #[test]
     fn packed_property_arguments_preserve_values_and_fallbacks() {

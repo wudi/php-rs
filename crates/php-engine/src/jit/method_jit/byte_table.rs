@@ -7,12 +7,14 @@ use super::{
 };
 use crate::array::{ArrayHandle, Key};
 use crate::jit::abi;
+use crate::zval::ZStr;
 
 #[derive(Clone, Copy)]
 pub(super) enum ByteTable {
     Translate(*const [u8; 256]),
     Search(*const [u8; 256]),
     ReplaceMiss(*const [u8; 256]),
+    Replace(*const Replacements),
     Map(*const TranslationMap),
 }
 
@@ -27,6 +29,7 @@ impl ByteTable {
             Self::Translate(t) => (t as u64, abi::jit_byte_table::<true, LEAF> as *const ()),
             Self::Search(t) => (t as u64, abi::jit_byte_table::<false, LEAF> as *const ()),
             Self::ReplaceMiss(t) => (t as u64, abi::jit_replace_miss::<LEAF> as *const ()),
+            Self::Replace(t) => (t as u64, replace::<LEAF> as *const ()),
             Self::Map(t) => (t as u64, translate_map::<LEAF> as *const ()),
         };
         emit_varg_ptr(a, input, ARG0);
@@ -36,6 +39,47 @@ impl ByteTable {
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, miss);
     }
+}
+
+pub(super) struct Replacements {
+    starts: [u8; 256],
+    pairs: Box<[(ZStr, ZStr)]>,
+}
+
+extern "C" fn replace<const LEAF: bool>(
+    input: &Zval,
+    plan: &Replacements,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    vm: &Vm<'_>,
+) -> usize {
+    let Zval::Str(text) = input else { return 0 };
+    if abi::jit_replace_miss::<LEAF>(input, &plan.starts, out, vm) != 0 {
+        return 1;
+    }
+    if !abi::leaf_context_available(vm) || !crate::mem::has_reference_headroom() {
+        return 0;
+    }
+    // Each substitution sees the previous result, including text inserted
+    // by an earlier pair. Only plain immutable strings reach this loop.
+    let _guard = crate::mem::infallible();
+    let mut subject = text.clone();
+    for (search, replacement) in &plan.pairs {
+        let Some(Zval::Str(next)) =
+            crate::builtins::string::fast_str_replace(search, replacement, &subject)
+        else {
+            return 0;
+        };
+        if crate::mem::overflow_pending() {
+            return 0;
+        }
+        if next.is_empty() {
+            subject = ZStr::interned_empty();
+            break;
+        }
+        subject = next;
+    }
+    out.write(Zval::Str(subject));
+    1
 }
 
 extern "C" fn translate_map<const LEAF: bool>(
@@ -175,6 +219,7 @@ pub(super) fn constant_byte_table(
     };
     let from = next_literal()?;
     let mut map = None;
+    let mut replacements = None;
     let table = match (builtin, from) {
         (FastBuiltin::Strtr, Zval::Arr(rules)) if rules.len() >= 2 => {
             // A constant byte map needs no per-call key collection or bucket
@@ -213,6 +258,19 @@ pub(super) fn constant_byte_table(
                 .ok()?;
             match next_literal()? {
                 Zval::Str(_) => {}
+                Zval::Arr(values) if terms.len() == values.len() && terms.len() <= 32 => {
+                    // Copy the bytes so a compiled plan adds no visible owners
+                    // to a class constant or any of its element strings.
+                    let _pause = crate::mem::pause();
+                    let mut pairs = Vec::with_capacity(terms.len());
+                    for (term, value) in terms.values().zip(values.values()) {
+                        let (Zval::Str(needle), Zval::Str(replacement)) = (&*term, &*value) else {
+                            return None;
+                        };
+                        pairs.push((ZStr::from_slice(needle), ZStr::from_slice(replacement)));
+                    }
+                    replacements = Some(pairs.into_boxed_slice());
+                }
                 Zval::Arr(values) => values
                     .try_for_each_entry(|_, value| {
                         matches!(value, Zval::Str(_)).then_some(()).ok_or(())
@@ -274,7 +332,13 @@ pub(super) fn constant_byte_table(
         })),
         (FastBuiltin::Strtr, None) => ByteTable::Translate(tables.pin(table)),
         (FastBuiltin::Strpbrk, _) => ByteTable::Search(tables.pin(table)),
-        (FastBuiltin::StrReplace, _) => ByteTable::ReplaceMiss(tables.pin(table)),
+        (FastBuiltin::StrReplace, _) => match replacements {
+            Some(pairs) => ByteTable::Replace(tables.pin(Replacements {
+                starts: table,
+                pairs,
+            })),
+            None => ByteTable::ReplaceMiss(tables.pin(table)),
+        },
         _ => unreachable!(),
     };
     Some(VirtualBuiltinCall {
@@ -294,6 +358,42 @@ pub(super) fn constant_byte_table(
 mod tests {
     use super::*;
     use crate::jit::method_jit::{analyze_virtual_builtin_calls, collect_jump_targets};
+
+    #[test]
+    fn ordered_replacements_keep_cascades_and_empty_results_native() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Change {
+                static function apply(string $text): string {
+                    return str_replace(['a', 'bb', 'x', ''], ['bb', 'xx', '', 'z'], $text);
+                }
+            }
+            for ($i = 0; $i < 160; ++$i) {
+                $a = Change::apply('aba');
+                $b = Change::apply('a');
+                $c = Change::apply('untouched');
+            }
+            echo $a, ':', $b, ':', $c;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"b::untouched");
+        let jit = vm.classes[b"change".as_slice()].methods[b"apply".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        let state = jit.frameless_state.borrow();
+        let crate::jit::FramelessState::Compiled(f) = &*state else {
+            panic!("missing entry")
+        };
+        assert_ne!(jit.frameless_entry.get(), 0);
+        assert_eq!(f.meta.exit_score.get(), 0);
+    }
 
     #[test]
     fn translation_plans_follow_constant_sends_and_replay_substrings() {
