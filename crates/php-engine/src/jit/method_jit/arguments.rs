@@ -37,7 +37,11 @@ pub(super) enum VirtualArg {
     },
     /// Borrowed pointer directly into `$this->props[prop_slot]` (from `PathBegin($this)+PathObj+SendVarEx(Path)`).
     ThisProp(usize),
-    /// One array element borrowed only for a by-value fast builtin.
+    /// One offset projected only for a positional by-value builtin.
+    LocalDim {
+        cv: u32,
+        key: Operand,
+    },
     ThisDim {
         slot: usize,
         key: Operand,
@@ -45,6 +49,13 @@ pub(super) enum VirtualArg {
 }
 
 impl VirtualArg {
+    pub(super) fn offset(self) -> Option<Operand> {
+        match self {
+            Self::ThisDim { key, .. } | Self::LocalDim { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
     pub(super) fn uses_this(self) -> bool {
         matches!(self, Self::ThisProp(_) | Self::ThisDim { .. })
     }
@@ -52,6 +63,10 @@ impl VirtualArg {
 
 pub(super) enum VirtualInterOp {
     SplitFirst(crate::vm::calls_fast::split::SplitFirst),
+    Projected(
+        super::projection::Projection,
+        Option<crate::vm::calls_fast::split::SplitFirst>,
+    ),
     StringLength {
         src: u32,
         dst: u32,
@@ -281,6 +296,7 @@ pub(super) fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
             emit_operand_ptr(a, Operand::Const(literal), dst);
             a.bind(done);
         }
+        VirtualArg::LocalDim { cv, .. } => a.slot_addr(dst, MJ_SLOTS, cv),
         VirtualArg::ThisProp(slot) | VirtualArg::ThisDim { slot, .. } => {
             a.slot_addr(dst, MJ_THIS_PROPS, slot as u32)
         }
@@ -303,6 +319,29 @@ pub(super) fn emit_virtual_inter_ops(
     for inter in inter_ops {
         match inter {
             VirtualInterOp::SplitFirst(plan) => emit_split_first(a, plan, lbl_abort),
+            VirtualInterOp::Projected(plan, first) => {
+                let done = a.label();
+                if let Some(first) = first {
+                    let build = a.label();
+                    emit_split_first(a, first, build);
+                    a.b(done);
+                    a.bind(build);
+                }
+                emit_fast_builtin(a, vm, literals, plan.producer, &plan.args, lbl_abort);
+                a.load_scratch(MJ_SCR0, MJ_SCR1);
+                a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, plan.array, MJ_SCR3);
+                a.mov(ARG0, MJ_VM);
+                a.mov_imm64(ARG1, plan.consumer as u64);
+                a.slot_addr(ARG2, MJ_SLOTS, plan.array);
+                emit_operand_ptr(a, plan.key, ARG3);
+                a.slot_addr(super::ARG4, MJ_SLOTS, plan.result);
+                a.call_abs(
+                    CALL_TMP,
+                    crate::jit::abi::jit_dimension_builtin as *const () as usize,
+                );
+                a.cbz(RET0, lbl_abort);
+                a.bind(done);
+            }
             VirtualInterOp::StringLength { src, dst } => {
                 a.ldrb_slot(MJ_SCR0, MJ_SLOTS, *src, MJ_SCR3);
                 a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);

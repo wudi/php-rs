@@ -388,10 +388,10 @@ pub(super) fn emit_fast_builtin(
     abort: Label,
 ) {
     debug_assert!((1..=5).contains(&args.len()));
-    let projected = args.iter().enumerate().find_map(|(index, arg)| match arg {
-        VirtualArg::ThisDim { key, .. } => Some((index, *key)),
-        _ => None,
-    });
+    let projected = args
+        .iter()
+        .enumerate()
+        .find_map(|(index, arg)| Some((index, arg.offset()?)));
     if projected.is_none()
         && let [first, second] = args
         && let Some(bridge) = pair_bridge(builtin)

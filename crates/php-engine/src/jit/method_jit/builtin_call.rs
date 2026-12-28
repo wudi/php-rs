@@ -202,10 +202,22 @@ pub(super) fn emit_virtual_builtin_call(
                 } else {
                     0
                 };
-            a.mov_imm64(ARG2, argc_bits);
             a.add_imm(ARG3, SP, OFF_ARGV as u16);
             a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(CALL_TMP, jit_call_builtin_direct as *const () as usize);
+            if let Some((index, key)) = vcall
+                .args
+                .iter()
+                .enumerate()
+                .find_map(|(index, arg)| Some((index, arg.offset()?)))
+            {
+                debug_assert!(vcall.nested_user_call.is_none());
+                a.mov_imm64(ARG2, argc_bits | ((index as u64) << 8));
+                emit_operand_ptr(a, key, ARG5);
+                a.call_abs(CALL_TMP, direct_with_offset as *const () as usize);
+            } else {
+                a.mov_imm64(ARG2, argc_bits);
+                a.call_abs(CALL_TMP, jit_call_builtin_direct as *const () as usize);
+            }
             if vcall.nested_user_call.is_none() {
                 a.cbz(RET0, lbl_abort);
             }
@@ -253,6 +265,48 @@ pub(super) fn emit_virtual_builtin_call(
     }
 }
 
+/// Resolve exactly one by-value offset without creating a writable path.
+/// Release the array borrow before calling a handler. Scalar snapshots have
+/// no destructor or GC effect on either a rejected or committed call.
+///
+/// # Safety
+/// OFF_ARGV contains the indicated number of live input pointers. The
+/// caller pins the resolved function and reserves a disjoint output slot.
+unsafe extern "C" fn direct_with_offset(
+    vm: &mut Vm<'_>,
+    func: &super::FuncRef,
+    layout: usize,
+    inputs: *const &Zval,
+    out: *mut Zval,
+    key: &Zval,
+) -> usize {
+    let argc = layout & 0xff;
+    let index = layout >> 8;
+    debug_assert!(index < argc && argc <= 5);
+    // SAFETY: the emitter writes one pointer per argument before dispatch.
+    let inputs = unsafe { std::slice::from_raw_parts(inputs, argc) };
+    let Zval::Arr(array) = inputs[index] else {
+        return 0;
+    };
+    let Some(Some(Some(value))) = crate::vm::execute::query_plain_dimension(array, key, |v| {
+        super::is_inline_literal_copyable(v).then(|| v.clone())
+    }) else {
+        return 0;
+    };
+    let mut args = [&value; 5];
+    args[..argc].copy_from_slice(inputs);
+    args[index] = &value;
+    if !args[..argc]
+        .iter()
+        .all(|v| super::is_inline_literal_copyable(v))
+    {
+        return 0;
+    }
+    // SAFETY: the snapshot and remaining borrows outlive the synchronous
+    // call. The ordinary bridge checks types and owns all committed errors.
+    unsafe { jit_call_builtin_direct(vm, func, argc, args.as_ptr(), out) }
+}
+
 /// Success and a committed error retire exactly the same owned inputs.
 /// A speculative abort instead retires only temporaries created in the span.
 fn drop_inputs(a: &mut Assembler, abi: &ZvalAbi, vcall: &VirtualBuiltinCall, lbl_stub_drop: Label) {
@@ -283,10 +337,7 @@ fn emit_specialized(
 ) {
     let abi = ZvalAbi::get();
     let args = &vcall.args;
-    if args
-        .iter()
-        .any(|arg| matches!(arg, VirtualArg::ThisDim { .. }))
-    {
+    if args.iter().any(|arg| arg.offset().is_some()) {
         emit_fast_builtin(a, vm, literals, builtin, args, miss);
     } else if let Some(table) = vcall.byte_table {
         table.emit::<false>(a, args[0], miss);

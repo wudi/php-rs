@@ -1,5 +1,6 @@
 //! Resolve builtin call spans and track the temporaries needed for replay.
 
+use super::projection::Projection;
 use super::{
     BuiltinDispatch, ClassId, FastBuiltin, HashMap, InlinedLeafCall, OpArray, Opcode, Operand,
     PinnedTables, VirtualArg, VirtualBuiltinCall, VirtualInterOp, Vm, Zval, acc, builtins,
@@ -8,9 +9,9 @@ use super::{
     resolve_folded_class_const, resolve_folded_global_const, resolve_this_prop_slot,
 };
 
-/// Recognize a by-value property path without constructing a writable
+/// Recognize a by-value argument path without constructing a writable
 /// location. A missing offset, reference or non-array must replay INIT.
-fn builtin_property_send(
+fn builtin_path_send(
     oa: &OpArray,
     scope: Option<ClassId>,
     expected: Option<ClassId>,
@@ -21,25 +22,29 @@ fn builtin_property_send(
     let [base, prop, rest @ ..] = &oa.ops[start..end] else {
         return None;
     };
-    if base.code != Opcode::PathBegin
-        || base.ext != path_base::THIS
-        || !base.op1.is_unused()
-        || prop.code != Opcode::PathObj
-        || prop.op1 != Operand::Path
-        || prop.jmp == 0
-    {
+    if base.code != Opcode::PathBegin {
         return None;
     }
-    let slot = resolve_this_prop_slot(oa, scope, expected, prop.jmp, prop.op2, &oa.literals)?;
-    let (arg, send_ip) = match rest {
-        [dim, ..]
-            if dim.code == Opcode::PathDim
-                && dim.op1 == Operand::Path
-                && matches!(dim.op2, Operand::Cv(_) | Operand::Const(_)) =>
-        {
-            (VirtualArg::ThisDim { slot, key: dim.op2 }, start + 3)
+    let offset = |op: &super::Op| {
+        op.code == Opcode::PathDim
+            && op.op1 == Operand::Path
+            && matches!(op.op2, Operand::Cv(_) | Operand::Const(_))
+    };
+    let (arg, send_ip) = match (base.ext, base.op1) {
+        (path_base::VAR, Operand::Cv(cv)) if offset(prop) => {
+            (VirtualArg::LocalDim { cv, key: prop.op2 }, start + 2)
         }
-        _ => (VirtualArg::ThisProp(slot), start + 2),
+        (path_base::THIS, Operand::Unused)
+            if prop.code == Opcode::PathObj && prop.op1 == Operand::Path && prop.jmp != 0 =>
+        {
+            let slot =
+                resolve_this_prop_slot(oa, scope, expected, prop.jmp, prop.op2, &oa.literals)?;
+            match rest {
+                [dim, ..] if offset(dim) => (VirtualArg::ThisDim { slot, key: dim.op2 }, start + 3),
+                _ => (VirtualArg::ThisProp(slot), start + 2),
+            }
+        }
+        _ => return None,
     };
     let send = oa.ops.get(send_ip)?;
     (send_ip < end
@@ -68,7 +73,7 @@ pub(super) fn nested_builtin(
     {
         return None;
     }
-    let mut args = Vec::new();
+    let mut args: Vec<VirtualArg> = Vec::new();
     let mut ip = init + 1;
     while ip < end && !targets[ip] {
         let op = &oa.ops[ip];
@@ -76,15 +81,11 @@ pub(super) fn nested_builtin(
             Opcode::DoFcall => {
                 return ((1..=5).contains(&args.len())
                     && func.accepts_positional_values(args.len())
-                    && args
-                        .iter()
-                        .filter(|a| matches!(a, VirtualArg::ThisDim { .. }))
-                        .count()
-                        <= 1)
+                    && args.iter().filter(|a| a.offset().is_some()).count() <= 1)
                     .then_some((ip, builtin, args));
             }
             Opcode::PathBegin => {
-                let (arg, next) = builtin_property_send(oa, scope, expected, targets, ip, end)?;
+                let (arg, next) = builtin_path_send(oa, scope, expected, targets, ip, end)?;
                 args.push(arg);
                 ip = next;
             }
@@ -147,43 +148,11 @@ pub(super) fn analyze_virtual_builtin_calls(
             continue;
         };
 
-        // A local offset passed by value needs no pending call or
-        // writable path. Keep temporary operands and named sends unfused.
         if let BuiltinDispatch::Fast(builtin) = dispatch
-            && let [begin, dim, send, call, ..] = &ops[i + 1..]
-            && begin.code == Opcode::PathBegin
-            && begin.ext == path_base::VAR
-            && matches!(begin.op1, Operand::Cv(_))
-            && dim.code == Opcode::PathDim
-            && dim.op1 == Operand::Path
-            && matches!(dim.op2, Operand::Const(_) | Operand::Cv(_))
-            && send.code == Opcode::SendVarEx
-            && send.op1 == Operand::Path
-            && send.op2.is_unused()
-            && send.ext == 1
-            && call.code == Opcode::DoFcall
-            && matches!(call.result, Operand::Tmp(_) | Operand::Unused)
-            && !jump_targets[i + 1..=i + 4].contains(&true)
-            && func.accepts_positional_values(1)
-            && (crate::vm::calls_fast::unary_scalar_bound(builtin, 0).is_some()
-                || (builtin == FastBuiltin::Ord
-                    && super::integer_offset_candidate(literals, dim.op2)))
+            && let Some(call) = Projection::standalone(vm, oa, &func, builtin, jump_targets, i)
         {
-            out.insert(
-                i,
-                VirtualBuiltinCall {
-                    init_ip: i,
-                    do_ip: i + 4,
-                    dispatch: BuiltinDispatch::Dimension(builtin, begin.op1, dim.op2),
-                    args: Vec::new(),
-                    preg_matches_cv: None,
-                    byte_table: None,
-                    produced_tmps: Vec::new(),
-                    inter_ops: Vec::new(),
-                    nested_user_call: None,
-                },
-            );
-            i += 5;
+            i = call.do_ip + 1;
+            out.insert(call.init_ip, call);
             continue;
         }
 
@@ -253,7 +222,7 @@ pub(super) fn analyze_virtual_builtin_calls(
                     continue;
                 }
                 Opcode::PathBegin
-                    if let Some((arg, next)) = builtin_property_send(
+                    if let Some((arg, next)) = builtin_path_send(
                         oa,
                         scope_id,
                         expected_this_ce,
@@ -279,28 +248,20 @@ pub(super) fn analyze_virtual_builtin_calls(
                     p = leaf.do_ip + 1;
                     continue;
                 }
-                // The split projection already guards both resolved calls.
-                // Its sole output may feed a further by-value fast builtin.
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName
                     if matches!(dispatch, BuiltinDispatch::Fast(_))
                         && inter_ops.is_empty()
-                        && let Some(plan) =
-                            crate::vm::calls_fast::split::SplitFirst::resolve(vm, oa, p)
-                        && plan.next < max_end
-                        && !jump_targets[p + 1..plan.next].contains(&true)
-                        && matches!(
-                            ops[plan.next].code,
-                            Opcode::SendVal | Opcode::SendVarEx | Opcode::SendVar
-                        )
-                        && ops[plan.next].op1 == Operand::Tmp(plan.result)
-                        && ops[plan.next].op2.is_unused() =>
+                        && let Some((plan, next)) = Projection::argument(
+                            vm,
+                            oa,
+                            jump_targets,
+                            p,
+                            max_end,
+                            &mut produced_tmps,
+                        ) =>
                 {
-                    produced_tmps.push(plan.result);
-                    if plan.array != plan.result {
-                        produced_tmps.push(plan.array);
-                    }
-                    p = plan.next;
-                    inter_ops.push(VirtualInterOp::SplitFirst(plan));
+                    inter_ops.push(plan);
+                    p = next;
                     continue;
                 }
                 // 1-level nested `FastBuiltin` call (e.g. `str_replace("\0", "\u{FFFD}", substr($this->html, ...))`)!
@@ -549,15 +510,24 @@ pub(super) fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         }
-        // A projected value is borrowed only inside the fast evaluator.
+        // The projected value lives only through the builtin. Direct
+        // handlers receive a scalar snapshot after the array borrow ends.
         // Keep all other arguments replayable, including on a failed lookup.
         let dimensions = sends
             .iter()
-            .filter(|(_, arg)| matches!(arg, VirtualArg::ThisDim { .. }))
+            .filter(|(_, arg)| arg.offset().is_some())
             .count();
         if dimensions != 0
             && (dimensions != 1
-                || !matches!(dispatch, BuiltinDispatch::Fast(_))
+                || (matches!(dispatch, BuiltinDispatch::Direct(_))
+                    && (!func.plain_builtin_arity(sends.len())
+                        || sends.iter().any(|(_, arg)| {
+                            !matches!(
+                                arg,
+                                VirtualArg::LocalDim { .. }
+                                    | VirtualArg::Op(Operand::Cv(_) | Operand::Const(_))
+                            )
+                        })))
                 || !inter_ops.is_empty()
                 || !func.accepts_positional_values(sends.len()))
         {
@@ -566,11 +536,16 @@ pub(super) fn analyze_virtual_builtin_calls(
         }
         // On a miss the enclosing call restarts at INIT. Only plain
         // positional reads may accompany the projected temporary.
-        if let Some(VirtualInterOp::SplitFirst(plan)) = inter_ops.first()
+        let projection = match inter_ops.first() {
+            Some(VirtualInterOp::SplitFirst(plan)) => Some(plan.result),
+            Some(VirtualInterOp::Projected(plan, _)) => Some(plan.result),
+            _ => None,
+        };
+        if let Some(result) = projection
             && (inter_ops.len() != 1
                 || sends.iter().any(|(_, arg)| {
                     !matches!(arg, VirtualArg::Op(Operand::Cv(_) | Operand::Const(_)))
-                        && *arg != VirtualArg::Op(Operand::Tmp(plan.result))
+                        && *arg != VirtualArg::Op(Operand::Tmp(result))
                 })
                 || !func.accepts_positional_values(sends.len()))
         {

@@ -3903,6 +3903,51 @@ mod tests {
     }
 
     #[test]
+    fn offset_calls_keep_native_entries_for_local_and_temporary_arrays() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(vm.run_direct(r#"
+            namespace Fields;
+            function quote($row) { return preg_quote($row['key'], '/'); }
+            function trimField($row) { return strtoupper(trim($row['key'])); }
+            function member($row) { return in_array($row['key'], ['a/b'], true); }
+            function decode($s) { return rawurldecode(explode('::', $s)[1]); }
+            function selected($s) { return in_array(rawurldecode(explode('::', $s)[1]), ['a b'], true); }
+            function first($s) { return in_array(urldecode(explode(':', $s)[0]), ['a b'], true); }
+            $rows = array_fill(0, 128, ['key' => 'a/b']);
+            $parts = array_fill(0, 128, 'k::a%20b');
+            $long = array_fill(0, 128, 'a+b:' . str_repeat('.', 150));
+            echo array_map(__NAMESPACE__ . '\quote', $rows)[127];
+            echo array_map(__NAMESPACE__ . '\trimField', $rows)[127];
+            echo count(array_filter($rows, __NAMESPACE__ . '\member'));
+            echo array_map(__NAMESPACE__ . '\decode', $parts)[127];
+            echo count(array_filter($parts, __NAMESPACE__ . '\selected'));
+            echo count(array_filter($long, __NAMESPACE__ . '\first'));
+        "#), 0);
+        assert_eq!(vm.take_output(), br"a\/bA/B128a b128128");
+        for name in [
+            "quote",
+            "trimfield",
+            "member",
+            "decode",
+            "selected",
+            "first",
+        ] {
+            let jit = vm.functions[format!("fields\\{name}").as_bytes()]
+                .op_array()
+                .unwrap()
+                .jit();
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing frameless entry for {name}");
+            };
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
+        }
+    }
+
+    #[test]
     fn frameless_scalar_callback_preserves_extra_key() {
         let before = super::TEST_SCALAR_CALLBACKS.get();
         let out = eval_php(

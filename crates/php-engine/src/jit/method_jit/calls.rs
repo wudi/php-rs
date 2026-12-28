@@ -79,6 +79,7 @@ fn emit_send_guards(
             }
             VirtualArg::Arithmetic { .. }
             | VirtualArg::Defaulted { .. }
+            | VirtualArg::LocalDim { .. }
             | VirtualArg::ThisDim { .. } => unreachable!(),
         }
     }
@@ -312,6 +313,7 @@ fn emit_native_sends(
             }
             VirtualArg::Arithmetic { .. }
             | VirtualArg::Defaulted { .. }
+            | VirtualArg::LocalDim { .. }
             | VirtualArg::ThisDim { .. } => unreachable!(),
         }
         if slots_live {

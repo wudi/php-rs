@@ -121,3 +121,68 @@ pub(super) fn resolve_folded_global_const(vm: &Vm<'_>, op: &Op, literals: &[Zval
         None
     }
 }
+
+impl super::Reads<'_, '_> {
+    pub(super) fn constant(
+        &self,
+        a: &mut super::Assembler,
+        ip: usize,
+        slow_sites: &mut Vec<super::SlowSite>,
+        pinned_consts: &mut Vec<Zval>,
+        tables: &mut super::PinnedTables,
+    ) {
+        use super::{
+            ARG0, ARG1, ARG2, ARG3, CALL_TMP, MJ_SCR3, MJ_SLOTS, MJ_VM, Opcode, RET0, RET1,
+            ZvalAbi, emit_guard_scalar_slot, emit_load_const_cloned, make_slow,
+        };
+        let abi = ZvalAbi::get();
+        let oa = self.control.oa;
+        let op = &oa.ops[ip];
+        let Operand::Tmp(dst) = op.result else {
+            return self.control.slow(a, ip);
+        };
+        let global = op.code == Opcode::FetchConstant;
+        let folded = if global {
+            resolve_folded_global_const(self.vm, op, &oa.literals)
+        } else {
+            resolve_folded_class_const(self.vm, oa, self.scope_id, op)
+                .filter(|val| is_inline_literal_copyable(val) || matches!(val, Zval::Arr(_)))
+        };
+        if let Some(val) = folded {
+            let slow = make_slow(a, slow_sites, ip, ip + 1);
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
+            emit_load_const_cloned(a, abi, &val, RET0, RET1, self.control.clone_slot);
+            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+            if !matches!(
+                val,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            ) {
+                pinned_consts.push(val);
+            }
+        } else if global
+            && let Operand::Const(ci) = op.op1
+            && let Some(Zval::Str(primary)) = oa.literals.get(ci as usize)
+        {
+            let fallback = if let Operand::Const(ci) = op.op2
+                && let Some(Zval::Str(name)) = oa.literals.get(ci as usize)
+            {
+                tables.pin(name.clone()) as u64
+            } else {
+                0
+            };
+            let slow = make_slow(a, slow_sites, ip, ip + 1);
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, tables.pin(primary.clone()) as u64);
+            a.mov_imm64(ARG2, fallback);
+            a.slot_addr(ARG3, MJ_SLOTS, dst);
+            a.call_abs(
+                CALL_TMP,
+                crate::jit::abi::jit_fetch_constant as *const () as usize,
+            );
+            a.cbz(RET0, slow);
+        } else {
+            self.control.slow(a, ip);
+        }
+    }
+}

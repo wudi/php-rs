@@ -183,12 +183,13 @@ impl Pair {
 
 /// Scan one representation of a retained array snapshot. On success SCR5
 /// points to the value and SCR1 holds the next position. A hole advances only
-/// the local cursor. A promoted slot must be read by the borrowing helper.
+/// the local cursor. For keyed hash reads SCR3 retains the original bucket
+/// address even when a promoted slot or reference redirects SCR5.
 fn emit_fe_scan(
     a: &mut Assembler,
     abi: &ZvalAbi,
     stride_shift: u8,
-    allow_read: bool,
+    keyed_hash: bool,
     allow_ref: bool,
     exhausted: Label,
     fallback: Label,
@@ -202,7 +203,10 @@ fn emit_fe_scan(
     a.add_imm(MJ_SCR1, MJ_SCR1, 1);
     a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
     a.b_cond(Cond::Eq, scan);
-    if allow_read && abi.slot_read_fast {
+    if keyed_hash {
+        a.mov(MJ_SCR3, MJ_SCR5);
+    }
+    if abi.slot_read_fast {
         let not_read = a.label();
         a.cmp_w_imm(MJ_SCR2, abi.slot_tag_read as u16);
         a.b_cond(Cond::Ne, not_read);
@@ -213,23 +217,32 @@ fn emit_fe_scan(
         a.ldrb(MJ_SCR2, MJ_SCR5, 0);
         a.bind(not_read);
     }
+    // Check the wrapper before the plain-value guard. No key has been
+    // acquired yet, so an active borrow can retry with the original cursor.
+    if allow_ref {
+        let not_ref = a.label();
+        a.cmp_w_imm(MJ_SCR2, abi.tag_ref as u16);
+        a.b_cond(Cond::Ne, not_ref);
+        a.ldr(MJ_SCR2, MJ_SCR5, 8);
+        a.add_imm(MJ_SCR2, MJ_SCR2, abi.zref_rc_delta as u16);
+        a.ldr(MJ_SCR0, MJ_SCR2, abi.zref_borrow_off);
+        a.cbnz(MJ_SCR0, fallback);
+        a.add_imm(MJ_SCR5, MJ_SCR2, abi.zref_val_off as u16);
+        a.ldrb(MJ_SCR2, MJ_SCR5, 0);
+        a.bind(not_ref);
+    }
     a.cmp_w_imm(MJ_SCR2, 32);
     a.b_cond(Cond::Hs, fallback);
-    let mask = if allow_ref {
-        plain_tag_mask(abi) | (1u32 << abi.tag_ref)
-    } else {
-        plain_tag_mask(abi)
-    };
-    a.branch_tag(MJ_SCR2, mask, MJ_SCR4, OutsideMask(fallback));
+    a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
 }
 
 /// Validate the key before committing the iterator. Inline retention keeps
 /// the next position in SCR1 and the bucket value address in SCR5 live.
 fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
     if abi.bucket_key_minus_val > 0 {
-        a.add_imm(MJ_SCR3, MJ_SCR5, abi.bucket_key_minus_val as u16);
+        a.add_imm(MJ_SCR3, MJ_SCR3, abi.bucket_key_minus_val as u16);
     } else {
-        a.sub_imm(MJ_SCR3, MJ_SCR5, (-abi.bucket_key_minus_val) as u16);
+        a.sub_imm(MJ_SCR3, MJ_SCR3, (-abi.bucket_key_minus_val) as u16);
     }
     let integer = a.label();
     let ready = a.label();
@@ -288,9 +301,8 @@ pub(super) fn emit_fe_fetch_inline(
         // Bit 63 distinguishes 32-byte buckets from 16-byte packed slots.
         a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
         a.cbnz(MJ_SCR5, hash);
-        let allow_read = key.is_unused();
-        let allow_ref = !dst_is_tmp && abi.zref_fast_layout && key.is_unused();
-        emit_fe_scan(a, abi, 4, allow_read, allow_ref, exhausted, fallback);
+        let allow_ref = !dst_is_tmp && abi.zref_fast_layout;
+        emit_fe_scan(a, abi, 4, false, allow_ref, exhausted, fallback);
         if matches!(key, Operand::Tmp(_)) {
             a.mov_imm64(RET0, abi.raw_long_tag_word);
             a.sub_imm(RET1, MJ_SCR1, 1);
@@ -300,7 +312,7 @@ pub(super) fn emit_fe_fetch_inline(
         a.bind(hash);
         if key.is_unused() || abi.slot_key_matches_zval {
             a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
-            emit_fe_scan(a, abi, 5, allow_read, allow_ref, exhausted, fallback);
+            emit_fe_scan(a, abi, 5, !key.is_unused(), allow_ref, exhausted, fallback);
             if matches!(key, Operand::Tmp(_)) {
                 emit_fe_bucket_key(a, abi, fallback);
             }
@@ -309,22 +321,6 @@ pub(super) fn emit_fe_fetch_inline(
         }
 
         a.bind(commit);
-        if allow_ref {
-            let not_ref = a.label();
-            a.ldrb(MJ_SCR2, MJ_SCR5, 0);
-            a.cmp_w_imm(MJ_SCR2, abi.tag_ref as u16);
-            a.b_cond(Cond::Ne, not_ref);
-            a.ldr(MJ_SCR2, MJ_SCR5, 8);
-            a.add_imm(MJ_SCR2, MJ_SCR2, abi.zref_rc_delta as u16);
-            a.ldr(MJ_SCR0, MJ_SCR2, abi.zref_borrow_off);
-            a.cbnz(MJ_SCR0, fallback);
-            a.add_imm(MJ_SCR5, MJ_SCR2, abi.zref_val_off as u16);
-            a.ldrb(MJ_SCR2, MJ_SCR5, 0);
-            a.cmp_w_imm(MJ_SCR2, 32);
-            a.b_cond(Cond::Hs, fallback);
-            a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
-            a.bind(not_ref);
-        }
         a.str(MJ_SCR1, SP, fe_off + 8);
         if let Some(pair) = pair {
             pair.emit(a, abi, dst);
@@ -500,6 +496,109 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"ka3a9bka3a9b9ka9C9");
         assert!(OBJECT_PAIRS.get() - before > 200);
+    }
+
+    #[test]
+    fn inline_fetch_retains_referenced_objects_and_keeps_the_bucket_key() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::object::ZObj;
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let abi = ZvalAbi::get();
+        assert!(abi.zref_fast_layout && abi.slot_read_fast && abi.slot_key_matches_zval);
+        let obj =
+            ZObj::new_unregistered_for_probe(vm.find_class_noload(b"closure").unwrap(), vec![]);
+        let reference = ZRef::new(Zval::Obj(obj.clone()));
+        let packed = [
+            ArraySlot::hole(),
+            ArraySlot::new(Zval::Ref(reference.clone())),
+        ];
+        let mut bucket = Bucket {
+            key: ArraySlot::new(Key::Str(ZStr::from("key"))),
+            val: ArraySlot::new(Zval::Ref(reference.clone())),
+        };
+        let _read = bucket.val.read();
+        for keyed in [false, true] {
+            let mut a = Assembler::new();
+            let off = MJ_SAVE_BYTES;
+            let frame = align_frame_size(off + 32);
+            let miss = a.label();
+            let hit = a.label();
+            let assign = a.label();
+            let drop_slot = a.label();
+            a.emit_func_prologue(frame);
+            a.mov(MJ_SLOTS, ARG0);
+            // Zero owner and position make the Rust fallback return Retry.
+            // Only native fetches can reach the successful continuation.
+            a.mov_imm64(MJ_SCR3, 0);
+            a.stp(MJ_SCR3, MJ_SCR3, SP, off as i32);
+            a.stp(ARG1, ARG2, SP, off as i32 + 16);
+            emit_fe_fetch_inline(
+                &mut a,
+                abi,
+                off,
+                0,
+                false,
+                if keyed {
+                    Operand::Tmp(2)
+                } else {
+                    Operand::Unused
+                },
+                keyed.then_some(Pair {
+                    tmp: 2,
+                    cv: 1,
+                    assign,
+                    next: hit,
+                }),
+                miss,
+                miss,
+                miss,
+                drop_slot,
+            );
+            a.bind(hit);
+            a.ldr(RET0, SP, off + 8);
+            a.emit_func_epilogue(frame);
+            a.bind(drop_slot);
+            a.bind(assign);
+            a.bind(miss);
+            a.mov_imm64(RET0, 0);
+            a.emit_func_epilogue(frame);
+            let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+            // SAFETY: the wrapper receives three scalar slots and a live
+            // packed or hash slice with the same layout as JitFeIter.
+            let run: extern "C" fn(&mut [Zval; 3], *const u8, usize) -> usize =
+                unsafe { std::mem::transmute(entry) };
+            for (base, len, next) in [
+                (packed.as_ptr().cast(), 2, 2),
+                (
+                    std::ptr::from_ref(&bucket.val).cast(),
+                    (1usize << 63) | 1,
+                    1,
+                ),
+            ] {
+                let mut slots = [Zval::Undef, Zval::Undef, Zval::Undef];
+                let borrow = reference.borrow();
+                assert_eq!(run(&mut slots, base, len), 0);
+                assert!(slots.iter().all(Zval::is_undef));
+                drop(borrow);
+                assert_eq!(run(&mut slots, base, len), next);
+                assert!(matches!(&slots[0], Zval::Obj(o) if ZObj::ptr_eq(o, &obj)));
+                assert_eq!(obj.refcount(), 3);
+                if !keyed {
+                    assert!(slots[1].is_undef());
+                } else if next == 2 {
+                    assert!(matches!(slots[1], Zval::Long(1)));
+                } else {
+                    assert!(matches!(&slots[1], Zval::Str(k) if k.as_bytes() == b"key"));
+                }
+                assert!(slots[2].is_undef());
+                drop(slots);
+                assert_eq!(obj.refcount(), 2);
+            }
+        }
     }
 
     #[test]
