@@ -1,6 +1,7 @@
 //! Reuse temporary storage whose lifetime ends with an explicit take.
 
 use crate::opcode::{NewLive, Op, OpArray, Opcode, Operand};
+use smallvec::{SmallVec, smallvec};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -17,7 +18,7 @@ pub(super) fn number_temporaries(ops: &mut [Op], cvs: u32, count: u32) -> (u32, 
     if count == 0 {
         return (cvs, Vec::new());
     }
-    let mut usage = vec![Usage::default(); count as usize];
+    let mut usage: SmallVec<[Usage; 8]> = smallvec![Usage::default(); count as usize];
     for (ip, op) in ops.iter().enumerate() {
         for operand in [op.op1, op.op2] {
             if let Operand::Tmp(t) = operand {
@@ -83,7 +84,7 @@ pub(super) fn number_temporaries(ops: &mut [Op], cvs: u32, count: u32) -> (u32, 
     (next, new_live)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Temp {
     definition: Option<usize>,
     read: Option<usize>,
@@ -130,7 +131,11 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
             | Spaceship,
             _,
         ) => true,
-        (FetchDimR | FetchDimIs | FetchObjR | FetchObjIs, _) => true,
+        (
+            FetchDimR | FetchDimIs | FetchObjR | FetchObjIs | IssetIsEmptyDimObj
+            | IssetIsEmptyPropObj | ArrayKeyExists,
+            _,
+        ) => true,
         (
             Free | BoolNot | Bool | BwNot | Cast | QmAssign | Count | Strlen | TypeCheck | JmpZ
             | JmpNz | JmpZEx | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw
@@ -203,8 +208,13 @@ fn produces_scalar_temporary(code: Opcode) -> bool {
             | JmpNzEx
             | TypeCheck
             | IssetIsEmptyCv
+            | IssetIsEmptyThis
+            | IssetIsEmptyVar
+            | IssetIsEmptyStaticProp
             | IssetIsEmptyDimObj
             | IssetIsEmptyPropObj
+            | ArrayKeyExists
+            | FuncNumArgs
             | InstanceOf
             | Strlen
             | Count
@@ -216,12 +226,14 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let temp_count = (oa.num_slots - cvs) as usize;
     // Suspended values use tmp_def for forced close. They need a stable
     // definition even if their next normal read is in the same block.
-    if temp_count < 8 || oa.is_generator {
+    if temp_count < 2 || oa.is_generator {
         return;
     }
 
     let _scratch = crate::mem::pause();
-    let mut boundary = vec![false; oa.ops.len() + 1];
+    // Keep short functions' scratch storage inline. Mark block starts first,
+    // then turn the marks into block numbers in the operand pass.
+    let mut blocks: SmallVec<[u32; 32]> = smallvec![0; oa.ops.len() + 1];
     let handlers = !oa.try_catch.is_empty();
     for region in &oa.try_catch {
         // Exception dispatch can enter a handler without executing the
@@ -232,15 +244,15 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
             region.finally_op,
             region.finally_end,
         ] {
-            boundary[entry as usize] = true;
+            blocks[entry as usize] = 1;
         }
     }
     let mut backedge = false;
     for (ip, op) in oa.ops.iter().enumerate() {
         if jump_target(op) {
             backedge |= op.jmp as usize <= ip && !(op.code == Opcode::Catch && op.jmp == 0);
-            boundary[op.jmp as usize] = true;
-            boundary[ip + 1] = true;
+            blocks[op.jmp as usize] = 1;
+            blocks[ip + 1] = 1;
         } else if matches!(
             op.code,
             Opcode::Return
@@ -250,16 +262,15 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
                 | Opcode::MatchError
                 | Opcode::Exit
         ) {
-            boundary[ip + 1] = true;
+            blocks[ip + 1] = 1;
         }
     }
-    let mut block = 0usize;
-    let mut blocks = Vec::with_capacity(oa.ops.len());
-    let mut temps: Vec<_> = (0..temp_count).map(|_| Temp::default()).collect();
+    let mut block = 0;
+    let mut temps: SmallVec<[Temp; 8]> = smallvec![Temp::default(); temp_count];
     let mut previous = None;
     for (ip, op) in oa.ops.iter().enumerate() {
-        block += usize::from(boundary[ip]);
-        blocks.push(block);
+        block += blocks[ip];
+        blocks[ip] = block;
         for (operand, value) in [op.op1, op.op2].into_iter().enumerate() {
             if let Operand::Tmp(slot) = value {
                 let temp = &mut temps[(slot - cvs) as usize];
@@ -291,12 +302,12 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     }
 
     let mut next = cvs;
-    let mut mapping = vec![0; temp_count];
+    let mut mapping: SmallVec<[u32; 8]> = smallvec![0; temp_count];
     // The two pools own disjoint physical slots. An intervening scalar may
     // allocate a slot, so the most recently allocated slot need not belong
     // to the last heap-owning temporary.
     let mut scalars = BinaryHeap::<Reverse<(usize, u32)>>::new();
-    let mut owners = Vec::<(u32, usize)>::new();
+    let mut owners = SmallVec::<[(u32, usize); 8]>::new();
     let mut depth = 0;
     let mut last_start = 0;
     for (dest, temp) in mapping.iter_mut().zip(temps) {
@@ -625,6 +636,56 @@ mod tests {
             (range.slot, range.start, range.call, range.end),
             (1, 2, 2, 4)
         );
+    }
+
+    #[test]
+    fn small_functions_reuse_taken_inputs_and_keep_predicates_separate() {
+        let file = compile_generated(
+            "<?php function f($a) {
+                if (isset($a[0]['key'])) return $a[0]['key'];
+                return isset($a[1]['key']);
+            }"
+            .to_owned(),
+        );
+        let body = file.functions[0].op_array().unwrap();
+        // One local, two overlapping dimension reads and one boolean.
+        assert_eq!(body.num_slots, 4);
+        let tests: Vec<_> = body
+            .ops
+            .iter()
+            .filter(|op| op.code == Opcode::IssetIsEmptyDimObj)
+            .collect();
+        assert_eq!(tests.len(), 2);
+        assert_eq!(tests[0].result, tests[1].result);
+        assert_eq!(tests[0].op1, tests[1].op1);
+        assert_ne!(tests[0].op1, tests[0].result);
+    }
+
+    #[test]
+    fn isset_short_circuits_into_the_last_predicate_result() {
+        let file = compile_generated(
+            "<?php function f($a, $b, $c) { return isset($a, $b[0], $c?->key); }".to_owned(),
+        );
+        let body = file.functions[0].op_array().unwrap();
+        assert!(!body.ops.iter().any(|op| op.code == Opcode::QmAssign));
+        let end = body
+            .ops
+            .iter()
+            .position(|op| op.code == Opcode::Return)
+            .unwrap();
+        let result = body.ops[end].op1;
+        assert!(matches!(result, Operand::Tmp(_)));
+        assert_eq!(body.ops[end - 1].result, result);
+        let mut edges = 0;
+        for op in &body.ops[..end] {
+            if matches!(op.code, Opcode::JmpZEx | Opcode::JmpNull) {
+                assert_eq!(op.jmp as usize, end);
+                assert_eq!(op.result, result);
+                assert_ne!(op.op1, result);
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 3);
     }
 
     #[test]

@@ -880,9 +880,10 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Inert slots cannot unwind. Retire them before setting up the owner loop
-/// so a scalar-only frame never needs its destructor state. A moved tail
-/// is reset separately by the reservation owner.
+/// Retire the prefix that needs neither destruction nor GC notification.
+/// Check each count at its turn: two arguments may be the last two owners
+/// of the same payload. Leave the first final owner and the entire suffix
+/// to the unwind guard. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = match slots {
@@ -890,12 +891,26 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
         _ => slots,
     };
     for (index, slot) in live.iter_mut().enumerate() {
-        if !inert_slot(slot) {
-            reset_stack_owners(&mut live[index..]);
-            return;
+        match slot {
+            Zval::Str(text) if text.counted().is_none() || text.rc_count() > 1 => {
+                drop(take_slot_owner!(slot, text));
+            }
+            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                drop(take_slot_owner!(slot, array));
+            }
+            Zval::Obj(object) if object.is_buffered_and_shared() => {
+                take_slot_owner!(slot, object).drop_borrow();
+            }
+            Zval::Undef => {}
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                // SAFETY: scalar slots carry no owned resources.
+                unsafe { ptr::write(slot, Zval::Undef) };
+            }
+            _ => {
+                reset_stack_owners(&mut live[index..]);
+                return;
+            }
         }
-        // SAFETY: an inert slot carries no count or other owned resource.
-        unsafe { ptr::write(slot, Zval::Undef) };
     }
 }
 

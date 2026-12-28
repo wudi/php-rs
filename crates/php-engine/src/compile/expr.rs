@@ -723,21 +723,21 @@ impl<'e> Compiler<'e> {
                 Ok(self.lit(Zval::Null))
             }
             ExprKind::Isset(vars) => {
-                let r = self.new_tmp();
-                let mut jumps = Vec::new();
-                for (i, v) in vars.iter().enumerate() {
-                    let x = self.compile_isset_or_empty(v, false)?;
-                    if i + 1 < vars.len() {
-                        self.emit(Opcode::QmAssign, x, Operand::Unused, r);
-                        jumps.push(self.emit(Opcode::JmpZEx, r, Operand::Unused, r));
-                    } else {
-                        self.emit(Opcode::QmAssign, x, Operand::Unused, r);
-                    }
+                // Every isset test already produces a boolean. On a short
+                // circuit, write false directly to the last test's result.
+                // Its nullsafe edges also target that same temporary.
+                let (last, prefix) = vars.split_last().expect("isset requires an operand");
+                let mut jumps = Vec::with_capacity(prefix.len());
+                for v in prefix {
+                    let test = self.compile_isset_or_empty(v, false)?;
+                    jumps.push(self.emit_jmp(Opcode::JmpZEx, test));
                 }
+                let result = self.compile_isset_or_empty(last, false)?;
                 for j in jumps {
+                    self.cur().ops[j].result = result;
                     self.patch_to_here(j);
                 }
-                Ok(r)
+                Ok(result)
             }
             ExprKind::Empty(a) => self.compile_isset_or_empty(a, true),
             ExprKind::Include(kind, a) => {
@@ -1373,14 +1373,13 @@ impl<'e> Compiler<'e> {
         let r = f(self);
         self.chain_depth = saved;
         let r = r?;
-        if outer {
-            let jumps: Vec<usize> = self.short_circuit.drain(mark..).collect();
-            if !jumps.is_empty() {
-                let target = self.next_op();
-                for j in jumps {
-                    self.cur().ops[j].jmp = target as u32;
-                    self.cur().ops[j].result = r;
-                }
+        if outer && self.short_circuit.len() > mark {
+            let target = self.next_op() as u32;
+            while self.short_circuit.len() > mark {
+                let j = self.short_circuit.pop().unwrap();
+                let op = &mut self.cur().ops[j];
+                op.jmp = target;
+                op.result = r;
             }
         }
         Ok(r)
@@ -1397,15 +1396,19 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn emit_delayed(&mut self, d: Vec<Op>) {
+        let f = self.cur();
         for op in d {
-            let is_jmp_null = op.code == Opcode::JmpNull;
-            let f = self.cur();
             f.ops.push(op);
-            if is_jmp_null {
-                let at = f.ops.len() - 1;
-                self.short_circuit.push(at);
-            }
         }
+    }
+
+    /// Flush the receiver fetches before the guard (compile.c:3160).
+    /// A null receiver must skip dynamic member names and later indexes.
+    fn emit_nullsafe_guard(&mut self, pending: &mut Vec<Op>, base: Operand, sc: u32, line: u32) {
+        self.emit_delayed(std::mem::take(pending));
+        let j = self.emit_ext(Opcode::JmpNull, base, Operand::Unused, Operand::Unused, sc);
+        self.cur().ops[j].line = line;
+        self.short_circuit.push(j);
     }
 
     fn mk_op(&self, code: Opcode, op1: Operand, op2: Operand, result: Operand, ext: u32) -> Op {
@@ -1463,15 +1466,8 @@ impl<'e> Compiler<'e> {
                     self.delayed_read(base, is, d)?
                 };
                 if nullsafe {
-                    let mut j = self.mk_op(
-                        Opcode::JmpNull,
-                        b,
-                        Operand::Unused,
-                        Operand::Unused,
-                        if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR },
-                    );
-                    j.line = line;
-                    d.push(j);
+                    let sc = if is { SC_BP_VAR_IS } else { SC_EXPR };
+                    self.emit_nullsafe_guard(d, b, sc, line);
                 }
                 let n = self.compile_member_name(name)?;
                 let t = self.new_tmp();
@@ -1547,12 +1543,11 @@ impl<'e> Compiler<'e> {
                     } else {
                         self.delayed_read(obj, false, d)?
                     };
-                    let pending = std::mem::take(d);
-                    self.emit_delayed(pending);
                     if nullsafe {
-                        let j = self.emit(Opcode::JmpNull, o, Operand::Unused, Operand::Unused);
-                        self.cur().ops[j].ext = if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR };
-                        self.short_circuit.push(j);
+                        let sc = if is { SC_BP_VAR_IS } else { SC_EXPR };
+                        self.emit_nullsafe_guard(d, o, sc, line);
+                    } else {
+                        self.emit_delayed(std::mem::take(d));
                     }
                     self.line = line;
                     self.compile_method_call_from(o, name, args.as_deref(), line)
@@ -2929,7 +2924,7 @@ impl<'e> Compiler<'e> {
                         c.delayed_read_sc(base, sc, &mut d)?
                     };
                     if nullsafe {
-                        d.push(c.mk_op(Opcode::JmpNull, b, Operand::Unused, Operand::Unused, sc));
+                        c.emit_nullsafe_guard(&mut d, b, sc, line);
                     }
                     let n = c.compile_member_name(name)?;
                     c.emit_delayed(d);
@@ -2956,19 +2951,12 @@ impl<'e> Compiler<'e> {
 
     /// Like delayed_read in IS mode, but nullsafe jumps produce the isset/empty result.
     fn delayed_read_sc(&mut self, e: &Expr, sc: u32, d: &mut Vec<Op>) -> CResult<Operand> {
-        let start = d.len();
+        let start = self.short_circuit.len();
         let r = self.delayed_read(e, true, d)?;
-        for op in &mut d[start..] {
-            if op.code == Opcode::JmpNull {
-                op.ext = sc;
-            }
-        }
-        // jumps emitted directly (method calls) also need the kind
-        let n = self.cur().ops.len();
-        for j in self.short_circuit.clone() {
-            if j < n && self.cur().ops[j].code == Opcode::JmpNull {
-                self.cur().ops[j].ext = sc;
-            }
+        // A surrounding chain can have its own pending null guards.
+        for i in start..self.short_circuit.len() {
+            let j = self.short_circuit[i];
+            self.cur().ops[j].ext = sc;
         }
         Ok(r)
     }
