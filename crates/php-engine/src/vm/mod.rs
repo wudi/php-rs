@@ -1966,18 +1966,7 @@ impl Vm<'_> {
         let state: &mut VmState = self;
         let frame = &mut state.frames[fi];
         frame.ip = ip as u32 + 1;
-        // Fill a detached buffer before installing it. The first push can
-        // use its original length and capacity without reloading a freshly
-        // copied descriptor from the frame.
-        if frame.calls.capacity() == 0
-            && let Some(mut calls) = state.call_buf_pool.pop()
-        {
-            debug_assert!(calls.is_empty());
-            calls.push_with(init);
-            frame.calls.install_payload(calls);
-        } else {
-            frame.calls.push_with(init);
-        }
+        frame.calls.push_pooled_with(&mut state.call_buf_pool, init);
     }
 
     /// Compiled RETURN supplies the live prefix. Truncation detaches the

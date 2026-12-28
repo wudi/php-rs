@@ -2048,10 +2048,10 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
     {
         return false;
     }
-    let scope = call
-        .func
-        .scope
-        .map(|sid| vm.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+    let scope = call.func.scope.map(
+        #[inline(always)]
+        |sid| vm.resolve_scope_ce(fi, sid, call.called_scope.as_ref()),
+    );
     let oa = oa.clone();
     let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
     let can_omit = native
@@ -2108,26 +2108,32 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
     call.args.resize_undef(oa.num_slots as usize);
-    vm.frames.push_with(|| {
-        let mut child =
-            crate::vm::Frame::with_slots_and_scope(call.func, Some(oa.clone()), call.args, scope);
-        child.ip = start;
-        child.num_args = count;
-        child.this = call.this;
-        child.called_scope = call.called_scope.or_else(|| child.scope.clone());
-        child.ret_op = op.result;
-        child.call_line = op.line;
-        if call.implicit_this {
-            child.flags |= fflags::BORROWED_THIS;
-        }
-        if call.is_ctor {
-            child.flags |= fflags::CTOR;
-        }
-        if op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-            child.flags |= fflags::RESULT_UNUSED;
-        }
-        child
-    });
+    // Build directly in the reserved frame slot. Keep the code owner
+    // used by run_pending_entry independent of the child's lifetime.
+    let child_oa = oa.clone();
+    vm.frames.push_with(
+        #[inline(always)]
+        move || {
+            let mut child =
+                crate::vm::Frame::with_slots_and_scope(call.func, Some(child_oa), call.args, scope);
+            child.ip = start;
+            child.num_args = count;
+            child.this = call.this;
+            child.called_scope = call.called_scope.or_else(|| child.scope.clone());
+            child.ret_op = op.result;
+            child.call_line = op.line;
+            if call.implicit_this {
+                child.flags |= fflags::BORROWED_THIS;
+            }
+            if call.is_ctor {
+                child.flags |= fflags::CTOR;
+            }
+            if op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                child.flags |= fflags::RESULT_UNUSED;
+            }
+            child
+        },
+    );
     #[cfg(test)]
     super::TEST_PREPARED_METHODS.set(super::TEST_PREPARED_METHODS.get() + 1);
     run_pending_entry(vm, fi + 1, &oa, entry);
@@ -3403,9 +3409,9 @@ unsafe fn call_fixed(
     }
     let frames = &mut vm.frames;
     frames[fi].ip = site.resume;
-    // Carry the pinned site through growth, then read its metadata once
-    // in the initializer for the final frame slot.
-    frames.push_with(|| {
+    // Capture the count by value so short calls keep their constant
+    // arity through slot initialization and frame growth.
+    frames.push_with(move || {
         DirectFrame {
             func: &site.func,
             oa,
