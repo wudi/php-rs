@@ -3232,8 +3232,44 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
         }
         return zs(out);
     }
-    let map = translation_table(from, to);
-    translate_bytes(st, &map)
+    // A repeated pair of alphabets can reuse its complete byte map. Cache
+    // only the paired prefix, since PHP ignores any excess on either side.
+    if (16..=CACHED_ALPHABET).contains(&n) {
+        return LAST_TRANSLATION.with_borrow_mut(|entry| {
+            let from = &from[..n];
+            let to = &to[..n];
+            if entry.len != n || entry.from[..n] != *from || entry.to[..n] != *to {
+                entry.from[..n].copy_from_slice(from);
+                entry.to[..n].copy_from_slice(to);
+                entry.len = n;
+                entry.map = translation_table(from, to);
+            }
+            translate_bytes(st, &entry.map)
+        });
+    }
+    translate_bytes(st, &translation_table(from, to))
+}
+
+// Keep bounded, owned bytes only. A PHP string may be mutated in place or
+// released between calls, and repeated source bytes are order-sensitive.
+const CACHED_ALPHABET: usize = 64;
+
+struct Translation {
+    len: usize,
+    from: [u8; CACHED_ALPHABET],
+    to: [u8; CACHED_ALPHABET],
+    map: [u8; 256],
+}
+
+thread_local! {
+    static LAST_TRANSLATION: std::cell::RefCell<Translation> = const {
+        std::cell::RefCell::new(Translation {
+            len: 0,
+            from: [0; CACHED_ALPHABET],
+            to: [0; CACHED_ALPHABET],
+            map: [0; 256],
+        })
+    };
 }
 
 /// Map only paired bytes. A repeated source byte uses its last replacement.

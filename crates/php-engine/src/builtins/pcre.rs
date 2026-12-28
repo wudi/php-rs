@@ -383,7 +383,9 @@ struct MatchState {
     // Each pair shares one most-recently-used bit. No PHP owners are held.
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     mctx: *mut pcre2_match_context_8,
+    // None is the initialized default context, including its JIT stack.
     applied_limits: Option<MatchLimits>,
+    limit_epoch: u8,
     jit_stack: *mut pcre2_jit_stack_8,
 }
 
@@ -421,6 +423,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 PCRE_JIT_STACK_MAX_SIZE,
                 std::ptr::null_mut(),
             );
+            configure_context(mctx, jit_stack, DEFAULT_LIMITS);
             Globals {
                 patterns: PatternCache {
                     entries: FastIndexMap::default(),
@@ -441,6 +444,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     },
                     mctx,
                     applied_limits: None,
+                    limit_epoch: 0,
                     jit_stack,
                 },
                 cctx,
@@ -498,80 +502,73 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
     with_g(|g| apply_match_limits(vm, &mut g.matches))
 }
 
-#[inline]
-fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8 {
-    // The thread can serve several VMs, including nested calls. Even an
-    // empty override table must be compared with the last applied settings.
-    let limits = configured_limits(vm);
-    if g.applied_limits != Some(limits) {
-        update_match_limits(g, limits);
-    }
-    g.mctx
-}
-
 const DEFAULT_LIMITS: MatchLimits = (1_000_000, 100_000, !cfg!(target_os = "wasi"));
 
 const BACKTRACK_LIMIT: &[u8] = b"pcre.backtrack_limit";
 const RECURSION_LIMIT: &[u8] = b"pcre.recursion_limit";
 const JIT: &[u8] = b"pcre.jit";
 
-#[inline]
-fn configured_limits(vm: &Vm) -> MatchLimits {
-    // A small override table often has no PCRE keys at all. Rule them out
-    // from the string headers alone. Always inspect the live table, even
-    // when an ini_set or ini_restore left its size unchanged.
-    if vm.ini.is_empty() {
-        return DEFAULT_LIMITS;
+/// Check live keys even when ini_set or ini_restore preserved the table size.
+/// Keep decoding and comparing the override tuple off the default path.
+#[inline(always)]
+fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8 {
+    if !vm.ini.is_empty()
+        && (vm.ini.capacity() > 14
+            || vm.ini.keys().any(|key| {
+                let n = key.len();
+                n == BACKTRACK_LIMIT.len()
+                    || n == RECURSION_LIMIT.len()
+                    || (!cfg!(target_os = "wasi") && n == JIT.len())
+            }))
+    {
+        sync_overrides(vm, g);
+    } else if g.applied_limits.is_some() {
+        // A thread can move between VMs as well as restore the last override.
+        update_match_limits(g, None);
     }
-    if vm.ini.capacity() <= 14 {
-        let mut limits = DEFAULT_LIMITS;
-        for (key, value) in &vm.ini {
-            let n = key.len();
-            if n == BACKTRACK_LIMIT.len()
-                || n == RECURSION_LIMIT.len()
-                || (!cfg!(target_os = "wasi") && n == JIT.len())
-            {
-                apply_override(&mut limits, key, value);
-            }
-        }
-        return limits;
-    }
-    lookup_limits(vm)
+    g.mctx
 }
 
 #[inline(never)]
-fn apply_override(limits: &mut MatchLimits, key: &[u8], value: &ZStr) {
-    match key {
-        BACKTRACK_LIMIT => limits.0 = ini_long_value(value) as u32,
-        RECURSION_LIMIT => limits.1 = ini_long_value(value) as u32,
-        JIT if !cfg!(target_os = "wasi") => limits.2 = ini_jit_value(value),
-        _ => {}
-    }
-}
-
-#[inline(never)]
-fn lookup_limits(vm: &Vm) -> MatchLimits {
-    (
+fn sync_overrides(vm: &Vm, g: &mut MatchState) {
+    let limits = (
         ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
         ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
         ini_jit(vm),
-    )
+    );
+    let overrides = (limits != DEFAULT_LIMITS).then_some(limits);
+    if g.applied_limits != overrides {
+        update_match_limits(g, overrides);
+    }
 }
 
 #[inline(never)]
-fn update_match_limits(g: &mut MatchState, (bt, rl, jit): MatchLimits) {
-    // Even an ordinary non-match can become a limit error.
-    g.short_matches.fill_with(|| None);
-    unsafe {
-        pcre2_set_match_limit_8(g.mctx, bt);
-        pcre2_set_depth_limit_8(g.mctx, rl);
-        if jit && !g.jit_stack.is_null() {
-            pcre2_jit_stack_assign_8(g.mctx, None, g.jit_stack as *mut libc::c_void);
-        } else {
-            pcre2_jit_stack_assign_8(g.mctx, None, std::ptr::null_mut());
-        }
+fn update_match_limits(g: &mut MatchState, overrides: Option<MatchLimits>) {
+    // Even a miss can become a limit error. Invalidate the search keys
+    // together and retire old entries before their epoch can recur.
+    g.limit_epoch = g.limit_epoch.wrapping_add(1);
+    if g.limit_epoch == 0 {
+        g.short_matches.fill_with(|| None);
     }
-    g.applied_limits = Some((bt, rl, jit));
+    configure_context(g.mctx, g.jit_stack, overrides.unwrap_or(DEFAULT_LIMITS));
+    g.applied_limits = overrides;
+}
+
+fn configure_context(
+    mctx: *mut pcre2_match_context_8,
+    stack: *mut pcre2_jit_stack_8,
+    (bt, rl, jit): MatchLimits,
+) {
+    unsafe {
+        pcre2_set_match_limit_8(mctx, bt);
+        pcre2_set_depth_limit_8(mctx, rl);
+        let stack = if jit {
+            stack.cast()
+        } else {
+            std::ptr::null_mut()
+        };
+        pcre2_jit_stack_assign_8(mctx, None, stack);
+    }
 }
 
 fn fwarn(vm: &mut Vm, msg: &[u8]) {
@@ -1033,23 +1030,26 @@ impl MatchState {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
     #[inline]
-    fn probe_match<T>(
+    fn probe_match(
         &mut self,
         pce: &Pce,
         input: MatchSubject<'_>,
         options: u32,
         start: usize,
-        project: impl Fn(&ShortResult) -> T,
-    ) -> (Option<MatchSlot>, Option<T>) {
+    ) -> (Option<MatchSlot>, Option<&ShortResult>) {
         let subject = input.bytes();
         if subject.len() > CACHED_SUBJECT || start > subject.len() {
             return (None, None);
         }
         debug_assert!(matches!(options, 0 | PCRE2_NO_UTF_CHECK));
-        // The bounds above leave a full byte for each offset. Compare the
-        // length, start and validation mode together, including on empty keys.
-        let search =
-            u32::from_ne_bytes([subject.len() as u8, start as u8, u8::from(options == 0), 0]);
+        // The bounds above leave a byte for each offset. Check validation
+        // mode and the live limit epoch in the same comparison.
+        let search = u32::from_ne_bytes([
+            subject.len() as u8,
+            start as u8,
+            u8::from(options == 0),
+            self.limit_epoch,
+        ]);
         let key = SubjectKey::new(subject);
         let slot = |index| {
             Some(MatchSlot {
@@ -1061,22 +1061,24 @@ impl MatchState {
         let set = key.index(input, pce, start);
         let way = &mut self.recent_way[set];
         let first = 2 * set + usize::from(*way);
-        let lookup = |i: usize| {
-            let entry = self.short_matches[i].as_ref()?;
-            // Weak reserves the address even after cache eviction.
-            (std::ptr::eq(entry.pattern.as_ptr(), pce)
+        for i in [first, first ^ 1] {
+            // Weak reserves the address even after cache eviction. Only
+            // read the offset vector if the caller actually needs captures.
+            if let Some(entry) = &self.short_matches[i]
+                && std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && entry.search == search
                 && entry.key == key
                 && (subject.len() <= INLINE_SUBJECT
                     || self.subject_middle[i][..subject.len() - INLINE_SUBJECT]
-                        == subject[8..subject.len() - 8]))
-                .then(|| project(&entry.result))
-        };
-        if let Some(result) = lookup(first) {
-            return (slot(first), Some(result));
+                        == subject[8..subject.len() - 8])
+            {
+                return (slot(i), Some(&entry.result));
+            }
+            if i == first {
+                *way ^= 1;
+            }
         }
-        *way ^= 1;
-        (slot(first ^ 1), lookup(first ^ 1))
+        (slot(first ^ 1), None)
     }
 
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
@@ -1192,10 +1194,9 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let (index, cached) =
-                g.probe_match(pce, MatchSubject::String(subject), options, 0, |r| *r);
+            let (index, cached) = g.probe_match(pce, MatchSubject::String(subject), options, 0);
             let mut run = Self::default();
-            let mut first = match cached {
+            let mut first = match cached.copied() {
                 Some(ShortResult::Miss) => return Some(run),
                 Some(ShortResult::Spans { offsets, len }) => {
                     if callback && pce.capture_count != 0 {
@@ -1395,17 +1396,19 @@ impl MatchState {
         if class.is_some_and(|c| c.accepts(subject, self.applied_limits)) {
             return Some(true);
         }
-        let (index, cached) = self.probe_match(pce, input, options, 0, |r| match r {
-            ShortResult::Miss => Some(false),
-            // A call requesting captures stops before the empty-match
-            // retry. Let the framed predicate reuse its offsets and retry.
-            ShortResult::Captures(hit) if !KEEP_CAPTURES && hit.offsets[0] == hit.offsets[1] => {
-                None
-            }
-            _ => Some(true),
-        });
+        let (index, cached) = self.probe_match(pce, input, options, 0);
         if let Some(result) = cached {
-            return result;
+            return match result {
+                ShortResult::Miss => Some(false),
+                // A capture search stops before the empty-match retry.
+                // Let the framed predicate reuse its offsets and retry.
+                ShortResult::Captures(hit)
+                    if !KEEP_CAPTURES && hit.offsets[0] == hit.offsets[1] =>
+                {
+                    None
+                }
+                _ => Some(true),
+            };
         }
         self.search_pattern::<KEEP_CAPTURES>(pce, subject, options, class, index)
     }
@@ -1508,8 +1511,8 @@ pub(crate) fn fast_preg_match_matches(
             MatchSubject::Bytes(subject),
             options,
             start_offset as usize,
-            |r| r.for_captures(pce),
         );
+        let cached = cached.map(|r| r.for_captures(pce));
         Some((pce.clone(), g.mctx, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
@@ -1579,10 +1582,8 @@ impl<'a> Matcher<'a> {
         with_g(|g| {
             let g = &mut g.matches;
             let context = apply_match_limits(vm, g);
-            let (index, first) =
-                g.probe_match(pce, MatchSubject::String(subject), options, start, |r| {
-                    r.for_captures(pce)
-                });
+            let (index, first) = g.probe_match(pce, MatchSubject::String(subject), options, start);
+            let first = first.map(|r| r.for_captures(pce));
             let mut matcher = Self::with_context(pce, subject, context);
             match first {
                 Some(ShortResult::Miss) => return (matcher, PCRE2_ERROR_NOMATCH, None),
@@ -2255,6 +2256,20 @@ impl ReplacementOutput {
     }
 }
 
+fn replacement_text(vm: &mut Vm, value: Zval) -> Option<ZStr> {
+    match value {
+        Zval::Str(st) => Some(st),
+        v => {
+            let v = v.unref();
+            if vm.exception.is_some() {
+                None
+            } else {
+                vm.to_zstr(&v)
+            }
+        }
+    }
+}
+
 /// `php_pcre_replace_impl` / `php_pcre_replace_func_impl`. None on error.
 fn replace_impl(
     vm: &mut Vm,
@@ -2342,7 +2357,7 @@ fn replace_impl(
                             && let Some(value) =
                                 vm.transform_single_capture(invoke, &s[ov[0]..ov[1]])
                         {
-                            Some(value)
+                            replacement_text(vm, value)
                         } else {
                             let a = subpat_array(
                                 vm,
@@ -2353,19 +2368,13 @@ fn replace_impl(
                                 mark,
                                 *flags,
                             );
-                            invoke.invoke(vm, [Zval::arr(a)])
-                        };
-                        let r = match r {
-                            Some(Zval::Str(st)) => Some(st),
-                            Some(v) => {
-                                let v = v.unref();
-                                if vm.exception.is_some() {
-                                    None
-                                } else {
-                                    vm.to_zstr(&v)
-                                }
-                            }
-                            None => None,
+                            let value = invoke.invoke(vm, [Zval::arr(a)]);
+                            let text = value.and_then(|v| replacement_text(vm, v));
+                            // Both the callback and __toString can change limits
+                            // without making a nested PCRE call. Refresh before
+                            // the next search, including an empty-match retry.
+                            m.mctx = mctx(vm);
+                            text
                         };
                         match r {
                             Some(st) if vm.exception.is_none() => {
