@@ -62,32 +62,41 @@ fn first_buffer(
     packed: bool,
     source: Option<&crate::mem::HeapAccounting>,
 ) -> (NonNull<u8>, u8, SlabAllocation) {
-    if let Some(heap) = source {
-        return first_buffer_on(heap, bytes, packed);
-    }
-    if packed && bytes == MIN_PACKED_BYTES {
-        let raw = crate::mem::take_slab_raw();
+    let raw = crate::mem::take_slab_raw();
+    let (ptr, bin, epoch) = if source.is_none() && packed && bytes == MIN_PACKED_BYTES {
         let (ptr, epoch) = first_packed_slab(raw);
-        let bin = super::heap::size_to_bin(MIN_PACKED_BYTES).unwrap();
-        let ticket =
-            SlabAllocation::from_charged_epoch(epoch, true, raw, ptr.as_ptr() as usize, bytes);
-        return (ptr, bin, ticket);
-    }
-    crate::mem::with_heap(|heap| first_buffer_on(heap, bytes, packed))
+        (
+            ptr,
+            super::heap::size_to_bin(MIN_PACKED_BYTES).unwrap(),
+            epoch,
+        )
+    } else {
+        let allocate =
+            |heap: &crate::mem::HeapAccounting| first_buffer_on(heap, bytes, packed, raw);
+        let (ptr, metadata) = match source {
+            Some(heap) => allocate(heap),
+            None => crate::mem::with_heap(allocate),
+        };
+        (ptr, metadata as u8, metadata >> 8)
+    };
+    let ticket =
+        SlabAllocation::from_charged_epoch(epoch, packed, raw, ptr.as_ptr() as usize, bytes);
+    (ptr, bin, ticket)
 }
 
+/// Return the pointer and one word of metadata so the caller can construct
+/// the six-byte ticket directly in the vector. Slab epochs occupy 46 bits.
 #[inline(never)]
 fn first_buffer_on(
     heap: &crate::mem::HeapAccounting,
     bytes: usize,
     packed: bool,
-) -> (NonNull<u8>, u8, SlabAllocation) {
-    let raw_flag = crate::mem::take_slab_raw();
+    raw: bool,
+) -> (NonNull<u8>, u64) {
     // SAFETY: callers check the byte count and require at most 8-byte alignment.
-    let (raw, bin, _, epoch) = unsafe { alloc_charged_on(heap, bytes, packed, raw_flag) };
-    let ticket =
-        SlabAllocation::from_charged_epoch(epoch, packed, raw_flag, raw.as_ptr() as usize, bytes);
-    (raw, bin, ticket)
+    let (ptr, bin, _, epoch) = unsafe { alloc_charged_on(heap, bytes, packed, raw) };
+    debug_assert!(epoch <= u64::MAX >> 8);
+    (ptr, (epoch << 8) | u64::from(bin))
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -903,12 +912,18 @@ macro_rules! take_slot_owner {
 /// to the unwind guard. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    // The last group can contain both arguments and unused temporaries.
-    // Exclude the entire untouched suffix from both cleanup loops.
-    let Some(last) = slots.iter().rposition(|slot| !slot.is_undef()) else {
-        return;
+    // A defined last slot needs no scan. Otherwise skip four untouched
+    // temporaries at a time, then trim the partial group exactly.
+    let mut live = match slots {
+        [prefix @ .., Zval::Undef] => {
+            let rest = skip_undef_groups(prefix);
+            let Some(last) = rest.iter().rposition(|slot| !slot.is_undef()) else {
+                return;
+            };
+            &mut rest[..=last]
+        }
+        _ => slots,
     };
-    let mut live = &mut slots[..=last];
     while let Some(slot) = live.first_mut() {
         // Release before writing the tag so the decrement can reuse the
         // count just checked. Only non-final, callback-free releases may

@@ -5287,15 +5287,20 @@ impl Vm<'_> {
         start: usize,
     ) -> bool {
         let ops = cursor.ops;
+        // A fallthrough tail also consumes the preceding opcode's tick.
+        // A miss must leave both the completed site and its budget intact.
+        debug_assert!(start == cursor.ip || start == cursor.ip + 1);
+        let mut countdown = cursor.timeout_countdown - (start - cursor.ip) as u32;
         let mut ip = start;
-        while let Some(op) = ops.get(ip) {
+        let pure = loop {
+            let Some(op) = ops.get(ip) else { break true };
             let end = match op.code {
                 Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
                     if self.try_send_value(fi, op) =>
                 {
                     ip
                 }
-                Opcode::PathBegin if cursor.timeout_countdown > 3 => {
+                Opcode::PathBegin if countdown > 3 => {
                     if ops
                         .get(ip + 2)
                         .is_some_and(|send| send.code == Opcode::SendVarEx)
@@ -5307,10 +5312,11 @@ impl Vm<'_> {
                     {
                         end
                     } else {
-                        break;
+                        break true;
                     }
                 }
                 Opcode::DoFcall => {
+                    cursor.timeout_countdown = countdown;
                     cursor.op = op;
                     cursor.ip = ip;
                     self.frames[fi].ip = ip as u32 + 1;
@@ -5319,26 +5325,30 @@ impl Vm<'_> {
                     }
                     return true;
                 }
-                _ => break,
+                _ => break true,
             };
-            cursor.op = &ops[end];
-            cursor.ip = end;
-            self.frames[fi].ip = end as u32 + 1;
-            // Buffer growth can request an OOM check. Keep the completed
-            // SEND as the event location and never replay earlier arguments.
-            cursor.timeout_countdown -= (end - ip) as u32;
-            if cursor.timeout_countdown == 1
+            // Successful sends cannot reenter PHP. Poll after each one,
+            // but publish the completed site only on exit or before DO_FCALL.
+            countdown -= (end - ip) as u32;
+            ip = end + 1;
+            if countdown == 1
                 || self.safepoint.get() != 0
                 || self.delayed_oom.is_some()
                 || crate::builtins::pcntl::interrupt_requested()
             {
-                return true;
+                break false;
             }
-            cursor.timeout_countdown -= 1;
-            ip = end + 1;
+            countdown -= 1;
+        };
+        if ip == start {
+            return false;
         }
-        cursor.fast_pure = ip != start;
-        cursor.fast_pure
+        cursor.op = &ops[ip - 1];
+        cursor.ip = ip - 1;
+        cursor.timeout_countdown = countdown;
+        cursor.fast_pure = pure;
+        self.frames[fi].ip = ip as u32;
+        true
     }
 
     /// Execute a single opcode (or fused call sequence) on behalf of the General
@@ -5486,16 +5496,12 @@ impl Vm<'_> {
                 )
                 && !self.abandoning
                 && self.can_fuse_jit_next_op(fi, cursor)
+                && self.try_jit_call_tail(fi, cursor, next_ip)
             {
-                // Only a successful send or call changes the completed site.
-                cursor.timeout_countdown -= 1;
-                if self.try_jit_call_tail(fi, cursor, next_ip) {
-                    if cursor.fast_pure {
-                        return (self.frames[fi].ip as usize, 0);
-                    }
-                    continue;
+                if cursor.fast_pure {
+                    return (self.frames[fi].ip as usize, 0);
                 }
-                cursor.timeout_countdown += 1;
+                continue;
             }
 
             // A child has handled its own opcode boundary. Otherwise leave
@@ -5504,8 +5510,24 @@ impl Vm<'_> {
             if child || (!pending && cursor.timeout_countdown > 1) {
                 return (next_ip, usize::from(pending));
             }
-            break;
+            return self.finish_jit_events(fi, oa, cursor);
         }
+    }
+
+    // Keep callback, interrupt and timer handling out of the call-tail loop.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn finish_jit_events(
+        &mut self,
+        fi: usize,
+        oa: &OpArray,
+        cursor: &DispatchCursor<'_>,
+    ) -> (usize, usize) {
+        let depth = fi + 1;
         let mut timeout_countdown = cursor.timeout_countdown;
         let Some(next_ip) = self.finish_opcode(fi, oa, cursor, false, &mut timeout_countdown)
         else {
