@@ -1671,35 +1671,36 @@ pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
         return SlowOpResult { next_ip, status };
     };
-    begin_resolved(vm, fi, ip, init)
+    push_resolved(vm, fi, ip, init);
+    if vm.jit_has_pending_events() {
+        return finish_committed_op(vm, fi, ip);
+    }
+    SlowOpResult {
+        next_ip: ip + 1,
+        status: 0,
+    }
 }
 
 #[inline(always)]
-fn begin_resolved(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-    init: impl FnOnce() -> crate::vm::Call,
-) -> SlowOpResult {
-    vm.frames[fi].ip = ip as u32 + 1;
+fn push_resolved(vm: &mut Vm<'_>, fi: usize, ip: usize, init: impl FnOnce() -> crate::vm::Call) {
     let state: &mut crate::vm::VmState = vm;
-    let calls = &mut state.frames[fi].calls;
+    let frame = &mut state.frames[fi];
+    frame.ip = ip as u32 + 1;
+    let calls = &mut frame.calls;
     if calls.capacity() == 0
         && let Some(buf) = state.call_buf_pool.pop()
     {
         calls.install_payload(buf);
     }
     calls.push_with(init);
-    if vm.jit_has_pending_events() {
-        // Buffer growth can request an OOM check. Finish the committed
-        // INIT through the normal event boundary without pushing twice.
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
-        return SlowOpResult { next_ip, status };
-    }
-    SlowOpResult {
-        next_ip: ip + 1,
-        status: 0,
-    }
+}
+
+/// Allocation can request a collection or an OOM check. The owner is
+/// already visible to the VM, so only run the instruction's event boundary.
+#[cold]
+fn finish_committed_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
+    SlowOpResult { next_ip, status }
 }
 
 pub(super) extern "C" fn jit_adjacent_static(
@@ -2078,8 +2079,10 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
             unused
                 || matches!(op.result, Operand::Tmp(i) if vm.frames[fi].slots[i as usize].is_undef())
         };
-    let mut call = vm.frames[fi].calls.pop().unwrap();
-    if can_omit {
+    let (mut call, entry) = if can_omit {
+        // A frameless call can reenter PHP. Detach its owners first and
+        // recheck the published framed entry only if it declines the call.
+        let mut call = vm.frames[fi].calls.pop().unwrap();
         match oa
             .jit()
             .try_call_pending(vm, &mut call, &oa, scope.as_ref())
@@ -2103,12 +2106,18 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
                 return true;
             }
         }
-    }
-    let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
-        // A refresh or an incompatible scope needs normal VM entry. Popping
-        // left capacity for this same call, with every owner still intact.
-        vm.frames[fi].calls.push(call);
-        return false;
+        let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
+            vm.frames[fi].calls.push(call);
+            return false;
+        };
+        (call, entry)
+    } else {
+        // Resolve while the call is still pending. A refresh or scope miss
+        // leaves the original reservation in place for normal VM dispatch.
+        let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
+            return false;
+        };
+        (vm.frames[fi].calls.pop().unwrap(), entry)
     };
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
@@ -2377,26 +2386,35 @@ pub(super) extern "C" fn jit_send_closure(
     site: &ClosureSend,
 ) -> SlowOpResult {
     let ip = site.declaration;
-    if site.init {
-        let result = if let Some(target) = &site.target {
-            begin_resolved(vm, fi, ip - 1, || crate::vm::Call::new(target.clone()))
-        } else {
-            jit_begin_pending(vm, fi, ip - 1)
-        };
-        if result.status != 0 || result.next_ip != ip {
-            return result;
+    let accepts_closure = if let Some(target) = &site.target {
+        // A pinned builtin starts with an empty positional list. Until an
+        // event runs, there is no need to recover and inspect that Call.
+        debug_assert!(site.init);
+        push_resolved(vm, fi, ip - 1, || crate::vm::Call::new(target.clone()));
+        if vm.jit_has_pending_events() {
+            return finish_committed_op(vm, fi, ip - 1);
         }
-    }
+        site.argument == 0 && !target.arg_by_ref(0)
+    } else {
+        if site.init {
+            let result = jit_begin_pending(vm, fi, ip - 1);
+            if result.status != 0 || result.next_ip != ip {
+                return result;
+            }
+        }
+        !vm.jit_has_pending_events()
+            && vm.frames[fi].calls.last().is_some_and(|call| {
+                call.magic_name.is_none()
+                    && !call.has_named
+                    && call.args.len() == site.argument
+                    && !call.func.arg_by_ref(site.argument)
+            })
+    };
     let frame = &vm.frames[fi];
     // Reject undefined captures before allocation. The normal bind handler
     // diagnoses explicit captures and can invoke an error handler.
-    if !frame.slots[site.tmp].is_undef()
-        || !frame.calls.last().is_some_and(|call| {
-            call.magic_name.is_none()
-                && !call.has_named
-                && call.args.len() == site.argument
-                && !call.func.arg_by_ref(site.argument)
-        })
+    if !accepts_closure
+        || !frame.slots[site.tmp].is_undef()
         || site.captures.iter().any(|&(src, _)| {
             matches!(
                 frame.slots[src],
@@ -2405,7 +2423,6 @@ pub(super) extern "C" fn jit_send_closure(
         })
         || vm.timer.armed()
         || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        || vm.jit_has_pending_events()
     {
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
         return SlowOpResult { next_ip, status };
@@ -2416,8 +2433,7 @@ pub(super) extern "C" fn jit_send_closure(
         // Allocation committed. Publish the owner before handling an event,
         // leaving the original BIND_LEXICAL and SEND available for resumption.
         vm.frames[fi].slots[site.tmp] = Zval::Obj(closure);
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
-        return SlowOpResult { next_ip, status };
+        return finish_committed_op(vm, fi, ip);
     }
     let state: &mut crate::vm::VmState = vm;
     let frame = &mut state.frames[fi];
@@ -2430,20 +2446,20 @@ pub(super) extern "C" fn jit_send_closure(
         for &(src, dst) in &site.captures {
             // The declaration preallocated each bound static as Undef.
             debug_assert!(statics[dst].is_undef());
-            statics[dst] = crate::kernel::vec::clone_slot(&frame.slots[src]);
+            let value = crate::kernel::vec::clone_slot(&frame.slots[src]);
+            std::mem::forget(std::mem::replace(&mut statics[dst], value));
         }
     }
     let send = ip + 1 + site.captures.len();
-    frame
-        .calls
-        .last_mut()
-        .unwrap()
-        .push_positional(&mut state.slot_pool, Zval::Obj(closure));
+    let call = frame.calls.last_mut().unwrap();
+    // Captures only retain handles. As in a positional run, a SEND into
+    // existing capacity cannot allocate or call PHP.
+    let grow = call.args.len() == call.args.capacity();
+    call.push_positional(&mut state.slot_pool, Zval::Obj(closure));
     #[cfg(test)]
     super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
-    if vm.jit_has_pending_events() {
-        let (next_ip, status) = vm.exec_single_op_for_jit(fi, send, |_, _, _| true);
-        return SlowOpResult { next_ip, status };
+    if grow && vm.jit_has_pending_events() {
+        return finish_committed_op(vm, fi, send);
     }
     if let Some((call_ip, call)) = &site.invoke {
         if let Some(tail) = &site.tail {
@@ -2464,8 +2480,7 @@ pub(super) extern "C" fn jit_send_closure(
             #[cfg(test)]
             super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
             if vm.jit_has_pending_events() {
-                let (next_ip, status) = vm.exec_single_op_for_jit(fi, call_ip - 1, |_, _, _| true);
-                return SlowOpResult { next_ip, status };
+                return finish_committed_op(vm, fi, call_ip - 1);
             }
         }
         return SlowOpResult {
@@ -2537,8 +2552,7 @@ pub(super) extern "C" fn jit_positional_run<const INIT: bool>(
                         || state.delayed_oom.is_some()
                         || crate::builtins::pcntl::interrupt_requested())
                 {
-                    let (next_ip, status) = vm.exec_single_op_for_jit(fi, pos - 1, |_, _, _| true);
-                    return SlowOpResult { next_ip, status };
+                    return finish_committed_op(vm, fi, pos - 1);
                 }
             }
             if pos == end {
@@ -3555,28 +3569,50 @@ unsafe fn run_direct_frame(
 ) -> usize {
     let child_fi = fi + 1;
     let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
-    let mut timeout_countdown = crate::timer::POLL_INTERVAL;
     let jit = oa.jit();
-    let outcome = if vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
+    let value = if vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
         && let Some(fast_fn) = jit.fast_method_entry(scope_id)
     {
-        jit.run_compiled_method(
+        let mut timeout_countdown = crate::timer::POLL_INTERVAL;
+        let outcome = jit.run_compiled_method(
             vm,
             child_fi,
             fast_fn,
             entry as usize,
             &mut timeout_countdown,
-        )
+        );
+        direct_frame_result(vm, child_fi, oa, saved_nested, outcome)
     } else {
-        jit.try_method_jit(
-            vm,
-            child_fi,
-            oa,
-            entry as usize,
-            true,
-            &mut timeout_countdown,
-        )
+        run_direct_fallback(vm, child_fi, oa, entry, saved_nested)
     };
+    unsafe { finish_direct_call(vm, fi, out, value) }
+}
+
+/// Keep the compilation and refresh path's return packet off the native
+/// return path. Only the final PHP value crosses this boundary.
+#[inline(never)]
+fn run_direct_fallback(
+    vm: &mut Vm<'_>,
+    child_fi: usize,
+    oa: &crate::opcode::OpArrayRef,
+    entry: u32,
+    saved_nested: Zval,
+) -> Zval {
+    let mut countdown = crate::timer::POLL_INTERVAL;
+    let outcome = oa
+        .jit()
+        .try_method_jit(vm, child_fi, oa, entry as usize, true, &mut countdown);
+    direct_frame_result(vm, child_fi, oa, saved_nested, outcome)
+}
+
+#[inline(always)]
+fn direct_frame_result(
+    vm: &mut Vm<'_>,
+    child_fi: usize,
+    oa: &crate::opcode::OpArrayRef,
+    saved_nested: Zval,
+    outcome: Option<super::MethodRunOutcome>,
+) -> Zval {
     match outcome {
         Some(super::MethodRunOutcome::Returned(output)) => {
             let used = (oa.num_slots - output.untouched) as usize;
@@ -3590,7 +3626,7 @@ unsafe fn run_direct_frame(
                 Zval::Undef | Zval::Null => {}
                 other => drop(other),
             }
-            return unsafe { finish_direct_call(vm, fi, out, output.value) };
+            return output.value;
         }
         Some(super::MethodRunOutcome::FrameDone) => {}
         resume => {
@@ -3603,8 +3639,7 @@ unsafe fn run_direct_frame(
         }
     }
     // A return through the VM delivers its value in nested_ret instead.
-    let value = std::mem::replace(&mut vm.nested_ret, saved_nested);
-    unsafe { finish_direct_call(vm, fi, out, value) }
+    std::mem::replace(&mut vm.nested_ret, saved_nested)
 }
 
 /// Both entry paths must finish at the original caller. The caller owns

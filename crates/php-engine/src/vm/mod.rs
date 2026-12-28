@@ -690,8 +690,9 @@ pub struct VmState {
     #[allow(clippy::vec_box)]
     pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
     pub(crate) call_buf_pool: Vec<crate::owned_vec::OwnedVec<Call>>,
+    // Both key components are internal identities assigned by the engine.
     pub(crate) scoped_closure_cache:
-        std::collections::HashMap<(usize, crate::class::ClassId), FuncRef>,
+        crate::array::FastHashMap<(usize, crate::class::ClassId), FuncRef>,
     /// Recycled `Arguments` storages for zero-alloc builtin calls in FPM fast mode.
     pub(crate) args_pool: Vec<crate::args::Arguments>,
     /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
@@ -1282,7 +1283,7 @@ impl Vm<'_> {
             slot_pool: Default::default(),
             cold_frame_pool: Vec::new(),
             call_buf_pool: Vec::new(),
-            scoped_closure_cache: std::collections::HashMap::new(),
+            scoped_closure_cache: Default::default(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
             sapi_header_keep: false,
