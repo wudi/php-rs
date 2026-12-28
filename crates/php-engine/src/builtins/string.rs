@@ -311,6 +311,24 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     parse_url_parts(s, memchr::memchr(b':', s), -1)
 }
 
+// url.c classifies scheme bytes individually in LC_CTYPE. Keep ordinary
+// ASCII schemes and invalid path punctuation independent of the locale lock.
+fn valid_url_scheme(bytes: &[u8]) -> bool {
+    for (i, &byte) in bytes.iter().enumerate() {
+        if !byte.is_ascii() {
+            let _locale = super::locale::locale_lock();
+            return bytes[i..].iter().all(|&b| {
+                // SAFETY: b is an unsigned byte and LC_CTYPE is locked.
+                matches!(b, b'+' | b'.' | b'-') || unsafe { libc::isalnum(b.into()) != 0 }
+            });
+        }
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'.' | b'-') {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
@@ -318,12 +336,7 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<
     let mut sp;
     let flow;
     if let Some(e) = colon.filter(|&e| e != 0) {
-        // scheme = 1*[ lowalpha | digit | "+" | "-" | "." ]
-        // A validated scheme already consists entirely of printable ASCII.
-        if !s[..e]
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
-        {
+        if !valid_url_scheme(&s[..e]) {
             let qmark = memchr::memchr2(b'?', b'#', s);
             if e + 1 < ue && qmark.is_none_or(|q| e < q) {
                 flow = Flow::Port;
@@ -354,7 +367,7 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<
                 let mut p = e + 3;
                 let mut host = true;
                 // file:///c:/... keeps the drive letter
-                if ret.scheme.as_deref() == Some(b"file") && e + 3 < ue && s[e + 3] == b'/' {
+                if s.get(e + 3) == Some(&b'/') && s[..e].eq_ignore_ascii_case(b"file") {
                     if e + 5 < ue && s[e + 5] == b':' {
                         p = e + 4;
                     }
@@ -416,7 +429,17 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<
 
     // parse_host
     let e = memchr::memchr3(b'/', b'?', b'#', &s[sp..]).map_or(ue, |i| sp + i);
-    if let Some(p) = memchr::memrchr(b'@', &s[sp..e]).map(|i| sp + i) {
+    // A plain authority needs only one reverse scan. A final '@' rules
+    // out a port, while a final ':' can still follow user information.
+    let last = memchr::memrchr2(b'@', b':', &s[sp..e]).map(|i| sp + i);
+    let at = last.and_then(|i| {
+        if s[i] == b'@' {
+            Some(i)
+        } else {
+            memchr::memrchr(b'@', &s[sp..i]).map(|p| sp + p)
+        }
+    });
+    if let Some(p) = at {
         if key < 0 || matches!(key, 3 | 4) {
             if let Some(pp) = memchr::memchr(b':', &s[sp..p]).map(|i| sp + i) {
                 ret.user = (key != 4).then(|| ctrl_strip(&s[sp..pp]));
@@ -429,11 +452,7 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<
     }
     // an IPv6 literal is not scanned for a port
     let ipv6 = sp < ue && s[sp] == b'[' && e > 0 && s[e - 1] == b']';
-    let colon_p = if ipv6 {
-        None
-    } else {
-        memchr::memrchr(b':', &s[sp..e]).map(|i| sp + i)
-    };
+    let colon_p = last.filter(|&i| !ipv6 && s[i] == b':');
     let host_end = match colon_p {
         Some(mut p) => {
             if !has_port {
@@ -468,7 +487,11 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<
 // Split before replacing control bytes. A '?' in the fragment is literal,
 // and an empty input has a path while a leading '?' or '#' omits it.
 fn split_url_path(input: &[u8]) -> [Option<&[u8]>; 3] {
-    let Some(end) = memchr::memchr2(b'?', b'#', input) else {
+    split_url_at(input, memchr::memchr2(b'?', b'#', input))
+}
+
+fn split_url_at(input: &[u8], delimiter: Option<usize>) -> [Option<&[u8]>; 3] {
+    let Some(end) = delimiter else {
         return [Some(input), None, None];
     };
     let path = (end != 0).then_some(&input[..end]);
@@ -495,17 +518,26 @@ fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize, key: i64) {
 }
 
 fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let input = arg(args, 0);
+    let [input, component] = args.deref_prefix();
     let url = match &input {
         Zval::Str(s) => Cow::Borrowed(s.as_bytes()),
         value => Cow::Owned(vm.zval_to_bytes_silent(value)),
     };
-    let key = if has_arg(args, 1) {
-        to_long(&arg(args, 1))
-    } else {
-        -1
-    };
+    // Both ZPP and direct calls supply the literal default component.
+    let key = to_long(&component);
     parse_url_value(&url, key).unwrap_or_else(|| {
+        // Direct JIT calls omit the builtin frame. Reenter with the
+        // original arguments for the parameter name and exception trace.
+        if vm.frame().is_user()
+            && let Some(func) = vm.find_function(b"parse_url")
+            && func
+                .builtin_handler()
+                .is_some_and(|handler| std::ptr::fn_addr_eq(handler, parse_url as BuiltinFn))
+        {
+            return vm
+                .invoke_call(crate::vm::Call::new(func), vec![input, component])
+                .unwrap_or(Zval::Null);
+        }
         vm.arg_value_error(
             2,
             &format!("must be a valid URL component identifier, {key} given"),
@@ -514,29 +546,74 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     })
 }
 
+thread_local! {
+    // url.c publishes known interned keys. Share only these immutable names
+    // across requests, never a URL or its component values.
+    static URL_KEYS: [ZStr; 8] = {
+        let _metadata = crate::mem::pause();
+        ["scheme", "host", "port", "user", "pass", "path", "query", "fragment"]
+            .map(|name| ZStr::interned(ZStr::from(name).rc()))
+    };
+}
+
+fn url_array<const N: usize>(fields: [Option<Zval>; N]) -> Zval {
+    URL_KEYS.with(|keys| {
+        let capacity = fields.iter().filter(|field| field.is_some()).count();
+        let entries = keys[8 - N..]
+            .iter()
+            .zip(fields)
+            .filter_map(|(name, value)| value.map(|v| (name.clone(), v)));
+        Zval::arr(ZArray::from_unique_str_keys(capacity, entries))
+    })
+}
+
+fn url_text(v: Cow<'_, [u8]>) -> Zval {
+    match v {
+        Cow::Borrowed(bytes) => Zval::Str(ZStr::from_slice(bytes)),
+        Cow::Owned(bytes) => zs(bytes),
+    }
+}
+
+// Only empty query and fragment fields use ZSTR_EMPTY_ALLOC. Even an
+// empty path is a new string, as are all nonempty single-byte fields.
+fn url_suffix(v: Cow<'_, [u8]>) -> Zval {
+    if v.is_empty() {
+        Zval::Str(ZStr::interned_empty())
+    } else {
+        url_text(v)
+    }
+}
+
 // Parse before checking the component. A malformed URL returns false even
 // when the component would otherwise require a diagnostic.
 fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
-    let text = |v: Cow<'_, [u8]>| match v {
-        Cow::Borrowed(bytes) => Zval::Str(ZStr::from_slice(bytes)),
-        Cow::Owned(bytes) => zs(bytes),
-    };
-    let colon = memchr::memchr(b':', url);
-    // Without a scheme, port or authority, publish just the path fields.
-    // Component queries need to sanitize only the requested field.
+    // A colon after '?' or '#' cannot introduce a scheme or port. Keep
+    // colons in root paths on the full parser: e.g. "/x:80/" is invalid.
+    let first = memchr::memchr3(b':', b'?', b'#', url);
+    let colon = first.filter(|&i| url[i] == b':');
     if colon.is_none() && !url.starts_with(b"//") {
-        let parts = split_url_path(url);
-        let value = |bytes| text(ctrl_strip(bytes));
         return match key {
             0..=4 => Some(Zval::Null),
-            5..=7 => Some(parts[key as usize - 5].map_or(Zval::Null, value)),
+            5 => {
+                let path = &url[..first.unwrap_or(url.len())];
+                Some(if first == Some(0) {
+                    Zval::Null
+                } else {
+                    url_text(ctrl_strip(path))
+                })
+            }
+            6 | 7 => Some(
+                split_url_at(url, first)[key as usize - 5]
+                    .map_or(Zval::Null, |v| url_suffix(ctrl_strip(v))),
+            ),
             8.. => None,
             _ => {
-                let names = [b"path".as_slice(), b"query", b"fragment"];
-                let entries = names.into_iter().zip(parts).filter_map(|(name, part)| {
-                    part.map(|bytes| (ZStr::from_slice(name), value(bytes)))
-                });
-                Some(Zval::arr(ZArray::from_unique_str_keys(3, entries)))
+                let [path, query, fragment] = split_url_at(url, first);
+                Some(url_array([
+                    path.map(|v| url_text(ctrl_strip(v))),
+                    query.map(|v| url_suffix(ctrl_strip(v))),
+                    fragment.map(|v| url_suffix(ctrl_strip(v))),
+                ]))
             }
         };
     }
@@ -547,35 +624,29 @@ fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
     if key > -1 {
         return Some(
             match key {
-                0 => r.scheme.map(text),
-                1 => r.host.map(text),
+                0 => r.scheme.map(url_text),
+                1 => r.host.map(url_text),
                 2 => r.port.map(port),
-                3 => r.user.map(text),
-                4 => r.pass.map(text),
-                5 => r.path.map(text),
-                6 => r.query.map(text),
-                7 => r.fragment.map(text),
+                3 => r.user.map(url_text),
+                4 => r.pass.map(url_text),
+                5 => r.path.map(url_text),
+                6 => r.query.map(url_suffix),
+                7 => r.fragment.map(url_suffix),
                 _ => return None,
             }
             .unwrap_or(Zval::Null),
         );
     }
-    // Component names are distinct nonnumeric strings in publication order.
-    // Build the mixed table directly, without a probe per component.
-    let fields: [(&[u8], Option<Zval>); 8] = [
-        (b"scheme", r.scheme.map(text)),
-        (b"host", r.host.map(text)),
-        (b"port", r.port.map(port)),
-        (b"user", r.user.map(text)),
-        (b"pass", r.pass.map(text)),
-        (b"path", r.path.map(text)),
-        (b"query", r.query.map(text)),
-        (b"fragment", r.fragment.map(text)),
-    ];
-    let entries = fields
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|v| (ZStr::from_slice(name), v)));
-    Some(Zval::arr(ZArray::from_unique_str_keys(8, entries)))
+    Some(url_array([
+        r.scheme.map(url_text),
+        r.host.map(url_text),
+        r.port.map(port),
+        r.user.map(url_text),
+        r.pass.map(url_text),
+        r.path.map(url_text),
+        r.query.map(url_suffix),
+        r.fragment.map(url_suffix),
+    ]))
 }
 
 fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -701,7 +772,12 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     if from > h.len() || n.len() > h.len() - from {
         return None;
     }
-    memchr::memmem::find(&h[from..], n).map(|p| p + from)
+    let tail = &h[from..];
+    let position = match n {
+        [byte] => memchr::memchr(*byte, tail),
+        _ => memchr::memmem::find(tail, n),
+    };
+    position.map(|p| p + from)
 }
 
 fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
@@ -813,7 +889,7 @@ fn strpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
         return Zval::Null;
     };
     let found = if ci {
-        find(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), off)
+        find(&ascii_case::<true>(h), &ascii_case::<true>(n), off)
     } else {
         find(&h, &n, off)
     };
@@ -886,11 +962,42 @@ fn str_ends_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(s(args, 0).ends_with(&s(args, 1)))
 }
 
+// Clear each high bit before the additions so a byte cannot carry into
+// its neighbor. The two threshold bits select just the source case, and
+// the original high bits exclude non-ASCII bytes.
+fn ascii_case<const LOWER: bool>(input: ZStr) -> ZStr {
+    let low = if LOWER { b'A' } else { b'a' };
+    let high = low + 25;
+    let mask = u64::from_ne_bytes([0x80; 8]);
+    let (words, tail) = input.as_chunks::<8>();
+    let start = if let Some(i) = words.iter().position(|&bytes| {
+        let word = u64::from_ne_bytes(bytes);
+        let ascii = word & !mask;
+        let ge = ascii + u64::from_ne_bytes([0x80 - low; 8]);
+        let gt = ascii + u64::from_ne_bytes([0x7f - high; 8]);
+        (ge & !gt & !word & mask) != 0
+    }) {
+        i * 8
+    } else if tail.iter().any(|b| (low..=high).contains(b)) {
+        words.len() * 8
+    } else {
+        return input;
+    };
+    let mut out = ZStr::from_slice(&input);
+    let suffix = &mut out.unique_bytes_mut()[start..];
+    if LOWER {
+        suffix.make_ascii_lowercase();
+    } else {
+        suffix.make_ascii_uppercase();
+    }
+    out
+}
+
 fn strtolower(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(s(args, 0).to_ascii_lowercase())
+    Zval::Str(ascii_case::<true>(s(args, 0)))
 }
 fn strtoupper(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(s(args, 0).ascii_uppercase())
+    Zval::Str(ascii_case::<false>(s(args, 0)))
 }
 fn ucfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = ByteBuffer::from_slice(&s(args, 0));
@@ -1519,7 +1626,7 @@ fn stage_join(dst: &mut [u8], first: &[u8], second: &[u8]) {
 
 // Borrow both live buckets through the join. With room for the separator
 // and the shorter side, the longer one goes straight to the result storage.
-fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
+pub(super) fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
     if glue.is_empty() {
         return ZStr::concat_bytes(left, right, false);
     }

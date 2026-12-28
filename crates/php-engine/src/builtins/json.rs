@@ -265,10 +265,21 @@ fn escape_mask(options: i64) -> u8 {
 
 #[inline]
 fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
-    bytes
+    // Four independent table reads share a branch. Inspect individual
+    // bytes only in the first exceptional group and the final partial one.
+    let escape = |b: u8| ESCAPE_BYTES[usize::from(b)];
+    let (groups, tail) = bytes.as_chunks::<4>();
+    let start = match groups
         .iter()
-        .position(|&b| ESCAPE_BYTES[b as usize] & mask != 0)
-        .unwrap_or(bytes.len())
+        .position(|&[a, b, c, d]| (escape(a) | escape(b) | escape(c) | escape(d)) & mask != 0)
+    {
+        Some(i) => i * 4,
+        None => bytes.len() - tail.len(),
+    };
+    bytes[start..]
+        .iter()
+        .position(|&b| escape(b) & mask != 0)
+        .map_or(bytes.len(), |i| start + i)
 }
 
 /// `php_json_escape_string`. Returns false on failure.
@@ -794,7 +805,12 @@ impl SmallJson {
             if object {
                 match key {
                     Key::Str(s) => buf.quoted(s, mask)?,
-                    Key::Int(i) => buf.quoted(itoa::Buffer::new().format(*i).as_bytes(), mask)?,
+                    Key::Int(i) => {
+                        // Decimal keys contain only digits and an optional sign.
+                        buf.put(b"\"")?;
+                        buf.put(itoa::Buffer::new().format(*i).as_bytes())?;
+                        buf.put(b"\"")?;
+                    }
                 }
                 buf.put(b":")?;
             }
@@ -1402,7 +1418,7 @@ fn json_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if depth > i32::MAX as i64 {
-        vm.arg_value_error(3, &format!("must be less than or equal to {}", i32::MAX));
+        vm.arg_value_error(3, &format!("must be less than {}", i32::MAX));
         return Zval::Null;
     }
     match assoc {
@@ -1459,7 +1475,7 @@ fn json_validate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if depth > i32::MAX as i64 {
-        vm.arg_value_error(2, &format!("must be less than or equal to {}", i32::MAX));
+        vm.arg_value_error(2, &format!("must be less than {}", i32::MAX));
         return Zval::Null;
     }
     match decode(vm, &s, options, depth as i32, false) {

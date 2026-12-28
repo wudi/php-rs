@@ -47,6 +47,9 @@ pub struct Pce {
     compile_options: u32,
     capture_count: u32,
     name_count: u32,
+    // Last non-inline subject's length and slot. This is only a hint:
+    // another pattern or request may have replaced the entry.
+    recent_subject: Cell<(u8, u16)>,
     byte_class: Option<Box<ByteClass>>,
     byte_predicates: OnceCell<Box<[Cell<Option<bool>>; 256]>>,
     subpats_table: OnceCell<CaptureNames>,
@@ -156,6 +159,7 @@ struct ByteClass {
     members: [Cell<bool>; 256],
     // One exact success per length covered by two overlapping words.
     // The corresponding lengths bit guards both initialization and limits.
+    short_examples: [Cell<u64>; 4],
     examples: [Cell<[u64; 2]>; 9],
     // Longer subjects can reuse individual proven blocks. Group by block
     // count so that every slot read has been initialized by a success.
@@ -197,6 +201,7 @@ impl ByteClass {
         let _metadata = crate::mem::pause();
         Some(Box::new(Self {
             members: [const { Cell::new(false) }; 256],
+            short_examples: [const { Cell::new(0) }; 4],
             examples: [const { Cell::new([0; 2]) }; 9],
             blocks: [const { [const { Cell::new([0; 16]) }; 4] }; 3],
             lengths: Cell::new(0),
@@ -215,7 +220,12 @@ impl ByteClass {
                 let ends = subject_ends(subject);
                 example.get() == ends || self.update_example(example, ends, subject)
             }
-            0..=7 => self.known_bytes(subject),
+            4..=7 => {
+                let example = &self.short_examples[subject.len() - 4];
+                let word = subject_word(subject);
+                example.get() == word || self.update_example(example, word, subject)
+            }
+            0..=3 => self.known_bytes(subject),
             _ => self.check_blocks(subject, |saved, block| {
                 saved.get() == *block || self.update_block(saved, block)
             }),
@@ -223,7 +233,7 @@ impl ByteClass {
     }
 
     #[inline(never)]
-    fn update_example(&self, example: &Cell<[u64; 2]>, ends: [u64; 2], subject: &[u8]) -> bool {
+    fn update_example<T>(&self, example: &Cell<T>, ends: T, subject: &[u8]) -> bool {
         if !self.known_bytes(subject) {
             return false;
         }
@@ -292,7 +302,9 @@ impl ByteClass {
         for &b in subject {
             self.members[usize::from(b)].set(true);
         }
-        if (8..=16).contains(&subject.len()) {
+        if (4..=7).contains(&subject.len()) {
+            self.short_examples[subject.len() - 4].set(subject_word(subject));
+        } else if (8..=16).contains(&subject.len()) {
             self.examples[subject.len() - 8].set(subject_ends(subject));
         } else if subject.len() > 16 {
             self.check_blocks(subject, |saved, block| {
@@ -313,7 +325,7 @@ const SHORT_OFFSETS: usize = 8;
 const SHORT_MATCH_SLOTS: usize = 512;
 const MATCH_WAYS: usize = 4;
 const MATCH_SETS: usize = SHORT_MATCH_SLOTS / MATCH_WAYS;
-const _: () = assert!(MATCH_SETS.is_power_of_two() && MATCH_SETS <= u16::MAX as usize);
+const _: () = assert!(MATCH_SETS.is_power_of_two() && SHORT_MATCH_SLOTS <= u16::MAX as usize);
 const _: () = assert!(MATCH_WAYS <= u8::MAX as usize);
 const _: () = assert!(CACHED_SUBJECT < u8::MAX as usize);
 const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
@@ -971,6 +983,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         compile_options: coptions,
         capture_count,
         name_count,
+        recent_subject: Cell::default(),
         byte_class: ByteClass::recognize(pattern, coptions),
         byte_predicates: OnceCell::new(),
         subpats_table: OnceCell::new(),
@@ -1157,6 +1170,31 @@ impl MatchState {
             u8::from(options == 0),
             self.limit_epoch,
         ]);
+        // Consecutive searches of the same bytes need neither another
+        // sampled hash nor a four-way probe. Only non-inline keys have
+        // saved bytes. Check the live owner and search mode after eviction.
+        let (len, slot) = pce.recent_subject.get();
+        if subject.len() > INLINE_SUBJECT && usize::from(len) == subject.len() {
+            let index = usize::from(slot);
+            let set = index / MATCH_WAYS;
+            let way = index % MATCH_WAYS;
+            let bucket = &self.short_matches[set];
+            if let Some(entry) = &bucket.entries[way]
+                && entry.search == search
+                && entry.pattern.ptr_eq(&pce.identity)
+                && cached_bytes_equal(&self.subjects[index][..subject.len()], subject)
+            {
+                return (
+                    Some(MatchSlot {
+                        key: bucket.keys[way],
+                        set: set as u16,
+                        way: way as u8,
+                        search,
+                    }),
+                    Some(&entry.result),
+                );
+            }
+        }
         let key = match_key(subject, pce, search);
         let set = (key >> (u64::BITS - MATCH_SETS.ilog2())) as usize;
         let bucket = &self.short_matches[set];
@@ -1177,6 +1215,10 @@ impl MatchState {
                         subject,
                     ))
             {
+                if subject.len() > INLINE_SUBJECT {
+                    pce.recent_subject
+                        .set((subject.len() as u8, (MATCH_WAYS * set + i) as u16));
+                }
                 return (Some(slot(i as u8)), Some(&entry.result));
             }
         }
@@ -1193,7 +1235,9 @@ impl MatchState {
         }
         bucket.keys[way] = slot.key;
         if subject.len() > INLINE_SUBJECT {
-            self.subjects[MATCH_WAYS * set + way][..subject.len()].copy_from_slice(subject);
+            let index = MATCH_WAYS * set + way;
+            self.subjects[index][..subject.len()].copy_from_slice(subject);
+            pce.recent_subject.set((subject.len() as u8, index as u16));
         }
         let target = &mut bucket.entries[way];
         if let Some(entry) = target
@@ -1308,15 +1352,17 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
             let (index, cached) = g.probe_match(pce, subject, options, 0);
-            let mut run = Self::default();
-            let mut first = match cached.copied() {
-                Some(ShortResult::Miss) => return Some(run),
+            let first = match cached {
+                Some(ShortResult::Miss) => return Some(Self::default()),
                 Some(ShortResult::Spans { offsets, len }) => {
                     if callback && pce.capture_count != 0 {
                         return None;
                     }
-                    run.len = usize::from(len).min(limit);
-                    for (pair, span) in run.pairs.iter_mut().zip(offsets) {
+                    let mut run = Self {
+                        len: usize::from(*len).min(limit),
+                        ..Self::default()
+                    };
+                    for (pair, span) in run.pairs.iter_mut().zip(&offsets[..run.len]) {
                         *pair = span.map(T::from);
                     }
                     return Some(run);
@@ -1327,67 +1373,83 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
                 }
                 _ => None,
             };
-            let mut matcher = Matcher::with_context(pce, subject, g.context());
-            let mut end = 0;
-            let mut marked = false;
-            loop {
-                // A saved first search excludes MARK. Only consult native
-                // match data after a live search has overwritten it.
-                let [a, b] = if let Some(pair) = first.take() {
-                    pair
-                } else {
-                    let rc = if run.len == 0 {
-                        matcher.first(0, options)
-                    } else {
-                        matcher.next(end)
-                    };
-                    if rc == PCRE2_ERROR_NOMATCH {
-                        break;
-                    }
-                    if rc <= 0 {
-                        return None;
-                    }
-                    marked |= matcher.md.has_mark();
-                    let ov = matcher.md.ov(rc);
-                    [ov[0], ov[1]]
-                };
-                // A limited replacement stops after the same lookahead as
-                // replace_impl. A prefix cannot stand in for a complete run.
-                if run.len == limit {
-                    return Some(run);
-                }
-                // Empty matches require an anchored retry. Leave those and
-                // unusual spans (including reversed offsets) to replace_impl.
-                if a < end || b <= a || b > subject.len() {
-                    return None;
-                }
-                if callback && (marked || pce.capture_count != 0) {
-                    return None;
-                }
-                *run.pairs.get_mut(run.len)? = [T::try_from(a).ok()?, T::try_from(b).ok()?];
-                run.len += 1;
-                end = b;
-            }
-            if let Some(i) = index
-                && !marked
-                && run.len <= SHORT_OFFSETS / 2
-            {
-                let result = if run.len == 0 {
-                    ShortResult::Miss
-                } else {
-                    let mut offsets = [[0; 2]; SHORT_OFFSETS / 2];
-                    for (dst, (start, end)) in offsets.iter_mut().zip(run.pairs()) {
-                        *dst = [start as u8, end as u8];
-                    }
-                    ShortResult::Spans {
-                        offsets,
-                        len: run.len as u8,
-                    }
-                };
-                g.store_match(i, pce, subject, result);
-            }
-            Some(run)
+            Self::search(g, pce, subject, callback, limit, index, first)
         })
+    }
+
+    // Keep native match data and the retry loop off the hit path.
+    #[inline(never)]
+    fn search(
+        g: &mut MatchState,
+        pce: &Pce,
+        subject: &[u8],
+        callback: bool,
+        limit: usize,
+        index: Option<MatchSlot>,
+        mut first: Option<[usize; 2]>,
+    ) -> Option<Self> {
+        let mut run = Self::default();
+        let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
+        let mut matcher = Matcher::with_context(pce, subject, g.context());
+        let mut end = 0;
+        let mut marked = false;
+        loop {
+            // A saved first search excludes MARK. Only consult native
+            // match data after a live search has overwritten it.
+            let [a, b] = if let Some(pair) = first.take() {
+                pair
+            } else {
+                let rc = if run.len == 0 {
+                    matcher.first(0, options)
+                } else {
+                    matcher.next(end)
+                };
+                if rc == PCRE2_ERROR_NOMATCH {
+                    break;
+                }
+                if rc <= 0 {
+                    return None;
+                }
+                marked |= matcher.md.has_mark();
+                let ov = matcher.md.ov(rc);
+                [ov[0], ov[1]]
+            };
+            // A limited replacement stops after the same lookahead as
+            // replace_impl. A prefix cannot stand in for a complete run.
+            if run.len == limit {
+                return Some(run);
+            }
+            // Empty matches require an anchored retry. Leave those and
+            // unusual spans (including reversed offsets) to replace_impl.
+            if a < end || b <= a || b > subject.len() {
+                return None;
+            }
+            if callback && (marked || pce.capture_count != 0) {
+                return None;
+            }
+            *run.pairs.get_mut(run.len)? = [T::try_from(a).ok()?, T::try_from(b).ok()?];
+            run.len += 1;
+            end = b;
+        }
+        if let Some(i) = index
+            && !marked
+            && run.len <= SHORT_OFFSETS / 2
+        {
+            let result = if run.len == 0 {
+                ShortResult::Miss
+            } else {
+                let mut offsets = [[0; 2]; SHORT_OFFSETS / 2];
+                for (dst, (start, end)) in offsets.iter_mut().zip(run.pairs()) {
+                    *dst = [start as u8, end as u8];
+                }
+                ShortResult::Spans {
+                    offsets,
+                    len: run.len as u8,
+                }
+            };
+            g.store_match(i, pce, subject, result);
+        }
+        Some(run)
     }
 }
 
@@ -1641,6 +1703,12 @@ pub(crate) fn fast_preg_match_matches(
     // No PHP code can run until the caller publishes the result, so both
     // cache hits and native searches can borrow the pattern throughout.
     with_cached_pattern(vm, regex, |g, pce| {
+        // A borrowed slice has no UTF-8 validation flag. For long UTF
+        // subjects use match_impl's string owner so successive offsets
+        // do not repeatedly scan the whole subject for ASCII.
+        if pce.utf() && subject.len() > CACHED_SUBJECT {
+            return None;
+        }
         let options = pce.match_options(subject);
         let (index, cached) = g.probe_match(pce, subject, options, start);
         match cached.map(|r| r.for_captures(pce)) {
@@ -1812,18 +1880,13 @@ impl<'a> Matcher<'a> {
 }
 
 thread_local! {
-    /// Strings known to be valid UTF-8 (`IS_STR_VALID_UTF8`). Holding a
-    /// clone keeps them alive and immutable, so pointer identity is safe.
-    static VALID_UTF8: RefCell<Vec<ZStr>> = const { RefCell::new(Vec::new()) };
     // add_offset_pair shares two ordinary COW arrays for this request.
     // Neither owner belongs to the persistent compiled-pattern cache.
     static UNMATCHED_PAIRS: RefCell<[Option<ArrayHandle>; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// Drop the pointer-keyed UTF-8 cache; a reused thread must not match strings
-/// by address against the previous request's freed heap.
+/// Release request-local matches before reusing this thread.
 pub fn reset() {
-    VALID_UTF8.with(|v| v.borrow_mut().clear());
     UNMATCHED_PAIRS.set([None, None]);
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
@@ -1834,24 +1897,16 @@ pub fn reset() {
 }
 
 fn is_known_valid_utf8(s: &ZStr, start: usize) -> bool {
-    VALID_UTF8.with(|v| v.borrow().iter().any(|x| ZStr::ptr_eq(x, s)))
-        && (start == s.len() || s[start] & 0xc0 != 0x80)
+    s.known_utf8() && (start == s.len() || s[start] & 0xc0 != 0x80)
 }
 
+// Only a successful /u search starting at zero proves the whole string.
+// The shared header invalidates this flag on writes, without retaining a
+// PHP reference or forcing subsequent byte writes through COW.
 fn remember_valid_utf8(s: &ZStr) {
-    if s.len() < 64 {
-        return;
+    if !s.is_interned() && !s.known_utf8() {
+        s.rc().mark_checked_utf8();
     }
-    VALID_UTF8.with(|v| {
-        let mut v = v.borrow_mut();
-        if v.iter().any(|x| ZStr::ptr_eq(x, s)) {
-            return;
-        }
-        if v.len() >= 8 {
-            v.remove(0);
-        }
-        v.push(s.clone());
-    })
 }
 
 fn substr(s: &[u8], a: usize, b: usize) -> Zval {
@@ -2364,9 +2419,9 @@ impl ReplacementOutput {
             && added <= bytes.len() - *len
         {
             let mid = *len + piece.len();
-            bytes[*len..mid].copy_from_slice(piece);
+            super::string::copy_short_span(&mut bytes[*len..mid], piece);
             *len += added;
-            bytes[mid..*len].copy_from_slice(replacement);
+            super::string::copy_short_span(&mut bytes[mid..*len], replacement);
             return Some(());
         }
         if let Self::Short { bytes, len } = self {
@@ -2501,13 +2556,12 @@ fn replace_matches(
     let s: &[u8] = subject;
     let slen = s.len();
     let mut result = ReplacementOutput::Unchanged;
-    let mut start_offset: usize = 0;
     let mut last_end: usize = 0;
     let literal_replacement =
         matches!(repl, Repl::Str(r) if memchr::memchr2(b'\\', b'$', r).is_none());
-    loop {
+    'search: loop {
         let mut piece = last_end;
-        let mut goto_not_matched = false;
+        let mut start_offset;
         if count >= 0 && limit > 0 {
             if count == 0 {
                 vm.notice(format!(
@@ -2580,7 +2634,36 @@ fn replace_matches(
                         };
                         match r {
                             Some(st) if vm.exception.is_none() => {
-                                result.append(piece_bytes, &st, slen - ov[1])?;
+                                let end = ov[1];
+                                let tail = &s[end..];
+                                // The first nonempty hit can finish directly in
+                                // the result owner. Run the usual lookahead
+                                // after reentry, never across another callback.
+                                if matches!(result, ReplacementOutput::Unchanged)
+                                    && end > ov[0]
+                                    && let Some(len) =
+                                        (piece_bytes.len() + tail.len()).checked_add(st.len())
+                                    && len > 0
+                                    && crate::mem::has_string_result_headroom(len)
+                                {
+                                    count = m.next(end);
+                                    if count == PCRE2_ERROR_NOMATCH || limit == 1 {
+                                        return Some(super::string::join_pair(
+                                            piece_bytes,
+                                            &st,
+                                            tail,
+                                            len,
+                                        ));
+                                    }
+                                    result.append(piece_bytes, &st, tail.len())?;
+                                    if crate::mem::overflow_pending() {
+                                        return None;
+                                    }
+                                    limit -= 1;
+                                    last_end = end;
+                                    continue 'search;
+                                }
+                                result.append(piece_bytes, &st, tail.len())?;
                             }
                             _ => {
                                 handle_exec_error(vm, count);
@@ -2604,7 +2687,7 @@ fn replace_matches(
                         if start_offset < slen {
                             start_offset += pce.unit_len(s, piece);
                         } else {
-                            goto_not_matched = true;
+                            return result.finish(subject, last_end);
                         }
                     } else {
                         handle_exec_error(vm, count);
@@ -2614,13 +2697,10 @@ fn replace_matches(
                 break;
             }
         } else if count == PCRE2_ERROR_NOMATCH || limit == 0 {
-            goto_not_matched = true;
+            return result.finish(subject, last_end);
         } else {
             handle_exec_error(vm, count);
             return None;
-        }
-        if goto_not_matched {
-            return result.finish(subject, last_end);
         }
         count = m.next(start_offset);
     }
