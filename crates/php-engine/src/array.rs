@@ -603,24 +603,16 @@ impl ArrayBody {
     /// copy for each bucket. Mixed leaves can still contain scalars and holes.
     #[inline(never)]
     fn copy_leaf_buckets(buckets: &[Bucket], capacity: usize) -> OwnedVec<Bucket> {
-        let mut copy = OwnedVec::with_capacity(capacity);
-        for bucket in buckets {
-            let key = || ArraySlot::new(bucket.key.inline_key().clone());
-            // Initialize the destination inside each branch so the object
-            // path can write both handles without staging a mixed bucket.
-            if let Some(object) = bucket.val.inline_object() {
-                copy.push_with(|| Bucket {
-                    key: key(),
-                    val: ArraySlot::new(Zval::Obj(object.clone())),
-                });
-            } else {
-                copy.push_with(|| Bucket {
-                    key: key(),
-                    val: bucket.val.copy_inline(),
-                });
-            }
-        }
-        copy
+        OwnedVec::from_exact_iter_with_capacity(
+            capacity,
+            buckets.iter().map(|bucket| Bucket {
+                key: ArraySlot::new(bucket.key.inline_key().clone()),
+                val: match bucket.val.inline_object() {
+                    Some(object) => ArraySlot::new(Zval::Obj(object.clone())),
+                    None => bucket.val.copy_inline(),
+                },
+            }),
+        )
     }
 
     /// Keep read-version resolution and reference separation outside the
@@ -738,49 +730,43 @@ impl Drop for ArrayBody {
             }
             return;
         }
-        if !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL | Self::HAS_PROMOTED_SLOT) {
-            // Keep the allocation alive through the last string release.
-            // A hash bucket always releases its key before its value.
-            match &mut self.data {
-                ArrayData::Packed(slots) => {
-                    for slot in &mut *slots {
-                        slot.clear_plain_string();
-                    }
-                    slots.clear_scalars_no_drop();
-                }
-                ArrayData::Hash(buckets, _) if buckets.len() == 1 => {
-                    let Bucket { key, val } = buckets.pop().unwrap();
-                    key.release_inline_key();
-                    val.release_plain();
-                }
-                ArrayData::Hash(buckets, _) => {
-                    for Bucket { key, val } in std::mem::take(buckets) {
-                        key.release_inline_key();
-                        val.release_plain();
-                    }
-                }
-            }
-            return;
-        }
-        // The consuming iterator owns the unvisited suffix on unwind. Keep
-        // normal object destruction, including GC root and destructor checks.
-        if self.is_inline_complex_leaf()
-            && let ArrayData::Hash(buckets, _) = &mut self.data
-        {
-            for Bucket { key, val } in std::mem::take(buckets) {
-                key.release_inline_key();
-                val.release_leaf();
-            }
+        if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            self.drop_children();
             return;
         }
         // Promoted leaves use slice drop to release their shared versions.
-        if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
-            self.drop_children();
+        if self.has_flag(Self::HAS_PROMOTED_SLOT) {
+            return;
+        }
+        let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
+        match &mut self.data {
+            ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
+            ArrayData::Packed(slots) if plain => {
+                for slot in &mut *slots {
+                    slot.clear_plain_string();
+                }
+                slots.clear_scalars_no_drop();
+            }
+            ArrayData::Packed(_) => {}
         }
     }
 }
 
 impl ArrayBody {
+    // A singleton can leave its allocation with the table. Otherwise the
+    // iterator keeps both the allocation and the unvisited suffix on unwind.
+    #[inline]
+    fn drop_leaf_buckets(buckets: &mut OwnedVec<Bucket>) {
+        if buckets.len() == 1 {
+            let Bucket { key, val } = buckets.pop().unwrap();
+            val.release_with_key(key);
+        } else {
+            for Bucket { key, val } in std::mem::take(buckets) {
+                val.release_with_key(key);
+            }
+        }
+    }
+
     // Keep suspended cursors and their unwind guards out of leaf destruction.
     #[inline(never)]
     fn drop_children(&mut self) {
@@ -1679,9 +1665,9 @@ impl ArrayBody {
         }
     }
 
-    /// Keep a vacant index slot only when insertion cannot compact the
-    /// buckets. Sorting and duplicate property names have special lookup rules.
-    #[inline]
+    /// Packed tables and reset indexes have no slot to probe. Keep those
+    /// misses outside the indexed lookup and its collision handling.
+    #[inline(always)]
     fn probe_string_write(&self, key: &ZStr) -> Result<usize, Option<index::Vacancy>> {
         let Some((buckets, index)) = self.string_lookup_table() else {
             return Err(None);
@@ -1689,21 +1675,26 @@ impl ArrayBody {
         if self.has_duplicate_keys {
             return Self::last_string_position(buckets, key).ok_or(None);
         }
+        Self::probe_indexed_string(buckets, index, key)
+            .map(|pos| pos as usize)
+            .map_err(Some)
+    }
+
+    #[inline(never)]
+    fn probe_indexed_string(
+        buckets: &[Bucket],
+        index: &HashIndex,
+        key: &ZStr,
+    ) -> Result<u32, index::Vacancy> {
         let hash = key.array_hash();
         // Probe tags alone, including past tombstones. Only a matching
         // tag needs a bucket load. A false match must restart at home to
         // recover the first tombstone if the complete key is absent.
-        let probe = match index.find_or_vacant(hash, |_| true) {
-            Ok(pos) if !Self::matches_string_key(&buckets[pos as usize], key, hash) => {
-                Self::probe_tag_collision(buckets, index, key, hash)
-            }
-            result => result,
-        };
-        match probe {
-            Ok(pos) => Ok(pos as usize),
-            // A hit is independent of capacity. Only a miss can move the
-            // buckets and invalidate the vacant probe during compaction.
-            Err(vacant) => Err((buckets.len() < self.bucket_capacity()).then_some(vacant)),
+        let pos = index.find_or_vacant(hash, |_| true)?;
+        if Self::matches_string_key(&buckets[pos as usize], key, hash) {
+            Ok(pos)
+        } else {
+            Self::probe_tag_collision(buckets, index, key, hash)
         }
     }
 
@@ -1719,16 +1710,25 @@ impl ArrayBody {
         })
     }
 
-    /// The probe must describe this index or its unchanged COW copy. Growing
-    /// the bucket vector alone leaves the index and existing positions intact.
-    #[inline]
+    /// The probe must describe this index or its unchanged COW copy.
+    #[inline(always)]
     fn insert_probed(&mut self, key: Key, value: Zval, vacant: Option<index::Vacancy>) -> usize {
-        let Some(vacant) = vacant else {
-            return self.insert_missing(key, value);
-        };
+        match (key, vacant) {
+            (Key::Str(name), Some(slot)) => self.insert_string_at(name, value, slot),
+            (key, _) => self.insert_missing(key, value),
+        }
+    }
+
+    #[inline(never)]
+    fn insert_string_at(&mut self, name: ZStr, value: Zval, slot: index::Vacancy) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
+        // Compaction can move buckets and invalidate the probe. A full
+        // mixed table already has the right representation for resizing.
+        if self.data.len() >= self.bucket_capacity() {
+            return self.hash_insert_new(Key::Str(name), value);
+        }
         self.note_val(&value);
-        self.append_hash_bucket(key, value, |ix, pos| ix.insert_vacant(vacant, pos))
+        self.append_hash_bucket(Key::Str(name), value, |ix, pos| ix.insert_vacant(slot, pos))
     }
 
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {

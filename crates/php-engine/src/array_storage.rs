@@ -162,9 +162,8 @@ impl ArraySlot<crate::array::Key> {
     /// Unpromoted buckets have no shared key version to retire.
     #[inline(always)]
     pub(crate) fn release_inline_key(self) {
-        debug_assert!(self.is_inline_key());
-        if let Repr::Inline(crate::array::Key::Str(text)) = self.0 {
-            drop(text);
+        if self.counted_string_key().is_some() {
+            drop(self);
         } else {
             std::mem::forget(self);
         }
@@ -258,12 +257,39 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
-    /// An inline object owns a normal PHP handle. All other leaf variants
-    /// (including resources) retain their usual drop semantics.
+    /// Select the value owner before releasing the key. Only the handle
+    /// needs to survive a final key release, and unwinding still drops it.
+    #[inline(always)]
+    pub(crate) fn release_with_key(self, key: ArraySlot<crate::array::Key>) {
+        use crate::zval::Zval;
+        match self.0 {
+            Repr::Inline(Zval::Obj(object)) => {
+                key.release_inline_key();
+                drop(object);
+            }
+            Repr::Inline(Zval::Str(text)) => {
+                key.release_inline_key();
+                drop(text);
+            }
+            _ => {
+                key.release_inline_key();
+                self.release_leaf();
+            }
+        }
+    }
+
+    /// Skip drop glue only for non-owning slots. Resources and other
+    /// owning variants still run their normal destructors.
     #[inline(always)]
     pub(crate) fn release_leaf(self) {
-        if let Repr::Inline(crate::zval::Zval::Obj(object)) = self.0 {
-            drop(object);
+        use crate::zval::Zval;
+        if matches!(
+            self.0,
+            Repr::Inline(
+                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            ) | Repr::Hole
+        ) {
+            std::mem::forget(self);
         }
     }
 

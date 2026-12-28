@@ -609,7 +609,7 @@ impl ZArray {
 
     /// Read the live entry and its physical position under one borrow.
     /// Preserve reference wrappers until the foreach destination is known.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn cursor_entry(
         &self,
         position: usize,
@@ -624,14 +624,17 @@ impl ZArray {
             && body.len() == buckets.len()
         {
             let at = position.saturating_add(usize::from(advance));
-            if let Some(bucket) = buckets.get(at)
-                && let Some(object) = bucket.val.inline_object()
-                && let Some(name) = bucket.key.inline_string_key()
-            {
-                let key = if need_key {
+            let Some(bucket) = buckets.get(at) else {
+                // A non-advancing read preserves an out-of-range hash cursor.
+                return (if advance { buckets.len() } else { position }, None);
+            };
+            if let Some(object) = bucket.val.inline_object() {
+                let key = if !need_key {
+                    Zval::Undef
+                } else if let Some(name) = bucket.key.inline_string_key() {
                     Zval::Str(name.clone())
                 } else {
-                    Zval::Undef
+                    bucket.key.to_zval()
                 };
                 return (at, Some((key, Zval::Obj(object.clone()))));
             }
@@ -2092,6 +2095,19 @@ impl ZArray {
 mod scalar_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn dense_hash_cursor_preserves_a_read_past_the_end_and_clamps_an_advance() {
+        let mut table = ZArray::new();
+        table.set(Key::from("field"), Zval::Long(1));
+        for position in [1, 2, usize::MAX] {
+            for advance in [false, true] {
+                let (at, value) = table.cursor_entry(position, advance, true);
+                assert!(value.is_none());
+                assert_eq!(at, if advance { 1 } else { position });
+            }
+        }
+    }
 
     #[test]
     fn cursor_steps_skip_deleted_current_and_preserve_reference_owners() {
