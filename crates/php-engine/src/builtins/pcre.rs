@@ -152,7 +152,7 @@ struct ByteClass {
     // count so that every slot read has been initialized by a success.
     blocks: [[Cell<[u8; 16]>; 4]; 3],
     lengths: Cell<u64>,
-    limits: Cell<Option<MatchLimits>>,
+    limits_rev: Cell<u64>,
 }
 
 impl ByteClass {
@@ -191,13 +191,13 @@ impl ByteClass {
             examples: [const { Cell::new([0; 2]) }; 9],
             blocks: [const { [const { Cell::new([0; 16]) }; 4] }; 3],
             lengths: Cell::new(0),
-            limits: Cell::new(None),
+            limits_rev: Cell::new(0),
         }))
     }
 
     #[inline]
-    fn accepts(&self, subject: &[u8], limits: Option<MatchLimits>) -> bool {
-        if self.limits.get() != limits || self.lengths.get() & (1 << subject.len()) == 0 {
+    fn accepts(&self, subject: &[u8], limits_rev: u64) -> bool {
+        if self.limits_rev.get() != limits_rev || self.lengths.get() & (1 << subject.len()) == 0 {
             return false;
         }
         match subject.len() {
@@ -274,10 +274,10 @@ impl ByteClass {
             && tail.iter().copied().all(known)
     }
 
-    fn remember(&self, subject: &[u8], limits: Option<MatchLimits>) {
+    fn remember(&self, subject: &[u8], limits_rev: u64) {
         // Limits affect execution, but never change class membership.
         // Repopulate every block before enabling a length under new limits.
-        if self.limits.replace(limits) != limits {
+        if self.limits_rev.replace(limits_rev) != limits_rev {
             self.lengths.set(0);
         }
         for &b in subject {
@@ -417,12 +417,19 @@ fn subject_word(subject: &[u8]) -> u64 {
         }
         _ => {
             let [first, last] = subject_ends(subject);
-            // Sample both ends and the middle without length-specific
-            // branches. These words cover every byte through length 24.
-            // A hit still verifies the complete saved subject.
-            let middle = (subject.len() - 8) / 2;
-            let word = u64::from_le_bytes(*subject[middle..].first_chunk().unwrap());
-            first ^ last.rotate_left(29) ^ word.rotate_left(43)
+            let ends = first ^ last.rotate_left(29);
+            if subject.len() <= 16 {
+                return ends;
+            }
+            // Cover every byte through length 40. Sampling just the middle
+            // and ends leaves gaps where varying fields can all map to a
+            // single set. A hit still verifies the full subject.
+            let word = |at: usize| u64::from_le_bytes(*subject[at..].first_chunk().unwrap());
+            let middle = word((subject.len() - 8) / 2).rotate_left(43);
+            if subject.len() <= 24 {
+                return ends ^ middle;
+            }
+            ends ^ middle ^ word(8).rotate_left(13) ^ word(subject.len() - 16).rotate_left(53)
         }
     }
 }
@@ -459,6 +466,9 @@ struct MatchState {
     // Search keys follow the live INI settings even when a cached result
     // lets us defer configuring the native context.
     seen_rev: u64,
+    // Byte-class proofs live outside the sets cleared on epoch wrap.
+    // Keep the full INI revision of the last limit change (zero for defaults).
+    limits_rev: u64,
     limits: Option<MatchLimits>,
     context_dirty: bool,
     limit_epoch: u8,
@@ -519,6 +529,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     },
                     mctx,
                     seen_rev: 0,
+                    limits_rev: 0,
                     limits: None,
                     context_dirty: false,
                     limit_epoch: 0,
@@ -617,6 +628,7 @@ impl MatchState {
         if self.limit_epoch == 0 {
             self.short_matches.fill_with(Default::default);
         }
+        self.limits_rev = if limits.is_none() { 0 } else { rev };
         self.limits = limits;
         self.context_dirty = true;
     }
@@ -1245,7 +1257,7 @@ impl PatternCache {
 fn with_cached_pattern<R>(
     vm: &Vm,
     regex: &ZStr,
-    use_pattern: impl FnOnce(&mut MatchState, &Rc<Pce>) -> Option<R>,
+    use_pattern: impl FnOnce(&mut MatchState, &Pce) -> Option<R>,
 ) -> Option<R> {
     if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR {
         return None;
@@ -1422,15 +1434,15 @@ pub(crate) fn cached_callback_replace(
     }
     // Spans are disjoint. Even if every byte needs escaping, the result
     // fits in this scratch buffer. Allocate only the final PHP string.
-    let mut out = [0; 3 * SHORT_SUBJECT];
-    if subject.len() > SHORT_SUBJECT || !crate::mem::has_string_result_headroom(out.len()) {
+    if subject.len() > SHORT_SUBJECT || !crate::mem::has_string_result_headroom(3 * SHORT_SUBJECT) {
         return None;
     }
+    let mut out = [0; 3 * SHORT_SUBJECT];
     let mut len = 0;
     let mut copied = 0;
     for (start, end) in run.pairs() {
         let next = len + (start - copied);
-        out[len..next].copy_from_slice(&subject[copied..start]);
+        super::string::copy_short_span(&mut out[len..next], &subject[copied..start]);
         len = next;
         super::string::transform_bytes(builtin, &subject[start..end], |byte| {
             out[len] = byte;
@@ -1542,7 +1554,7 @@ impl MatchState {
                 predicate = ShortResult::Captures(hit);
             }
             if let Some(class) = class {
-                class.remember(subject, self.limits);
+                class.remember(subject, self.limits_rev);
                 return Some(true);
             }
         }
@@ -1579,7 +1591,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         // Keep default-limit predicates out of the shared capture cache. Only
         // publish a result after any anchored nonempty retry has succeeded.
         let matched = if let [byte] = subject
-            && g.limits.is_none()
+            && g.limits_rev == 0
         {
             let table = pce.byte_predicates.get_or_init(|| {
                 let _metadata = crate::mem::pause();
@@ -1594,11 +1606,13 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
                 hit
             }
         } else {
+            // Each bit proves one exact length under the active limits.
+            // Longer subjects still use the ordinary exact-search cache.
             let class = pce
                 .byte_class
                 .as_deref()
                 .filter(|_| subject.len() < u64::BITS as usize);
-            if class.is_some_and(|c| c.accepts(subject, g.limits)) {
+            if class.is_some_and(|c| c.accepts(subject, g.limits_rev)) {
                 return Some(Zval::Long(1));
             }
             g.test_pattern::<false>(pce, subject, options(), class)?
@@ -1621,79 +1635,55 @@ pub(crate) fn fast_preg_match_matches(
     {
         return None;
     }
-    // Return only native offsets under the thread-local borrow. Neither a
-    // miss nor a whole match needs to carry a pattern owner out of the cache.
-    enum Probe {
-        Miss,
-        Whole(u8, u8),
-        Groups(Rc<Pce>, ShortCaptures),
-        Search(Rc<Pce>, *mut pcre2_match_context_8, u32, Option<MatchSlot>),
-    }
-    let probe = with_cached_pattern(vm, regex, |g, pce| {
+    // These fresh arrays contain only captures, scalar offsets and names.
+    // No PHP code can run until the caller publishes the result, so both
+    // cache hits and native searches can borrow the pattern throughout.
+    with_cached_pattern(vm, regex, |g, pce| {
         let options = if pce.utf() && !subject.is_ascii() {
             0
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize);
-        Some(match cached.map(|r| r.for_captures(pce)) {
-            Some(ShortResult::Miss) => Probe::Miss,
-            Some(ShortResult::Captures(hit))
-                if hit.len == 2
-                    && (pce.capture_count == 0 || flags & PREG_UNMATCHED_AS_NULL == 0) =>
-            {
-                Probe::Whole(hit.offsets[0], hit.offsets[1])
+        let start = start_offset as usize;
+        let (index, cached) = g.probe_match(pce, subject, options, start);
+        match cached.map(|r| r.for_captures(pce)) {
+            Some(ShortResult::Miss) => return Some((Zval::Long(0), ZArray::new())),
+            Some(ShortResult::Captures(hit)) => {
+                let ov = &hit.expand()[..usize::from(hit.len)];
+                return Some((
+                    Zval::Long(1),
+                    subpat_array(vm, subject, ov, pce, None, flags),
+                ));
             }
-            Some(ShortResult::Captures(hit)) => Probe::Groups(pce.clone(), hit),
-            _ => Probe::Search(pce.clone(), g.context(), options, index),
-        })
-    })?;
-    let (pce, context, options, index) = match probe {
-        Probe::Miss => return Some((Zval::Long(0), ZArray::new())),
-        Probe::Whole(a, b) => {
-            return Some((
-                Zval::Long(1),
-                whole_match(subject, a.into(), b.into(), flags),
-            ));
+            _ => {}
         }
-        Probe::Groups(pce, hit) => {
-            let ov = &hit.expand()[..usize::from(hit.len)];
-            return Some((
-                Zval::Long(1),
-                subpat_array(vm, subject, ov, &pce, None, flags),
-            ));
+        let mut m = Matcher::with_context(pce, subject, g.context());
+        let rc = m.first(start, options);
+        if rc == PCRE2_ERROR_NOMATCH {
+            if let Some(i) = index {
+                g.store_match(i, pce, subject, ShortResult::Miss);
+            }
+            return Some((Zval::Long(0), ZArray::new()));
         }
-        Probe::Search(pce, context, options, index) => (pce, context, options, index),
-    };
-    let mut m = Matcher::with_context(&pce, subject, context);
-    let rc = m.first(start_offset as usize, options);
-    let remember = |result| {
-        if let Some(i) = index {
-            with_g(|g| g.matches.store_match(i, &pce, subject, result));
+        if rc <= 0 {
+            return None;
         }
-    };
-    if rc == PCRE2_ERROR_NOMATCH {
-        remember(ShortResult::Miss);
-        return Some((Zval::Long(0), ZArray::new()));
-    }
-    if rc <= 0 {
-        return None;
-    }
-    let ov = m.md.ov(rc);
-    if ov[1] < ov[0] {
-        return None;
-    }
-    let mark = m.md.mark();
-    if index.is_some()
-        && mark.is_none()
-        && let Some(hit) = ShortCaptures::pack(ov)
-    {
-        remember(ShortResult::Captures(hit));
-    }
-    Some((
-        Zval::Long(1),
-        subpat_array(vm, subject, ov, &pce, mark, flags),
-    ))
+        let ov = m.md.ov(rc);
+        if ov[1] < ov[0] {
+            return None;
+        }
+        let mark = m.md.mark();
+        if let Some(i) = index
+            && mark.is_none()
+            && let Some(hit) = ShortCaptures::pack(ov)
+        {
+            g.store_match(i, pce, subject, ShortResult::Captures(hit));
+        }
+        Some((
+            Zval::Long(1),
+            subpat_array(vm, subject, ov, pce, mark, flags),
+        ))
+    })
 }
 
 impl<'a> Matcher<'a> {

@@ -203,8 +203,19 @@ pub(crate) struct UrlParts<'a> {
 fn ctrl_strip(v: &[u8]) -> Cow<'_, [u8]> {
     // Printable ASCII needs no locale lookup. php_replace_controlchars
     // classifies the remaining bytes individually, even in a UTF-8 locale.
-    let Some(first) = v.iter().position(|b| !(b' '..=b'~').contains(b)) else {
-        return Cow::Borrowed(v);
+    // Check whole words before falling back to per-byte locale rules.
+    // For ASCII, subtracting space or adding one sets a high bit on a
+    // control byte. Any non-ASCII byte already has that bit set.
+    let (words, tail) = v.as_chunks::<8>();
+    let first = match words.iter().position(|&bytes| {
+        let word = u64::from_ne_bytes(bytes);
+        let low = word.wrapping_sub(u64::from_ne_bytes([b' '; 8]));
+        let high = word.wrapping_add(u64::from_ne_bytes([1; 8]));
+        (word | low | high) & u64::from_ne_bytes([0x80; 8]) != 0
+    }) {
+        Some(i) => i * 8,
+        None if tail.iter().any(|b| !(b' '..=b'~').contains(b)) => words.len() * 8,
+        None => return Cow::Borrowed(v),
     };
     let _locale = super::locale::locale_lock();
     let mut value = Cow::Borrowed(v);
@@ -1400,7 +1411,7 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
 /// Copy a byte slice into its exact scratch span. Overlapping ends
 /// avoid a variable-size copy call for short pieces and separators.
 #[inline(always)]
-fn copy_short_span(dst: &mut [u8], src: &[u8]) {
+pub(super) fn copy_short_span(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     match src {
         [] => {}
@@ -1414,6 +1425,10 @@ fn copy_short_span(dst: &mut [u8], src: &[u8]) {
         _ if (9..=16).contains(&src.len()) => {
             *dst.first_chunk_mut().unwrap() = *src.first_chunk::<8>().unwrap();
             *dst.last_chunk_mut().unwrap() = *src.last_chunk::<8>().unwrap();
+        }
+        _ if (17..=32).contains(&src.len()) => {
+            *dst.first_chunk_mut().unwrap() = *src.first_chunk::<16>().unwrap();
+            *dst.last_chunk_mut().unwrap() = *src.last_chunk::<16>().unwrap();
         }
         _ => dst.copy_from_slice(src),
     }
@@ -1433,6 +1448,12 @@ fn stage_join(dst: &mut [u8], first: &[u8], second: &[u8]) {
 fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
     if glue.is_empty() {
         return ZStr::concat_bytes(left, right, false);
+    }
+    if left.is_empty() {
+        return ZStr::concat_bytes(glue, right, false);
+    }
+    if right.is_empty() {
+        return ZStr::concat_bytes(left, glue, false);
     }
     let mut scratch = [0; 64];
     let prefix = left.len() <= right.len();
@@ -1561,13 +1582,13 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // php_implode measures its strings before allocating the result. For
     // string-only input no conversions (or user callbacks) are necessary.
     // Avoid geometric buffer growth and its transient extra allocation.
-    let capacity = arr.values().fold(
-        sep.len().checked_mul(arr.len().saturating_sub(1)),
-        |total, v| match &*v {
-            Zval::Str(s) => total.and_then(|n| n.checked_add(s.len())),
-            _ => None,
-        },
-    );
+    let capacity = sep
+        .len()
+        .checked_mul(arr.len().saturating_sub(1))
+        .and_then(|base| {
+            arr.values()
+                .try_fold(base, |total, v| total.checked_add(v.as_zstr()?.len()))
+        });
     let mut out = ByteBuffer::with_capacity(capacity.unwrap_or(0));
     for (i, v) in arr.values().enumerate() {
         if i > 0 {
@@ -3420,6 +3441,10 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
             (a.first_chunk::<32>() == b.first_chunk::<32>())
                 & (a.last_chunk::<32>() == b.last_chunk::<32>())
         }
+        65..=96 => {
+            (a.first_chunk::<64>() == b.first_chunk::<64>())
+                & (a.last_chunk::<32>() == b.last_chunk::<32>())
+        }
         _ => a == b,
     }
 }
@@ -3571,7 +3596,7 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 /// harmless because both groups read the original input. Only copy the
 /// non-overlapping suffix, and keep the original owner on an identity map.
 #[inline]
-fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
+fn translate_short<const N: usize, const M: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     let first = bytes.first_chunk::<N>().unwrap();
     let translate = |b: u8| map[usize::from(b)];
@@ -3583,12 +3608,12 @@ fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
             ZStr::from_slice(&left)
         };
     }
-    let last = bytes.last_chunk::<N>().unwrap();
+    let last = bytes.last_chunk::<M>().unwrap();
     let right = last.map(translate);
     if (left == *first) & (right == *last) {
         return input.clone();
     }
-    ZStr::concat_bytes(&left, &right[2 * N - bytes.len()..], false)
+    ZStr::concat_bytes(&left, &right[N + M - bytes.len()..], false)
 }
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
@@ -3598,22 +3623,23 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
 fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     match bytes.len() {
-        1 => return translate_short::<1>(input, map),
-        2..=3 => return translate_short::<2>(input, map),
-        4..=7 => return translate_short::<4>(input, map),
-        8..=16 => return translate_short::<8>(input, map),
+        1 => return translate_short::<1, 1>(input, map),
+        2..=3 => return translate_short::<2, 1>(input, map),
+        4..=7 => return translate_short::<4, 3>(input, map),
+        8..=12 => return translate_short::<8, 4>(input, map),
+        13..=16 => return translate_short::<8, 8>(input, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first
     // changed block without locating an individual byte inside that block.
     let translate = |b: u8| map[b as usize];
-    let (blocks, tail) = bytes.as_chunks::<4>();
+    let (blocks, tail) = bytes.as_chunks::<8>();
     let prefix = match blocks
         .iter()
         .position(|block| block.map(translate) != *block)
     {
-        Some(i) => i * 4,
-        None if tail.iter().any(|&b| translate(b) != b) => blocks.len() * 4,
+        Some(i) => i * 8,
+        None if tail.iter().any(|&b| translate(b) != b) => blocks.len() * 8,
         None => return input.clone(),
     };
     ZStr::from_mapped_bytes(bytes, prefix, map)

@@ -4055,14 +4055,16 @@ thread_local! {
 }
 
 fn date_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
-    let fmt = match vm.to_zstr(&arg(args, 0)) {
-        Some(s) => s,
-        None => return Zval::Str(ZStr::empty()),
+    let fmt = match arg(args, 0) {
+        Zval::Str(s) => s,
+        value => match vm.to_zstr(&value) {
+            Some(s) => s,
+            None => return Zval::Str(ZStr::empty()),
+        },
     };
-    let ts = if has_arg(args, 1) && !arg(args, 1).is_null() {
-        crate::vm::ops::to_long(&arg(args, 1))
-    } else {
-        now_secs()
+    let ts = match arg(args, 1) {
+        Zval::Null | Zval::Undef => now_secs(),
+        value => crate::vm::ops::to_long(&value),
     };
     let zone = (!gmt).then(|| default_tz(vm));
     LAST_TIMESTAMP.with(|last| {
