@@ -727,16 +727,28 @@ impl Arguments {
     /// just before its push so heap charges follow the normal order.
     #[inline]
     pub(crate) fn push_defaults(&mut self, params: &[crate::func::ParamInfo]) {
-        if params.is_empty() {
+        self.push_default_run(None, params);
+    }
+
+    /// Append an already evaluated default and its literal suffix under
+    /// one storage borrow. The next expression must wait for this borrow.
+    #[inline]
+    pub(crate) fn push_default_run(
+        &mut self,
+        first: Option<Zval>,
+        params: &[crate::func::ParamInfo],
+    ) {
+        let count = params.len() + usize::from(first.is_some());
+        if count == 0 {
             return;
         }
         self.assert_full_view();
-        let defaults = params.iter().map(literal_default);
+        let defaults = first.into_iter().chain(params.iter().map(literal_default));
         // Before the handler takes its shared view the frame usually owns
         // the original SEND buffer exclusively, with space for the defaults.
         if let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut) {
             let storage = cell.get_mut();
-            if params.len() <= storage.backing.capacity() - storage.backing.len() {
+            if count <= storage.backing.capacity() - storage.backing.len() {
                 for value in defaults {
                     storage.backing.push(value);
                 }

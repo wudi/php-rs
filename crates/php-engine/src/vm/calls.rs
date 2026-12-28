@@ -674,41 +674,50 @@ pub(crate) fn accepts_plain_object(
 // Only accept classes that can be resolved without consulting the scope.
 #[inline(never)]
 fn accepts_class_member(ty: &crate::types::TypeDecl, ce: &ClassEntry) -> bool {
-    // Most candidates in a polymorphic hierarchy differ in length. Keep
-    // that test in the walk, outside the byte comparison and case folding.
-    #[inline(never)]
-    fn same_name(class: &ClassEntry, name: &ZStr) -> bool {
-        class.name == *name || class.lcname.eq_ignore_ascii_case(name.as_bytes())
+    use crate::types::TypeClass;
+
+    // Resolve the declared bytes once per union member. A successful
+    // exact match needs neither the lowercase name nor a folding pass.
+    #[inline]
+    fn named(ce: &ClassEntry, name: &ZStr) -> bool {
+        let bytes = name.as_bytes();
+        if (bytes.len() == 4 && bytes.eq_ignore_ascii_case(b"self"))
+            || (bytes.len() == 6 && bytes.eq_ignore_ascii_case(b"parent"))
+        {
+            return false;
+        }
+        let matches = |class: &ClassEntry| {
+            let candidate = &class.name;
+            if candidate.len() != bytes.len() {
+                return false;
+            }
+            if ZStr::ptr_eq(candidate, name) {
+                return true;
+            }
+            let actual = candidate.as_bytes();
+            actual == bytes || actual.eq_ignore_ascii_case(bytes)
+        };
+        let mut class = ce;
+        loop {
+            if matches(class) {
+                return true;
+            }
+            let Some(parent) = class.parent.as_deref() else {
+                break;
+            };
+            class = parent;
+        }
+        // The linked interface list already includes inherited interfaces.
+        ce.interfaces.iter().any(|interface| matches(interface))
     }
 
     if ty.mask & crate::types::mask::CALLABLE != 0 && ce.magic.invoke.is_some() {
         return true;
     }
-    for member in &ty.classes {
-        if let crate::types::TypeClass::Name(name) = member {
-            let len = name.len();
-            let matches = |class: &ClassEntry| class.name.len() == len && same_name(class, name);
-            if matches(ce) {
-                return true;
-            }
-            if (len == 4 && name.eq_ignore_ascii_case(b"self"))
-                || (len == 6 && name.eq_ignore_ascii_case(b"parent"))
-            {
-                continue;
-            }
-            let mut cur = ce.parent.as_deref();
-            while let Some(p) = cur {
-                if matches(p) {
-                    return true;
-                }
-                cur = p.parent.as_deref();
-            }
-            if ce.interfaces.iter().any(|ic| matches(ic)) {
-                return true;
-            }
-        }
-    }
-    false
+    ty.classes.iter().any(|member| match member {
+        TypeClass::Name(name) => named(ce, name),
+        TypeClass::Inter(names) => names.iter().all(|name| named(ce, name)),
+    })
 }
 
 impl Vm<'_> {
@@ -4411,43 +4420,109 @@ impl Vm<'_> {
         }
     }
 
-    /// Flag defaults use bitwise OR on registered integers. Read the live
-    /// entries without creating intermediate PHP values. Any other operand
-    /// needs normal evaluation, including lazy constant resolution.
-    fn builtin_flags(&self, expr: &crate::constexpr::CExpr) -> Option<i64> {
+    /// Fold only registered integers. The request table takes precedence,
+    /// but only entries from the immutable startup table can be reused.
+    fn builtin_flags(&self, expr: &crate::constexpr::CExpr, stable: &mut bool) -> Option<i64> {
         use crate::constexpr::CExpr;
         match expr {
             CExpr::Binary(php_ast::BinOp::BitOr, left, right, _) => {
-                Some(self.builtin_flags(left)? | self.builtin_flags(right)?)
+                Some(self.builtin_flags(left, stable)? | self.builtin_flags(right, stable)?)
             }
             CExpr::Lit(Zval::Long(value)) => Some(*value),
-            CExpr::Const { name, .. } => match self.find_constant_entry(name)?.value {
-                Zval::Long(value) => Some(value),
-                _ => None,
-            },
+            CExpr::Const { name, .. } => {
+                let key = name.strip_prefix(b"\\").unwrap_or(name);
+                let entry = if let Some(local) = self.constants.get(key) {
+                    *stable = false;
+                    local
+                } else if let Some(builtin) = self.builtin_constants.map.get(key) {
+                    builtin
+                } else {
+                    // A namespace may need canonicalization. Keep this rare
+                    // case on the ordinary lookup path.
+                    *stable = false;
+                    self.find_constant_entry(name)?
+                };
+                let Zval::Long(value) = entry.value else {
+                    return None;
+                };
+                Some(value)
+            }
             _ => None,
         }
     }
 
-    /// The function owns its arginfo throughout evaluation. Copy only the
-    /// resulting value, including for a named argument gap. Internal defaults
-    /// are evaluated silently (for example SUNFUNCS_RET_STRING).
-    fn builtin_default(&mut self, default: &crate::constexpr::CExpr) -> Option<Zval> {
+    /// The declaration owns the expression. A weak owner distinguishes
+    /// reused addresses and forces a fresh identity on FuncRef::make_mut.
+    /// Keep no PHP values or function bodies alive between requests.
+    fn builtin_integer_default(
+        &self,
+        func: &FuncRef,
+        index: usize,
+        expr: &crate::constexpr::CExpr,
+    ) -> Option<i64> {
+        struct Entry {
+            request: u64,
+            constants: std::rc::Weak<super::BuiltinConstants>,
+            local_count: usize,
+            func: crate::func::WeakFuncRef,
+            index: usize,
+            value: i64,
+        }
+        const SLOTS: usize = 16;
+        thread_local! {
+            static DEFAULTS: std::cell::RefCell<[Option<Entry>; SLOTS]> =
+                const { std::cell::RefCell::new([const { None }; SLOTS]) };
+        }
+        let slot = ((func.as_ptr() as usize >> 4) ^ index) % SLOTS;
+        DEFAULTS.with_borrow_mut(|entries| {
+            if let Some(hit) = &entries[slot]
+                && hit.request == self.request_identity
+                && hit.index == index
+                && hit.local_count == self.constants.len()
+                && hit.constants.as_ptr() == Rc::as_ptr(&self.builtin_constants)
+                && hit
+                    .func
+                    .upgrade()
+                    .is_some_and(|f| FuncRef::ptr_eq(&f, func))
+            {
+                return Some(hit.value);
+            }
+
+            // define_constant_ex rejects shadowing startup entries. Recheck
+            // after preload inserts request constants. Custom registries
+            // install directly into the request table and never qualify.
+            let mut stable = true;
+            let value = self.builtin_flags(expr, &mut stable)?;
+            if stable {
+                entries[slot] = Some(Entry {
+                    request: self.request_identity,
+                    constants: Rc::downgrade(&self.builtin_constants),
+                    local_count: self.constants.len(),
+                    func: func.downgrade(),
+                    index,
+                    value,
+                });
+            }
+            Some(value)
+        })
+    }
+
+    /// Internal defaults suppress constant deprecations. Leave lazy
+    /// registration and missing names to the evaluator outside cache borrows.
+    fn builtin_default(&mut self, func: &FuncRef, index: usize) -> Option<Zval> {
         use crate::constexpr::CExpr;
+        let default = func.params[index].default.as_ref()?;
         match default {
             CExpr::Lit(value) => Some(value.clone()),
             CExpr::Array(items, _) if items.is_empty() => Some(Zval::new_arr()),
-            // Internal defaults suppress constant deprecations. A registered
-            // value is already resolved, including request-local overrides.
-            // Leave lazy registration and missing names to the evaluator.
+            CExpr::Const { .. } | CExpr::Binary(php_ast::BinOp::BitOr, ..)
+                if self.exception.is_none()
+                    && let Some(value) = self.builtin_integer_default(func, index, default) =>
+            {
+                Some(Zval::Long(value))
+            }
             CExpr::Const { name, .. } if let Some(entry) = self.find_constant_entry(name) => {
                 Some(entry.value.clone())
-            }
-            CExpr::Binary(php_ast::BinOp::BitOr, ..)
-                if self.exception.is_none()
-                    && let Some(flags) = self.builtin_flags(default) =>
-            {
-                Some(Zval::Long(flags))
             }
             _ => {
                 let saved = std::mem::replace(&mut self.const_eval_silent, true);
@@ -4530,24 +4605,8 @@ impl Vm<'_> {
         let mut i = n;
         while i < defaults_end {
             let p = &func.params[i];
-            match &p.default {
-                // Scoped and custom parsers also have literal defaults.
-                // Stop before any expression that can reenter or leave a
-                // parameter absent, and release the store before evaluating it.
-                Some(crate::constexpr::CExpr::Lit(_)) => {
-                    let start = i;
-                    i += 1;
-                    while i < defaults_end
-                        && matches!(
-                            func.params[i].default,
-                            Some(crate::constexpr::CExpr::Lit(_))
-                        )
-                    {
-                        i += 1;
-                    }
-                    self.frames[idx].args.push_defaults(&func.params[start..i]);
-                    continue;
-                }
+            let first = match &p.default {
+                Some(crate::constexpr::CExpr::Lit(value)) => value.clone(),
                 // the `= UNKNOWN` cvalue sentinel is not a real default:
                 // the arg stays absent and the body reads it as not passed
                 // (array_keys' $filter_value, mt_rand()). Later positional
@@ -4559,11 +4618,11 @@ impl Vm<'_> {
                 {
                     break;
                 }
-                Some(d) => {
-                    let Some(v) = self.builtin_default(d) else {
+                Some(_) => {
+                    let Some(v) = self.builtin_default(func, i) else {
                         return false;
                     };
-                    self.frames[idx].args.push(v);
+                    v
                 }
                 None => {
                     self.throw_error(
@@ -4577,8 +4636,22 @@ impl Vm<'_> {
                     );
                     return false;
                 }
-            }
+            };
             i += 1;
+            // Append the following literals with the resolved value, but
+            // publish the entire run before any expression can reenter.
+            let start = i;
+            while i < defaults_end
+                && matches!(
+                    func.params[i].default,
+                    Some(crate::constexpr::CExpr::Lit(_))
+                )
+            {
+                i += 1;
+            }
+            self.frames[idx]
+                .args
+                .push_default_run(Some(first), &func.params[start..i]);
         }
         if n == 0 && named.is_none() {
             return true;
@@ -4633,8 +4706,8 @@ impl Vm<'_> {
                     return false;
                 }
                 match &p.default {
-                    Some(d) => {
-                        let Some(v) = self.builtin_default(d) else {
+                    Some(_) => {
+                        let Some(v) = self.builtin_default(func, i) else {
                             return false;
                         };
                         drop(self.frames[idx].args.replace(i, v));
@@ -6123,6 +6196,48 @@ impl Vm<'_> {
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
         let n = args.len() as u32;
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let native = !func.returns_ref()
+            && func.hook.is_none()
+            && self.const_expr_loc.is_none()
+            && self.can_omit_prefix_frame()
+            && crate::jit::enabled();
+        // An empty SEND list needs no pending Call or initialized argument
+        // buffer. IP zero keeps the synchronous caller at its current line.
+        // The SEND entry reads the caller's op array and takes ownership of
+        // the receiver. Keep trait aliases on the identity-checked entry.
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let (o, native) = if n == 0
+            && native
+            && self.frames[fi].oa.is_some()
+            && func.trait_scope.is_none()
+            && func.flags & (acc::CLOSURE | acc::FAKE_CLOSURE | acc::CTOR) == 0
+        {
+            match oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                0,
+                &func,
+                &oa,
+                scope.clone(),
+                Some(o),
+                false,
+                0,
+                &[],
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(value) => return Some(value),
+                crate::jit::FramelessCallOutcome::Unwound => return None,
+                crate::jit::FramelessCallOutcome::Skipped(receiver) => (receiver.unwrap(), false),
+            }
+        } else {
+            (o, native)
+        };
         let slots = if n == 0 {
             drop(args);
             crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize)
@@ -6137,13 +6252,7 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        let (o, func, slots) = if slots.is_on_stack()
-            && !func.returns_ref()
-            && func.hook.is_none()
-            && self.const_expr_loc.is_none()
-            && self.can_omit_prefix_frame()
-            && crate::jit::enabled()
-        {
+        let (o, func, slots) = if native && slots.is_on_stack() {
             // Methods reached only from the VM have no compiled caller to
             // warm their entry. Count these calls before probing the same
             // reserved-slot ABI used by ordinary pending method calls.
@@ -6738,6 +6847,35 @@ pub fn callable_name(v: &Zval) -> ZStr {
 mod adjacent_call_tests {
     use super::*;
     use crate::vm::execute::DispatchCursor;
+
+    #[test]
+    fn integer_defaults_follow_the_declaration_and_live_constant_table() {
+        use crate::constexpr::CExpr;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut func = vm.find_function(b"htmlspecialchars").unwrap();
+        let key = ZStr::from("ENT_QUOTES");
+        let mut entry = vm.builtin_constants.map[&key].clone();
+        let read = |vm: &mut Vm, f: &FuncRef| match vm.builtin_default(f, 1) {
+            Some(Zval::Long(n)) => n,
+            _ => panic!("expected an integer default"),
+        };
+        let original = read(&mut vm, &func);
+        assert_eq!(read(&mut vm, &func), original);
+        entry.value = Zval::Long(1024);
+        vm.constants.insert(key.clone(), entry);
+        assert_eq!(read(&mut vm, &func), 1024 | (original & !3));
+        vm.constants.get_mut(&key).unwrap().value = Zval::Long(2048);
+        assert_eq!(read(&mut vm, &func), 2048 | (original & !3));
+        vm.constants.remove(&key);
+        assert_eq!(read(&mut vm, &func), original);
+        FuncRef::make_mut(&mut func).params[1].default = Some(CExpr::Const {
+            name: key,
+            fallback: None,
+            line: 1,
+        });
+        assert_eq!(read(&mut vm, &func), 3);
+    }
 
     #[test]
     fn only_a_completed_call_advances_the_cursor_and_timer() {

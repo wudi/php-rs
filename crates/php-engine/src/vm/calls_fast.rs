@@ -199,19 +199,26 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
 
     match needle {
         Zval::Str(text) => {
-            // Resolve the needle's byte storage once. Reject different lengths
-            // from the candidate header before following its byte storage.
-            let bytes = text.as_bytes();
-            let equal = move |s: &ZStr| {
-                if s.len() != bytes.len() {
-                    return false;
+            // Compare short strings with overlapping fixed-width loads.
+            // For longer strings reject a different prefix before comparing
+            // the tail. Both slices include embedded NUL bytes.
+            #[inline]
+            fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
+                match b.len() {
+                    0 => true,
+                    1 => a[0] == b[0],
+                    2..=3 => a[..2] == b[..2] && a.last() == b.last(),
+                    4..=7 => a[..4] == b[..4] && a.last_chunk::<4>() == b.last_chunk::<4>(),
+                    8..=16 => a[..8] == b[..8] && a.last_chunk::<8>() == b.last_chunk::<8>(),
+                    _ => a[..8] == b[..8] && a[8..] == b[8..],
                 }
-                let candidate = s.as_bytes();
-                candidate.as_ptr() == bytes.as_ptr()
-                    || (candidate.first() == bytes.first()
-                        && (bytes.len() <= 1 || candidate == bytes))
+            }
+            let bytes = text.as_bytes();
+            let equal = |s: &ZStr| {
+                ZStr::ptr_eq(s, text)
+                    || (s.len() == bytes.len() && equal_bytes(s.as_bytes(), bytes))
             };
-            Some(search(array, builtin, move |value| match value {
+            Some(search(array, builtin, |value| match value {
                 Zval::Str(s) => equal(s),
                 Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if equal(s))),
                 _ => false,
@@ -219,11 +226,11 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         }
         Zval::Long(n) => {
             let n = *n;
-            Some(scan(
-                array,
-                builtin,
-                |value| matches!(value, Zval::Long(i) if *i == n),
-            ))
+            Some(search(array, builtin, |value| match value {
+                Zval::Long(i) => *i == n,
+                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Long(i) if *i == n)),
+                _ => false,
+            }))
         }
         Zval::Null | Zval::Bool(_) | Zval::Double(_) | Zval::Obj(_) => {
             Some(scan(array, builtin, |value| match (needle, value) {
