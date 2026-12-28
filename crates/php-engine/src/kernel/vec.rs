@@ -727,44 +727,40 @@ impl KernelVec<crate::array::Bucket> {
         }
     }
 
+    /// Scalar values need no retain. Copy their representation in bulk and
+    /// publish each bucket after retaining its key.
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
-        self.clone_inline_buckets::<true>(capacity)
-    }
-
-    #[inline]
-    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
-        self.clone_inline_buckets::<false>(capacity)
-    }
-
-    /// Copy the whole representation once, including holes and live Undef
-    /// slots. Publish each bucket only after acquiring both of its owners.
-    #[inline(always)]
-    fn clone_inline_buckets<const SCALARS: bool>(&self, capacity: usize) -> Self {
         let mut out = Self::new();
         out.reserve_exact_from(capacity.max(self.len), Some(self));
         // SAFETY: the reservation covers the slice. The copied bytes stay
         // outside the live prefix until the corresponding retains succeed.
         unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
         for bucket in self.as_slice() {
-            if SCALARS {
-                if let Some(key) = bucket.key.counted_string_key() {
-                    key.retain();
-                } else {
-                    assert!(
-                        bucket.key.is_inline_key(),
-                        "expected an unpromoted array key"
-                    );
-                }
+            if let Some(key) = bucket.key.counted_string_key() {
+                key.retain();
             } else {
-                // Keep the key guard through the value check so a panic
-                // drops this key and the completed prefix exactly once.
-                let key = bucket.key.inline_key().clone();
-                std::mem::forget(bucket.val.copy_inline());
-                std::mem::forget(key);
+                assert!(
+                    bucket.key.is_inline_key(),
+                    "expected an unpromoted array key"
+                );
             }
             out.len += 1;
         }
+        out
+    }
+
+    /// Owning buckets already require a pass over both slots. Copy each
+    /// bucket as we retain it, keeping the key owned until its value is
+    /// ready. On unwind extend_exact publishes only the completed prefix.
+    #[inline]
+    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
+        let mut out = Self::new();
+        out.reserve_exact_from(capacity.max(self.len), Some(self));
+        out.extend_exact(self.iter().map(|bucket| crate::array::Bucket {
+            key: crate::array_storage::ArraySlot::new(bucket.key.inline_key().clone()),
+            val: bucket.val.copy_inline(),
+        }));
         out
     }
 }

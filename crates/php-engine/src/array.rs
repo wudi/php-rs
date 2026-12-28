@@ -730,6 +730,7 @@ impl ArrayBody {
         // Most child arrays are shared or leaves. Keep the concrete cursor
         // through that walk and only materialize a suspended parent if a
         // final release actually needs iterative descent.
+        let promoted = self.has_flag(Self::HAS_PROMOTED_SLOT);
         match &mut self.data {
             ArrayData::Packed(slots) if slots.is_empty() => {}
             ArrayData::Packed(slots) => {
@@ -741,7 +742,12 @@ impl ArrayBody {
             // Keep the index alive until the last bucket has been released.
             ArrayData::Hash(buckets, _) => {
                 let mut rest = std::mem::take(buckets).into_iter();
-                if let Some(child) = DropIter::next_hash(&mut rest) {
+                let child = if promoted {
+                    DropIter::next_hash(&mut rest, ArraySlot::release_key)
+                } else {
+                    DropIter::next_hash(&mut rest, ArraySlot::release_inline_key)
+                };
+                if let Some(child) = child {
                     DropIter::Hash(rest).drop_nested(child);
                 }
             }
@@ -770,9 +776,12 @@ impl DropIter {
     }
 
     #[inline]
-    fn next_hash(buckets: &mut crate::owned_vec::IntoIter<Bucket>) -> Option<ArrayHandle> {
+    fn next_hash(
+        buckets: &mut crate::owned_vec::IntoIter<Bucket>,
+        release_key: impl Fn(ArraySlot<Key>),
+    ) -> Option<ArrayHandle> {
         for Bucket { key, val } in buckets {
-            key.release_key();
+            release_key(key);
             if let Some(child) = Self::release(val) {
                 return Some(child);
             }
@@ -783,7 +792,7 @@ impl DropIter {
     fn next_deep_child(&mut self) -> Option<ArrayHandle> {
         match self {
             Self::Packed(slots) => Self::next_packed(slots),
-            Self::Hash(buckets) => Self::next_hash(buckets),
+            Self::Hash(buckets) => Self::next_hash(buckets, ArraySlot::release_key),
         }
     }
 

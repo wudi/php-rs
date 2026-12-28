@@ -83,6 +83,20 @@ impl ArrayBody {
         }
     }
 
+    #[inline(never)]
+    fn scan_cursor_entry(
+        &self,
+        position: usize,
+        advance: bool,
+        need_key: bool,
+    ) -> (usize, Option<(Zval, Zval)>) {
+        match self.entry_from(position, advance, need_key) {
+            Some((at, key, value)) => (at, Some((key, crate::kernel::vec::clone_slot(value)))),
+            None if !advance && position > self.used() => (self.valid_pos(position), None),
+            None => (self.used(), None),
+        }
+    }
+
     #[inline(always)]
     fn note_read<T>(&self, read: &SlotRead<T>) {
         if read.is_shared() {
@@ -603,11 +617,26 @@ impl ZArray {
         need_key: bool,
     ) -> (usize, Option<(Zval, Zval)>) {
         let body = self.body.borrow();
-        match body.entry_from(position, advance, need_key) {
-            Some((at, key, value)) => (at, Some((key, crate::kernel::vec::clone_slot(value)))),
-            None if !advance && position > body.used() => (body.valid_pos(position), None),
-            None => (body.used(), None),
+        // A dense object map can resolve the complete step from the two
+        // inline tags. A hole at the current position would change the
+        // meaning of advance, so leave sparse tables to the scanner.
+        if let ArrayData::Hash(buckets, _) = &body.data
+            && body.len() == buckets.len()
+        {
+            let at = position.saturating_add(usize::from(advance));
+            if let Some(bucket) = buckets.get(at)
+                && let Some(object) = bucket.val.inline_object()
+                && let Some(name) = bucket.key.inline_string_key()
+            {
+                let key = if need_key {
+                    Zval::Str(name.clone())
+                } else {
+                    Zval::Undef
+                };
+                return (at, Some((key, Zval::Obj(object.clone()))));
+            }
         }
+        body.scan_cursor_entry(position, advance, need_key)
     }
 
     pub fn prev_pos(&self, position: usize) -> Option<usize> {

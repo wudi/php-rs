@@ -203,12 +203,24 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// A direct match also excludes holes and shared read versions.
+    #[inline(always)]
+    pub(crate) fn inline_object(&self) -> Option<&crate::object::ZObj> {
+        match &self.0 {
+            Repr::Inline(crate::zval::Zval::Obj(object)) => Some(object),
+            _ => None,
+        }
+    }
+
     /// A separating copy of an unpromoted table can copy each complete
     /// inline slot while retaining its payload. Preserve holes independently
     /// of live Undef values. The caller has ruled out reference separation.
     #[inline(always)]
     pub(crate) fn copy_inline(&self) -> Self {
+        use crate::zval::Zval;
         match &self.0 {
+            Repr::Inline(Zval::Obj(object)) => Self::new(Zval::Obj(object.clone())),
+            Repr::Inline(Zval::Arr(array)) => Self::new(Zval::Arr(array.clone())),
             Repr::Inline(value) => Self::new(crate::kernel::vec::clone_slot(value)),
             Repr::Hole => Self::hole(),
             _ => unreachable!("expected an unpromoted array slot"),
@@ -241,24 +253,28 @@ impl ArraySlot<crate::zval::Zval> {
     pub(crate) fn release_except_array(self) -> Option<crate::array::ArrayHandle> {
         use crate::zval::Zval;
 
-        #[inline(never)]
-        fn release_version(version: Rc<Zval>) -> Option<crate::array::ArrayHandle> {
-            match Rc::into_inner(version) {
-                Some(Zval::Arr(array)) => Some(array),
-                _ => None,
-            }
-        }
-
+        // Keep the general Zval destructor and promoted version handling
+        // off the path that hands an inline child to the traversal cursor.
         match self.0 {
+            Repr::Inline(Zval::Arr(child)) => return Some(child),
             Repr::Inline(Zval::Str(text)) => drop(text),
-            Repr::Inline(Zval::Arr(array)) => return Some(array),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
             )
             | Repr::Hole
-            | Repr::Vacant => {}
-            Repr::Inline(other) => drop(other),
-            Repr::Read(version) => return release_version(version),
+            | Repr::Vacant => std::mem::forget(self),
+            _ => return self.release_other(),
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn release_other(self) -> Option<crate::array::ArrayHandle> {
+        use crate::zval::Zval;
+        if let Repr::Read(version) = self.0
+            && let Some(Zval::Arr(child)) = Rc::into_inner(version)
+        {
+            return Some(child);
         }
         None
     }
