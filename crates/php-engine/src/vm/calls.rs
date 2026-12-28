@@ -74,31 +74,6 @@ enum CallbackPlan {
     Replace { limit: i64, flags: i64 },
 }
 
-/// Only fully checked calls use these handlers. No defaults or coercions
-/// run between copying the SEND operands and installing the builtin frame.
-enum CallbackInputs {
-    Map([Zval; 2]),
-    Filter([Zval; 2], i64),
-    Replace([Zval; 3], i64, i64),
-}
-
-impl CallbackPlan {
-    fn snapshot(self, args: &[Zval]) -> CallbackInputs {
-        match self {
-            Self::Map => CallbackInputs::Map([args[0].deref(), args[1].deref()]),
-            Self::Filter(mode) => CallbackInputs::Filter(
-                [args[0].deref(), args.get(1).map_or(Zval::Null, Zval::deref)],
-                mode,
-            ),
-            Self::Replace { limit, flags } => CallbackInputs::Replace(
-                [args[0].deref(), args[1].deref(), args[2].deref()],
-                limit,
-                flags,
-            ),
-        }
-    }
-}
-
 /// Only these handlers can finish from the checked SEND buffer. Other
 /// builtins can install their frame immediately after prefix validation.
 #[derive(Clone, Copy)]
@@ -114,11 +89,6 @@ enum BuiltinDispatch {
     Return(Zval),
     Callback(CallbackPlan),
     Frame(Option<usize>),
-}
-
-enum ArrayCallbackEntry {
-    Framed,
-    TryTransform,
 }
 
 /// A global builtin with positional arguments has no receiver, named
@@ -259,31 +229,6 @@ impl PositionalBuiltin {
                 }))
             }
             _ => None,
-        }
-    }
-
-    /// A closure and an array satisfy both parameters without walking the
-    /// signature. Capturing maps and filters still need an internal frame.
-    #[inline]
-    fn array_callback_entry(&self, plan: CallbackPlan) -> Option<ArrayCallbackEntry> {
-        let callback = match (plan, &*self.args) {
-            (CallbackPlan::Map, [Zval::Obj(cb), Zval::Arr(_)])
-            | (CallbackPlan::Filter(_), [Zval::Arr(_), Zval::Obj(cb)]) => cb,
-            _ => return None,
-        };
-        if !self.func.plain_builtin_arity(2) {
-            return None;
-        }
-        let extra = callback.extra.borrow();
-        let crate::object::Extra::Closure(c) = &*extra else {
-            return None;
-        };
-        if matches!(plan, CallbackPlan::Map)
-            && c.func.op_array().is_some_and(|oa| oa.statics.is_empty())
-        {
-            Some(ArrayCallbackEntry::TryTransform)
-        } else {
-            Some(ArrayCallbackEntry::Framed)
         }
     }
 
@@ -3077,13 +3022,7 @@ impl Vm<'_> {
             }
             if let Some(value) = self.prepared_positional_result(call) {
                 self.frames[fi].calls.drop_last();
-                if let Some(value) = self.guard_builtin_oom(value) {
-                    self.set(fi, op.result, if unused { Zval::Undef } else { value });
-                } else {
-                    self.set(fi, op.result, Zval::Undef);
-                    self.memory_overflow();
-                    self.report_oom_now();
-                }
+                self.finish_prepared_builtin(fi, op, value);
                 return;
             }
             if call.func.scope.is_none() && call.called_scope.is_none() {
@@ -3140,16 +3079,30 @@ impl Vm<'_> {
                 return false;
             }
         }
+        let read = |send: &Op| match send.op1 {
+            Operand::Cv(i) => &frame.slots[i as usize],
+            Operand::Const(i) => &literals[i as usize],
+            _ => unreachable!(),
+        };
+        if let [first, second] = sends
+            && std::ptr::fn_addr_eq(
+                func.builtin_handler().unwrap(),
+                crate::builtins::array::array_replace as BuiltinFn,
+            )
+            && let (Zval::Arr(first), Zval::Arr(second)) = (read(first), read(second))
+        {
+            // A local or literal still owns the first array. Mirror its SEND
+            // owner so replace_pair cannot reuse it as a unique temporary.
+            let result = crate::builtins::array::replace_pair(&first.clone(), second);
+            self.frames[fi].ip = end as u32 + 1;
+            self.finish_prepared_builtin(fi, op, result);
+            return true;
+        }
         let Some(mut values) = ArgumentValues::try_stack_capacity(count) else {
             return false;
         };
         for send in sends {
-            let value = match send.op1 {
-                Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &literals[i as usize],
-                _ => unreachable!(),
-            };
-            values.push(value.clone());
+            values.push(read(send).clone());
         }
         let call = PositionalBuiltin {
             func,
@@ -3162,36 +3115,40 @@ impl Vm<'_> {
         true
     }
 
-    /// Ordinary handlers need only the checked prefix and their SEND buffer.
-    /// Keep callback snapshots and direct-result cleanup off this stack.
+    /// Install one internal frame for either kind of handler. Checked
+    /// callbacks supply their own optional arguments and need no defaults.
     #[inline(never)]
     fn dispatch_positional_builtin(&mut self, fi: usize, op: &Op, mut call: PositionalBuiltin) {
         let handler = call.func.builtin_handler().unwrap();
         let n = call.args.len();
-        let checked = if let Some(plan) = call.builtin_plan(handler) {
-            match self.check_builtin_plan(&call, plan) {
-                BuiltinDispatch::Return(value) => {
-                    return self.finish_direct_builtin(fi, op, call, value);
-                }
-                BuiltinDispatch::Callback(callback) => {
-                    return self.enter_positional_callback(fi, op, call, callback);
-                }
-                BuiltinDispatch::Frame(checked) => checked,
-            }
-        } else {
-            PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut None)
+        let dispatch = match call.builtin_plan(handler) {
+            Some(plan) => self.check_builtin_plan(&call, plan),
+            None => BuiltinDispatch::Frame(PositionalBuiltin::checked_prefix(
+                &call.func, &call.args, self, &mut None,
+            )),
         };
-
-        let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+        let (checked, callback) = match dispatch {
+            BuiltinDispatch::Return(value) => {
+                return self.finish_direct_builtin(fi, op, call, value);
+            }
+            BuiltinDispatch::Callback(plan) => (Some(n), Some(plan)),
+            BuiltinDispatch::Frame(checked) => (checked, None),
+        };
+        let deferred_defaults =
+            callback.is_none() && checked.is_some() && !call.fill_reserved_defaults();
         let idx = self.push_positional_frame(fi, op, call, n);
-        if deferred_defaults {
-            Self::fill_builtin_defaults(&mut self.frames[idx]);
-        }
-        if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
-            self.frames.pop();
-            return;
-        }
-        let result = self.invoke_builtin_handler(idx, handler);
+        let result = if let Some(callback) = callback {
+            self.invoke_positional_callback(idx, n, callback)
+        } else {
+            if deferred_defaults {
+                Self::fill_builtin_defaults(&mut self.frames[idx]);
+            }
+            if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
+                self.frames.pop();
+                return;
+            }
+            self.invoke_builtin_handler(idx, handler)
+        };
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
     }
@@ -3200,17 +3157,24 @@ impl Vm<'_> {
     /// it before a framed conversion can reenter PHP and change arguments.
     #[inline(never)]
     fn check_builtin_plan(&self, call: &PositionalBuiltin, plan: BuiltinPlan) -> BuiltinDispatch {
-        let mut method = None;
-        let checked = if let BuiltinPlan::Callback(callback) = plan
-            && let Some(entry) = call.array_callback_entry(callback)
+        // The registered pair handler accepts only arrays. Exact operands
+        // prove the entire variadic signature without probing parser overrides.
+        if let (BuiltinPlan::ReplacePair, [Zval::Arr(first), Zval::Arr(second)]) =
+            (plan, &*call.args)
         {
-            match entry {
-                ArrayCallbackEntry::Framed => return BuiltinDispatch::Callback(callback),
-                ArrayCallbackEntry::TryTransform => Some(2),
-            }
-        } else {
-            PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut method)
-        };
+            return if self.can_omit_direct_call() {
+                BuiltinDispatch::Return(crate::builtins::array::replace_pair(first, second))
+            } else {
+                BuiltinDispatch::Frame(Some(2))
+            };
+        }
+        if let BuiltinPlan::Callback(callback) = plan
+            && let Some(entry) = self.array_callback_entry(call, callback)
+        {
+            return entry;
+        }
+        let mut method = None;
+        let checked = PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut method);
         if checked == Some(call.args.len()) {
             if let Some(value) = self.checked_builtin_result(call, method, plan) {
                 return BuiltinDispatch::Return(value);
@@ -3242,10 +3206,24 @@ impl Vm<'_> {
         } else {
             super::gc::suppress_roots(|| drop(call));
         }
+        self.store_builtin_result(fi, op.result, value);
+    }
+
+    #[inline]
+    fn finish_prepared_builtin(&mut self, fi: usize, op: &Op, value: Zval) {
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        let value = self
+            .guard_builtin_oom(value)
+            .map(|v| if unused { Zval::Undef } else { v });
+        self.store_builtin_result(fi, op.result, value);
+    }
+
+    #[inline]
+    fn store_builtin_result(&mut self, fi: usize, result: Operand, value: Option<Zval>) {
         if let Some(value) = value {
-            self.set(fi, op.result, value);
+            self.set(fi, result, value);
         } else {
-            self.set(fi, op.result, Zval::Undef);
+            self.set(fi, result, Zval::Undef);
             self.memory_overflow();
             self.report_oom_now();
         }
@@ -3267,26 +3245,25 @@ impl Vm<'_> {
         idx
     }
 
+    /// Read the owned inputs only after frame installation. No argument
+    /// borrow survives a callback, even when it suspends or replaces a slot.
     #[inline(never)]
-    fn enter_positional_callback(
-        &mut self,
-        fi: usize,
-        op: &Op,
-        call: PositionalBuiltin,
-        callback: CallbackPlan,
-    ) {
-        let n = call.args.len();
-        let inputs = callback.snapshot(&call.args);
-        let idx = self.push_positional_frame(fi, op, call, n);
-        let result = match inputs {
-            CallbackInputs::Map(values) => crate::builtins::array::map_single(self, values),
-            CallbackInputs::Filter(values, mode) => {
+    fn invoke_positional_callback(&mut self, idx: usize, n: usize, callback: CallbackPlan) -> Zval {
+        let args = &mut self.frames[idx].args;
+        match callback {
+            CallbackPlan::Map => {
+                let values = args.deref_prefix();
+                crate::builtins::array::map_single(self, values)
+            }
+            CallbackPlan::Filter(mode) => {
+                let values = args.deref_prefix();
                 crate::builtins::array::filter_values(self, values, mode)
             }
-            CallbackInputs::Replace(values, limit, flags) => {
+            CallbackPlan::Replace { limit, flags } => {
+                let values = args.deref_prefix();
                 // Only the optional count is writable. Read its live slot
                 // after the last callback, including on exceptional return.
-                let count = (n > 4).then(|| self.frames[idx].args.share());
+                let count = (n > 4).then(|| args.share());
                 crate::builtins::pcre::replace_callback_values(
                     self,
                     values,
@@ -3295,9 +3272,7 @@ impl Vm<'_> {
                     count.as_ref(),
                 )
             }
-        };
-        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
+        }
     }
 
     #[inline(never)]
@@ -3365,11 +3340,6 @@ impl Vm<'_> {
             (Callback(CallbackPlan::Map), [Zval::Null, Zval::Arr(input)]) if can_omit() => {
                 Some(Zval::Arr(input.clone()))
             }
-            // The transform validates both frame omissions after recognizing
-            // the body. Ordinary capturing callbacks need neither probe.
-            (Callback(CallbackPlan::Map), [Zval::Obj(callback), Zval::Arr(input)]) => {
-                self.map_string_closure(callback, input)
-            }
             (
                 Callback(CallbackPlan::Filter(_)),
                 [Zval::Arr(input)]
@@ -3381,9 +3351,6 @@ impl Vm<'_> {
                 && crate::mem::has_reference_headroom() =>
             {
                 array::filter_scalars(input)
-            }
-            (BuiltinPlan::ReplacePair, [Zval::Arr(first), Zval::Arr(second)]) if can_omit() => {
-                Some(array::replace_pair(first, second))
             }
             (
                 BuiltinPlan::MatchAll,
@@ -3494,23 +3461,50 @@ impl Vm<'_> {
         }
     }
 
-    /// A complete, non-reentrant map needs neither an internal frame nor
-    /// a resolved callback per row. Only speculate on short dense lists.
-    /// A partial prefix contains strings only and cannot have invoked PHP.
-    fn map_string_closure(&self, callback: &ZObj, input: &ZArray) -> Option<Zval> {
+    /// A closure and an array satisfy the complete two-argument signature.
+    /// Inspect the closure once, releasing its borrow before processing rows.
+    fn array_callback_entry(
+        &self,
+        call: &PositionalBuiltin,
+        plan: CallbackPlan,
+    ) -> Option<BuiltinDispatch> {
+        let (callback, input) = match (plan, &*call.args) {
+            (CallbackPlan::Map, [Zval::Obj(cb), Zval::Arr(a)])
+            | (CallbackPlan::Filter(_), [Zval::Arr(a), Zval::Obj(cb)]) => (cb, a),
+            _ => return None,
+        };
+        if !call.func.plain_builtin_arity(2) {
+            return None;
+        }
+        let framed = BuiltinDispatch::Callback(plan);
         let builtin = {
             let extra = callback.extra.borrow();
             let crate::object::Extra::Closure(c) = &*extra else {
                 return None;
             };
-            if c.fake
+            if !matches!(plan, CallbackPlan::Map)
+                || c.fake
                 || c.magic_name.is_some()
                 || c.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
+                || c.func.op_array().is_none_or(|oa| !oa.statics.is_empty())
             {
-                return None;
+                return Some(framed);
             }
-            self.checked_string_transform(&c.func, crate::zval::Ty::String)?
+            self.checked_string_transform(&c.func, crate::zval::Ty::String)
         };
+        let result = builtin.and_then(|b| self.map_string_closure(callback, input, b));
+        Some(result.map_or(framed, BuiltinDispatch::Return))
+    }
+
+    /// A complete, non-reentrant map needs neither an internal frame nor
+    /// a resolved callback per row. Only speculate on short dense lists.
+    /// A partial prefix contains strings only and cannot have invoked PHP.
+    fn map_string_closure(
+        &self,
+        callback: &ZObj,
+        input: &ZArray,
+        builtin: crate::func::FastBuiltin,
+    ) -> Option<Zval> {
         let len = input.len();
         if !(1..=64).contains(&len)
             || !input.is_packed()

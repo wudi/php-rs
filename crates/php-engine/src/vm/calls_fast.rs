@@ -87,6 +87,18 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
             }
             super::execute::array_key_exists_fast(subject, key).map(Zval::Bool)
         }
+        (
+            FastBuiltin::InArray | FastBuiltin::ArraySearch,
+            [needle, Zval::Arr(a), Zval::Bool(true)],
+        ) => strict_search(builtin, needle, a),
+        (FastBuiltin::Strpos | FastBuiltin::Strrpos, [Zval::Str(h), Zval::Str(n), rest @ ..]) => {
+            let offset = match rest {
+                [] => 0,
+                [Zval::Long(offset)] => *offset,
+                _ => return None,
+            };
+            string_position(h, n, offset, builtin == FastBuiltin::Strrpos)
+        }
         (FastBuiltin::StrContains, [Zval::Str(h), Zval::Str(n)]) => {
             let nb = n.as_bytes();
             let found = match nb {
@@ -107,6 +119,35 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
             .map(|mask| Zval::Bool(super::typecheck::plain_type_mask(value) & mask != 0)),
         _ => None,
     }
+}
+
+/// Search only the allowed byte range. A negative reverse offset limits
+/// the start of the match, so the needle may extend beyond that position.
+/// Invalid offsets still need the framed argument diagnostic.
+#[inline]
+fn string_position(haystack: &[u8], needle: &[u8], offset: i64, reverse: bool) -> Option<Zval> {
+    let distance = usize::try_from(offset.unsigned_abs()).ok()?;
+    let len = haystack.len();
+    if distance > len {
+        return None;
+    }
+    let (start, end) = if offset >= 0 {
+        (distance, len)
+    } else if reverse {
+        (0, len - distance.saturating_sub(needle.len()))
+    } else {
+        (len - distance, len)
+    };
+    let bytes = &haystack[start..end];
+    let found = match (reverse, needle) {
+        (false, []) => Some(0),
+        (true, []) => Some(bytes.len()),
+        (false, [byte]) => memchr::memchr(*byte, bytes),
+        (true, [byte]) => memchr::memrchr(*byte, bytes),
+        (false, _) => memchr::memmem::find(bytes, needle),
+        (true, _) => memchr::memmem::rfind(bytes, needle),
+    };
+    Some(found.map_or(Zval::Bool(false), |i| Zval::Long((start + i) as i64)))
 }
 
 /// Keep the reference borrow and its cleanup out of the per-bucket
@@ -181,6 +222,22 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         }
         _ => None,
     }
+}
+
+/// Dense lists have implicit integer keys. For sparse and mixed arrays,
+/// project live keys into the reserved result without growing it per entry.
+fn array_keys(array: &ZArray) -> Zval {
+    let len = array.len();
+    if array.is_packed() && array.used() == len {
+        return Zval::arr(ZArray::from_exact_values(
+            (0..len).map(|i| Zval::Long(i as i64)),
+        ));
+    }
+    let mut out = ZArray::with_capacity(len);
+    array.for_each_entry(|key, _| {
+        assert!(out.push_reserved(|| key.to_zval()));
+    });
+    Zval::arr(out)
 }
 
 /// Short masks are common and need no table or range parser. Leave ranges
@@ -3128,9 +3185,13 @@ impl Vm<'_> {
                 [Zval::Str(s), rest @ ..],
             ) => trim_string(builtin, s, rest),
             (
-                FastBuiltin::InArray | FastBuiltin::ArraySearch,
-                [needle, Zval::Arr(a), Zval::Bool(true)],
-            ) => strict_search(builtin, needle, a),
+                FastBuiltin::StrReplace,
+                [Zval::Str(search), Zval::Str(replace), Zval::Str(subject)],
+            ) => crate::builtins::string::fast_str_replace(search, replace, subject),
+            (FastBuiltin::ArrayValues, [Zval::Arr(a)]) => {
+                Some(crate::builtins::array::array_values_from(a.clone()))
+            }
+            (FastBuiltin::ArrayKeys, [Zval::Arr(a)]) => Some(array_keys(a)),
             _ => self.eval_other_builtin(builtin, args),
         }
     }
@@ -3156,44 +3217,6 @@ impl Vm<'_> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 Some(Zval::Double(d.as_secs_f64()))
-            }
-            (FastBuiltin::Strpos, [Zval::Str(h), Zval::Str(n)]) => {
-                let nb = n.as_bytes();
-                match nb {
-                    [] => Some(Zval::Long(0)),
-                    [b0] => match memchr::memchr(*b0, h.as_bytes()) {
-                        Some(p) => Some(Zval::Long(p as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                    _ => match memchr::memmem::find(h.as_bytes(), nb) {
-                        Some(p) => Some(Zval::Long(p as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                }
-            }
-            (FastBuiltin::Strpos, [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
-                let hb = h.as_bytes();
-                let start = if *off < 0 {
-                    hb.len().checked_add_signed(*off as isize)?
-                } else {
-                    let s = *off as usize;
-                    if s > hb.len() {
-                        return None;
-                    }
-                    s
-                };
-                let nb = n.as_bytes();
-                match nb {
-                    [] => Some(Zval::Long(start as i64)),
-                    [b0] => match memchr::memchr(*b0, &hb[start..]) {
-                        Some(p) => Some(Zval::Long((start + p) as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                    _ => match memchr::memmem::find(&hb[start..], nb) {
-                        Some(p) => Some(Zval::Long((start + p) as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                }
             }
             (
                 FastBuiltin::Strspn | FastBuiltin::Strcspn | FastBuiltin::SubstrCount,
@@ -3254,21 +3277,6 @@ impl Vm<'_> {
             (FastBuiltin::Ord, [Zval::Str(s)]) if s.len() == 1 => {
                 Some(Zval::Long(s.as_bytes()[0] as i64))
             }
-            (FastBuiltin::Strrpos, [Zval::Str(h), Zval::Str(n)]) => {
-                let nb = n.as_bytes();
-                let hb = h.as_bytes();
-                match nb {
-                    [] => Some(Zval::Long(hb.len() as i64)),
-                    [b0] => match memchr::memrchr(*b0, hb) {
-                        Some(p) => Some(Zval::Long(p as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                    _ => match memchr::memmem::rfind(hb, nb) {
-                        Some(p) => Some(Zval::Long(p as i64)),
-                        None => Some(Zval::Bool(false)),
-                    },
-                }
-            }
             (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off)]) => {
                 Some(substr_value(s, *off, None))
             }
@@ -3280,21 +3288,6 @@ impl Vm<'_> {
             }
             (FastBuiltin::HtmlSpecialChars, args) => {
                 crate::builtins::html::fast_specialchars(self, args)
-            }
-            (FastBuiltin::ArrayValues, [Zval::Arr(a)]) => {
-                Some(crate::builtins::array::array_values_from(a.clone()))
-            }
-            (FastBuiltin::ArrayKeys, [Zval::Arr(a)]) => {
-                let mut out = ZArray::with_capacity(a.len());
-                a.for_each_entry(|k, _| match k {
-                    Key::Int(i) => {
-                        out.push(Zval::Long(*i));
-                    }
-                    Key::Str(s) => {
-                        out.push(Zval::Str(s.clone()));
-                    }
-                });
-                Some(Zval::arr(out))
             }
             (FastBuiltin::ArrayMerge, [Zval::Arr(a), Zval::Arr(b)])
                 if !a.is_empty() && !b.is_empty() =>
@@ -3366,10 +3359,6 @@ impl Vm<'_> {
                 }
                 Some(Zval::Str(ZStr::from(out)))
             }
-            (
-                FastBuiltin::StrReplace,
-                [Zval::Str(search), Zval::Str(replace), Zval::Str(subject)],
-            ) => crate::builtins::string::fast_str_replace(search, replace, subject),
             (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let mut buffer = [0; 128];

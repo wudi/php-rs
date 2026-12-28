@@ -74,7 +74,12 @@ pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
 #[inline(never)]
 fn clear_builtin_owners(values: &mut [Zval]) {
     crate::vm::gc::suppress_roots(|| {
-        crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {});
+        if let [last] = values {
+            // No remaining suffix needs an unwind guard.
+            drop(std::mem::take(last));
+        } else {
+            crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {});
+        }
     });
 }
 
@@ -89,6 +94,30 @@ struct Storage {
 }
 
 impl Storage {
+    #[inline]
+    fn release_backing<const FRAMED: bool>(&mut self) {
+        // Retire handles before the unpromoted tail. Only the prefix has
+        // already been cleared in the backing when stable slots exist.
+        let mut backing = std::mem::take(&mut self.backing);
+        if self.slots.is_empty() && FRAMED && clear_builtin_values(&mut backing) {
+            backing.clamp_frame_len(0);
+            drop(backing);
+        } else {
+            let release = || {
+                if self.slots.len() == backing.len() {
+                    backing.clamp_frame_len(0);
+                }
+                self.slots.clear();
+                drop(backing);
+            };
+            if FRAMED {
+                crate::vm::gc::suppress_roots(release);
+            } else {
+                release();
+            }
+        }
+    }
+
     /// Grow the stable prefix only through the requested location. Probing
     /// an absent optional argument leaves the entire SEND buffer untouched.
     fn promote(&mut self, index: usize) -> Option<&mut ValueSlot> {
@@ -248,7 +277,11 @@ impl Arguments {
         if let Some(storage) = self.storage.as_mut().and_then(KernelRc::get_mut) {
             let storage = storage.get_mut();
             debug_assert!(storage.slots.is_empty() && storage.backing.is_empty());
-            storage.backing = values.into_values();
+            // A nullary call can reuse the idle store as it stands. An
+            // empty buffer with reserved slots still transfers ownership.
+            if values.capacity() != 0 || storage.backing.capacity() != 0 {
+                storage.backing = values.into_values();
+            }
             storage.pooled = false;
             self.start = 0;
             self.end = usize::MAX;
@@ -288,25 +321,8 @@ impl Arguments {
             return false;
         };
         let storage = storage.get_mut();
-        // Retire handles before the unpromoted tail. Only the prefix has
-        // already been cleared in the backing when stable slots exist.
-        let mut backing = std::mem::take(&mut storage.backing);
-        if storage.slots.is_empty() && FRAMED && clear_builtin_values(&mut backing) {
-            backing.clamp_frame_len(0);
-            drop(backing);
-        } else {
-            let release = || {
-                if storage.slots.len() == backing.len() {
-                    backing.clamp_frame_len(0);
-                }
-                storage.slots.clear();
-                drop(backing);
-            };
-            if FRAMED {
-                crate::vm::gc::suppress_roots(release);
-            } else {
-                release();
-            }
+        if storage.backing.capacity() != 0 {
+            storage.release_backing::<FRAMED>();
         }
         storage.pooled = true;
         self.start = 0;
