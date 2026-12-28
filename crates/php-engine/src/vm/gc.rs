@@ -220,12 +220,13 @@ impl RootBuffer {
         let head = self.first_unused;
         if head != 0 {
             let slot = &mut self.slots[head - 1];
-            let Root::Unused(next) = *slot else {
+            // Consume the link as we publish the owner. A vacant slot
+            // carries no weak handle to release.
+            let Root::Unused(next) = std::mem::replace(slot, root) else {
                 unreachable!("free list must point to an unused root")
             };
             self.first_unused = next;
             self.unused -= 1;
-            *slot = root;
             return head as u32;
         }
         if self.slots.len() == self.slots.capacity() {
@@ -968,6 +969,15 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
     trace_owner(graph, graph.upgrade(k), out)
 }
 
+/// Both tracing and destruction visit just the declared slots in order.
+/// Native handlers (including hidden data slots) require an extra payload.
+#[inline]
+fn plain_properties(object: &ZObject) -> bool {
+    object.flags.get() & (oflags::FREE_CALLED | oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
+        && object.dyn_props.borrow().is_none()
+        && matches!(*object.extra.borrow(), Extra::None)
+}
+
 // The mixed walks inspect WeakMap roles before tracing strong edges. Use
 // the same temporary owner for both and release it before counting children.
 fn trace_owner(graph: &Graph, owner: Option<StrongNode>, out: &mut Vec<Key>) -> Trace {
@@ -1359,7 +1369,7 @@ impl Collector {
         }
     }
 
-    fn mark_grey(&mut self, root: Key, work: &mut Traversal) {
+    fn mark_grey(&mut self, root: Key, roots: &[Option<KernelRc<ZObject>>], work: &mut Traversal) {
         let stack = &mut work.stack;
         stack.push(root);
         while let Some(k) = stack.pop() {
@@ -1368,10 +1378,20 @@ impl Collector {
                 continue;
             }
             n.color = Color::Grey;
-            // A full snapshot starts with no registered maps. Any native
-            // tracer that could change that state invalidates it immediately.
-            let owner = self.graph.upgrade(k);
-            if work.strong.is_none()
+            // Root discovery already holds these objects. Borrow ordinary
+            // roots directly, without upgrading the registry's weak handle.
+            // A WeakMap key always has HAS_WEAK and a map has native state.
+            let plain = roots
+                .get(k)
+                .and_then(Option::as_deref)
+                .filter(|o| o.flags.get() & oflags::HAS_WEAK == 0 && plain_properties(o));
+            let owner = if plain.is_none() {
+                self.graph.upgrade(k)
+            } else {
+                None
+            };
+            if plain.is_none()
+                && work.strong.is_none()
                 && let Some(links) = WeakLinks::for_owner(owner.as_ref())
             {
                 for (map, val) in links.key_edges(&self.graph) {
@@ -1381,14 +1401,22 @@ impl Collector {
                     self.note_edge(k, key, val, false, stack);
                 }
             }
+            let trace = |graph: &Graph, _, out: &mut Vec<Key>| {
+                if let Some(object) = plain {
+                    for value in object.props.borrow().iter() {
+                        zval_key(graph, value, out);
+                    }
+                    Trace::Stable
+                } else {
+                    trace_owner(graph, owner, out)
+                }
+            };
             let (edges, keep) = if let Some(snapshot) = work.strong.as_mut().or(work.white.as_mut())
             {
-                snapshot.trace(&self.graph, k, |graph, _, out| {
-                    trace_owner(graph, owner, out)
-                })
+                snapshot.trace(&self.graph, k, trace)
             } else {
                 work.edges.clear();
-                trace_owner(&self.graph, owner, &mut work.edges);
+                trace(&self.graph, k, &mut work.edges);
                 (work.edges.as_slice(), false)
             };
             for &c in edges {
@@ -1920,7 +1948,7 @@ impl Vm<'_> {
         }
         for k in 0..root_count {
             if c.nodes[k].as_ref().unwrap().color != Color::Grey {
-                c.mark_grey(k, &mut work);
+                c.mark_grey(k, roots, &mut work);
             }
         }
         if let Some(snapshot) = &work.strong {
@@ -1931,7 +1959,9 @@ impl Vm<'_> {
             work.white
                 .get_or_insert_with(|| StrongEdges::new(root_count));
             for k in 0..root_count {
-                c.scan(k, &mut work);
+                if c.nodes[k].as_ref().unwrap().color == Color::Grey {
+                    c.scan(k, &mut work);
+                }
             }
             // Maps or keys that were grey on the other side of a WeakMap entry.
             let mut i = 0;
@@ -2361,10 +2391,7 @@ impl Vm<'_> {
                 {
                     let obj = objs[k].as_ref().unwrap();
                     let flags = obj.flags.get();
-                    if flags & (oflags::FREE_CALLED | oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0
-                        || obj.dyn_props.borrow().is_some()
-                        || !matches!(*obj.extra.borrow(), Extra::None)
-                    {
+                    if !plain_properties(obj) {
                         ok = false;
                         break 'grey;
                     }
@@ -2374,11 +2401,6 @@ impl Vm<'_> {
                     // Plain objects (extra == Extra::None) only need a dtor when ce.magic.dtor is Some or NATIVE_DTOR is set.
                     if obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0 {
                         any_dtor = true;
-                    }
-                    #[cfg(all(unix, feature = "ext-ev"))]
-                    if crate::builtins::ev::gc_hidden_data_slot(obj).is_some() {
-                        ok = false;
-                        break 'grey;
                     }
                     let props = obj.props.borrow();
                     for v in props.iter() {

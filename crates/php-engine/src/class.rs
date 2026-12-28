@@ -243,12 +243,15 @@ pub struct ClassEntry {
 pub(crate) enum DefaultKind {
     Null,
     Undef,
+    /// Inspect the evaluated table on its first use, after linking.
+    Pending,
+    /// A copy hint only. A later request can replace the table.
+    Scalar,
     General,
 }
 
 impl DefaultKind {
-    // Only declarations without an initializer are independent of default
-    // evaluation, including when a cached class starts a new request.
+    // Only uniform implicit defaults can bypass the evaluated table.
     fn for_table(data: &ClassEntryData) -> Self {
         if data.slots.len() <= 2 || data.has_internal_handlers || data.flags & cflags::INTERNAL != 0
         {
@@ -269,8 +272,16 @@ impl DefaultKind {
         {
             kind
         } else {
-            Self::General
+            Self::Pending
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_scalar(value: &Zval) -> bool {
+        matches!(
+            value,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        )
     }
 }
 

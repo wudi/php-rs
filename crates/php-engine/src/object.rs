@@ -299,6 +299,23 @@ fn copy_sole_reference(reference: &ZRef) -> Zval {
     clone_default_slot(&reference.borrow())
 }
 
+// The scalar variants occupy a contiguous tag range. Keep just that guard
+// and the whole-slot copy in the loop. A cached constant expression can
+// produce an owning value in a later request, even at the same address.
+#[inline(always)]
+fn copy_scalar_default(value: &Zval) -> Zval {
+    if DefaultKind::is_scalar(value) {
+        clone_slot(value)
+    } else {
+        copy_replaced_default(value)
+    }
+}
+
+#[cold]
+fn copy_replaced_default(value: &Zval) -> Zval {
+    copy_property::<false>(value)
+}
+
 impl ObjectProps {
     #[inline(always)]
     pub(crate) fn empty() -> Self {
@@ -324,8 +341,11 @@ impl ObjectProps {
     pub(crate) fn from_defaults(ce: &ClassEntry) -> Self {
         // Uniform tables have one implicit default per declaration. Once
         // initialized, neither the values nor the length require a borrow.
-        let kind = ce.default_kind.get();
-        if kind != DefaultKind::General && ce.defaults_ready.get() {
+        let mut kind = ce.default_kind.get();
+        if kind == DefaultKind::General || !ce.defaults_ready.get() {
+            return Self::from_slice(&ce.defaults.borrow());
+        }
+        if matches!(kind, DefaultKind::Undef | DefaultKind::Null) {
             let slots = 0..ce.slots.len();
             return if kind == DefaultKind::Undef {
                 Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Undef)))
@@ -333,8 +353,20 @@ impl ObjectProps {
                 Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Null)))
             };
         }
-        // Cached classes can evaluate different defaults in a later request.
-        Self::from_slice(&ce.defaults.borrow())
+        let defaults = ce.defaults.borrow();
+        if kind == DefaultKind::Pending {
+            kind = if defaults.iter().all(DefaultKind::is_scalar) {
+                DefaultKind::Scalar
+            } else {
+                DefaultKind::General
+            };
+            ce.default_kind.set(kind);
+        }
+        if kind == DefaultKind::Scalar {
+            Self::map_heap(&defaults, copy_scalar_default)
+        } else {
+            Self::from_slice(&defaults)
+        }
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -784,10 +816,30 @@ impl Store {
         }
     }
 
-    // Fresh handles have no identity serial. Keep table growth and its
-    // allocation cleanup off the reuse path shared by objects and iterators.
+    // A late release from an earlier request can leave a stale handle on
+    // either free list. Consume the inline pair before touching the spill.
+    #[inline]
+    fn insert_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
+        while self.free_head[0] != 0 {
+            let [head, older] = self.free_head;
+            self.free_head = [older, 0];
+            if let Some(slot @ None) = self.objects.get_mut(head as usize) {
+                *slot = owner;
+                return head;
+            }
+        }
+        self.insert_uncached_handle(owner)
+    }
+
+    // Keep spill lookup and table growth off the inline reuse path.
     #[inline(never)]
-    fn append_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
+    fn insert_uncached_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
+        while let Some(handle) = self.free.pop() {
+            if let Some(slot @ None) = self.objects.get_mut(handle as usize) {
+                *slot = owner;
+                return handle;
+            }
+        }
         if self.objects.is_empty() {
             self.objects.push_retained(None); // handle zero is reserved
         }
@@ -795,27 +847,6 @@ impl Store {
         debug_assert!(handle >= self.serials.len());
         self.objects.push_retained(owner);
         handle as u32
-    }
-
-    /// Consume and fill a vacant slot in one lookup. A late release from
-    /// an earlier request can leave a stale handle on the free list.
-    #[inline]
-    fn insert_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
-        loop {
-            let [head, older] = self.free_head;
-            let handle = if head != 0 {
-                self.free_head = [older, 0];
-                head
-            } else if let Some(handle) = self.free.pop() {
-                handle
-            } else {
-                return self.append_handle(owner);
-            };
-            if let Some(slot @ None) = self.objects.get_mut(handle as usize) {
-                *slot = owner;
-                return handle;
-            }
-        }
     }
 }
 
@@ -1055,17 +1086,14 @@ impl Drop for ZObject {
         let result = STORE.try_with(|state| {
             let check_handle =
                 flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0;
-            let defer = if !check_handle && self.dyn_props.get_mut().is_none() {
+            let defer = if !check_handle
+                && self.dyn_props.get_mut().is_none()
+                && matches!(*self.extra.get_mut(), Extra::None)
+            {
                 if self.gc_idx.get() != 0 {
                     RootBuffer::remove_object(&state.roots, self);
                 }
-                if matches!(*self.extra.get_mut(), Extra::None) {
-                    self.release_final_slots(Some(state))
-                } else {
-                    // Even a slotless closure can queue a destructor when
-                    // it releases its captures. Keep its handle reserved.
-                    state.queued_during(|| self.release_slots_and_extra())
-                }
+                self.release_final_slots(Some(state))
             } else {
                 // reset_store marks surviving objects FREE_CALLED. Do not
                 // apply handle-based cleanup to a newer request's occupant.
@@ -1075,7 +1103,9 @@ impl Drop for ZObject {
                 {
                     return;
                 }
-                state.queued_during(|| self.release_properties())
+                // Even a slotless closure can queue a destructor through
+                // its captures. Keep the handle reserved across all drops.
+                state.queued_during(|| self.release_properties(Some(state)))
             };
             if let Ok(mut store) = state.handles.try_borrow_mut() {
                 store.release_handle(self, defer);
@@ -1083,7 +1113,7 @@ impl Drop for ZObject {
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            self.release_properties();
+            self.release_properties(None);
         }
     }
 }
@@ -1101,7 +1131,7 @@ impl ObjectProps {
 
 impl ZObject {
     #[inline(never)]
-    fn release_properties(&mut self) {
+    fn release_properties(&mut self, state: Option<&ObjectState>) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
@@ -1119,16 +1149,15 @@ impl ZObject {
         }
         // `objects_store_del` removes the object from the GC root buffer
         if has_gc {
-            crate::vm::gc::remove_object_root(self);
+            if let Some(state) = state {
+                RootBuffer::remove_object(&state.roots, self);
+            } else {
+                crate::vm::gc::remove_object_root(self);
+            }
         }
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        self.release_slots_and_extra();
-    }
-
-    #[inline]
-    fn release_slots_and_extra(&mut self) {
         self.release_final_slots(None);
         let extra = self.extra.get_mut();
         if !matches!(*extra, Extra::None) {
@@ -1712,6 +1741,36 @@ mod tests {
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
         }
+    }
+
+    #[test]
+    fn scalar_hint_checks_replaced_slots_in_place() {
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
+        ce.default_kind.set(DefaultKind::Pending);
+        ce.defaults.replace(vec![
+            Zval::Null,
+            Zval::Bool(false),
+            Zval::Long(42),
+            Zval::Double(-0.0),
+            Zval::Undef,
+        ]);
+        let copy = ObjectProps::from_defaults(&ce);
+        assert!(ce.default_kind.get() == DefaultKind::Scalar);
+        assert!(
+            matches!(&copy[..], [Zval::Null, Zval::Bool(false), Zval::Long(42),
+            Zval::Double(n), Zval::Undef] if n.is_sign_negative())
+        );
+
+        let child = bare_object();
+        let reference = ZRef::new(Zval::Long(9));
+        ce.defaults.borrow_mut()[1] = Zval::Obj(child.clone());
+        ce.defaults.borrow_mut()[3] = Zval::Ref(reference.clone());
+        let updated = ObjectProps::from_defaults(&ce);
+        assert_eq!((child.refcount(), reference.refcount()), (3, 3));
+        assert!(reference.0.allocation.may_share_source());
+        drop(updated);
+        assert_eq!((child.refcount(), reference.refcount()), (2, 2));
     }
 
     #[test]
