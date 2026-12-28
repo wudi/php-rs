@@ -358,6 +358,7 @@ impl PropertyQuery {
         a: &mut Assembler,
         vm: &Vm<'_>,
         call: &VirtualUserCall,
+        literals: &[Zval],
         miss: Label,
     ) -> leaf::LeafResult {
         let abi = ZvalAbi::get();
@@ -368,17 +369,39 @@ impl PropertyQuery {
         a.b_cond(Cond::Ne, miss);
         leaf::emit_property_base(a, abi, miss);
         a.slot_addr(ARG0, MJ_SCR1, self.slot);
-        emit_operand_ptr(a, self.key, ARG1);
         let helper = match self.kind {
-            Query::Exists => property_contains::<false> as *const (),
-            Query::Isset => property_contains::<true> as *const (),
+            Query::Exists | Query::Isset => {
+                emit_operand_ptr(a, self.key, ARG1);
+                if matches!(self.kind, Query::Exists) {
+                    property_contains::<false> as *const ()
+                } else {
+                    property_contains::<true> as *const ()
+                }
+            }
             Query::Lookup(default) => {
                 if let Some(value) = default {
                     emit_operand_ptr(a, value, ARG3);
                 } else {
                     a.mov_imm64(ARG3, 0);
                 }
-                property_lookup as *const ()
+                // The literal pool lives as long as the caller's code. Keep
+                // numeric strings on the PHP offset conversion path.
+                if let Operand::Const(i) = self.key
+                    && let Zval::Str(name) = &literals[i as usize]
+                    && crate::array::numeric_key(name.as_bytes()).is_none()
+                    && default.is_none_or(|v| match v {
+                        Operand::Const(i) => {
+                            super::is_inline_literal_copyable(&literals[i as usize])
+                        }
+                        _ => false,
+                    })
+                {
+                    a.mov_imm64(ARG1, std::ptr::from_ref(name) as u64);
+                    lookup_literal as *const ()
+                } else {
+                    emit_operand_ptr(a, self.key, ARG1);
+                    property_lookup as *const ()
+                }
             }
         };
         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
@@ -392,6 +415,7 @@ impl PropertyQuery {
 #[cfg(test)]
 thread_local! {
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LITERALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -414,6 +438,26 @@ extern "C" fn property_contains<const ISSET: bool>(
     out.write(Zval::Bool(found));
     #[cfg(test)]
     PROBES.set(PROBES.get() + 1);
+    1
+}
+
+/// No argument can warn or require a conversion. A present null wins
+/// over the default, and referenced elements still return by value.
+extern "C" fn lookup_literal(
+    property: &Zval,
+    name: &crate::zval::ZStr,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    default: Option<&Zval>,
+) -> usize {
+    let Zval::Arr(array) = property else { return 0 };
+    let value = array.query_zstr(name, |v| match v {
+        Zval::Str(s) => Zval::Str(s.clone()),
+        Zval::Long(n) => Zval::Long(*n),
+        other => other.deref(),
+    });
+    out.write(value.unwrap_or_else(|| default.cloned().unwrap_or(Zval::Null)));
+    #[cfg(test)]
+    LITERALS.set(LITERALS.get() + 1);
     1
 }
 
@@ -443,6 +487,43 @@ extern "C" fn property_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_reads_preserve_null_references_and_numeric_offsets() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let before = LITERALS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Map {
+                public $data = ['name' => null, 1 => 'i', '01' => 's'];
+                function read(string $key, mixed $default = null): mixed {
+                    return array_key_exists($key, $this->data) ? $this->data[$key] : $default;
+                }
+            }
+            function readMap($m) {
+                $a = $m->read('name', 'absent');
+                $b = $m->read('01');
+                $c = $m->read('1');
+                return ($a ?? 'null') . $b . $c;
+            }
+            $m = new Map;
+            for ($i=0; $i<160; ++$i) $v = readMap($m);
+            echo $v;
+            unset($m->data['name']);
+            echo readMap($m);
+            $m->data['name'] =& $ref;
+            $ref = 'x';
+            echo readMap($m);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"nullsiabsentsixsi");
+        assert!(LITERALS.get() - before > 200);
+    }
 
     #[test]
     fn method_probes_and_default_reads_share_leaf_guards() {

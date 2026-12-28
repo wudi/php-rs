@@ -3,9 +3,9 @@
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3,
-    MJ_SCR4, MJ_SCR5, MJ_SLOTS, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP, ZvalAbi,
-    emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_quiet_release, emit_retain_pair,
-    emit_retain_plain, emit_store_undef, plain_tag_mask,
+    MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, OFF_ARGV, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP,
+    Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_quiet_release,
+    emit_retain_pair, emit_retain_plain, emit_store_undef, load_fi_or_depth, plain_tag_mask,
 };
 use crate::jit::abi::{jit_fe_fetch_r_inline, jit_fe_finish_inline};
 
@@ -30,6 +30,123 @@ impl Pair {
 
         emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
         a.stp_slot(RET0, RET1, MJ_SLOTS, self.cv, MJ_SCR3);
+        a.b(self.next);
+        a.bind(assign);
+        a.stp_slot(RET0, RET1, MJ_SLOTS, self.tmp, MJ_SCR3);
+        a.b(self.assign);
+        a.bind(ordinary);
+    }
+}
+
+/// A framed array or SPL cursor owns its storage. Only borrow it for one
+/// callback-free step, so mutations between iterations remain visible.
+/// Status 2 never advances. Status 3 commits but keeps the leaf guard.
+extern "C" fn next_pair(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    iter: u32,
+    out: &mut std::mem::MaybeUninit<[Zval; 2]>,
+) -> usize {
+    use crate::vm::iter::FeIter;
+
+    let Some((id, cursor)) = vm.frames[fi]
+        .cold
+        .as_deref_mut()
+        .and_then(|c| c.iters.last_mut())
+    else {
+        return 2;
+    };
+    if *id != iter {
+        return 2;
+    }
+    let (key, value) = match cursor {
+        FeIter::SplArr {
+            obj,
+            first,
+            by_ref: false,
+            ..
+        } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
+            Some(Some(entry)) => entry,
+            Some(None) => return 1,
+            None => return 2,
+        },
+        FeIter::Arr { arr, pos } => {
+            let Some((next, key, value)) = arr.next_valid_entry(*pos, true) else {
+                return 1;
+            };
+            *pos = next;
+            (key, value)
+        }
+        _ => return 2,
+    };
+    out.write([value.unref(), key]);
+    #[cfg(test)]
+    OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
+    if crate::jit::abi::leaf_context_available(vm) {
+        0
+    } else {
+        3
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OBJECT_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Pair {
+    /// In loops calling a method on the fetched value, the previous receiver
+    /// is usually still owned by the collection. Release that buffered owner
+    /// in registers. The cursor helper cannot run PHP or remove an owner.
+    pub(super) fn emit_receiver_fetch(
+        self,
+        a: &mut Assembler,
+        iter: u32,
+        dst: u32,
+        checked: Label,
+        end: Label,
+        slow: Label,
+    ) {
+        let abi = ZvalAbi::get();
+        let ordinary = a.label();
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
+        a.b_cond(Cond::Ne, ordinary);
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.tmp, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+        a.b_cond(Cond::Ne, slow);
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+        a.ldr_w(MJ_SCR0, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+        a.cbz_w(MJ_SCR0, slow);
+        a.ldr(MJ_SCR0, MJ_SCR1, 0);
+        a.cmp_imm(MJ_SCR0, 1);
+        a.b_cond(Cond::Ls, slow);
+
+        // No outgoing argument packet is live at a framed FE_FETCH_R.
+        const _: () = assert!(size_of::<[Zval; 2]>() <= 40);
+        a.mov(ARG0, MJ_VM);
+        load_fi_or_depth(a, ARG1);
+        a.mov_imm64(ARG2, iter as u64);
+        a.add_imm(ARG3, SP, OFF_ARGV as u16);
+        a.call_abs(CALL_TMP, next_pair as *const () as usize);
+        a.cmp_imm(RET0, 1);
+        a.b_cond(Cond::Eq, end);
+        a.cmp_imm(RET0, 2);
+        a.b_cond(Cond::Eq, slow);
+        a.mov(MJ_SCR5, RET0);
+
+        // Reload the count because the fetched value may be the same object.
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+        a.ldr(MJ_SCR0, MJ_SCR1, 0);
+        a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
+        a.str(MJ_SCR0, MJ_SCR1, 0);
+        a.ldp(RET0, RET1, SP, OFF_ARGV as i32);
+        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+        a.ldp(RET0, RET1, SP, OFF_ARGV as i32 + 16);
+        let assign = a.label();
+        emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
+        a.stp_slot(RET0, RET1, MJ_SLOTS, self.cv, MJ_SCR3);
+        a.cbz(MJ_SCR5, checked);
         a.b(self.next);
         a.bind(assign);
         a.stp_slot(RET0, RET1, MJ_SLOTS, self.tmp, MJ_SCR3);
@@ -289,6 +406,50 @@ mod tests {
     use crate::jit::arch::{MJ_SAVE_BYTES, align_frame_size};
     use crate::jit::memory::emit_code;
     use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn framed_object_pairs_commit_once_before_key_aliases_and_leaf_misses() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let before = OBJECT_PAIRS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Row {
+                function __construct(public string $text) {}
+                function text(): string { return $this->text; }
+            }
+            class OtherRow extends Row {
+                function text(): string { return strtoupper($this->text); }
+            }
+            function collectPairs($items, &$alias, $bind) {
+                static $calls = 0;
+                ++$calls;
+                if ($bind) $key =& $alias;
+                $out = '';
+                foreach ($items as $key => $item) {
+                    $value = $item->text();
+                    $out .= $key . $value;
+                }
+                return $out;
+            }
+            $a = new Row('a');
+            $b = new Row('b');
+            $items = ['k' => $a, 3 => $a, 9 => $b];
+            $it = new ArrayIterator($items);
+            for ($i=0; $i<160; ++$i) $v = collectPairs($it, $alias, false);
+            echo $v, collectPairs($items, $alias, true), $alias;
+            unset($it[3]);
+            $it[9] = new OtherRow('c');
+            echo collectPairs($it, $alias, true), $alias;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"ka3a9bka3a9b9ka9C9");
+        assert!(OBJECT_PAIRS.get() - before > 200);
+    }
 
     #[test]
     fn register_pair_retires_each_owner_once_and_resumes_after_the_value() {

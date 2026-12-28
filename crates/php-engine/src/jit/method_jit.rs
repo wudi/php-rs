@@ -21,10 +21,12 @@
 //!      100% PHP 8.5 semantic parity!
 
 mod arguments;
+mod arithmetic;
 mod array_dim;
 mod array_literal;
 mod array_predicate;
 mod assertions;
+mod branches;
 mod builtin_call;
 mod builtin_leaf;
 mod builtin_plan;
@@ -34,6 +36,7 @@ mod call_result;
 mod callback;
 mod calls;
 mod closures;
+mod comparison;
 mod constants;
 mod constructors;
 mod declared_write;
@@ -61,7 +64,7 @@ use arguments::{
     packed_argument, positional_cast,
 };
 use array_dim::integer_offset_candidate;
-use array_literal::{array_prefix, fresh_array_lhs};
+use array_literal::array_prefix;
 use assertions::{assertion_sends, assertion_target};
 use builtin_call::emit_virtual_builtin_call;
 use builtin_leaf::BuiltinLeaf;
@@ -75,7 +78,7 @@ use constructors::{initializer_plan, jit_new_property_list, property_list_initia
 use framed::{
     emit_framed_handler, emit_framed_result, emit_op_slow, framed_handler, positional_run,
 };
-use identity::{emit_strict_identity, emit_string_match};
+use identity::emit_strict_identity;
 use iteration::{collect_fe_iter_tmps, emit_split_loop};
 use leaf::{
     InlinedLeafCall, analyze_inlined_leaf_calls, emit_inlined_leaf_call, emit_leaf_capacity,
@@ -94,8 +97,7 @@ use properties::{
 };
 use property_dim::{emit_coalesced_offset, emit_property_offset};
 use scalar::{
-    emit_identity_cast, emit_integer_argument, emit_load_long_or_slow, emit_loose_comparison,
-    emit_slot_truth_branch, emit_truth_branch,
+    emit_identity_cast, emit_integer_argument, emit_load_long_or_slow, emit_truth_branch,
 };
 use slots::{
     emit_check_and_drop_slot_safe, emit_clone_slot, emit_consume_two_tmps,
@@ -355,6 +357,34 @@ impl EmitMode {
     #[inline(always)]
     fn is_frameless(self) -> bool {
         matches!(self, Self::Frameless { .. })
+    }
+}
+
+/// Immutable control-flow and slot helpers shared by scalar opcode emitters.
+struct ScalarOps<'a> {
+    oa: &'a OpArray,
+    mode: EmitMode,
+    labels: &'a [Label],
+    targets: &'a [bool],
+    dispatch: Label,
+    exit_interp: Label,
+    exit_frame_done: Label,
+    clone_slot: Label,
+    drop_slot: Label,
+}
+
+impl ScalarOps<'_> {
+    fn slow(&self, a: &mut Assembler, ip: usize) {
+        emit_op_slow(
+            a,
+            self.mode,
+            ip,
+            ip + 1,
+            self.labels,
+            self.dispatch,
+            self.exit_interp,
+            self.exit_frame_done,
+        );
     }
 }
 
@@ -1078,6 +1108,17 @@ fn emit_method_code(
     let ops = &oa.ops;
     let literals = &oa.literals;
     let mut ip = 0usize;
+    let scalar_ops = ScalarOps {
+        oa,
+        mode,
+        labels: &op_labels,
+        targets: &jump_targets,
+        dispatch: lbl_dispatch_ip,
+        exit_interp: lbl_exit_interp,
+        exit_frame_done: lbl_exit_frame_done,
+        clone_slot: lbl_stub_clone,
+        drop_slot: lbl_stub_drop,
+    };
     let mut list_end = 0;
     let mut deferred_assert = None;
     let mut deferred_test = None;
@@ -1482,7 +1523,7 @@ fn emit_method_code(
         if let Some(ucall) = virtual_user_calls.get(&ip) {
             if let Some(query) = &ucall.property_query {
                 let miss = a.label();
-                let result = query.emit(&mut a, vm, ucall, miss);
+                let result = query.emit(&mut a, vm, ucall, literals, miss);
                 result.publish(&mut a, abi, &op_labels, &mut slow_sites, lbl_stub_drop);
                 a.b(op_labels[ucall.do_ip + 1]);
                 a.bind(miss);
@@ -1846,193 +1887,22 @@ fn emit_method_code(
             }
 
             Opcode::Jmp => {
-                let target = op.jmp as usize;
-                if target < ops.len() {
-                    if target <= ip {
-                        let slow_target = make_slow(&mut a, &mut slow_sites, target, target + 1);
-                        a.subs_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
-                        if mode.is_frameless() {
-                            a.b_cond(Cond::Eq, slow_target);
-                            a.b(op_labels[target]);
-                        } else {
-                            let lbl_timeout = a.label();
-                            a.b_cond(Cond::Eq, lbl_timeout);
-                            a.b(op_labels[target]);
-                            a.bind(lbl_timeout);
-                            a.mov_imm64(RET0, target as u64);
-                            a.b(lbl_exit_interp);
-                        }
-                    } else {
-                        a.b(op_labels[target]);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.jump(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
             Opcode::JmpZ | Opcode::JmpNz => {
-                let target = op.jmp as usize;
-                if target < ops.len() && is_readable_op(op.op1) {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let lbl_taken = a.label();
-                    let lbl_not_taken = a.label();
-                    let jump_if_true = op.code == Opcode::JmpNz;
-                    emit_truth_branch(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op1,
-                        if jump_if_true {
-                            lbl_taken
-                        } else {
-                            lbl_not_taken
-                        },
-                        if jump_if_true {
-                            lbl_not_taken
-                        } else {
-                            lbl_taken
-                        },
-                        slow,
-                        lbl_stub_drop,
-                    );
-                    a.bind(lbl_taken);
-                    if target <= ip {
-                        a.subs_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
-                        if mode.is_frameless() {
-                            let slow_target =
-                                make_slow(&mut a, &mut slow_sites, target, target + 1);
-                            a.b_cond(Cond::Eq, slow_target);
-                            a.b(op_labels[target]);
-                        } else {
-                            let lbl_timeout = a.label();
-                            a.b_cond(Cond::Eq, lbl_timeout);
-                            a.b(op_labels[target]);
-                            a.bind(lbl_timeout);
-                            a.mov_imm64(RET0, target as u64);
-                            a.b(lbl_exit_interp);
-                        }
-                    } else {
-                        a.b(op_labels[target]);
-                    }
-                    a.bind(lbl_not_taken);
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.conditional(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
             Opcode::JmpZEx | Opcode::JmpNzEx => {
-                let target = op.jmp as usize;
-                if target < ops.len()
-                    && target > ip
-                    && let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let lbl_true = a.label();
-                    let lbl_false = a.label();
-                    emit_truth_branch(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op1,
-                        lbl_true,
-                        lbl_false,
-                        slow,
-                        lbl_stub_drop,
-                    );
-                    let jump_if_true = op.code == Opcode::JmpNzEx;
-                    let lbl_fall = a.label();
-                    a.bind(lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                    if jump_if_true {
-                        a.b(op_labels[target]);
-                    } else {
-                        a.b(lbl_fall);
-                    }
-                    a.bind(lbl_false);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                    if !jump_if_true {
-                        a.b(op_labels[target]);
-                    }
-                    a.bind(lbl_fall);
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.short_circuit(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
             Opcode::Bool | Opcode::BoolNot => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let lbl_true = a.label();
-                    let lbl_false = a.label();
-                    let lbl_done = a.label();
-                    emit_truth_branch(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op1,
-                        lbl_true,
-                        lbl_false,
-                        slow,
-                        lbl_stub_drop,
-                    );
-                    let invert = op.code == Opcode::BoolNot;
-                    a.bind(lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, !invert);
-                    a.b(lbl_done);
-                    a.bind(lbl_false);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, invert);
-                    a.bind(lbl_done);
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.boolean(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
@@ -3044,8 +2914,7 @@ fn emit_method_code(
                 let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
                 let rhs_op = ops[ip + 1].op1;
                 // A set hook's write to its own backed property bypasses the
-                // hook. Require the exact declaring class at runtime so an
-                // override cannot change the backing slot or its type.
+                // hook. A subclass must inherit the same property metadata.
                 let backing_write = matches!((&func.hook, op.op2),
                     (Some((name, true)), Operand::Const(ci))
                         if matches!(literals.get(ci as usize), Some(Zval::Str(prop)) if name == prop)
@@ -3068,10 +2937,14 @@ fn emit_method_code(
                     let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 2);
                     a.cbz(MJ_THIS_PROPS, slow);
                     if backing_write {
-                        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
-                        a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                        a.cmp_u32(MJ_SCR0, scope_id.unwrap(), MJ_SCR1);
-                        a.b_cond(Cond::Ne, slow);
+                        properties::guard_backing_write(
+                            &mut a,
+                            abi,
+                            scope_id.unwrap(),
+                            expected_this_ce,
+                            prop_slot,
+                            slow,
+                        );
                     }
                     if let Operand::Tmp(dst) = op.result {
                         // Reading a TMP transfers its owner and clears the slot.
@@ -4173,178 +4046,11 @@ fn emit_method_code(
             }
 
             Opcode::IsIdentical | Opcode::IsNotIdentical => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    let fuse_branch = op.ext == FUSE_NEXT_BRANCH
-                        && ops.get(ip + 1).is_some_and(|b| {
-                            matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
-                                && b.op1 == op.result
-                                && (b.jmp as usize) < ops.len()
-                                && (b.jmp as usize) > ip + 1
-                        });
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(s1) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s1, slow);
-                    }
-                    if let Operand::Tmp(s2) = op.op2 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s2, slow);
-                    }
-
-                    let lbl_eq = a.label();
-                    let lbl_ne = a.label();
-                    // Against [] identity depends only on the live element count.
-                    // A CV may hold a reference. Consuming a temporary must
-                    // leave another array owner to retain its elements.
-                    if let (value, Operand::Const(k)) | (Operand::Const(k), value) =
-                        (op.op1, op.op2)
-                        && matches!(&literals[k as usize], Zval::Arr(arr) if arr.is_empty())
-                        && matches!(value, Operand::Cv(_) | Operand::Tmp(_))
-                    {
-                        emit_operand_ptr(&mut a, value, ARG0);
-                        a.mov_imm64(ARG1, u64::from(matches!(value, Operand::Tmp(_))));
-                        a.call_abs(
-                            CALL_TMP,
-                            super::abi::jit_empty_array_identity as *const () as usize,
-                        );
-                        a.cmp_imm(RET0, 2);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cbnz(RET0, lbl_eq);
-                        a.b(lbl_ne);
-                    } else {
-                        emit_strict_identity(
-                            &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
-                        );
-                    }
-
-                    let invert = op.code == Opcode::IsNotIdentical;
-                    if fuse_branch {
-                        let branch = &ops[ip + 1];
-                        let target = branch.jmp as usize;
-                        let jump_on_eq = (branch.code == Opcode::JmpNz) ^ invert;
-                        let lbl_done = a.label();
-                        a.bind(lbl_eq);
-                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                        if jump_on_eq {
-                            a.b(op_labels[target]);
-                        } else {
-                            a.b(lbl_done);
-                        }
-                        a.bind(lbl_ne);
-                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                        if !jump_on_eq {
-                            a.b(op_labels[target]);
-                        }
-                        a.bind(lbl_done);
-                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
-                        ip += 2;
-                        continue;
-                    } else {
-                        let lbl_done = a.label();
-                        a.bind(lbl_eq);
-                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, !invert);
-                        a.b(lbl_done);
-                        a.bind(lbl_ne);
-                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, invert);
-                        a.bind(lbl_done);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
+                ip = scalar_ops.identity(&mut a, &mut slow_sites, ip);
             }
 
             Opcode::IsSmaller | Opcode::IsSmallerOrEqual | Opcode::IsEqual | Opcode::IsNotEqual => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    let fuse_branch = op.ext == FUSE_NEXT_BRANCH
-                        && ops.get(ip + 1).is_some_and(|b| {
-                            matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
-                                && b.op1 == op.result
-                                && (b.jmp as usize) < ops.len()
-                                && (b.jmp as usize) > ip + 1
-                        });
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let yes = a.label();
-                    let no = a.label();
-                    emit_loose_comparison(&mut a, abi, literals, op, yes, no, slow);
-                    // A numeric literal rules out string pairs. On either
-                    // success edge the other operand needs no drop.
-                    let numeric_tmp = match (op.op1, op.op2) {
-                        (Operand::Tmp(t), Operand::Const(i))
-                        | (Operand::Const(i), Operand::Tmp(t))
-                            if matches!(literals[i as usize], Zval::Long(_) | Zval::Double(_)) =>
-                        {
-                            Some(t)
-                        }
-                        _ => None,
-                    };
-                    let done = a.label();
-                    for (label, value) in [(no, false), (yes, true)] {
-                        a.bind(label);
-                        if let Some(t) = numeric_tmp {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        } else {
-                            emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                        }
-                        if fuse_branch {
-                            let branch = &ops[ip + 1];
-                            if value == (branch.code == Opcode::JmpNz) {
-                                a.b(op_labels[branch.jmp as usize]);
-                                continue;
-                            }
-                        } else {
-                            emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, value);
-                        }
-                        if !value {
-                            a.b(done);
-                        }
-                    }
-                    a.bind(done);
-                    if fuse_branch {
-                        bind_fused_interior(
-                            &mut a,
-                            mode,
-                            &mut slow_sites,
-                            &op_labels,
-                            ip + 1..ip + 2,
-                        );
-                        ip += 2;
-                        continue;
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
+                ip = scalar_ops.compare(&mut a, &mut slow_sites, ip);
             }
 
             Opcode::Add
@@ -4356,197 +4062,12 @@ fn emit_method_code(
             | Opcode::BwAnd
             | Opcode::BwOr
             | Opcode::BwXor => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let float_kind = match op.code {
-                        Opcode::Add => Some(0u64),
-                        Opcode::Sub => Some(1u64),
-                        Opcode::Mul => Some(2u64),
-                        _ => None,
-                    };
-                    let lbl_num_fallback = if float_kind.is_some() {
-                        a.label()
-                    } else {
-                        slow
-                    };
-                    let lbl_arith_done = a.label();
-                    emit_load_long_or_slow(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op1,
-                        MJ_SCR0,
-                        MJ_SCR3,
-                        lbl_num_fallback,
-                    );
-                    emit_load_long_or_slow(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op2,
-                        MJ_SCR1,
-                        MJ_SCR3,
-                        lbl_num_fallback,
-                    );
-                    match op.code {
-                        Opcode::Add => {
-                            a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                            a.b_cond(Cond::Vs, lbl_num_fallback);
-                        }
-                        Opcode::Sub => {
-                            a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                            a.b_cond(Cond::Vs, lbl_num_fallback);
-                        }
-                        Opcode::Mul => {
-                            a.mul_checked(
-                                MJ_SCR2,
-                                MJ_SCR0,
-                                MJ_SCR1,
-                                MJ_SCR3,
-                                MJ_SCR4,
-                                MJ_SCR5,
-                                lbl_num_fallback,
-                            );
-                        }
-                        Opcode::Mod => {
-                            a.smod_checked(MJ_SCR0, MJ_SCR0, MJ_SCR1, MJ_SCR2, lbl_num_fallback);
-                            a.mov(MJ_SCR2, MJ_SCR0);
-                        }
-                        Opcode::Sl | Opcode::Sr => {
-                            // Native shifts mask the count. Leave negative and
-                            // oversized counts to PHP's shift handler.
-                            a.cmp_imm(MJ_SCR1, 64);
-                            a.b_cond(Cond::Hs, slow);
-                            if op.code == Opcode::Sl {
-                                a.lslv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                            } else {
-                                a.asrv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                            }
-                        }
-                        Opcode::BwAnd => a.and(MJ_SCR2, MJ_SCR0, MJ_SCR1),
-                        Opcode::BwOr => a.orr(MJ_SCR2, MJ_SCR0, MJ_SCR1),
-                        _ => a.eor(MJ_SCR2, MJ_SCR0, MJ_SCR1),
-                    }
-                    if let Operand::Tmp(t) = op.op1
-                        && t != dst
-                    {
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    }
-                    if let Operand::Tmp(t) = op.op2
-                        && t != dst
-                    {
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    }
-                    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                    a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
-                    if let Some(fk) = float_kind {
-                        a.b(lbl_arith_done);
-                        a.bind(lbl_num_fallback);
-                        emit_operand_ptr(&mut a, op.op1, ARG0);
-                        emit_operand_ptr(&mut a, op.op2, ARG1);
-                        a.mov_imm64(ARG2, fk);
-                        // The destination is scalar or reuses a consumed
-                        // temporary. The helper can publish directly into it.
-                        a.slot_addr(ARG3, MJ_SLOTS, dst);
-                        let operands = u64::from(matches!(op.op1, Operand::Cv(_)))
-                            | (u64::from(matches!(op.op2, Operand::Cv(_))) << 1)
-                            | (u64::from(matches!(op.op1, Operand::Tmp(_))) << 2)
-                            | (u64::from(matches!(op.op2, Operand::Tmp(_))) << 3)
-                            | (u64::from(
-                                op.code == Opcode::Add && fresh_array_lhs(ops, ip, &jump_targets),
-                            ) << 4);
-                        a.mov_imm64(ARG4, operands);
-                        a.mov(ARG5, MJ_VM);
-                        a.call_abs(CALL_TMP, jit_binary_arith as *const () as usize);
-                        a.cbz(RET0, slow);
-                        if op.code == Opcode::Add {
-                            let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                            a.cmp_imm(RET0, 2);
-                            a.b_cond(Cond::Eq, exit);
-                        }
-                        if let Operand::Tmp(t) = op.op1
-                            && t != dst
-                        {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if let Operand::Tmp(t) = op.op2
-                            && t != dst
-                        {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        a.bind(lbl_arith_done);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.binary(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
             Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
-                if let Operand::Cv(cv) = op.op1 {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if let Operand::Tmp(dst) = op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let check_ref = op.result.is_unused().then(|| a.label());
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
-                    a.b_cond(Cond::Ne, check_ref.unwrap_or(slow));
-                    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                    let is_inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
-                    if is_inc {
-                        a.adds_imm(MJ_SCR1, MJ_SCR0, 1);
-                    } else {
-                        a.subs_imm(MJ_SCR1, MJ_SCR0, 1);
-                    }
-                    a.b_cond(Cond::Vs, slow);
-                    a.mov_imm64(MJ_SCR2, abi.raw_long_tag_word);
-                    a.stp_slot(MJ_SCR2, MJ_SCR1, MJ_SLOTS, cv, MJ_SCR3);
-                    if let Operand::Tmp(dst) = op.result {
-                        let res = if matches!(op.code, Opcode::PostInc | Opcode::PostDec) {
-                            MJ_SCR0
-                        } else {
-                            MJ_SCR1
-                        };
-                        a.stp_slot(MJ_SCR2, res, MJ_SLOTS, dst, MJ_SCR3);
-                    }
-                    if let Some(check_ref) = check_ref {
-                        let done = a.label();
-                        a.b(done);
-                        a.bind(check_ref);
-                        a.slot_addr(ARG0, MJ_SLOTS, cv);
-                        a.mov_imm64(ARG1, if is_inc { 1 } else { u64::MAX });
-                        a.call_abs(CALL_TMP, jit_step_ref_long as *const () as usize);
-                        a.cbz(RET0, slow);
-                        a.bind(done);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.step(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 
@@ -4560,26 +4081,7 @@ fn emit_method_code(
                         _ => false,
                     } =>
             {
-                // CVs and temporaries share the slot array. Keep self-append
-                // on the normal path so the helper can borrow distinct slots.
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                // References and conversions should go straight to the VM.
-                for operand in [op.op1, op.op2] {
-                    if let Operand::Cv(i) | Operand::Tmp(i) = operand {
-                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
-                        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-                        a.b_cond(Cond::Hs, slow);
-                    }
-                }
-                a.slot_addr(ARG0, MJ_SLOTS, cv);
-                emit_operand_ptr(&mut a, op.op2, ARG1);
-                let helper = if matches!(op.op2, Operand::Tmp(_)) {
-                    jit_append_string_tmp as *const ()
-                } else {
-                    jit_append_string as *const ()
-                };
-                a.call_abs(CALL_TMP, helper as usize);
-                a.cbz(RET0, slow);
+                scalar_ops.append(&mut a, &mut slow_sites, ip, cv);
                 ip += 1;
             }
 
@@ -4589,23 +4091,7 @@ fn emit_method_code(
                     && let Operand::Cv(cv) = op.op1
                     && is_readable_op(op.op2) =>
             {
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
-                a.b_cond(Cond::Ne, slow);
-                emit_load_long_or_slow(&mut a, abi, literals, op.op2, MJ_SCR1, MJ_SCR3, slow);
-                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                if op.ext == Opcode::Add as u32 {
-                    a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                } else {
-                    a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                }
-                a.b_cond(Cond::Vs, slow);
-                if let Operand::Tmp(t) = op.op2 {
-                    emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                }
-                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, cv, MJ_SCR3);
+                scalar_ops.update(&mut a, &mut slow_sites, ip, cv);
                 ip += 1;
             }
 
@@ -4872,190 +4358,13 @@ fn emit_method_code(
             }
 
             Opcode::CaseStrict | Opcode::Case => {
-                if mode.is_frameless()
-                    && op.code == Opcode::CaseStrict
-                    && oa.case_dispatch.has_site(ip)
-                    && let Some(end) = emit_string_match(
-                        &mut a,
-                        abi,
-                        oa,
-                        ip,
-                        &jump_targets,
-                        &op_labels,
-                        &mut slow_sites,
-                    )
-                {
-                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..end);
-                    ip = end;
-                    continue;
-                }
-                // 1. Multi-arm jump table (`CaseDispatch`) in Framed mode
-                if op.code == Opcode::CaseStrict
-                    && !mode.is_frameless()
-                    && oa.case_dispatch.has_site(ip)
-                    && ip + 1 < ops.len()
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.mov_imm64(ARG0, (oa as *const OpArray) as u64);
-                    a.mov_imm64(ARG1, ip as u64);
-                    emit_operand_ptr(&mut a, op.op1, ARG2);
-                    a.call_abs(CALL_TMP, jit_case_dispatch as *const () as usize);
-                    a.mov_imm64(MJ_SCR3, usize::MAX as u64);
-                    a.cmp(RET0, MJ_SCR3);
-                    a.b_cond(Cond::Eq, slow);
-                    a.b(lbl_dispatch_ip);
-                    ip += 1;
-                } else if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    // 2. Single-arm `CaseStrict` (strict `===`, e.g. `match (true)` in Laravel!)
-                    //    or `Case` (loose `==` when both operands share scalar/string type, e.g. WordPress `switch`!).
-                    //    Note: `Case` / `CaseStrict` RETAINS `op.op1` (subject) and ONLY consumes `op.op2` if Tmp!
-                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
-                        b.code == Opcode::JmpNz
-                            && b.op1 == op.result
-                            && (b.jmp as usize) < ops.len()
-                            && (b.jmp as usize) > ip + 1
-                    });
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(s2) = op.op2 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s2, slow);
-                    }
-                    let lbl_eq = a.label();
-                    let lbl_ne = a.label();
-                    if op.code == Opcode::CaseStrict {
-                        emit_strict_identity(
-                            &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
-                        );
-                    } else {
-                        emit_loose_comparison(&mut a, abi, literals, op, lbl_eq, lbl_ne, slow);
-                    }
-                    if fuse_branch {
-                        let target = ops[ip + 1].jmp as usize;
-                        let lbl_done = a.label();
-                        a.bind(lbl_eq);
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        a.b(op_labels[target]);
-                        a.bind(lbl_ne);
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        a.bind(lbl_done);
-                        bind_fused_interior(
-                            &mut a,
-                            mode,
-                            &mut slow_sites,
-                            &op_labels,
-                            ip + 1..ip + 2,
-                        );
-                        ip += 2;
-                        continue;
-                    } else {
-                        let lbl_done = a.label();
-                        a.bind(lbl_eq);
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                        a.b(lbl_done);
-                        a.bind(lbl_ne);
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                        a.bind(lbl_done);
-                        ip += 1;
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                    ip += 1;
-                }
+                ip = scalar_ops.case(&mut a, &mut slow_sites, ip);
             }
 
             Opcode::Coalesce | Opcode::JmpSet
                 if (op.jmp as usize) > ip && (op.jmp as usize) < ops.len() =>
             {
-                if let Operand::Tmp(dst) = op.result
-                    && let Operand::Cv(src) | Operand::Tmp(src) = op.op1
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    let fallback = a.label();
-                    if op.code == Opcode::JmpSet {
-                        // Unlike ??, ?: must warn on an undefined local.
-                        let taken = a.label();
-                        emit_slot_truth_branch(&mut a, abi, src, None, taken, fallback, slow);
-                        a.bind(taken);
-                    } else {
-                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                        a.b_cond(Cond::Eq, fallback);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
-                        a.b_cond(Cond::Eq, fallback);
-                    }
-                    // Forward the original value, including a reused TMP slot.
-                    if op.op1 != op.result {
-                        emit_read_owned_value(
-                            &mut a,
-                            abi,
-                            literals,
-                            op.op1,
-                            RET0,
-                            RET1,
-                            lbl_stub_clone,
-                        );
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                    }
-                    a.b(op_labels[op.jmp as usize]);
-                    a.bind(fallback);
-                    if let Operand::Tmp(t) = op.op1 {
-                        if op.code == Opcode::JmpSet {
-                            // Both "" and "0" are false and can own storage.
-                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                        }
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                scalar_ops.forward(&mut a, &mut slow_sites, ip);
                 ip += 1;
             }
 

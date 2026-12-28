@@ -545,6 +545,53 @@ pub(super) fn emit_resolve_cv_obj_props(
     a.str(MJ_SCR2, SP, OFF_CV_PROPS);
 }
 
+/// An inherited setter can write its backing slot only when the observed
+/// subclass shares the declaration, including its type and hook table.
+/// Keep the exact class comparison at runtime for later polymorphic calls.
+pub(super) fn guard_backing_write(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    scope: ClassId,
+    observed: Option<ClassId>,
+    slot: usize,
+    slow: Label,
+) {
+    a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+    a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+    if let Some(child) = observed.filter(|&id| id != scope)
+        && inherits_backing_slot(scope, child, slot)
+    {
+        let ready = a.label();
+        a.cmp_u32(MJ_SCR0, child, MJ_SCR1);
+        a.b_cond(Cond::Eq, ready);
+        a.cmp_u32(MJ_SCR0, scope, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow);
+        a.bind(ready);
+    } else {
+        a.cmp_u32(MJ_SCR0, scope, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow);
+    }
+}
+
+fn inherits_backing_slot(scope: ClassId, child: ClassId, slot: usize) -> bool {
+    let parent = crate::class::class_by_id(scope);
+    let receiver = crate::class::class_by_id(child);
+    !receiver.has_internal_property_handlers
+        && parent
+            .slots
+            .get(slot)
+            .zip(receiver.slots.get(slot))
+            .is_some_and(|(decl, actual)| {
+                decl.ce == scope
+                    && decl.hooks[1].is_some()
+                    && crate::class::PropInfoRef::ptr_eq(decl, actual)
+                    && receiver
+                        .props
+                        .get(&decl.name)
+                        .is_some_and(|p| crate::class::PropInfoRef::ptr_eq(decl, p))
+            })
+}
+
 pub(super) fn emit_guard_obj_slot_writable(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -603,4 +650,41 @@ pub(super) fn emit_clone_defined_prop_to_slot(
     a.bind(lbl_store);
     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
     a.bind(done);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unchanged_inherited_setter_shares_the_backing_slot() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class ParentBox {
+                public int $value { set { $this->value = $value + 1; } }
+            }
+            class ChildBox extends ParentBox {}
+            class ChangedBox extends ParentBox {
+                public int $value { set { $this->value = $value + 2; } }
+            }
+            $c = new ChildBox;
+            for ($i=0; $i<160; ++$i) $c->value = $i;
+            $d = new ChangedBox;
+            $d->value = 8;
+            echo $c->value, ':', $d->value;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"160:10");
+        let parent = vm.classes[b"parentbox".as_slice()].id;
+        let child = vm.classes[b"childbox".as_slice()].id;
+        let changed = vm.classes[b"changedbox".as_slice()].id;
+        assert!(inherits_backing_slot(parent, child, 0));
+        assert!(!inherits_backing_slot(parent, changed, 0));
+    }
 }

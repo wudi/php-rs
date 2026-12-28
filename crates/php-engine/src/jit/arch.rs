@@ -4,9 +4,85 @@
 //! ABI registers, call targets and stack layouts for all native tiers.
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) use super::asm_arm64::{Assembler, Cond, FReg, Label, Reg};
+pub(crate) use super::asm_arm64::{Assembler, Code, Cond, FReg, Label, Reg};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use super::asm_x86_64::{Assembler, Cond, FReg, Label, Reg};
+pub(crate) use super::asm_x86_64::{Assembler, Code, Cond, FReg, Label, Reg};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn pthread_jit_write_protect_np(enabled: libc::c_int);
+    fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+}
+
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn __clear_cache(start: *mut libc::c_void, end: *mut libc::c_void);
+}
+
+/// The arena can reuse addresses after a request. On macOS x86_64, publish
+/// whole pages with an explicit write-to-execute transition so translated
+/// code never observes a partially rewritten block. No live entry shares a
+/// page with a later emission, even when a protection change fails.
+impl Code {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub(super) fn alignment() -> usize {
+        static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| {
+            // SAFETY: sysconf takes a system configuration selector.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(page)
+                .ok()
+                .filter(|n| n.is_power_of_two())
+                .unwrap_or(16384)
+        })
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(super) fn alignment() -> usize {
+        16
+    }
+
+    pub(super) fn mapping() -> (libc::c_int, libc::c_int) {
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        let prot = prot | libc::PROT_EXEC;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let flags = flags | libc::MAP_JIT;
+        (prot, flags)
+    }
+
+    /// # Safety
+    /// The destination is an exclusive, aligned arena range covering bytes.
+    /// It contains no live entry and cannot overlap the source.
+    pub(super) unsafe fn publish(dst: *mut u8, bytes: &[u8]) -> Option<()> {
+        let len = bytes.len();
+        // SAFETY: the arena reserves this range until the last owner retires.
+        unsafe {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(0);
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            if libc::mprotect(dst.cast(), len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                return None;
+            }
+
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len);
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(dst.cast(), len);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            if libc::mprotect(dst.cast(), len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                return None;
+            }
+            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+            __clear_cache(dst.cast(), dst.add(len).cast());
+        }
+        Some(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {

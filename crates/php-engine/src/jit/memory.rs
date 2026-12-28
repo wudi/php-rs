@@ -8,23 +8,9 @@ use std::cell::RefCell;
 use std::ptr;
 use std::rc::Rc;
 
-#[cfg(target_arch = "aarch64")]
-pub(super) use super::asm_arm64::Code;
-#[cfg(target_arch = "x86_64")]
-pub(super) use super::asm_x86_64::Code;
+pub(super) use super::arch::Code;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per executable slab
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-unsafe extern "C" {
-    fn pthread_jit_write_protect_np(enabled: libc::c_int);
-    fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
-}
-
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
-unsafe extern "C" {
-    fn __clear_cache(start: *mut libc::c_void, end: *mut libc::c_void);
-}
 
 struct CodeSlab {
     base: *mut u8,
@@ -34,16 +20,7 @@ struct CodeSlab {
 
 impl CodeSlab {
     fn allocate(len: usize) -> Option<Self> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let (prot, flags) = (
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-        );
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let (prot, flags) = (
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-        );
+        let (prot, flags) = Code::mapping();
         let ptr = unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) };
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
@@ -90,8 +67,8 @@ impl CodeArena {
         if max_len == 0 {
             return None;
         }
-        // Align every entry point to 16 bytes for optimal instruction fetch alignment.
-        let aligned_len = max_len.next_multiple_of(16);
+        let alignment = Code::alignment();
+        let aligned_len = max_len.next_multiple_of(alignment);
         while let Some(slab) = self.slabs.get(self.current) {
             if slab.len - slab.used >= aligned_len {
                 break;
@@ -99,7 +76,9 @@ impl CodeArena {
             self.current += 1;
         }
         if self.current == self.slabs.len() {
-            let len = aligned_len.max(CHUNK_SIZE).next_multiple_of(16384);
+            let len = aligned_len
+                .max(CHUNK_SIZE)
+                .next_multiple_of(alignment.max(16384));
             if len > MAX_ARENA_BYTES - self.total_bytes {
                 return None;
             }
@@ -114,27 +93,11 @@ impl CodeArena {
         let bytes = code.link(dst.addr())?;
         let byte_len = bytes.len();
         assert!(byte_len <= max_len);
-        slab.used += byte_len.next_multiple_of(16);
+        slab.used += byte_len.next_multiple_of(alignment);
 
-        unsafe {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            pthread_jit_write_protect_np(0);
-
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, byte_len);
-
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            {
-                pthread_jit_write_protect_np(1);
-                sys_icache_invalidate(dst.cast::<libc::c_void>(), byte_len);
-            }
-            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
-            {
-                __clear_cache(
-                    dst.cast::<libc::c_void>(),
-                    dst.add(byte_len).cast::<libc::c_void>(),
-                );
-            }
-        }
+        // SAFETY: this aligned range belongs to the current thread's slab
+        // and is disjoint from all entries still covered by a code lease.
+        unsafe { Code::publish(dst, &bytes)? };
         Some((dst as *const u8, byte_len))
     }
 }
@@ -204,6 +167,25 @@ mod tests {
         let mut a = super::super::arch::Assembler::new();
         a.ret();
         emit_code(a.finish().unwrap()).unwrap().0
+    }
+
+    #[test]
+    fn recycled_entries_execute_the_new_body() {
+        use crate::jit::arch::{Assembler, RET0};
+
+        let mut address = None;
+        for value in 1..=64 {
+            let _owner = acquire();
+            let mut a = Assembler::new();
+            a.mov_imm64(RET0, value);
+            a.ret();
+            let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+            assert_eq!(*address.get_or_insert(entry), entry);
+            // SAFETY: the leaf returns one integer in the ABI result register.
+            // Its lease remains live until after the call.
+            let run: extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+            assert_eq!(run(), value);
+        }
     }
 
     #[test]

@@ -142,7 +142,33 @@ impl Iteration<'_, '_> {
             emit_fe_key_assignment(a, abi, ops, ip, op_labels, None);
             return None;
         }
+        let next = ip + 1 + usize::from(assignment.is_some());
+        let leaf = self
+            .inlined_leaf_calls
+            .get(&next)
+            .filter(|leaf| leaf.max_slots <= 128 && ops[next].code == Opcode::InitMethodCall);
+        let check_leaf = leaf.is_some();
         let mut checked_leaf = None;
+        if let Some((tmp, cv)) = pair
+            && leaf.is_some_and(|l| l.receiver == super::UserCallReceiver::Cv(dst))
+        {
+            let checked = a.label();
+            checked_leaf = Some((next, checked));
+            Pair {
+                tmp,
+                cv,
+                assign: op_labels[ip + 1],
+                next: op_labels[next],
+            }
+            .emit_receiver_fetch(
+                a,
+                iter,
+                dst,
+                checked,
+                op_labels[op.jmp as usize],
+                slow,
+            );
+        }
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
 
@@ -159,14 +185,6 @@ impl Iteration<'_, '_> {
         } else {
             a.mov_imm64(ARG2, iter as u64);
             a.mov_imm64(ARG3, dst as u64);
-            let next = ip + 1 + usize::from(assignment.is_some());
-            let check_leaf = ops
-                .get(next)
-                .is_some_and(|op| op.code == Opcode::InitMethodCall)
-                && self
-                    .inlined_leaf_calls
-                    .get(&next)
-                    .is_some_and(|leaf| leaf.max_slots <= 128);
             let helper = if let Some((key, cv)) = pair {
                 a.mov_imm64(ARG4, key as u64);
                 a.mov_imm64(ARG5, cv as u64);
@@ -189,7 +207,7 @@ impl Iteration<'_, '_> {
                 }
             };
             a.call_abs(CALL_TMP, helper as usize);
-            if check_leaf {
+            if check_leaf && checked_leaf.is_none() {
                 checked_leaf = Some((next, a.label()));
             }
             if pair.is_some() {
