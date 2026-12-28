@@ -20,6 +20,8 @@ const SPL_ARRAY_USE_OTHER: i64 = 0x0200_0000;
 const SPL_ARRAY_INT_MASK: i64 = 0xFFFF_0000;
 const SPL_ARRAY_CLONE_MASK: i64 = 0x0100_FFFF;
 
+const DEFAULT_ITERATOR: &str = "ArrayIterator";
+
 pub struct SplArrayData {
     pub(crate) storage: ArrayHandle,
     /// `intern->array` when it holds an object: with `SPL_ARRAY_USE_OTHER` the
@@ -27,7 +29,7 @@ pub struct SplArrayData {
     /// the store (`SPL_ARRAY_IS_SELF` means this object itself).
     back: Option<ZObj>,
     flags: i64,
-    iterator_class: Rc<str>,
+    iterator_class: Option<Rc<str>>,
     cursor: Cursor,
     /// `nApplyCount`: writes are prohibited while a sort is running
     sorting: u32,
@@ -48,24 +50,20 @@ impl SplArrayData {
         }
     }
 
-    fn new(storage: ArrayHandle, flags: i64, iterator_class: &str) -> Self {
-        Self {
-            storage,
-            back: None,
-            flags,
-            iterator_class: Rc::from(iterator_class),
-            cursor: Cursor::default(),
-            sorting: 0,
-        }
+    fn set_iterator_class(&mut self, name: &str) {
+        self.iterator_class = (name != DEFAULT_ITERATOR).then(|| Rc::from(name));
     }
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(SplArrayData::new(
-        ArrayHandle::new(ZArray::new()),
-        0,
-        "ArrayIterator",
-    )))
+    Extra::Native(Box::new(SplArrayData {
+        storage: ArrayHandle::new(ZArray::new()),
+        back: None,
+        flags: 0,
+        iterator_class: None,
+        cursor: Cursor::default(),
+        sorting: 0,
+    }))
 }
 
 pub fn with_data<R>(o: &ZObj, f: impl FnOnce(&mut SplArrayData) -> R) -> Option<R> {
@@ -576,33 +574,48 @@ pub(crate) fn try_fetch_array(
         if !d.cursor.initialized {
             return None;
         }
-        let read = |a: &ZArray| a.cursor_entry(d.cursor.pos.get(), !*first, need_key);
-        let (pos, entry) = if let Some(a) = d.direct_array() {
-            read(a)
-        } else {
-            let owner = d.back.as_ref()?;
-            if d.flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
-                || owner.gc_idx.get() == 0
-                || ZObj::ptr_eq(o, owner)
-            {
-                return None;
-            }
-            // Rewind registered this position for compaction and deletion.
-            // Leave registration after a store change to set_position.
-            with_data(owner, |root| {
-                if !d.cursor.bound_to(&root.cursor) {
-                    return None;
-                }
-                root.direct_array().map(read)
-            })??
+        let position = d.cursor.pos.get();
+        let (pos, entry) = match d.direct_array() {
+            Some(a) => a.cursor_entry(position, !*first, need_key),
+            None => fetch_view(o, d, position, !*first, need_key)?,
         };
         // Rewind already positioned the first entry. A read may skip a
         // hole, but only an advance changes the object's shared cursor.
         if !*first {
-            d.cursor.move_to(pos);
+            d.cursor.pos.set(pos);
+        } else {
+            *first = false;
         }
-        *first = false;
         Some(entry)
+    })?
+}
+
+/// A view needs a second native borrow and a live cursor registration.
+/// Keep those checks out of the direct iterator's per-bucket path.
+#[inline(never)]
+fn fetch_view(
+    o: &ZObj,
+    view: &SplArrayData,
+    position: usize,
+    advance: bool,
+    need_key: bool,
+) -> Option<(usize, Option<(Zval, Zval)>)> {
+    let owner = view.back.as_ref()?;
+    if view.flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
+        || owner.gc_idx.get() == 0
+        || ZObj::ptr_eq(o, owner)
+    {
+        return None;
+    }
+    with_data(owner, |root| {
+        // Leave registration after a store change to set_position.
+        if !view.cursor.bound_to(&root.cursor) {
+            return None;
+        }
+        Some(
+            root.direct_array()?
+                .cursor_entry(position, advance, need_key),
+        )
     })?
 }
 
@@ -1150,16 +1163,15 @@ fn overloaded_props(o: &ZObj) -> bool {
 }
 
 /// `spl_array_set_array`: install a new backing store.
-fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) {
+fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
     if sorting(o) {
         sorting_error(vm);
         return;
     }
     let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
-    let empty = ArrayHandle::new(ZArray::new());
-    let (storage, back) = match array.deref() {
+    let (storage, back) = match array {
         Zval::Arr(a) => {
-            // array.deref() is this operation's temporary owner. PHP reuses
+            // The dereferenced argument is our temporary owner. PHP reuses
             // only an otherwise unique argument table; shared input is duped.
             let storage = if ArrayHandle::strong_count(&a) == 2 {
                 a
@@ -1191,6 +1203,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
             if vm.exception.is_some() || vm.bailout || vm.is_exiting() {
                 return;
             }
+            let empty = ArrayHandle::new(ZArray::new());
             if is_spl_array(&src) {
                 if just_array {
                     ar_flags = with_data(&src, |d| d.flags).unwrap_or(0) & !SPL_ARRAY_INT_MASK;
@@ -1254,14 +1267,13 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => 0,
     };
     if nargs > 2 {
-        let Some(iter_class) = parse_class_arg(vm, args, 3, "ArrayIterator") else {
+        let Some(iter_class) = parse_class_arg(vm, args, 3, DEFAULT_ITERATOR) else {
             return Zval::Null;
         };
-        with_data(&o, |d| d.iterator_class = Rc::from(iter_class.as_str()));
+        with_data(&o, |d| d.set_iterator_class(&iter_class));
     }
-    let array = args.at(0);
     // just_array: inherit the flags of a passed ArrayObject/ArrayIterator
-    set_array(vm, &o, &array, flags, nargs == 1);
+    set_array(vm, &o, arg(args, 0), flags, nargs == 1);
     Zval::Null
 }
 
@@ -1643,7 +1655,7 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             with_data(&o, |d| {
                 d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
             });
-            set_array(vm, &o, &arr, 0, true);
+            set_array(vm, &o, arr.deref(), 0, true);
             if u.peek() != b';' {
                 break 'parse;
             }
@@ -1688,12 +1700,11 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     });
     a.push(Zval::Arr(ArrayHandle::new(vm.object_std_props(&o, false))));
     a.push(
-        match with_data(&o, |d| d.iterator_class.clone())
-            .unwrap_or_else(|| Rc::from("ArrayIterator"))
-        {
-            c if c.as_ref() == "ArrayIterator" => Zval::Null,
-            c => Zval::Str(ZStr::new(c.as_bytes().to_vec())),
-        },
+        with_data(&o, |d| d.iterator_class.clone())
+            .flatten()
+            .map_or(Zval::Null, |name| {
+                Zval::Str(ZStr::from_slice(name.as_bytes()))
+            }),
     );
     Zval::Arr(ArrayHandle::new(a))
 }
@@ -1745,7 +1756,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             );
             return Zval::Null;
         }
-        set_array(vm, &o, &storage, 0, true);
+        set_array(vm, &o, storage.deref(), 0, true);
     }
     load_members(vm, &o, &members);
     if vm.exception.is_some() {
@@ -1773,7 +1784,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         let name = String::from_utf8_lossy(ce.name.as_bytes()).into_owned();
-        with_data(&o, |d| d.iterator_class = Rc::from(name.as_str()));
+        with_data(&o, |d| d.set_iterator_class(&name));
     }
     Zval::Null
 }
@@ -1782,9 +1793,8 @@ fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let cname =
-        with_data(&o, |d| d.iterator_class.clone()).unwrap_or_else(|| Rc::from("ArrayIterator"));
-    let Some(ce) = vm.find_class(cname.as_bytes()) else {
+    let cname = with_data(&o, |d| d.iterator_class.clone()).flatten();
+    let Some(ce) = vm.find_class(cname.as_deref().unwrap_or(DEFAULT_ITERATOR).as_bytes()) else {
         return Zval::Null;
     };
     let flags = with_data(&o, |d| d.flags).unwrap_or(0);
@@ -1806,16 +1816,16 @@ fn exchange_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         sorting_error(vm);
         return Zval::Null;
     }
-    let new = args.at(0);
-    if !matches!(new.deref(), Zval::Arr(_) | Zval::Obj(_)) {
+    let new = arg(args, 0);
+    if !matches!(new, Zval::Arr(_) | Zval::Obj(_)) {
         vm.arg_type_error(
             1,
-            &format!("must be of type array, {} given", new.deref().type_name()),
+            &format!("must be of type array, {} given", new.type_name()),
         );
         return Zval::Null;
     }
     let old = store_copy(&o);
-    set_array(vm, &o, &new, 0, true);
+    set_array(vm, &o, new, 0, true);
     Zval::arr(old)
 }
 
@@ -1823,11 +1833,11 @@ fn set_iterator_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let class = match parse_class_arg(vm, args, 1, "ArrayIterator") {
+    let class = match parse_class_arg(vm, args, 1, DEFAULT_ITERATOR) {
         Some(c) => c,
         None => return Zval::Null,
     };
-    with_data(&o, |d| d.iterator_class = Rc::from(class.as_str()));
+    with_data(&o, |d| d.set_iterator_class(&class));
     Zval::Null
 }
 
@@ -1836,7 +1846,8 @@ fn get_iterator_class(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     with_data(&o, |d| {
-        Zval::Str(ZStr::new(d.iterator_class.as_bytes().to_vec()))
+        let name = d.iterator_class.as_deref().unwrap_or(DEFAULT_ITERATOR);
+        Zval::Str(ZStr::from_slice(name.as_bytes()))
     })
     .unwrap_or(Zval::Null)
 }

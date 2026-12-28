@@ -697,22 +697,34 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     if cb.is_null() {
         return Zval::Arr(a);
     }
-    // A singleton has no bulk prefix to evaluate. Even a stateless user
-    // closure can go straight from its binding to the one invocation.
-    if matches!(cb, Zval::Obj(_))
-        && a.len() == 1
-        && a.is_packed()
-        && a.used() == 1
-        && let Some(callback) = vm.closure_callback(&cb, |_| false)
-    {
-        return map_one(vm, &a, &callback);
+    // A packed by-value closure can start iterating from its binding.
+    // Only multi-row string transforms need a Call for bulk evaluation.
+    if matches!(cb, Zval::Obj(_)) && a.is_packed() {
+        let n = a.len();
+        if n != 0
+            && n == a.used()
+            && let Some(callback) =
+                vm.closure_callback(&cb, |body| n > 1 && map_bulk_transform(body))
+        {
+            if n == 1 {
+                return map_one(vm, &a, &callback);
+            }
+            return map_packed(vm, &a, &callback, n);
+        }
     }
     map_resolved(vm, &cb, a)
 }
 
+fn map_bulk_transform(body: &crate::opcode::OpArrayRef) -> bool {
+    matches!(
+        body.leaf_plan(),
+        crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+    )
+}
+
 #[inline]
 fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
-    let Some(value) = a.query_entry_at(0, |_, value| value.deref()) else {
+    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
     let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
@@ -724,14 +736,7 @@ fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
 #[inline(never)]
 fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     let mut fallback = None;
-    // Only string transforms use the bulk map evaluator. Other by-value
-    // closures already own everything needed to invoke each row.
-    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback, |body| {
-        matches!(
-            body.leaf_plan(),
-            crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
-        )
-    }) else {
+    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback, map_bulk_transform) else {
         return Zval::Null;
     };
     let n = a.len();
@@ -749,43 +754,7 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         if n == 1 {
             return map_one(vm, &a, &callback);
         }
-        let mut out = ZArray::with_capacity(n);
-        let start = if let Some(call) = callback.resolved_call() {
-            if let Some(builtin) = vm.unary_callback_builtin(call) {
-                // No PHP callbacks under the table borrow. A coercion or
-                // interrupt resumes at the first element still unprocessed.
-                let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
-                    out.push(vm.eval_unary_scalar(builtin, value).ok_or(())?);
-                    Ok(())
-                });
-                out.len()
-            } else {
-                vm.map_string_prefix(call, &a, &mut out)
-            }
-        } else {
-            0
-        };
-        if start == n {
-            return Zval::arr(out);
-        }
-        // Read each live value immediately before its callback. A pending
-        // write during suspension can leave holes in the original range.
-        let invoker = callback.invoker();
-        let mut position = start;
-        while position < n {
-            let Some((next, _, value)) = a.next_valid_entry(position, false) else {
-                break;
-            };
-            if next > n {
-                break;
-            }
-            position = next;
-            let Some(r) = invoker.invoke(vm, [value]) else {
-                return Zval::Null;
-            };
-            out.push(r);
-        }
-        return Zval::arr(out);
+        return map_packed(vm, &a, &callback, n);
     }
     let mut out = ZArray::with_capacity(n);
     let invoker = callback.invoker();
@@ -803,6 +772,51 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
             return Zval::Null;
         };
         out.set(key.clone(), r);
+    }
+    Zval::arr(out)
+}
+
+/// The output is private, packed and reserved for the entire input range.
+/// Evaluate the callback before borrowing the destination buckets.
+#[inline]
+fn append_map_result(out: &mut ZArray, value: Zval) {
+    assert!(out.push_reserved(|| value));
+}
+
+fn map_packed(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>, n: usize) -> Zval {
+    let mut out = ZArray::with_capacity(n);
+    if let Some(call) = callback.resolved_call() {
+        if let Some(builtin) = vm.unary_callback_builtin(call) {
+            // No PHP callbacks under the table borrow. A coercion or
+            // interrupt resumes at the first element still unprocessed.
+            let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
+                let result = vm.eval_unary_scalar(builtin, value).ok_or(())?;
+                append_map_result(&mut out, result);
+                Ok(())
+            });
+        } else {
+            vm.map_string_prefix(call, a, &mut out);
+        }
+    }
+    let mut position = out.len();
+    if position == n {
+        return Zval::arr(out);
+    }
+    // Read each live value immediately before its callback. A pending
+    // write during suspension can leave holes in the original range.
+    let invoker = callback.invoker();
+    while position < n {
+        let Some((next, _, value)) = a.next_valid_entry(position, false) else {
+            break;
+        };
+        if next > n {
+            break;
+        }
+        position = next;
+        let Some(r) = invoker.invoke(vm, [value]) else {
+            return Zval::Null;
+        };
+        append_map_result(&mut out, r);
     }
     Zval::arr(out)
 }
@@ -1011,12 +1025,15 @@ fn filter_packed(
             return Zval::Null;
         };
         if keep {
-            // Append only while every preceding index was kept.
-            // A hole or rejected row makes the original key essential.
-            if next - 1 == out.len() {
-                out.push(value);
+            // Build the first kept bucket directly. Later dense results
+            // can use spare packed capacity, but holes retain their keys.
+            if next == 1 {
+                out = ZArray::from_exact_values(std::iter::once(value));
             } else {
-                out.set(Key::Int((next - 1) as i64), value);
+                let mut value = value;
+                if next - 1 != out.len() || !out.push_reserved(|| std::mem::take(&mut value)) {
+                    out.set(Key::Int((next - 1) as i64), value);
+                }
             }
         }
     }

@@ -7,7 +7,7 @@ use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{FastBuildHasher, FastHashMap, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{BuiltinFn, acc};
 use crate::object::{Extra, WeakZObj, ZObj};
@@ -52,51 +52,50 @@ pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 /// A `WeakZObj` in the object's native slot; `get()` upgrades it.
 struct WeakRefData(WeakZObj);
 
+type WeakRefIndex = FastHashMap<*const crate::object::ZObject, WeakZObj>;
+
 thread_local! {
-    /// live WeakReferences (`EG(weakrefs)`), one per referent
-    static WEAKREFS: std::cell::RefCell<Vec<WeakZObj>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// One live WeakReference per referent. WeakRefData holds the referent's
+    /// allocation, so its address stays unique even after the PHP handle is reused.
+    static WEAKREFS: std::cell::RefCell<WeakRefIndex> =
+        const { std::cell::RefCell::new(WeakRefIndex::with_hasher(FastBuildHasher)) };
+}
+
+impl Drop for WeakRefData {
+    fn drop(&mut self) {
+        // A replacement may already exist if destruction reentered PHP.
+        let _ = WEAKREFS.try_with(|refs| {
+            let mut refs = refs.borrow_mut();
+            let key = self.0.as_ptr();
+            // GC can detach native state while still pinning the object.
+            if let std::collections::hash_map::Entry::Occupied(entry) = refs.entry(key)
+                && entry
+                    .get()
+                    .upgrade()
+                    .is_none_or(|r| r.flags.get() & crate::object::oflags::FREE_CALLED != 0)
+            {
+                entry.remove();
+            }
+        });
+    }
 }
 
 fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Zval::Obj(o) = arg(args, 0).deref() else {
+    let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    o.set_flag(crate::object::oflags::HAS_WEAK);
-    let weak = o.downgrade();
-    // weakref_find: a referent has at most one WeakReference
-    let known = WEAKREFS.with(|m| m.borrow().clone());
-    let existing = (|| {
-        for x in &known {
-            let Some(rc) = x.upgrade() else { continue };
-            let z = ZObj::from_rc(rc);
-            let hit = z
-                .native::<WeakRefData, bool>(|d| {
-                    d.0.strong_count() > 0 && WeakZObj::ptr_eq(&d.0, &weak)
-                })
-                .unwrap_or(false);
-            if hit {
-                return Some(z);
-            }
-            // upgrading to inspect is not a read of the object
-            z.drop_borrow();
-        }
-        None
-    })();
-    if let Some(r) = existing {
-        return Zval::Obj(r);
+    let key = o.as_ptr();
+    if let Some(r) = WEAKREFS.with(|refs| refs.borrow().get(&key).and_then(WeakZObj::upgrade)) {
+        return Zval::Obj(ZObj::from_rc(r));
     }
     let Some(ce) = vm.find_class(b"WeakReference") else {
         return Zval::Null;
     };
     let r = vm.instantiate_raw(&ce);
-    let _ = r.native::<WeakRefData, ()>(|d| d.0 = weak);
-    WEAKREFS.with(|m| {
-        let mut m = m.borrow_mut();
-        m.retain(|x| x.strong_count() > 0);
-        r.set_flag(crate::object::oflags::HAS_WEAK);
-        m.push(r.downgrade());
-    });
+    o.set_flag(crate::object::oflags::HAS_WEAK);
+    r.set_flag(crate::object::oflags::HAS_WEAK);
+    r.native::<WeakRefData, ()>(|d| d.0 = o.downgrade());
+    WEAKREFS.with(|refs| refs.borrow_mut().insert(key, r.downgrade()));
     Zval::Obj(r)
 }
 
