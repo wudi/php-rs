@@ -703,7 +703,7 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
         && a.len() == 1
         && a.is_packed()
         && a.used() == 1
-        && let Some(callback) = vm.closure_callback(&cb, false)
+        && let Some(callback) = vm.closure_callback(&cb, |_| false)
     {
         return map_one(vm, &a, &callback);
     }
@@ -724,7 +724,14 @@ fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
 #[inline(never)]
 fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     let mut fallback = None;
-    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback) else {
+    // Only string transforms use the bulk map evaluator. Other by-value
+    // closures already own everything needed to invoke each row.
+    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback, |body| {
+        matches!(
+            body.leaf_plan(),
+            crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+        )
+    }) else {
         return Zval::Null;
     };
     let n = a.len();
@@ -962,14 +969,14 @@ pub(crate) fn filter_scalars(input: &ZArray) -> Option<Zval> {
 }
 
 pub(crate) fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    filter_values(vm, args.deref_prefix())
+    let [input, cb, mode] = args.deref_prefix();
+    filter_values(vm, [input, cb], to_long(&mode))
 }
 
-pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
+pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Zval {
     let Zval::Arr(a) = input else {
         return Zval::new_arr();
     };
-    let mode = to_long(&mode);
     let out = ZArray::new();
     #[cfg(not(target_os = "wasi"))]
     if mode != 1
@@ -978,7 +985,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
         && a.is_packed()
         && vm.fiber_yielder().is_none()
         && a.has_only_scalars()
-        && let Some(callback) = vm.closure_callback(&cb, false)
+        && let Some(callback) = vm.closure_callback(&cb, |_| false)
     {
         return filter_packed(vm, &a, &callback.invoker(), 0, out);
     }
@@ -1045,13 +1052,13 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
     let mut fallback = None;
     let (unary, both);
     let callback = if mode == 1 {
-        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback) else {
+        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback, |_| true) else {
             return Zval::Null;
         };
         both = cb;
         FilterCallback::Both(both.invoker())
     } else {
-        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback) else {
+        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback, |_| true) else {
             return Zval::Null;
         };
         unary = cb;

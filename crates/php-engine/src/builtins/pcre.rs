@@ -1462,11 +1462,11 @@ pub(crate) fn fast_preg_match_matches(
     let captures = |ov: &[usize], mark| {
         let names = (pce.name_count > 0).then(|| pce.subpats_table());
         let result = subpat_array(
+            vm,
             subject,
             ov,
             names.as_deref().map(Vec::as_slice),
             pce.capture_count as usize + 1,
-            ov.len() / 2,
             mark,
             flags,
         );
@@ -1623,12 +1623,16 @@ thread_local! {
     /// Strings known to be valid UTF-8 (`IS_STR_VALID_UTF8`). Holding a
     /// clone keeps them alive and immutable, so pointer identity is safe.
     static VALID_UTF8: RefCell<Vec<ZStr>> = const { RefCell::new(Vec::new()) };
+    // add_offset_pair shares two ordinary COW arrays for this request.
+    // Neither owner belongs to the persistent compiled-pattern cache.
+    static UNMATCHED_PAIRS: RefCell<[Option<ArrayHandle>; 2]> = const { RefCell::new([None, None]) };
 }
 
 /// Drop the pointer-keyed UTF-8 cache; a reused thread must not match strings
 /// by address against the previous request's freed heap.
 pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
+    UNMATCHED_PAIRS.set([None, None]);
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
             globals.patterns.recent.fill([usize::MAX; 2]);
@@ -1670,7 +1674,9 @@ fn substr(s: &[u8], a: usize, b: usize) -> Zval {
             std::process::abort();
         }
     }
-    Zval::Str(ZStr::from_slice(&s[a..b]))
+    // populate_match_value_str uses STRINGL_FAST for captures and split
+    // pieces, including the text in an offset pair.
+    Zval::Str(ZStr::from_slice_fast(&s[a..b]))
 }
 
 fn match_value(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
@@ -1678,7 +1684,7 @@ fn match_value(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
         if unmatched_as_null {
             Zval::Null
         } else {
-            Zval::empty_str()
+            Zval::Str(ZStr::interned_empty())
         }
     } else {
         substr(s, a, b)
@@ -1692,23 +1698,40 @@ fn add_named(ht: &mut ZArray, name: &ZStr, val: Zval, unmatched: bool) {
     }
 }
 
-fn offset_pair(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
-    let value = match_value(s, a, b, unmatched_as_null);
-    let offset = if a == PCRE2_UNSET { -1 } else { a as i64 };
+fn offset_pair(vm: &Vm, s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
+    if a == PCRE2_UNSET {
+        return UNMATCHED_PAIRS.with_borrow_mut(|pairs| {
+            let slot = &mut pairs[usize::from(unmatched_as_null)];
+            if let Some(pair) = slot {
+                return Zval::Arr(pair.clone());
+            }
+            let value = match_value(s, a, b, unmatched_as_null);
+            let pair = ArrayHandle::new(ZArray::from_exact_values(
+                [value, Zval::Long(-1)].into_iter(),
+            ));
+            // During shutdown an existing pair remains usable, but a
+            // first use must not install a new request owner.
+            if !vm.main_finished {
+                *slot = Some(pair.clone());
+            }
+            Zval::Arr(pair)
+        });
+    }
     Zval::arr(ZArray::from_exact_values(
-        [value, Zval::Long(offset)].into_iter(),
+        [substr(s, a, b), Zval::Long(a as i64)].into_iter(),
     ))
 }
 
 fn subpat_array(
+    vm: &Vm,
     s: &[u8],
     ov: &[usize],
     names: Option<&[Option<ZStr>]>,
     num_subpats: usize,
-    count: usize,
     mark: Option<Vec<u8>>,
     flags: i64,
 ) -> ZArray {
+    let count = ov.len() / 2;
     let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
     let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
     let len = if unmatched_as_null {
@@ -1725,11 +1748,16 @@ fn subpat_array(
     };
     let value = |(a, b)| {
         if offset_capture {
-            offset_pair(s, a, b, unmatched_as_null)
+            offset_pair(vm, s, a, b, unmatched_as_null)
         } else {
             match_value(s, a, b, unmatched_as_null)
         }
     };
+    // Capture zero is always numeric, even when every optional named
+    // group was omitted. Initialize the sole bucket without a name scan.
+    if len == 1 && mark.is_none() {
+        return ZArray::from_exact_values(std::iter::once_with(|| value(offsets(0))));
+    }
     // An optional named group beyond the last published capture does not
     // make the result mixed. Otherwise start with a hash table so capture
     // zero and any leading numeric groups never need to move from packed
@@ -1911,6 +1939,7 @@ fn match_impl(
                             for i in 0..cnt {
                                 if offset_capture {
                                     sets[i].push(offset_pair(
+                                        vm,
                                         subject,
                                         ov[2 * i],
                                         ov[2 * i + 1],
@@ -1933,6 +1962,7 @@ fn match_impl(
                             for set in sets.iter_mut().take(num_subpats).skip(cnt) {
                                 if offset_capture {
                                     set.push(offset_pair(
+                                        vm,
                                         subject,
                                         PCRE2_UNSET,
                                         PCRE2_UNSET,
@@ -1941,17 +1971,16 @@ fn match_impl(
                                 } else if unmatched_as_null {
                                     set.push(Zval::Null);
                                 } else {
-                                    set.push(Zval::empty_str());
+                                    set.push(Zval::Str(ZStr::interned_empty()));
                                 }
                             }
                         } else {
                             let rs =
-                                subpat_array(subject, ov, names_ref, num_subpats, cnt, mark, flags);
+                                subpat_array(vm, subject, ov, names_ref, num_subpats, mark, flags);
                             result.push(Zval::arr(rs));
                         }
                     } else {
-                        result =
-                            subpat_array(subject, ov, names_ref, num_subpats, cnt, mark, flags);
+                        result = subpat_array(vm, subject, ov, names_ref, num_subpats, mark, flags);
                         break 'outer;
                     }
                 }
@@ -2226,16 +2255,16 @@ fn replace_impl(
                             && mark.is_none()
                             && flags & PREG_OFFSET_CAPTURE == 0
                             && let Some(value) =
-                                vm.transform_single_capture(invoke.callback(), &s[ov[0]..ov[1]])
+                                vm.transform_single_capture(invoke, &s[ov[0]..ov[1]])
                         {
                             Some(value)
                         } else {
                             let a = subpat_array(
+                                vm,
                                 s,
                                 ov,
                                 names.as_deref().map(|v| v.as_slice()),
                                 num_subpats,
-                                cnt,
                                 mark,
                                 *flags,
                             );
@@ -2531,15 +2560,23 @@ pub(crate) fn replace_callback_values(
     flags: i64,
     count: Option<&CallArgs>,
 ) -> Zval {
+    let mut rc = 0usize;
     let mut fallback = None;
-    let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
+    let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback, |_| false) else {
         return Zval::Null;
     };
-    let mut rc = 0usize;
-    // One binding for every subject. Only the callback declaration and
-    // scope are shared, each match still gets its own captures and call.
+    // A scalar pair needs no array cursors or per-subject pattern dispatch.
+    // Keep the subject owner through reentry just as the array path does.
     let repl = Repl::Func(callback.invoker(), flags);
-    let r = preg_replace_func_impl(vm, &regex, &repl, &subject, limit, &mut rc);
+    let r = match (&regex, &subject) {
+        (Zval::Str(pattern), Zval::Str(text)) => {
+            let text = text.clone();
+            get_compiled(vm, pattern)
+                .and_then(|pce| replace_impl(vm, &pce, &text, &repl, limit_of(limit), &mut rc))
+                .map_or(Zval::Null, Zval::Str)
+        }
+        _ => preg_replace_func_impl(vm, &regex, &repl, &subject, limit, &mut rc),
+    };
     if let Some(args) = count {
         args.write_reference(4, Zval::Long(rc as i64));
     }
@@ -2569,7 +2606,7 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         let mut fallback = None;
-        let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
+        let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback, |_| false) else {
             return Zval::Null;
         };
         let repl = Repl::Func(callback.invoker(), flags);
@@ -2607,9 +2644,9 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     let mut out = ZArray::new();
     let mut last_match_offset = 0usize;
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
-    let add_piece = |out: &mut ZArray, a: usize, b: usize| {
+    let add_piece = |vm: &Vm, out: &mut ZArray, a: usize, b: usize| {
         if offset_capture {
-            out.push(offset_pair(s, a, b, false));
+            out.push(offset_pair(vm, s, a, b, false));
         } else {
             out.push(substr(s, a, b));
         }
@@ -2643,7 +2680,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
                         break 'outer;
                     }
                     if !no_empty || ov[0] != last_match_offset {
-                        add_piece(&mut out, last_match_offset, ov[0]);
+                        add_piece(vm, &mut out, last_match_offset, ov[0]);
                         if limit_val != -1 {
                             limit_val -= 1;
                         }
@@ -2652,7 +2689,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
                         for i in 1..count as usize {
                             if !no_empty || ov[2 * i] != ov[2 * i + 1] {
                                 if offset_capture {
-                                    out.push(offset_pair(s, ov[2 * i], ov[2 * i + 1], false));
+                                    out.push(offset_pair(vm, s, ov[2 * i], ov[2 * i + 1], false));
                                 } else {
                                     out.push(match_value(s, ov[2 * i], ov[2 * i + 1], false));
                                 }
@@ -2699,7 +2736,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     let start_offset = last_match_offset;
     if !no_empty || start_offset < slen {
         if offset_capture {
-            out.push(offset_pair(s, start_offset, slen, false));
+            out.push(offset_pair(vm, s, start_offset, slen, false));
         } else if start_offset == 0 {
             out.push(Zval::Str(subject.clone()));
         } else {

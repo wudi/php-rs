@@ -70,7 +70,7 @@ impl Frame {
 /// The internal frame still owns the original arguments through reentry.
 enum CallbackInputs {
     Map([Zval; 2]),
-    Filter([Zval; 3]),
+    Filter([Zval; 2], i64),
     Replace([Zval; 3], i64, i64),
 }
 
@@ -148,28 +148,42 @@ impl Call {
         Some(n)
     }
 
+    /// A checked handler can read omitted scalar options straight from its
+    /// declaration. Keep only supplied arguments in the visible frame, so
+    /// there are no padding slots to write, share or retire after reentry.
     #[inline]
     fn callback_inputs(&self) -> Option<CallbackInputs> {
         use crate::builtins::{array, pcre};
         use crate::func::BuiltinFn;
 
         let handler = self.func.builtin_handler()?;
+        let option = |i: usize| {
+            self.args
+                .get(i)
+                .or_else(|| match &self.func.params.get(i)?.default {
+                    Some(crate::constexpr::CExpr::Lit(value)) => Some(value),
+                    _ => None,
+                })
+        };
         match &*self.args {
             [cb, input] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
                 Some(CallbackInputs::Map([cb.deref(), input.deref()]))
             }
-            [input, cb, mode]
-                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) =>
-            {
-                Some(CallbackInputs::Filter([
-                    input.deref(),
-                    cb.deref(),
-                    mode.deref(),
-                ]))
+            [input, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
+                let Zval::Long(mode) = option(2)? else {
+                    return None;
+                };
+                Some(CallbackInputs::Filter(
+                    [input.deref(), option(1)?.deref()],
+                    *mode,
+                ))
             }
-            [regex, cb, subject, Zval::Long(limit), _, Zval::Long(flags)]
+            [regex, cb, subject, ..]
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
             {
+                let (Zval::Long(limit), Zval::Long(flags)) = (option(3)?, option(5)?) else {
+                    return None;
+                };
                 Some(CallbackInputs::Replace(
                     [regex.deref(), cb.deref(), subject.deref()],
                     *limit,
@@ -372,6 +386,7 @@ impl<const N: usize> CallbackInvoker<'_, N> {
         vm.invoke_bound_callback(self, args)
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn callback(&self) -> &FixedCallback<'_, N> {
         self.callback
     }
@@ -3004,12 +3019,13 @@ impl Vm<'_> {
     ) {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let n = call.args.len();
-        let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
-        let inputs = if checked == Some(n) && !deferred_defaults {
+        let inputs = if checked == Some(n) {
             call.callback_inputs()
         } else {
             None
         };
+        let deferred_defaults =
+            inputs.is_none() && checked.is_some() && !call.fill_reserved_defaults();
         let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
         let idx = self.frames.len();
         self.frames.push_with(init);
@@ -3022,8 +3038,8 @@ impl Vm<'_> {
         }
         let result = match inputs {
             Some(CallbackInputs::Map(values)) => crate::builtins::array::map_single(self, values),
-            Some(CallbackInputs::Filter(values)) => {
-                crate::builtins::array::filter_values(self, values)
+            Some(CallbackInputs::Filter(values, mode)) => {
+                crate::builtins::array::filter_values(self, values, mode)
             }
             Some(CallbackInputs::Replace(values, limit, flags)) => {
                 // Only the optional count is writable. Read its live slot
@@ -5127,21 +5143,28 @@ impl Vm<'_> {
     /// both signatures and the live function cache before eliding the read.
     pub(crate) fn transform_single_capture(
         &self,
-        callback: &FixedCallback<'_, 1>,
+        invoke: &CallbackInvoker<'_, 1>,
         bytes: &[u8],
     ) -> Option<Zval> {
-        // Capturing callbacks cannot be stateless transforms.
-        let call = callback.resolved_call()?;
-        if call.magic_name.is_some() || call.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0) {
+        // The invoker already excluded trampolines and capturing bodies.
+        // Recheck the live target and receiver after each callback.
+        let (Some(_), _) = invoke.transform? else {
+            return None;
+        };
+        if invoke
+            .binding
+            .this
+            .as_ref()
+            .is_some_and(|o| o.gc_idx.get() == 0)
+        {
             return None;
         }
-        let builtin = self.capture_transform(&call.func)?;
+        let builtin = self.capture_transform(invoke.binding.func)?;
         if !crate::mem::has_string_result_headroom(bytes.len()) {
             return None;
         }
-        // Check the result allocation against the budget left after creating
-        // the same owned string that would occupy the capture bucket.
-        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice(bytes)))
+        // Use the same string owner as the materialized capture bucket.
+        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice_fast(bytes)))
     }
 
     /// The caller has ruled out magic dispatch and unbuffered receivers.
@@ -5215,13 +5238,13 @@ impl Vm<'_> {
         FixedCallback::Resolved { call, body, scope }
     }
 
-    /// A closure already owns its binding. Only build a general Call for
-    /// stateless closures when a bulk evaluator might consume the prefix.
+    /// A closure already owns its binding. Leave only potential bulk
+    /// transforms to evaluators that require a resolved Call.
     #[inline]
     pub(crate) fn closure_callback<const N: usize>(
         &self,
         value: &Zval,
-        check_prefix: bool,
+        needs_call: impl FnOnce(&crate::opcode::OpArrayRef) -> bool,
     ) -> Option<FixedCallback<'static, N>> {
         let Zval::Obj(closure) = value else {
             return None;
@@ -5236,7 +5259,7 @@ impl Vm<'_> {
             || c.magic_name.is_some()
             || c.extra_named
             || N > c.func.num_params() + 1
-            || (check_prefix && body.statics.is_empty())
+            || (body.statics.is_empty() && needs_call(body))
         {
             return None;
         }
@@ -5258,8 +5281,9 @@ impl Vm<'_> {
         &mut self,
         value: &Zval,
         fallback: &'a mut Option<Call>,
+        needs_call: impl FnOnce(&crate::opcode::OpArrayRef) -> bool,
     ) -> Option<FixedCallback<'a, N>> {
-        if let Some(callback) = self.closure_callback(value, true) {
+        if let Some(callback) = self.closure_callback(value, needs_call) {
             return Some(callback);
         }
         self.resolve_callback_call(value, fallback)
