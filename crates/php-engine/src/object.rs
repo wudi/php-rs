@@ -259,17 +259,13 @@ pub struct ObjectCold {
     pub slot_flags_overflow: Vec<u8>,
 }
 
-/// Inline storage for up to 4 declared properties directly inside `ZObject`
-/// (zero second slab allocation/free and zero pointer chase for 0..=4 prop
-/// classes); larger classes spill to `OwnedVec<Zval>`.
-/// The discriminant byte itself encodes the inline count (`0`..=`4`) or `5` (`Heap`).
+/// Two inline slots occupy the same space as the vector descriptor. Wider
+/// tables retain tag 5 so compiled property guards use their heap path.
 #[repr(C, u8)]
 pub enum ObjectProps {
     Empty = 0,
     One([Zval; 1]) = 1,
     Two([Zval; 2]) = 2,
-    Three([Zval; 3]) = 3,
-    Four([Zval; 4]) = 4,
     Heap(OwnedVec<Zval>) = 5,
 }
 
@@ -296,16 +292,6 @@ impl ObjectProps {
         Self::Two([a, b])
     }
 
-    #[inline(always)]
-    pub(crate) fn from_three(a: Zval, b: Zval, c: Zval) -> Self {
-        Self::Three([a, b, c])
-    }
-
-    #[inline(always)]
-    pub(crate) fn from_four(a: Zval, b: Zval, c: Zval, d: Zval) -> Self {
-        Self::Four([a, b, c, d])
-    }
-
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
         Self::map_slice(slice, clone_slot)
@@ -319,8 +305,6 @@ impl ObjectProps {
             [] => Self::Empty,
             [a] => Self::from_one(copy(a)),
             [a, b] => Self::from_two(copy(a), copy(b)),
-            [a, b, c] => Self::from_three(copy(a), copy(b), copy(c)),
-            [a, b, c, d] => Self::from_four(copy(a), copy(b), copy(c), copy(d)),
             many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(copy))),
         }
     }
@@ -335,19 +319,6 @@ impl ObjectProps {
                 let b = iter.next().unwrap();
                 Self::Two([a, b])
             }
-            3 => {
-                let a = iter.next().unwrap();
-                let b = iter.next().unwrap();
-                let c = iter.next().unwrap();
-                Self::Three([a, b, c])
-            }
-            4 => {
-                let a = iter.next().unwrap();
-                let b = iter.next().unwrap();
-                let c = iter.next().unwrap();
-                let d = iter.next().unwrap();
-                Self::Four([a, b, c, d])
-            }
             _ => Self::Heap(OwnedVec::from_exact_iter(iter)),
         }
     }
@@ -360,7 +331,7 @@ impl ObjectProps {
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         match self {
-            Self::Empty | Self::One(_) | Self::Two(_) | Self::Three(_) | Self::Four(_) => 4,
+            Self::Empty | Self::One(_) | Self::Two(_) => 2,
             Self::Heap(v) => v.capacity(),
         }
     }
@@ -379,17 +350,6 @@ impl ObjectProps {
                         vec.push(a);
                         vec.push(b);
                     }
-                    Self::Three([a, b, c]) => {
-                        vec.push(a);
-                        vec.push(b);
-                        vec.push(c);
-                    }
-                    Self::Four([a, b, c, d]) => {
-                        vec.push(a);
-                        vec.push(b);
-                        vec.push(c);
-                        vec.push(d);
-                    }
                     Self::Heap(_) => unreachable!(),
                 }
                 *other = Self::Heap(vec);
@@ -401,7 +361,7 @@ impl ObjectProps {
     pub(crate) fn retire_slots(&mut self) {
         match self {
             Self::Empty => {}
-            Self::One(_) | Self::Two(_) | Self::Three(_) | Self::Four(_) => *self = Self::Empty,
+            Self::One(_) | Self::Two(_) => *self = Self::Empty,
             Self::Heap(v) => v.retire_slots(),
         }
     }
@@ -416,8 +376,6 @@ impl std::ops::Deref for ObjectProps {
             Self::Empty => &[],
             Self::One(v) => v,
             Self::Two(v) => v,
-            Self::Three(v) => v,
-            Self::Four(v) => v,
             Self::Heap(v) => v,
         }
     }
@@ -430,31 +388,31 @@ impl std::ops::DerefMut for ObjectProps {
             Self::Empty => &mut [],
             Self::One(v) => v,
             Self::Two(v) => v,
-            Self::Three(v) => v,
-            Self::Four(v) => v,
             Self::Heap(v) => v,
         }
     }
 }
 
+// Group the class, GC root and access flags next to the strong and weak
+// counts. Both a property access and a shared release use this prefix.
+#[repr(C)]
 pub struct ZObject {
-    pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
+    pub flags: Cell<u32>,
+    /// 1-based slot in the GC root buffer, 0 when not buffered
+    pub gc_idx: Cell<u32>,
+    pub(crate) handle: u32,
+    /// Packed per-slot flags (`SLOT_*`, 4 bits each) for declared slots 0..8.
+    pub slot_flags_inline: Cell<u32>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
     pub props: RefCell<ObjectProps>,
     /// dynamic properties (and the order they were added)
     pub dyn_props: RefCell<Option<BoxArray>>,
-    pub flags: Cell<u32>,
     pub extra: RefCell<Extra>,
-    /// Packed per-slot flags (`SLOT_*`, 4 bits each) for declared slots 0..8;
-    /// slots >= 8 spill lazily into `ObjectCold::slot_flags_overflow`.
-    pub slot_flags_inline: Cell<u32>,
     /// rarely used magic-method recursion guards, sort order, and overflow slot flags
     pub cold: RefCell<Option<Box<ObjectCold>>>,
     /// the object's property table's `nInternalPointer` (reset/next/prev)
     pub pos: Cell<u32>,
-    /// 1-based slot in the GC root buffer, 0 when not buffered
-    pub gc_idx: Cell<u32>,
     /// Transient dense GC node index during cycle collection (`u32::MAX` = unvisited).
     pub(crate) gc_mark: Cell<u32>,
 }
@@ -463,7 +421,9 @@ pub struct ZObject {
 const _: () = {
     assert!(size_of::<WeakZObj>() == 8);
     assert!(size_of::<Option<WeakZObj>>() == 8);
-    assert!(size_of::<ZObject>() <= 176);
+    assert!(size_of::<ObjectProps>() == 40);
+    // The two KernelRc counts and the payload fit the 160-byte slab.
+    assert!(size_of::<ZObject>() + 2 * size_of::<usize>() <= 160);
 };
 
 impl ZObject {
@@ -1623,7 +1583,7 @@ mod tests {
     #[test]
     fn cloned_slots_separate_sole_references_and_mark_retained_sources() {
         let _request = crate::RequestGuard::begin();
-        for count in [2, 4, 5, 10] {
+        for count in [2, 3, 4, 5, 10] {
             let mut props = vec![Zval::Null; count];
             let shared = ZRef::new(Zval::Long(8));
             props[0] = Zval::Ref(ZRef::new(Zval::Long(7)));

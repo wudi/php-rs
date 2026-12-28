@@ -1733,6 +1733,24 @@ impl ArrayBody {
             }
             self.bump_next_free(i);
         }
+        if let ArrayData::Packed(slots) = &self.data
+            && slots.capacity() == 0
+        {
+            // Start a mixed table directly. The first bucket push would
+            // reserve four entries. Size the probe buffer for that batch,
+            // independently of PHP's logical capacity and cursor history.
+            self.bucket_storage = None;
+            self.note_val(&value);
+            let index = HashIndex::singleton(hash_key(&k));
+            let mut buckets = OwnedVec::with_capacity(4);
+            buckets.push(Bucket {
+                key: ArraySlot::new(k),
+                val: ArraySlot::new(value),
+            });
+            self.data = ArrayData::Hash(buckets, index);
+            self.n_live = 1;
+            return 0;
+        }
         self.convert_to_hash();
         self.hash_insert_new(k, value)
     }

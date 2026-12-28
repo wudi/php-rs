@@ -47,6 +47,18 @@ impl Clone for HashIndex {
 }
 
 impl HashIndex {
+    /// A first insertion has no collisions, tombstones or previous buckets.
+    #[inline]
+    pub(super) fn singleton(hash: u64) -> Self {
+        let mut index = Self::with_capacity(4);
+        let slots = index.slots.as_mut_slice();
+        let home = hash as usize & (slots.len() - 1);
+        slots[home] = pack(hash, 0);
+        index.live = 1;
+        index.used = 1;
+        index
+    }
+
     #[inline]
     pub(super) fn with_capacity(capacity: usize) -> Self {
         let cap = (capacity.saturating_mul(4) / 3 + 1)

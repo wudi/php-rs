@@ -893,8 +893,8 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Return short scalar frames without entering the destructor loop. The
-/// permanent string tags adjoin the scalar tags and carry no count either.
+/// Release the prefix that cannot run destructors or enqueue roots. Check
+/// each count immediately before consuming it, including repeated aliases.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     // Only skip complete groups. The forward walk clears any partial group
@@ -903,17 +903,28 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
         [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
         _ => slots,
     };
-    for (index, first) in live.iter_mut().enumerate() {
-        if !scalar_slot(first) && !matches!(first, Zval::Str(s) if s.counted().is_none()) {
-            return reset_stack_owners(&mut live[index..]);
+    for (index, slot) in live.iter_mut().enumerate() {
+        match slot {
+            Zval::Str(text) if text.counted().is_none() || text.rc_count() > 1 => {
+                drop(take_slot_owner!(slot, text));
+            }
+            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                drop(take_slot_owner!(slot, array));
+            }
+            Zval::Obj(object) if object.is_buffered_and_shared() => {
+                take_slot_owner!(slot, object).drop_borrow();
+            }
+            _ if scalar_slot(slot) => {
+                // SAFETY: a scalar has no owner to release.
+                unsafe { ptr::write(slot, Zval::Undef) };
+            }
+            _ => return reset_stack_owners(&mut live[index..]),
         }
-        // SAFETY: neither a scalar nor a permanent string owns storage.
-        unsafe { ptr::write(first, Zval::Undef) };
     }
 }
 
-/// Establish the unwind guard at the first owner. Keeping the destructor
-/// calls here lets scalar returns avoid saving the loop state across calls.
+/// Establish the unwind guard at the first potentially final release or
+/// GC notification. The entire suffix still owns its original values.
 #[inline(never)]
 fn reset_stack_owners(live: &mut [Zval]) {
     reset_slot_owners::<true>(live, |_, _| {});
