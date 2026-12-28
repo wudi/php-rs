@@ -697,8 +697,34 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     if cb.is_null() {
         return Zval::Arr(a);
     }
+    // A singleton needs no row cursor, prefix evaluator or general Call
+    // storage when the closure already owns its captured variables.
+    if matches!(cb, Zval::Obj(_))
+        && a.len() == 1
+        && a.is_packed()
+        && a.used() == 1
+        && let Some(callback) = vm.capturing_callback(&cb)
+    {
+        return map_one(vm, &a, &callback);
+    }
+    map_resolved(vm, &cb, a)
+}
+
+#[inline]
+fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
+    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
+        return Zval::arr(ZArray::with_capacity(1));
+    };
+    let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
+        return Zval::Null;
+    };
+    Zval::arr(ZArray::from_exact_values(std::iter::once(r)))
+}
+
+#[inline(never)]
+fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     let mut fallback = None;
-    let Some(callback) = vm.resolve_fixed_callback(&cb, &mut fallback) else {
+    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback) else {
         return Zval::Null;
     };
     let n = a.len();
@@ -707,13 +733,8 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
         return Zval::Arr(a);
     }
     if a.is_packed() && n == a.used() {
-        if n == 1
-            && let Some((_, _, value)) = a.next_valid_entry(0, false)
-        {
-            let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
-                return Zval::Null;
-            };
-            return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
+        if n == 1 {
+            return map_one(vm, &a, &callback);
         }
         let mut out = ZArray::with_capacity(n);
         let start = if let Some(call) = callback.resolved_call() {
@@ -919,7 +940,56 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
         return Zval::new_arr();
     };
     let mode = to_long(&mode);
-    let mut out = ZArray::new();
+    let out = ZArray::new();
+    #[cfg(not(target_os = "wasi"))]
+    if mode != 1
+        && mode != 2
+        && matches!(cb, Zval::Obj(_))
+        && a.is_packed()
+        && vm.fiber_yielder().is_none()
+        && a.has_only_scalars()
+        && let Some(callback) = vm.capturing_callback(&cb)
+    {
+        return filter_packed(vm, &a, &callback, 0, out);
+    }
+    filter_general(vm, &a, &cb, mode, out)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn filter_packed(
+    vm: &mut Vm,
+    a: &ZArray,
+    cb: &FixedCallback<'_, 1>,
+    mut pos: usize,
+    mut out: ZArray,
+) -> Zval {
+    // Physical positions are the integer keys, even across holes.
+    // Preserve the original value owner while the callback runs.
+    while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
+        pos = next;
+        let Some(r) = vm.invoke_fixed_callback(cb, [value.clone()]) else {
+            return Zval::Null;
+        };
+        let Some(keep) = filter_result(vm, &r) else {
+            return Zval::Null;
+        };
+        if keep {
+            // Append only while every preceding index was kept.
+            // A hole or rejected row makes the original key essential.
+            if next - 1 == out.len() {
+                out.push(value);
+            } else {
+                out.set(Key::Int((next - 1) as i64), value);
+            }
+        }
+    }
+    Zval::arr(out)
+}
+
+// Keep key/both dispatch, callback fallback storage and versioned bucket
+// cursors off the stack while an ordinary packed predicate runs.
+#[inline(never)]
+fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray) -> Zval {
     if cb.is_null() {
         // A NAN conversion can invoke an error handler. Finish the plain
         // prefix under one borrow, then release it before any diagnostics.
@@ -945,20 +1015,20 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
     let mut fallback = None;
     let callback = match mode {
         1 => vm
-            .resolve_fixed_callback(&cb, &mut fallback)
+            .resolve_fixed_callback(cb, &mut fallback)
             .map(FilterCallback::Both),
         2 => vm
-            .resolve_fixed_callback(&cb, &mut fallback)
+            .resolve_fixed_callback(cb, &mut fallback)
             .map(FilterCallback::Key),
         _ => vm
-            .resolve_fixed_callback(&cb, &mut fallback)
+            .resolve_fixed_callback(cb, &mut fallback)
             .map(FilterCallback::Value),
     };
     let Some(callback) = callback else {
         return Zval::Null;
     };
     #[cfg(not(target_os = "wasi"))]
-    if vm.fiber_yielder().is_none() && !has_direct_references(&a) {
+    if vm.fiber_yielder().is_none() && !has_direct_references(a) {
         let resolved = match &callback {
             FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.resolved_call(),
             FilterCallback::Both(cb) => cb.resolved_call(),
@@ -977,7 +1047,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
                 };
                 processed
             } else {
-                vm.filter_row_prefix(call, &a, mode, &mut out)
+                vm.filter_row_prefix(call, a, mode, &mut out)
             }
         } else {
             0
@@ -988,27 +1058,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
         if let FilterCallback::Value(cb) = &callback
             && a.is_packed()
         {
-            // Physical positions are the integer keys, even across holes.
-            // Preserve the original value owner while the callback runs.
-            while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
-                pos = next;
-                let Some(r) = vm.invoke_fixed_callback(cb, [value.clone()]) else {
-                    return Zval::Null;
-                };
-                let Some(keep) = filter_result(vm, &r) else {
-                    return Zval::Null;
-                };
-                if keep {
-                    // Append only while every preceding index was kept.
-                    // A hole or rejected row makes the original key essential.
-                    if next - 1 == out.len() {
-                        out.push(value);
-                    } else {
-                        out.set(Key::Int((next - 1) as i64), value);
-                    }
-                }
-            }
-            return Zval::arr(out);
+            return filter_packed(vm, a, cb, pos, out);
         }
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;

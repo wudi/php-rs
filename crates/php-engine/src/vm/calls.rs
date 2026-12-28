@@ -2868,7 +2868,14 @@ impl Vm<'_> {
                     let value = (!crate::mem::overflow_pending())
                         .then_some(value)
                         .map(|v| if unused { Zval::Undef } else { v });
-                    super::gc::suppress_roots(|| self.frames[fi].calls.drop_last());
+                    let calls = &mut self.frames[fi].calls;
+                    let args = &mut calls.last_mut().unwrap().args;
+                    if crate::args::clear_builtin_values(args) {
+                        args.clamp_frame_len(0);
+                        calls.drop_last();
+                    } else {
+                        super::gc::suppress_roots(|| calls.drop_last());
+                    }
                     if let Some(value) = value {
                         self.set(fi, op.result, value);
                     } else {
@@ -2879,24 +2886,41 @@ impl Vm<'_> {
                     return;
                 }
                 drop(method);
-                let mut call = self.frames[fi].calls.pop().unwrap();
-                let n = call.args.len();
-                let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
-                let init =
-                    self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
-                let idx = self.frames.len();
-                self.frames.push_with(init);
-                if deferred_defaults {
-                    Self::fill_builtin_defaults(&mut self.frames[idx]);
-                }
-                if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
-                    self.frames.pop();
-                    return;
-                }
-                self.run_builtin_frame(fi, idx, op.result, unused, false, None);
+                self.enter_positional_builtin(fi, op.result, unused, checked);
                 return;
             }
         }
+        self.dispatch_pending_call(fi, op.result, unused);
+    }
+
+    // Keep the full pending Call and frame initializer off the native stack
+    // of builtins that complete directly from the SEND buffer.
+    #[inline(never)]
+    fn enter_positional_builtin(
+        &mut self,
+        fi: usize,
+        ret: Operand,
+        unused: bool,
+        checked: Option<usize>,
+    ) {
+        let mut call = self.frames[fi].calls.pop().unwrap();
+        let n = call.args.len();
+        let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+        let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
+        let idx = self.frames.len();
+        self.frames.push_with(init);
+        if deferred_defaults {
+            Self::fill_builtin_defaults(&mut self.frames[idx]);
+        }
+        if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
+            self.frames.pop();
+            return;
+        }
+        self.run_builtin_frame(fi, idx, ret, unused, false, None);
+    }
+
+    #[inline(never)]
+    fn dispatch_pending_call(&mut self, fi: usize, ret: Operand, unused: bool) {
         let call = self.frames[fi].calls.pop().unwrap();
         // A userland call enters through `VM_ENTER_EX`: its interrupt
         // check fires before the callee's body, with the call frame on the VM
@@ -2906,7 +2930,7 @@ impl Vm<'_> {
             self.op_do_fcall_delayed_oom(fi, call);
             return;
         }
-        self.do_call(fi, call, op.result, unused, false);
+        self.do_call(fi, call, ret, unused, false);
     }
 
     // Keep the function owner and coercion machinery off the stack of
@@ -5056,7 +5080,7 @@ impl Vm<'_> {
     /// Capturing closures cannot use the stateless map/filter prefix
     /// evaluators. Resolve them directly into the reusable callback.
     #[inline]
-    fn capturing_callback<const N: usize>(
+    pub(crate) fn capturing_callback<const N: usize>(
         &self,
         value: &Zval,
     ) -> Option<FixedCallback<'static, N>> {

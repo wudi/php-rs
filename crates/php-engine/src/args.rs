@@ -28,6 +28,36 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
     value.clone()
 }
 
+/// Retire a short builtin argument list in order, without changing the
+/// collector's suppression flag. A nonfinal object or reference release
+/// under suppression consumes just one count, like a read handle. Check
+/// each count immediately before release, including repeated aliases.
+/// On a miss the caller drops the remaining owners under suppression.
+#[inline(never)]
+pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
+    if values.len() > 8 {
+        return false;
+    }
+    for slot in values {
+        match std::mem::take(slot) {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+            Zval::Str(s) => drop(s),
+            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
+            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
+            Zval::Arr(a)
+                if crate::array::ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() =>
+            {
+                drop(a)
+            }
+            owner => {
+                *slot = owner;
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 struct Storage {
     // Empty until a read or write needs a stable location. Once promoted,
@@ -239,15 +269,15 @@ impl Arguments {
             return false;
         };
         let storage = storage.get_mut();
-        // Promoted slots may own displaced versions. Only a short, plain
-        // contiguous store can prove that no release will add a GC root.
-        let guard = FRAMED
-            && (!storage.slots.is_empty()
-                || storage.backing.len() > 8
-                || !storage
-                    .backing
-                    .iter()
-                    .all(crate::vm::execute::slot_is_safe_overwrite));
+        // Promoted slots can own displaced versions. Only a contiguous
+        // store can release the live prefix before dropping its reservation.
+        let guard =
+            if FRAMED && storage.slots.is_empty() && clear_builtin_values(&mut storage.backing) {
+                storage.backing.clamp_frame_len(0);
+                false
+            } else {
+                FRAMED
+            };
         let mut release = || {
             if !storage.slots.is_empty() {
                 storage.slots.clear();
@@ -1068,6 +1098,25 @@ mod tests {
         assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
         drop(read);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn builtin_cleanup_rechecks_aliases_before_final_release() {
+        let _request = crate::RequestGuard::begin();
+        let shared = ZRef::new(Zval::new_arr());
+        let last = ZRef::new(Zval::Long(7));
+        let mut values = [
+            Zval::Ref(shared.clone()),
+            Zval::Ref(last.clone()),
+            Zval::Ref(last),
+            Zval::str("tail"),
+        ];
+        assert!(!clear_builtin_values(&mut values));
+        assert_eq!(shared.refcount(), 1);
+        assert!(values[..2].iter().all(Zval::is_undef));
+        assert!(matches!(&values[2], Zval::Ref(r) if r.refcount() == 1));
+        assert!(matches!(&values[3], Zval::Str(s) if s.as_bytes() == b"tail"));
+        crate::vm::gc::suppress_roots(|| drop(values));
     }
 
     #[test]
