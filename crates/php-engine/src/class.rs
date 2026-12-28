@@ -246,7 +246,7 @@ pub(crate) enum DefaultKind {
     /// Inspect the evaluated table on its first use, after linking.
     Pending,
     /// A copy hint only. A later request can replace the table.
-    Scalar,
+    Inert,
     General,
 }
 
@@ -274,6 +274,11 @@ impl DefaultKind {
         } else {
             Self::Pending
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_inert(value: &Zval) -> bool {
+        Self::is_scalar(value) || matches!(value, Zval::Str(text) if text.counted().is_none())
     }
 
     #[inline(always)]

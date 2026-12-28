@@ -299,12 +299,11 @@ fn copy_sole_reference(reference: &ZRef) -> Zval {
     clone_default_slot(&reference.borrow())
 }
 
-// The scalar variants occupy a contiguous tag range. Keep just that guard
-// and the whole-slot copy in the loop. A cached constant expression can
-// produce an owning value in a later request, even at the same address.
+// Scalars and permanent strings need no retain. Check the current slot
+// because a cached constant expression may acquire an owner on reevaluation.
 #[inline(always)]
-fn copy_scalar_default(value: &Zval) -> Zval {
-    if DefaultKind::is_scalar(value) {
+fn copy_inert_default(value: &Zval) -> Zval {
+    if DefaultKind::is_inert(value) {
         clone_slot(value)
     } else {
         copy_replaced_default(value)
@@ -342,7 +341,7 @@ impl ObjectProps {
         // Uniform tables have one implicit default per declaration. Once
         // initialized, neither the values nor the length require a borrow.
         let mut kind = ce.default_kind.get();
-        if kind == DefaultKind::General || !ce.defaults_ready.get() {
+        if !ce.defaults_ready.get() {
             return Self::from_slice(&ce.defaults.borrow());
         }
         if matches!(kind, DefaultKind::Undef | DefaultKind::Null) {
@@ -355,17 +354,20 @@ impl ObjectProps {
         }
         let defaults = ce.defaults.borrow();
         if kind == DefaultKind::Pending {
-            kind = if defaults.iter().all(DefaultKind::is_scalar) {
-                DefaultKind::Scalar
+            kind = if defaults.iter().all(DefaultKind::is_inert) {
+                DefaultKind::Inert
             } else {
                 DefaultKind::General
             };
             ce.default_kind.set(kind);
         }
-        if kind == DefaultKind::Scalar {
-            Self::map_heap(&defaults, copy_scalar_default)
+        if kind == DefaultKind::Inert {
+            Self::map_heap(&defaults, copy_inert_default)
         } else {
-            Self::from_slice(&defaults)
+            // Counted strings and arrays still need a retain, even for
+            // empty literals. Keep those two operations in the loop and
+            // leave uncommon owners and type sources to retain_default.
+            Self::map_slice(&defaults, clone_default_slot)
         }
     }
 
@@ -878,6 +880,37 @@ struct ObjectState {
 }
 
 impl ObjectState {
+    /// Continue past shared children using the parent's active store.
+    /// The kernel prefix already consumed every buffered, shared owner.
+    /// Leave final releases and threshold overflow to normal drop glue.
+    #[inline]
+    fn release_property_prefix(&self, slots: &mut [Zval]) -> usize {
+        let mut first = 0;
+        loop {
+            first += crate::kernel::vec::reset_property_prefix(&mut slots[first..]);
+            let Some(Zval::Obj(child)) = slots.get(first) else {
+                break;
+            };
+            if child.refcount() == 1 {
+                break;
+            }
+            debug_assert_eq!(child.gc_idx.get(), 0);
+            if child.flags() & oflags::FREE_CALLED == 0
+                && self.roots.borrow_mut().buffer_object(child.rc())
+            {
+                break;
+            }
+            // No callback occurred since checking the count. The slot's
+            // root notification has already been handled above.
+            let Zval::Obj(child) = std::mem::take(&mut slots[first]) else {
+                unreachable!()
+            };
+            child.drop_borrow();
+            first += 1;
+        }
+        first
+    }
+
     /// Keep the handle reserved and both borrows clear during nested drops.
     #[inline]
     fn queued_during(&self, release: impl FnOnce()) -> bool {
@@ -1177,7 +1210,7 @@ impl ZObject {
         }
         let slots = &mut props[..];
         let queued = if let Some(state) = monitor {
-            let first = crate::kernel::vec::reset_property_prefix(slots);
+            let first = state.release_property_prefix(slots);
             first < slots.len()
                 && state.queued_during(|| {
                     Self::release_slot_owners(&self.ce, &mut slots[first..], first)
@@ -1744,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_hint_checks_replaced_slots_in_place() {
+    fn inert_hint_checks_replaced_slots_in_place() {
         let _request = crate::RequestGuard::begin();
         let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
         ce.default_kind.set(DefaultKind::Pending);
@@ -1754,22 +1787,33 @@ mod tests {
             Zval::Long(42),
             Zval::Double(-0.0),
             Zval::Undef,
+            Zval::empty_str(),
+            Zval::Str(ZStr::one_byte(b'/')),
         ]);
         let copy = ObjectProps::from_defaults(&ce);
-        assert!(ce.default_kind.get() == DefaultKind::Scalar);
+        assert!(ce.default_kind.get() == DefaultKind::Inert);
         assert!(
             matches!(&copy[..], [Zval::Null, Zval::Bool(false), Zval::Long(42),
-            Zval::Double(n), Zval::Undef] if n.is_sign_negative())
+            Zval::Double(n), Zval::Undef, Zval::Str(empty), Zval::Str(slash)]
+            if n.is_sign_negative() && empty.is_empty() && slash.as_bytes() == b"/")
         );
 
         let child = bare_object();
         let reference = ZRef::new(Zval::Long(9));
         ce.defaults.borrow_mut()[1] = Zval::Obj(child.clone());
         ce.defaults.borrow_mut()[3] = Zval::Ref(reference.clone());
+        let text = ZStr::from_slice(b"changed");
+        ce.defaults.borrow_mut()[5] = Zval::Str(text.clone());
+        ce.defaults.borrow_mut()[6] = Zval::new_arr();
         let updated = ObjectProps::from_defaults(&ce);
+        assert_eq!(text.rc_count(), 3);
+        assert!(
+            matches!(&updated[6], Zval::Arr(a) if crate::array::ArrayHandle::strong_count(a) == 2)
+        );
         assert_eq!((child.refcount(), reference.refcount()), (3, 3));
         assert!(reference.0.allocation.may_share_source());
         drop(updated);
+        assert_eq!(text.rc_count(), 2);
         assert_eq!((child.refcount(), reference.refcount()), (2, 2));
     }
 

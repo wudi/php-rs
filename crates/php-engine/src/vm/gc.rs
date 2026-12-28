@@ -54,7 +54,7 @@ pub(crate) struct GcScratch {
     fast_nodes: Vec<FastGcNode>,
     fast_edges: Vec<u32>,
     fast_stack: Vec<u32>,
-    fast_black: Vec<u32>,
+    mixed_nodes: Vec<Option<Node>>,
     fast_starts: Vec<u32>,
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
@@ -86,7 +86,8 @@ impl GcScratch {
             child.gc_mark.set(u32::MAX);
         }
         std::mem::swap(&mut self.fast_objs, &mut self.roots);
-        let mut nodes = Vec::with_capacity(count);
+        let mut nodes = std::mem::take(&mut self.mixed_nodes);
+        nodes.reserve(count);
         for (index, owner) in self.roots.iter().enumerate() {
             let owner = owner.as_ref().expect("plain walk retains every root");
             debug_assert_eq!(owner.gc_mark.get() as usize, index);
@@ -210,6 +211,23 @@ impl RootBuffer {
             && flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED
             && self.threshold > 0
             && self.slots.len() >= self.threshold - 1
+    }
+
+    /// A true result leaves the release to the overflow handler, which
+    /// may acquire another strong owner after this borrow ends.
+    #[inline]
+    pub(crate) fn buffer_object(&mut self, object: &KernelRc<ZObject>) -> bool {
+        debug_assert_eq!(object.gc_idx.get(), 0);
+        if self.flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
+            return false;
+        }
+        if self.at_threshold(self.flags) {
+            return true;
+        }
+        object
+            .gc_idx
+            .set(self.push(Root::Obj(WeakZObj::from_rc(object))));
+        false
     }
 
     #[inline(always)]
@@ -358,19 +376,7 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
     if o.gc_idx.get() != 0 {
         return;
     }
-    let full = try_with_roots(|roots| {
-        let mut roots = roots.borrow_mut();
-        let flags = roots.flags;
-        if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
-            return false;
-        }
-        if roots.at_threshold(flags) {
-            return true;
-        }
-        let idx = roots.push(Root::Obj(WeakZObj::from_rc(o)));
-        o.gc_idx.set(idx);
-        false
-    });
+    let full = try_with_roots(|roots| roots.borrow_mut().buffer_object(o));
     if matches!(full, Ok(true)) && OVERFLOW.try_with(|_| ()).is_ok() {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
     }
@@ -767,11 +773,7 @@ impl Graph {
                 WeakNode::Obj(WeakZObj::from_rc(value))
             });
         }
-        registry
-            .entries
-            .push(Some(WeakNode::Obj(WeakZObj::from_rc(value))));
-        value.gc_mark.set(key as u32);
-        key
+        registry.insert_object(value, WeakZObj::from_rc(value))
     }
 
     fn array(&self, value: &ArrayHandle) -> Key {
@@ -830,6 +832,16 @@ impl Graph {
 }
 
 impl Registry {
+    #[inline]
+    fn insert_object(&mut self, object: &ZObject, weak: WeakZObj) -> Key {
+        let key = self.entries.len();
+        debug_assert!(!self.after_callbacks && key < u32::MAX as usize);
+        debug_assert_eq!(object.gc_mark.get(), u32::MAX);
+        self.entries.push(Some(WeakNode::Obj(weak)));
+        object.gc_mark.set(key as u32);
+        key
+    }
+
     fn clear_handles(&mut self) {
         for handle in &mut self.entries {
             if !self.after_callbacks
@@ -958,7 +970,9 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
 enum Trace {
     /// The same edges, in the same order, are used during release.
     Stable,
-    /// Conditional edges or a different release order require a local revisit.
+    /// Strong edges are stable, but a WeakMap role must be checked first.
+    Weak,
+    /// A different release order requires a local revisit.
     Revisit,
     /// A tracer may also invalidate edges already recorded for other nodes.
     Unstable,
@@ -1038,25 +1052,26 @@ fn trace_owner(graph: &Graph, owner: Option<StrongNode>, out: &mut Vec<Key>) -> 
                             if o.ce.builtin.is_some_and(|builtin| {
                                 std::ptr::eq(builtin, &crate::builtins::classobj::WEAK_REFERENCE)
                             }) => {}
-                        // A map's tracer is empty. Its conditional edges are
-                        // processed separately by the key and map walks.
+                        // The map itself traces no strong values. Its entries
+                        // are processed separately by the key and map walks.
                         Extra::Native(data)
                             if data.is::<crate::builtins::classobj::WeakMapData>() =>
                         {
-                            return Trace::Revisit;
+                            return if stable { Trace::Weak } else { Trace::Revisit };
                         }
                         _ => return Trace::Unstable,
                     }
                 }
                 // A map has native state, and every key carries HAS_WEAK.
                 // Rule out both roles while we still have the live owner.
-                return if stable
-                    && (o.flags.get() & oflags::HAS_WEAK == 0
-                        || !crate::builtins::classobj::has_registered_maps())
-                {
-                    Trace::Stable
-                } else {
+                return if !stable {
                     Trace::Revisit
+                } else if o.flags.get() & oflags::HAS_WEAK != 0
+                    && crate::builtins::classobj::has_registered_maps()
+                {
+                    Trace::Weak
+                } else {
+                    Trace::Stable
                 };
             }
             StrongNode::Arr(array) => {
@@ -1306,6 +1321,7 @@ struct Traversal {
     black: Vec<Key>,
     edges: Vec<Key>,
     strong: Option<StrongEdges>,
+    maps: bool,
     /// Partial snapshot for the ordered scan. Only publish it as a complete
     /// release snapshot after visiting every white node.
     white: Option<StrongEdges>,
@@ -1391,7 +1407,7 @@ impl Collector {
                 None
             };
             if plain.is_none()
-                && work.strong.is_none()
+                && (work.maps || work.strong.is_none())
                 && let Some(links) = WeakLinks::for_owner(owner.as_ref())
             {
                 for (map, val) in links.key_edges(&self.graph) {
@@ -1401,6 +1417,7 @@ impl Collector {
                     self.note_edge(k, key, val, false, stack);
                 }
             }
+            let complete = work.strong.is_some();
             let trace = |graph: &Graph, _, out: &mut Vec<Key>| {
                 if let Some(object) = plain {
                     for value in object.props.borrow().iter() {
@@ -1408,7 +1425,14 @@ impl Collector {
                     }
                     Trace::Stable
                 } else {
-                    trace_owner(graph, owner, out)
+                    // Registered maps alone do not imply conditional edges.
+                    // Both roles above record every collectable value in wm.
+                    // An opaque tracer or the first conditional edge sends
+                    // the whole pass back to the ordered scan.
+                    match trace_owner(graph, owner, out) {
+                        Trace::Weak if complete && self.wm.is_empty() => Trace::Stable,
+                        trace => trace,
+                    }
                 }
             };
             let (edges, keep) = if let Some(snapshot) = work.strong.as_mut().or(work.white.as_mut())
@@ -1814,14 +1838,18 @@ impl Vm<'_> {
 }
 
 impl GcScratch {
-    fn gather_roots(&mut self, graph: &Graph, carry: &[ZObj]) -> usize {
+    fn gather_roots(&mut self, graph: &mut Graph, carry: &[ZObj]) -> usize {
         // possible roots, in buffer order
         let roots = &mut self.roots;
         roots.clear();
         let refs = &mut self.refs;
         refs.clear();
-        // Carry, reference and WeakMap roots use the ordered scan. Keep
-        // their original positions until conditional edges have been resolved.
+        // Keep the original positions until conditional edges have been resolved.
+        // On a destructor rerun the carry holds still affect strong counts.
+        // Otherwise seed the dense prefix while each header is already hot.
+        let seed = carry.is_empty();
+        let nodes = &mut self.mixed_nodes;
+        debug_assert!(nodes.is_empty());
         let slots = &mut self.slots;
         slots.clear();
         let mut root_count = 0;
@@ -1850,6 +1878,7 @@ impl GcScratch {
             return 0;
         }
         graph.reserve(live);
+        nodes.reserve(live);
         slots.reserve(buffered.len());
         roots.reserve(live);
         for r in buffered.drain(..) {
@@ -1861,9 +1890,21 @@ impl GcScratch {
                         continue;
                     };
                     rc.gc_idx.set(0);
-                    let k = graph.object(&rc);
+                    // Transfer the existing weak handle into the registry.
+                    // Repeated roots (including carry) share the first mark.
+                    let k = if rc.gc_mark.get() == u32::MAX && root_count < u32::MAX as usize {
+                        graph.registry.get_mut().insert_object(&rc, weak)
+                    } else {
+                        graph.object(&rc)
+                    };
                     slots.push(Some(k));
                     if k == root_count {
+                        if seed {
+                            nodes.push(Some(Node::new(
+                                NodeKind::Obj,
+                                KernelRc::strong_count(&rc) as isize - 1,
+                            )));
+                        }
                         root_count += 1;
                         roots.push(Some(rc));
                     }
@@ -1877,6 +1918,12 @@ impl GcScratch {
                     let k = graph.reference(&rc);
                     slots.push(Some(k));
                     if k == root_count {
+                        if seed {
+                            nodes.push(Some(Node::new(
+                                NodeKind::Ref,
+                                KernelRc::strong_count(&rc) as isize - 1,
+                            )));
+                        }
                         root_count += 1;
                         roots.push(None);
                         refs.push(rc);
@@ -1912,7 +1959,10 @@ impl Vm<'_> {
         let mut graph = Graph::default();
         let (root_count, nodes) = match self.try_gc_run_plain_objects(&carry, scratch) {
             PlainPass::Collected(count, scanned) => return (count, scanned, None),
-            PlainPass::Skipped => (scratch.gather_roots(&graph, &carry), Vec::new()),
+            PlainPass::Skipped => {
+                let count = scratch.gather_roots(&mut graph, &carry);
+                (count, std::mem::take(&mut scratch.mixed_nodes))
+            }
             PlainPass::Mixed(count) => (count, scratch.transfer_object_roots(&mut graph, count)),
         };
         let roots = &mut scratch.roots;
@@ -1936,13 +1986,11 @@ impl Vm<'_> {
             extra: Vec::new(),
         };
         crate::builtins::classobj::prune_maps();
-        let mut work = Traversal::default();
-        let edges = StrongEdges::new(root_count);
-        if crate::builtins::classobj::has_registered_maps() {
-            work.white = Some(edges);
-        } else {
-            work.strong = Some(edges);
-        }
+        let mut work = Traversal {
+            strong: Some(StrongEdges::new(root_count)),
+            maps: crate::builtins::classobj::has_registered_maps(),
+            ..Traversal::default()
+        };
         if c.nodes.is_empty() {
             c.seed_roots();
         }
@@ -2284,11 +2332,13 @@ impl Vm<'_> {
             s.free_ns += free_ns;
             s.collected += count as i64;
         });
+        c.nodes.clear();
+        scratch.mixed_nodes = c.nodes;
         (count, root_count, zombies)
     }
 
     /// Zero-HashMap, zero-allocation fast cycle collector for graphs consisting
-    /// solely of plain `ZObject`s (no `WeakMap`, no `Array`/`Ref` edges, no
+    /// solely of plain `ZObject`s (no maps or collectable array/reference edges, no
     /// lazy/dynamic/extra state, no destructors). Uses intrusive `ZObject::gc_mark`
     /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
     /// borrow. Falls back cleanly to the general collector on any non-plain node.
@@ -2308,7 +2358,6 @@ impl Vm<'_> {
         let nodes = &mut scratch.fast_nodes;
         let edges = &mut scratch.fast_edges;
         let stack = &mut scratch.fast_stack;
-        let black = &mut scratch.fast_black;
         let starts = &mut scratch.fast_starts;
         let garbage = &mut scratch.fast_garbage;
         let release_order = &mut scratch.fast_release;
@@ -2319,7 +2368,6 @@ impl Vm<'_> {
         nodes.clear();
         edges.clear();
         stack.clear();
-        black.clear();
         starts.clear();
         garbage.clear();
         release_order.clear();
@@ -2428,6 +2476,9 @@ impl Vm<'_> {
                                 }
                                 edges.push(ck);
                             }
+                            // Immutable arrays are excluded by value_key in
+                            // the general collector as well.
+                            Zval::Arr(array) if array.is_immutable() => {}
                             Zval::Arr(_) | Zval::Ref(_) => {
                                 ok = false;
                                 break;
@@ -2454,45 +2505,25 @@ impl Vm<'_> {
             return PlainPass::Mixed(root_count);
         }
 
-        // Phase 2: scan + scan_black.
-        // Fast path: if every discovered node dropped to `rc <= 0` (100% pure
-        // garbage cycles, no external owners), every node is immediately White!
-        let all_zero_rc = nodes.iter().all(|n| n.rc <= 0);
-        if all_zero_rc {
-            for node in nodes.iter_mut() {
+        // As in scan_snapshot, the only live nodes are external owners
+        // and their descendants. Release ordering reads fresh counts, so
+        // there is no need to restore the trial counts or walk dead edges.
+        for (key, node) in nodes.iter_mut().enumerate() {
+            if node.rc > 0 {
+                node.color = Color::Black;
+                stack.push(key as u32);
+            } else {
                 node.color = Color::White;
             }
-        } else {
-            for root in 0..root_count {
-                stack.push(root as u32);
-                while let Some(ku) = stack.pop() {
-                    let k = ku as usize;
-                    if nodes[k].color != Color::Grey {
-                        continue;
-                    }
-                    if nodes[k].rc > 0 {
-                        // scan_black
-                        black.push(ku);
-                        nodes[k].color = Color::Black;
-                        while let Some(bu) = black.pop() {
-                            let b = bu as usize;
-                            let s = nodes[b].edge_start as usize;
-                            let e = s + nodes[b].edge_len as usize;
-                            for &cku in &edges[s..e] {
-                                let ck = cku as usize;
-                                nodes[ck].rc += 1;
-                                if nodes[ck].color != Color::Black {
-                                    nodes[ck].color = Color::Black;
-                                    black.push(cku);
-                                }
-                            }
-                        }
-                    } else {
-                        nodes[k].color = Color::White;
-                        let s = nodes[k].edge_start as usize;
-                        let e = s + nodes[k].edge_len as usize;
-                        stack.extend_from_slice(&edges[s..e]);
-                    }
+        }
+        while let Some(key) = stack.pop() {
+            let node = nodes[key as usize];
+            let start = node.edge_start as usize;
+            for &child in &edges[start..start + node.edge_len as usize] {
+                let child_node = &mut nodes[child as usize];
+                if child_node.color == Color::White {
+                    child_node.color = Color::Black;
+                    stack.push(child);
                 }
             }
         }
