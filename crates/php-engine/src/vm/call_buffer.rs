@@ -57,7 +57,8 @@ impl<T> FrameControlBuffer<T> {
     #[cfg(not(target_os = "wasi"))]
     #[inline(always)]
     pub(crate) fn replace_payload(&mut self, values: OwnedVec<T>) {
-        self.values = Some(values);
+        // take_payload represents an uninitialized buffer by an empty vector.
+        self.values = (values.capacity() != 0).then_some(values);
     }
 
     #[cfg(not(target_os = "wasi"))]
@@ -77,12 +78,26 @@ impl<T> FrameControlBuffer<T> {
 
     #[inline(always)]
     pub fn push(&mut self, value: T) {
-        self.values.get_or_insert_default().push(value);
+        self.push_with(|| value);
     }
 
     #[inline(always)]
     pub(crate) fn push_with(&mut self, init: impl FnOnce() -> T) {
         self.values.get_or_insert_default().push_with(init);
+    }
+
+    /// An attached buffer stays with the frame across successive calls.
+    /// Consult the request pool only on the first push after installation
+    /// or after restoring a fiber without a reservation.
+    #[inline(always)]
+    pub(super) fn push_pooled_with(
+        &mut self,
+        pool: &mut Vec<OwnedVec<T>>,
+        init: impl FnOnce() -> T,
+    ) {
+        self.values
+            .get_or_insert_with(|| pool.pop().unwrap_or_default())
+            .push_with(init);
     }
 
     #[inline(always)]
@@ -123,12 +138,11 @@ impl<T> FrameControlBuffer<T> {
 
 impl<T: Clone> Clone for FrameControlBuffer<T> {
     fn clone(&self) -> Self {
-        Self {
-            values: self
-                .values
-                .as_ref()
-                .map(|values| OwnedVec::from_exact_iter(values.iter().cloned())),
+        let mut snapshot = Self::new();
+        if !self.is_empty() {
+            snapshot.install_payload(OwnedVec::from_exact_iter(self.iter().cloned()));
         }
+        snapshot
     }
 }
 
@@ -175,6 +189,33 @@ impl<'a, T> IntoIterator for &'a mut FrameControlBuffer<T> {
 #[cfg(test)]
 mod tests {
     use super::FrameControlBuffer;
+
+    #[test]
+    fn pooled_push_reuses_only_detached_buffers() {
+        let _request = crate::RequestGuard::begin();
+        let mut pool = Vec::new();
+        let mut source = FrameControlBuffer::new();
+        source.push(1);
+        source.push(2);
+        let capacity = source.capacity();
+        source.clear();
+        let mut snapshot = source.clone();
+        source.recycle_into(&mut pool);
+        assert_eq!(pool.len(), 1);
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let payload = snapshot.take_payload();
+            snapshot.replace_payload(payload);
+        }
+        snapshot.push_pooled_with(&mut pool, || 3);
+        assert!(pool.is_empty());
+        assert_eq!(snapshot.capacity(), capacity);
+        source.push(4);
+        source.recycle_into(&mut pool);
+        snapshot.push_pooled_with(&mut pool, || 5);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(&*snapshot, &[3, 5]);
+    }
 
     #[test]
     fn empty_control_buffer_keeps_reserved_capacity() {

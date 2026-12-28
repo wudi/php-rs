@@ -1713,11 +1713,10 @@ impl Vm<'_> {
 
     #[inline(always)]
     fn push_call_with(&mut self, fi: usize, init: impl FnOnce() -> Call) {
-        let frame_needs_buf = self.frames[fi].calls.capacity() == 0;
-        if frame_needs_buf && let Some(buf) = self.call_buf_pool.pop() {
-            self.frames[fi].calls.install_payload(buf);
-        }
-        self.frames[fi].calls.push_with(init);
+        let state: &mut super::VmState = self;
+        state.frames[fi]
+            .calls
+            .push_pooled_with(&mut state.call_buf_pool, init);
     }
 
     #[inline]
@@ -2953,6 +2952,14 @@ impl Vm<'_> {
                 }
                 return;
             }
+            // Scoped builtins always run their parameter parser in a frame.
+            // The stack and attribute guards above already cover ordinary
+            // method calls, including constructors. Named and magic calls
+            // still need the argument checks in do_call.
+            if call.func.scope.is_some() && !call.has_named && call.named.is_none() {
+                self.dispatch_pending_call::<true>(fi, op.result, unused);
+                return;
+            }
             // A positional global builtin can install its frame directly
             // even when its parameter parser needs the full argument list.
             if call.func.scope.is_none()
@@ -3004,7 +3011,7 @@ impl Vm<'_> {
                 return;
             }
         }
-        self.dispatch_pending_call(fi, op.result, unused);
+        self.dispatch_pending_call::<false>(fi, op.result, unused);
     }
 
     // Keep the full pending Call and frame initializer off the native stack
@@ -3059,8 +3066,17 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    fn dispatch_pending_call(&mut self, fi: usize, ret: Operand, unused: bool) {
+    fn dispatch_pending_call<const BOUND_BUILTIN: bool>(
+        &mut self,
+        fi: usize,
+        ret: Operand,
+        unused: bool,
+    ) {
         let call = self.frames[fi].calls.pop().unwrap();
+        if BOUND_BUILTIN {
+            self.enter_bound_builtin(fi, call, ret, unused, false);
+            return;
+        }
         // A userland call enters through `VM_ENTER_EX`: its interrupt
         // check fires before the callee's body, with the call frame on the VM
         // stack. An internal call checks after its handler instead, so its
@@ -3548,91 +3564,7 @@ impl Vm<'_> {
                     drop(call);
                     return Some(value);
                 }
-                let bundled = self.bundled_function_semantics(&func);
-                let checked = if bundled && !call.has_named && call.named.is_none() {
-                    call.checked_positional_builtin_prefix(self, &mut None)
-                } else {
-                    None
-                };
-                let args = std::mem::take(&mut call.args);
-                let n = args.len();
-                let init = self.builtin_frame_init(fi, func.clone(), args, call.dynamic, unused, n);
-                let mut f = init();
-                let strict = f.flags & fflags::STRICT_CALLER != 0;
-                if self.exc_handler_call {
-                    f.flags |= fflags::EXC_HANDLER;
-                    self.exc_handler_call = false;
-                }
-                if self.error_handler_call {
-                    f.flags |= fflags::ERROR_HANDLER;
-                    self.error_handler_call = false;
-                }
-                f.this = call.this.take();
-                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
-                if let Some(c) = call.closure.take() {
-                    f.closure = Some(c);
-                }
-                if let Some(named) = call.named.take() {
-                    f.cold_mut().named_extra = Some(named);
-                }
-                if call.is_ctor {
-                    // an internal constructor (`ReflectionClass::__construct`)
-                    // that throws leaves the object only in the caller's temp
-                    f.flags |= fflags::CTOR;
-                }
-                self.frames.push(f);
-                let idx = self.frames.len() - 1;
-                // ZPP runs inside the internal frame, so argument errors show it in traces.
-                // Coerce in place: a trace only reads the args after ZPP fails,
-                // and that path has already replaced them with the coerced ones.
-                // leave `named_extra` on the frame: an argument error's trace
-                // is built inside ZPP and must still see those names
-                let named = self.frames[idx].named_extra().cloned();
-                // a deprecation php-src raises above its ZPP (IntlCalendar::set
-                // past 2 args) must come before the arity/type errors
-                if bundled {
-                    crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
-                }
-                if self.exception.is_some() || self.bailout {
-                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned()) {
-                        self.release_failed_ctor(&o, fi);
-                    }
-                    self.frames.pop();
-                    return None;
-                }
-                let ok = if let Some(start) = checked {
-                    let n = self.frames[idx].num_args as usize;
-                    Self::fill_builtin_defaults(&mut self.frames[idx]);
-                    start == n || self.coerce_builtin_args(&func, idx, start..n, strict, bundled)
-                } else {
-                    self.prepare_builtin_args(&func, idx, named.as_deref(), strict, bundled)
-                };
-                if !ok {
-                    self.frames.pop();
-                    return None;
-                }
-                if self.sandbox.is_some() {
-                    let scope_name = func
-                        .scope
-                        .map(|cid| crate::class::class_by_id(cid).name.clone());
-                    if !crate::sandbox::check_builtin(
-                        self,
-                        func.name.as_bytes(),
-                        scope_name.as_deref(),
-                    ) {
-                        self.frames.pop();
-                        return None;
-                    }
-                }
-                let result = self.invoke_builtin_handler(idx);
-                self.finish_builtin_frame(
-                    fi,
-                    idx,
-                    (ret, unused),
-                    nested,
-                    call.is_ctor.then_some(&func),
-                    result,
-                )
+                self.enter_bound_builtin(fi, call, ret, unused, nested)
             }
             FuncBody::None => {
                 self.plain_error(format!(
@@ -3642,6 +3574,94 @@ impl Vm<'_> {
                 None
             }
         }
+    }
+
+    /// Install the receiver and all call metadata in the final frame before
+    /// any parameter diagnostics can inspect the stack or reenter PHP.
+    #[inline(never)]
+    fn enter_bound_builtin(
+        &mut self,
+        fi: usize,
+        call: Call,
+        ret: Operand,
+        unused: bool,
+        nested: bool,
+    ) -> Option<Zval> {
+        let func = call.func.clone();
+        let bundled = self.bundled_function_semantics(&func);
+        let checked = if bundled && func.scope.is_none() && !call.has_named && call.named.is_none()
+        {
+            call.checked_positional_builtin_prefix(self, &mut None)
+        } else {
+            None
+        };
+        let n = call.args.len();
+        let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
+        let idx = self.frames.len();
+        let exc_handler = std::mem::take(&mut self.exc_handler_call);
+        let error_handler = std::mem::take(&mut self.error_handler_call);
+        self.frames.push_with(|| {
+            let mut frame = init();
+            if exc_handler {
+                frame.flags |= fflags::EXC_HANDLER;
+            }
+            if error_handler {
+                frame.flags |= fflags::ERROR_HANDLER;
+            }
+            frame.this = call.this;
+            frame.called_scope = call.called_scope.or_else(|| frame.scope.clone());
+            frame.closure = call.closure;
+            if let Some(named) = call.named {
+                frame.cold_mut().named_extra = Some(named);
+            }
+            if call.is_ctor {
+                frame.flags |= fflags::CTOR;
+            }
+            frame
+        });
+        let strict = self.frames[idx].flags & fflags::STRICT_CALLER != 0;
+        // Coerce in place and leave extra names on the frame so a trace
+        // taken during parameter parsing sees all arguments and conversions.
+        let named = self.frames[idx].named_extra().cloned();
+        // Declaration-specific deprecations precede arity and type errors.
+        if bundled {
+            crate::builtins::pre_zpp_deprecation(self, &func, n);
+        }
+        if self.exception.is_some() || self.bailout {
+            if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned()) {
+                self.release_failed_ctor(&o, fi);
+            }
+            self.frames.pop();
+            return None;
+        }
+        let ok = if let Some(start) = checked {
+            Self::fill_builtin_defaults(&mut self.frames[idx]);
+            start == n || self.coerce_builtin_args(&func, idx, start..n, strict, bundled)
+        } else {
+            self.prepare_builtin_args(&func, idx, named.as_deref(), strict, bundled)
+        };
+        if !ok {
+            self.frames.pop();
+            return None;
+        }
+        if self.sandbox.is_some() {
+            let scope_name = func
+                .scope
+                .map(|cid| crate::class::class_by_id(cid).name.clone());
+            if !crate::sandbox::check_builtin(self, func.name.as_bytes(), scope_name.as_deref()) {
+                self.frames.pop();
+                return None;
+            }
+        }
+        let result = self.invoke_builtin_handler(idx);
+        self.finish_builtin_frame(
+            fi,
+            idx,
+            (ret, unused),
+            nested,
+            call.is_ctor.then_some(&func),
+            result,
+        )
     }
 
     /// Prepare the arguments before stack growth. The positional path can
@@ -5586,6 +5606,11 @@ impl Vm<'_> {
             && self.can_omit_prefix_frame()
             && crate::jit::enabled()
         {
+            // Methods reached only from the VM have no compiled caller to
+            // warm their entry. Count these calls before probing the same
+            // reserved-slot ABI used by ordinary pending method calls.
+            oa.jit()
+                .maybe_compile_frameless(self, &func, &oa, scope.as_ref(), Some(&o));
             let mut call = Call::new(func);
             call.called_scope = Some(o.ce().clone());
             call.this = Some(o);
@@ -5666,10 +5691,7 @@ impl Vm<'_> {
 
     /// Call a method function on an object (destructors, magic methods).
     pub fn call_method_func(&mut self, o: ZObj, f: FuncRef, args: Vec<Zval>) -> Option<Zval> {
-        if let Some(oa) = self.direct_instance_body(&f, args.len()) {
-            return self.enter_instance_method(o, f, oa, args.into_iter());
-        }
-        self.call_method_func_args(o, f, args)
+        self.call_exact_method(o, f, args.into_iter())
     }
 
     pub(crate) fn call_method_func_values(
@@ -5678,6 +5700,19 @@ impl Vm<'_> {
         f: FuncRef,
         args: ArgumentValues,
     ) -> Option<Zval> {
+        self.call_exact_method(o, f, args.into_iter())
+    }
+
+    #[inline]
+    fn call_exact_method(
+        &mut self,
+        o: ZObj,
+        f: FuncRef,
+        args: impl ExactSizeIterator<Item = Zval>,
+    ) -> Option<Zval> {
+        if let Some(oa) = self.direct_instance_body(&f, args.len()) {
+            return self.enter_instance_method(o, f, oa, args);
+        }
         self.call_method_func_args(o, f, args)
     }
 
@@ -5687,9 +5722,9 @@ impl Vm<'_> {
         f: FuncRef,
         args: impl IntoIterator<Item = Zval>,
     ) -> Option<Zval> {
-        let mut call = Call::new(f.clone());
+        let mut call = Call::new(f);
         call.called_scope = Some(o.ce().clone());
-        if Self::method_wants_this(&f) {
+        if Self::method_wants_this(&call.func) {
             call.this = Some(o);
         }
         self.invoke_call_args(call, args)

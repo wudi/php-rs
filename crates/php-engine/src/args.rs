@@ -73,9 +73,8 @@ pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
 
 #[derive(Default)]
 struct Storage {
-    // Empty until a read or write needs a stable location. Once promoted,
-    // slots own all values and backing holds the same number of Undefs.
-    // Drop the slots before releasing the charged argument buffer.
+    // Stable slots own a prefix. Its backing entries are Undef, followed
+    // by untouched arguments. Field order also preserves destruction order.
     slots: Vec<ValueSlot>,
     backing: ArgumentValues,
     // An idle builtin store has no reservation until its next call.
@@ -83,56 +82,41 @@ struct Storage {
 }
 
 impl Storage {
-    fn promote(&mut self) -> &mut Vec<ValueSlot> {
-        if self.slots.is_empty() {
-            if self.slots.capacity() < self.backing.len() {
+    /// Grow the stable prefix only through the requested location. Probing
+    /// an absent optional argument leaves the entire SEND buffer untouched.
+    fn promote(&mut self, index: usize) -> Option<&mut ValueSlot> {
+        let start = self.slots.len();
+        if index >= start {
+            let prefix = self.backing.get_mut(start..=index)?;
+            if index >= self.slots.capacity() {
                 let _metadata = crate::mem::pause();
-                self.slots.reserve(self.backing.len());
+                self.slots.reserve(prefix.len());
             }
-            self.slots.extend(
-                self.backing
-                    .iter_mut()
-                    .map(|v| ValueSlot::new(std::mem::take(v))),
-            );
+            self.slots
+                .extend(prefix.iter_mut().map(|v| ValueSlot::new(std::mem::take(v))));
         }
-        &mut self.slots
+        self.slots.get_mut(index)
     }
 
     #[inline]
     fn push(&mut self, value: Zval) {
-        if self.slots.is_empty() {
-            // Direct builtin calls push into an empty argument store without
-            // a pending SEND. Reserve room for the arguments and literal
-            // defaults together. Growth moves the live prefix to the heap.
-            if self.pooled
-                && self.backing.capacity() == 0
-                && let Some(values) = ArgumentValues::try_stack_capacity(8)
-            {
-                self.backing = values;
-            }
-            self.backing.push(value);
-            return;
+        // Direct builtin calls have no pending SEND. Reserve room for
+        // arguments and literal defaults together on the first push.
+        if self.pooled
+            && self.backing.capacity() == 0
+            && let Some(values) = ArgumentValues::try_stack_capacity(8)
+        {
+            self.backing = values;
         }
-        self.push_promoted(value);
-    }
-
-    #[inline(never)]
-    fn push_promoted(&mut self, value: Zval) {
-        self.backing.push(Zval::Undef);
-        if self.slots.len() == self.slots.capacity() {
-            let _metadata = crate::mem::pause();
-            self.slots.reserve(1);
-        }
-        self.slots.push(ValueSlot::new(value));
+        self.backing.push(value);
     }
 
     /// Only for scalar queries and PHP copies. No borrow may span reentry.
     #[inline]
     fn inspect<R>(&self, index: usize, f: impl FnOnce(&Zval) -> R) -> Option<R> {
-        if self.slots.is_empty() {
-            self.backing.get(index).map(f)
-        } else {
-            self.slots.get(index).map(|slot| slot.inspect(f))
+        match self.slots.get(index) {
+            Some(slot) => Some(slot.inspect(f)),
+            None => self.backing.get(index).map(f),
         }
     }
 }
@@ -282,26 +266,25 @@ impl Arguments {
             return false;
         };
         let storage = storage.get_mut();
-        // Promoted slots can own displaced versions. Only a contiguous
-        // store can release the live prefix before dropping its reservation.
-        let guard =
-            if FRAMED && storage.slots.is_empty() && clear_builtin_values(&mut storage.backing) {
-                storage.backing.clamp_frame_len(0);
-                false
-            } else {
-                FRAMED
-            };
-        let mut release = || {
-            if !storage.slots.is_empty() {
-                storage.slots.clear();
-                storage.backing.clamp_frame_len(0);
-            }
-            drop(std::mem::take(&mut storage.backing));
-        };
-        if guard {
-            crate::vm::gc::suppress_roots(release);
+        // Retire handles before the unpromoted tail. Only the prefix has
+        // already been cleared in the backing when stable slots exist.
+        let mut backing = std::mem::take(&mut storage.backing);
+        if storage.slots.is_empty() && FRAMED && clear_builtin_values(&mut backing) {
+            backing.clamp_frame_len(0);
+            drop(backing);
         } else {
-            release();
+            let release = || {
+                if storage.slots.len() == backing.len() {
+                    backing.clamp_frame_len(0);
+                }
+                storage.slots.clear();
+                drop(backing);
+            };
+            if FRAMED {
+                crate::vm::gc::suppress_roots(release);
+            } else {
+                release();
+            }
         }
         storage.pooled = true;
         self.start = 0;
@@ -335,8 +318,7 @@ impl Arguments {
         self.storage
             .as_ref()?
             .borrow_mut()
-            .promote()
-            .get_mut(index)
+            .promote(index)
             .map(ValueSlot::read)
     }
 
@@ -370,17 +352,21 @@ impl Arguments {
         if end <= self.start {
             return 0;
         }
-        if storage.slots.is_empty() {
-            storage.backing[self.start..end]
+        let split = storage.slots.len().clamp(self.start, end);
+        if split > self.start {
+            let matched = storage.slots[self.start..split]
+                .iter()
+                .take_while(|slot| slot.inspect(&mut accepts))
+                .count();
+            if matched < split - self.start {
+                return matched;
+            }
+        }
+        split - self.start
+            + storage.backing[split..end]
                 .iter()
                 .take_while(|v| accepts(v))
                 .count()
-        } else {
-            storage.slots[self.start..end]
-                .iter()
-                .take_while(|slot| slot.inspect(&mut accepts))
-                .count()
-        }
     }
 
     pub fn value_type(&self, index: usize) -> Option<Ty> {
@@ -470,8 +456,7 @@ impl Arguments {
         self.storage
             .as_ref()?
             .borrow_mut()
-            .promote()
-            .get_mut(index)
+            .promote(index)
             .map(ValueSlot::handle)
     }
 
@@ -492,22 +477,20 @@ impl Arguments {
     pub fn replace(&self, index: usize, value: Zval) -> Option<DisplacedValue> {
         let index = self.absolute_index(index)?;
         let mut storage = self.storage.as_ref()?.borrow_mut();
-        if storage.slots.is_empty() {
-            let slot = storage.backing.get_mut(index)?;
-            Some(DisplacedValue::from_value(std::mem::replace(slot, value)))
-        } else {
-            Some(storage.slots.get_mut(index)?.replace(value))
+        if let Some(slot) = storage.slots.get_mut(index) {
+            return Some(slot.replace(value));
         }
+        let slot = storage.backing.get_mut(index)?;
+        Some(DisplacedValue::from_value(std::mem::replace(slot, value)))
     }
 
     pub fn take(&self, index: usize) -> Option<Zval> {
         let index = self.absolute_index(index)?;
         let mut storage = self.storage.as_ref()?.borrow_mut();
-        if storage.slots.is_empty() {
-            storage.backing.get_mut(index).map(std::mem::take)
-        } else {
-            storage.slots.get_mut(index).map(ValueSlot::take)
+        if let Some(slot) = storage.slots.get_mut(index) {
+            return Some(slot.take());
         }
+        storage.backing.get_mut(index).map(std::mem::take)
     }
 
     /// Retain the current slots for execution, including an empty call's stable
@@ -575,10 +558,9 @@ impl Arguments {
             .map_or(0, |s| s.backing.len().min(self.end));
         (self.start..end).map(move |index| {
             let storage = storage.as_ref().unwrap();
-            if storage.slots.is_empty() {
-                storage.backing[index].clone()
-            } else {
-                storage.slots[index].to_value()
+            match storage.slots.get(index) {
+                Some(slot) => slot.to_value(),
+                None => storage.backing[index].clone(),
             }
         })
     }
@@ -602,7 +584,7 @@ impl Arguments {
         {
             let storage = cell.get_mut();
             if !storage.slots.is_empty() {
-                debug_assert_eq!(storage.slots.len(), storage.backing.len());
+                debug_assert!(storage.slots.len() <= storage.backing.len());
                 for (dst, slot) in storage.backing.iter_mut().zip(storage.slots.drain(..)) {
                     // Retire writable handles and copy only versions still
                     // held by an escaping read.
@@ -686,20 +668,12 @@ impl Arguments {
         self.assert_full_view();
         let mut storage = self.ensure_storage().borrow_mut();
         storage.backing.reserve(additional);
-        if !storage.slots.is_empty() {
-            let _metadata = crate::mem::pause();
-            storage.slots.reserve(additional);
-        }
     }
 
     pub fn reserve_exact(&mut self, additional: usize) {
         self.assert_full_view();
         let mut storage = self.ensure_storage().borrow_mut();
         storage.backing.reserve_exact(additional);
-        if !storage.slots.is_empty() {
-            let _metadata = crate::mem::pause();
-            storage.slots.reserve_exact(additional);
-        }
     }
 
     #[inline]
@@ -722,9 +696,7 @@ impl Arguments {
         // the original SEND buffer exclusively, with space for the defaults.
         if let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut) {
             let storage = cell.get_mut();
-            if storage.slots.is_empty()
-                && params.len() <= storage.backing.capacity() - storage.backing.len()
-            {
+            if params.len() <= storage.backing.capacity() - storage.backing.len() {
                 for value in defaults {
                     storage.backing.push(value);
                 }
@@ -741,6 +713,9 @@ impl Arguments {
         self.assert_full_view();
         let mut storage = self.storage.as_ref()?.borrow_mut();
         let value = storage.backing.pop()?;
+        if storage.slots.len() <= storage.backing.len() {
+            return Some(value);
+        }
         let slot = storage.slots.pop();
         drop(storage);
         Some(slot.map_or(value, ValueSlot::into_value))
@@ -755,14 +730,14 @@ impl Arguments {
             let mut storage = self.storage.as_ref().unwrap().borrow_mut();
             let retired = {
                 let _metadata = crate::mem::pause();
-                if storage.slots.is_empty() {
-                    storage.backing[len..]
+                let split = storage.slots.len();
+                let mut retired = storage.slots.split_off(len.min(split));
+                retired.extend(
+                    storage.backing[len.max(split)..]
                         .iter_mut()
-                        .map(|v| ValueSlot::new(std::mem::take(v)))
-                        .collect()
-                } else {
-                    storage.slots.split_off(len)
-                }
+                        .map(|v| ValueSlot::new(std::mem::take(v))),
+                );
+                retired
             };
             storage.backing.truncate(len);
             retired
@@ -1111,6 +1086,30 @@ mod tests {
         assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
         drop(read);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn stable_prefix_grows_on_demand_and_retires_before_the_tail() {
+        let _request = crate::RequestGuard::begin();
+        let tail = ZRef::new(Zval::Long(7));
+        let mut args = Arguments::from([Zval::Long(1), Zval::Long(2), Zval::Ref(tail.clone())]);
+        assert!(args.get(3).is_none());
+        assert!(args.storage.as_ref().unwrap().borrow().slots.is_empty());
+        let first = args.at(0);
+        let second = args.slot_handle(1).unwrap();
+        assert_eq!(args.storage.as_ref().unwrap().borrow().slots.len(), 2);
+        assert_eq!(args.matching_prefix(3, |v| !v.is_undef()), 3);
+        assert!(matches!(args.take(2), Some(Zval::Ref(_))));
+        drop(args.replace(2, Zval::Ref(tail.clone())));
+        args.truncate(1);
+        assert_eq!(tail.refcount(), 1);
+        assert!(second.replace(Zval::Null).is_err());
+        args.push(Zval::Ref(tail.clone()));
+        let mut pool = Vec::new();
+        args.retire_builtin(&mut pool);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(tail.refcount(), 1);
+        assert!(matches!(*first, Zval::Long(1)));
     }
 
     #[test]
