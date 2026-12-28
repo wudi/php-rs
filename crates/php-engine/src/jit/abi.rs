@@ -4912,15 +4912,48 @@ pub(crate) unsafe extern "C" fn jit_eval_preg_match_matches(
     1
 }
 
+/// Project the bucket directly into the disjoint result slot while the
+/// array is borrowed. Only the status crosses the borrow boundary. Return
+/// 0 for an unsupported key, 1 for a hit and 2 for the missing branch.
+#[inline(always)]
+fn copy_dimension<const ISSET: bool>(
+    array: &ZArray,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> usize {
+    match crate::vm::execute::query_plain_dimension(array, key, |value| {
+        let value = value.deref();
+        if ISSET && value.is_null() {
+            return 2;
+        }
+        out.write(value);
+        1
+    }) {
+        Some(hit) => hit.unwrap_or(2),
+        None => 0,
+    }
+}
+
 /// Read a dimension without observable side effects. List reads require an array.
 /// A miss leaves the operands and output untouched for the interpreter.
-pub(crate) unsafe extern "C" fn jit_fetch_dim_r(
-    container: *const Zval,
-    key: *const Zval,
-    out: *mut Zval,
+pub(crate) extern "C" fn jit_fetch_dim_r(
+    container: &Zval,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
     flags: usize,
 ) -> usize {
-    let container = unsafe { &*container };
+    if let Zval::Arr(array) = container
+        && !key.is_ref()
+    {
+        return match copy_dimension::<false>(array, key, out) {
+            2 if flags & 1 != 0 => {
+                out.write(Zval::Null);
+                1
+            }
+            2 => 0,
+            status => status,
+        };
+    }
     if flags & 2 != 0 && !matches!(container, Zval::Arr(_)) {
         return 0;
     }
@@ -4929,7 +4962,6 @@ pub(crate) unsafe extern "C" fn jit_fetch_dim_r(
     } else {
         crate::vm::execute::DimensionRead::Silent
     };
-    let key = unsafe { &*key };
     // A silent offset on a non-string scalar is absent. An undefined key
     // can still invoke an error handler that replaces the container.
     if flags == 1
@@ -4939,13 +4971,13 @@ pub(crate) unsafe extern "C" fn jit_fetch_dim_r(
         )
         && matches!(key, Zval::Long(_) | Zval::Str(_))
     {
-        unsafe { out.write(Zval::Null) };
+        out.write(Zval::Null);
         return 1;
     }
     let Some(value) = kind.query(container, key) else {
         return 0;
     };
-    unsafe { out.write(value) };
+    out.write(value);
     1
 }
 
@@ -4969,23 +5001,15 @@ pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
 
 /// A guarded read returns 1 with an owned value, 2 for the missing
 /// branch, or 0 to retry the original test. Only a hit writes the output.
-pub(crate) unsafe extern "C" fn jit_guarded_dim<const ISSET: bool>(
-    container: *const Zval,
-    key: *const Zval,
-    out: *mut Zval,
+pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
+    container: &Zval,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    let Zval::Arr(array) = (unsafe { &*container }) else {
+    let Zval::Arr(array) = container else {
         return 0;
     };
-    let Some(found) = crate::vm::execute::query_plain_dimension_get(array, unsafe { &*key }) else {
-        return 0;
-    };
-    let Some(value) = found else { return 2 };
-    if ISSET && value.is_null() {
-        return 2;
-    }
-    unsafe { out.write(value) };
-    1
+    copy_dimension::<ISSET>(array, key, out)
 }
 
 /// Missing keys produce false and null-valued entries produce true.
@@ -5400,34 +5424,14 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     if *id != iter_tmp {
         return 2;
     }
-    // Keep the returned pair in its original storage. In particular, moving
-    // the nested SPL Option through a common (key, value) result splits the
-    // two tagged values into partial-word copies on AArch64.
-    let mut commit = |key: &mut Zval, value: &mut Zval| {
-        // Destructuring keeps the original element. Only CV assignment
-        // strips a reference, before displacing the previous owner.
-        if !dst_is_tmp && let Zval::Ref(reference) = value {
-            *value = reference.get();
-        }
-        std::mem::swap(&mut frame.slots[dst as usize], value);
-        // No callback has run since can_release_slot. A displaced object
-        // is still buffered and shared. Release it before assigning the key.
-        match std::mem::take(value) {
-            Zval::Obj(obj) => obj.drop_borrow(),
-            old => drop(old),
-        }
-        if keyed {
-            std::mem::swap(&mut frame.slots[key_slot as usize], key);
-        }
-    };
+    let key_dst = keyed.then_some(key_slot);
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
-            let mut fetched = arr.next_valid_entry(*pos, keyed);
-            let Some((next, key, value)) = &mut fetched else {
+            let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
-            *pos = *next;
-            commit(key, value);
+            *pos = next;
+            commit_fetch(&mut frame.slots, dst, key_dst, key, value, dst_is_tmp);
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -5438,8 +5442,7 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            let mut fetched = crate::builtins::spl_array::try_fetch_array(obj, first, keyed);
-            let Some(entry) = &mut fetched else {
+            let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) else {
                 // Reentrant iteration needs fresh destination lookups after
                 // callbacks. It cannot participate in a fused assignment.
                 if INITIAL || BIND_KEY || dst_is_tmp {
@@ -5455,11 +5458,43 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 }
                 return 1;
             };
-            commit(key, value);
+            commit_fetch(&mut frame.slots, dst, key_dst, key, value, dst_is_tmp);
         }
         _ => return 2,
     }
     0
+}
+
+/// Consume each cursor's success payload in its own arm. Moving the two
+/// owners directly into the frame avoids dropping a nested SPL result with
+/// the displaced key and an empty value still inside it.
+#[inline(always)]
+fn commit_fetch(
+    slots: &mut [Zval],
+    dst: u32,
+    key_dst: Option<u32>,
+    key: Zval,
+    value: Zval,
+    dst_is_tmp: bool,
+) {
+    // Destructuring keeps the element wrapper. CV assignment strips it
+    // before releasing the old owner, and precedes the key assignment.
+    let value = if dst_is_tmp { value } else { value.unref() };
+    match std::mem::replace(&mut slots[dst as usize], value) {
+        // No callback ran after can_release_slot checked the GC entry.
+        Zval::Obj(obj) => obj.drop_borrow(),
+        Zval::Arr(array) => drop(array),
+        Zval::Str(text) => drop(text),
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+        other => drop(other),
+    }
+    if let Some(index) = key_dst {
+        match std::mem::replace(&mut slots[index as usize], key) {
+            Zval::Str(text) => drop(text),
+            Zval::Undef | Zval::Long(_) => {}
+            other => drop(other),
+        }
+    }
 }
 
 #[inline(never)]

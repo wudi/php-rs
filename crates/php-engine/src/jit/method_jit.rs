@@ -5891,9 +5891,19 @@ fn emit_method_code(
             // The last child has returned. Reuse its saved stack position
             // for the metadata across any releases in the common epilogue.
             let stubs = method_stubs(vm, true)?;
-            a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
+            let returns = stubs.frameless_return.as_ref()?;
             a.mov_imm64(Reg::X28, meta_ptr as u64);
-            a.tail_call_abs(stubs.frameless_return?);
+            if let Some(&entry) = returns.short.get(num_slots as usize) {
+                // Enter the last N steps. Bias the base so the first load
+                // addresses slot zero and the last always addresses N - 1.
+                if num_slots != 0 {
+                    a.sub_imm(MJ_THIS, MJ_SLOTS, (SHORT_SLOTS - num_slots as u16) * 16);
+                }
+                a.tail_call_abs(entry);
+            } else {
+                a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
+                a.tail_call_abs(returns.long);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -5974,7 +5984,17 @@ pub(super) struct MethodStubs {
     release: usize,
     truth: [usize; 2],
     method_lookup: usize,
-    frameless_return: Option<usize>,
+    frameless_return: Option<ReturnStubs>,
+}
+
+// Keep one unrolled group per request, shared by all small methods.
+#[cfg(target_arch = "aarch64")]
+const SHORT_SLOTS: u16 = 8;
+
+#[cfg(target_arch = "aarch64")]
+struct ReturnStubs {
+    long: usize,
+    short: [usize; SHORT_SLOTS as usize + 1],
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -6044,6 +6064,11 @@ fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> 
         let success = a.label();
         let finish = a.label();
         emit_frameless_slot_cleanup(&mut a, abi, None, release, failed);
+        let score = a.label();
+        a.b(score);
+        let short = emit_short_cleanup(&mut a, abi, release, failed, score);
+        entries.extend(short);
+        a.bind(score);
         emit_return_score(&mut a, Reg::X28, success);
         a.bind(success);
         a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
@@ -6074,7 +6099,10 @@ fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> 
         release: addr(1),
         truth: [addr(2), addr(3)],
         method_lookup: addr(4),
-        frameless_return: frameless.then(|| addr(5)),
+        frameless_return: frameless.then(|| ReturnStubs {
+            long: addr(5),
+            short: std::array::from_fn(|i| addr(6 + i)),
+        }),
     }))
 }
 
@@ -6178,6 +6206,133 @@ fn emit_return_score(a: &mut Assembler, meta: Reg, done: Label) {
     a.str_w(MJ_SCR0, meta, offset);
 }
 
+/// Each entry falls through the remaining slots in ascending order. On
+/// the first complex owner, recover its address and exact suffix length
+/// for the VM. An earlier alias may already have reduced its count to one.
+#[cfg(target_arch = "aarch64")]
+fn emit_short_cleanup(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    release: Label,
+    failed: Label,
+    score: Label,
+) -> [Label; SHORT_SLOTS as usize + 1] {
+    #[cfg(feature = "jit-profile")]
+    a.region("cleanup", None);
+    let mut steps = [score; SHORT_SLOTS as usize + 1];
+    let slow: [_; SHORT_SLOTS as usize + 1] = std::array::from_fn(|_| a.label());
+    let reset = a.label();
+    for (remaining, step) in steps.iter_mut().enumerate().skip(1) {
+        *step = a.label();
+        a.bind(slow[remaining]);
+        a.add_imm(ARG1, MJ_THIS, (SHORT_SLOTS - remaining as u16) * 16);
+        a.mov_imm64(ARG2, remaining as u64);
+        a.b(reset);
+    }
+    a.bind(reset);
+    a.mov(ARG0, MJ_VM);
+    a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
+    a.cbnz(RET0, failed);
+    a.b(score);
+
+    for remaining in (1..steps.len()).rev() {
+        a.bind(steps[remaining]);
+        let offset = (u32::from(SHORT_SLOTS) - remaining as u32) * 16;
+        emit_cleanup_slot(
+            a,
+            abi,
+            offset,
+            release,
+            steps[remaining - 1],
+            slow[remaining],
+        );
+    }
+    steps
+}
+
+fn emit_cleanup_slot(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    offset: u32,
+    lbl_stub_drop: Label,
+    lbl_next: Label,
+    lbl_c_cleanup: Label,
+) {
+    let lbl_write_undef = a.label();
+    #[cfg(feature = "jit-profile")]
+    let tag = a.byte_offset();
+    a.ldrb(MJ_SCR0, MJ_THIS, offset);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, lbl_next);
+    // Shared strings and arrays need the same decrement. An object
+    // can join them only if the collector already knows about it.
+    let counted = a.label();
+    let not_string = a.label();
+    let final_owner = a.label();
+    // When the probed scalar range starts at Undef, reuse its flags
+    // to distinguish strings from the remaining non-string tags.
+    let scalar_start = abi.scalar_tag_mask.trailing_zeros();
+    let scalar_end = 32 - abi.scalar_tag_mask.leading_zeros();
+    if scalar_start == u32::from(abi.str_tag_limit)
+        && scalar_start == u32::from(abi.tag_undef)
+        && scalar_end - scalar_start == abi.scalar_tag_mask.count_ones()
+    {
+        let string = a.label();
+        a.b_cond(Cond::Lo, string);
+        a.cmp_w_imm(MJ_SCR0, scalar_end as u16);
+        a.b_cond(Cond::Lo, lbl_write_undef);
+        a.b(not_string);
+        a.bind(string);
+    } else {
+        a.branch_tag(
+            MJ_SCR0,
+            abi.scalar_tag_mask,
+            MJ_SCR1,
+            InMask(lbl_write_undef),
+        );
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, not_string);
+    }
+    a.tbnz(MJ_SCR0, 2, lbl_write_undef);
+    #[cfg(feature = "jit-profile")]
+    a.span(tag, "guard");
+    a.bind(counted);
+    #[cfg(feature = "jit-profile")]
+    let release = a.byte_offset();
+    a.ldr(MJ_SCR1, MJ_THIS, offset + 8);
+    a.ldr(MJ_SCR2, MJ_SCR1, 0);
+    a.subs_imm(MJ_SCR2, MJ_SCR2, 1);
+    a.b_cond(Cond::Eq, final_owner);
+    a.str(MJ_SCR2, MJ_SCR1, 0);
+    #[cfg(feature = "jit-profile")]
+    a.span(release, "release");
+    a.b(lbl_write_undef);
+
+    a.bind(not_string);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+    a.b_cond(Cond::Eq, counted);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, lbl_c_cleanup);
+    a.ldr(MJ_SCR1, MJ_THIS, offset + 8);
+    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+    a.cbnz_w(MJ_SCR2, counted);
+    a.b(lbl_c_cleanup);
+
+    a.bind(final_owner);
+    // Only strings can be freed independently of the remaining slots.
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_c_cleanup);
+    a.ldp_slot(ARG0, ARG1, MJ_THIS, offset / 16, MJ_SCR3);
+    a.bl(lbl_stub_drop);
+
+    a.bind(lbl_write_undef);
+    #[cfg(feature = "jit-profile")]
+    let store = a.byte_offset();
+    a.store_constant_pair(MJ_THIS, offset, abi.raw_undef);
+    #[cfg(feature = "jit-profile")]
+    a.span(store, "store");
+}
+
 /// Reset frameless slots in order. Leave any suffix requiring GC or
 /// destructors intact for the VM, including the first unhandled owner.
 fn emit_frameless_slot_cleanup(
@@ -6196,7 +6351,6 @@ fn emit_frameless_slot_cleanup(
 
     let lbl_loop = a.label();
     let lbl_next = a.label();
-    let lbl_write_undef = a.label();
     let lbl_done = a.label();
     let lbl_c_cleanup = a.label();
 
@@ -6244,65 +6398,7 @@ fn emit_frameless_slot_cleanup(
     }
 
     a.bind(lbl_loop);
-    #[cfg(feature = "jit-profile")]
-    let tag = a.byte_offset();
-    a.ldrb(MJ_SCR0, MJ_THIS, 0);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, lbl_next);
-    // Scalar (`Null | Bool | Long | Double`): overwrite with Undef directly!
-    a.branch_tag(
-        MJ_SCR0,
-        abi.scalar_tag_mask,
-        MJ_SCR1,
-        InMask(lbl_write_undef),
-    );
-
-    // Shared strings and arrays need the same decrement. An object
-    // can join them only if the collector already knows about it.
-    let counted = a.label();
-    let not_string = a.label();
-    let final_owner = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, not_string);
-    a.tbnz(MJ_SCR0, 2, lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(tag, "guard");
-    a.bind(counted);
-    #[cfg(feature = "jit-profile")]
-    let release = a.byte_offset();
-    a.ldr(MJ_SCR1, MJ_THIS, 8);
-    a.ldr(MJ_SCR2, MJ_SCR1, 0);
-    a.subs_imm(MJ_SCR2, MJ_SCR2, 1);
-    a.b_cond(Cond::Eq, final_owner);
-    a.str(MJ_SCR2, MJ_SCR1, 0);
-    #[cfg(feature = "jit-profile")]
-    a.span(release, "release");
-    a.b(lbl_write_undef);
-
-    a.bind(not_string);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Eq, counted);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, lbl_c_cleanup);
-    a.ldr(MJ_SCR1, MJ_THIS, 8);
-    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-    a.cbnz_w(MJ_SCR2, counted);
-    a.b(lbl_c_cleanup);
-
-    a.bind(final_owner);
-    // Only strings can be freed independently of the remaining slots.
-    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_c_cleanup);
-    a.ldp_slot(ARG0, ARG1, MJ_THIS, 0, MJ_SCR3);
-    a.bl(lbl_stub_drop);
-
-    a.bind(lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    let store = a.byte_offset();
-    a.store_constant_pair(MJ_THIS, 0, abi.raw_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(store, "store");
-
+    emit_cleanup_slot(a, abi, 0, lbl_stub_drop, lbl_next, lbl_c_cleanup);
     a.bind(lbl_next);
     a.add_imm(MJ_THIS, MJ_THIS, 16);
     a.subs_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, 1);
