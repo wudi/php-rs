@@ -238,6 +238,39 @@ fn push_u(buf: &mut impl ByteOutput, us: u32) {
     ]);
 }
 
+// Only these option bits can make an otherwise plain ASCII byte need
+// escaping. Quotes always need escaping, regardless of HEX_QUOT.
+const ALWAYS_ESCAPE: u8 = 0x80;
+const ESCAPE_BYTES: [u8; 256] = {
+    let mut table = [ALWAYS_ESCAPE; 256];
+    let mut i = 0x20;
+    while i < 0x80 {
+        table[i] = 0;
+        i += 1;
+    }
+    table[b'"' as usize] = ALWAYS_ESCAPE;
+    table[b'\\' as usize] = ALWAYS_ESCAPE;
+    table[b'/' as usize] = UNESCAPED_SLASHES as u8;
+    table[b'<' as usize] = HEX_TAG as u8;
+    table[b'>' as usize] = HEX_TAG as u8;
+    table[b'&' as usize] = HEX_AMP as u8;
+    table[b'\'' as usize] = HEX_APOS as u8;
+    table
+};
+
+#[inline]
+fn escape_mask(options: i64) -> u8 {
+    ALWAYS_ESCAPE | (options ^ UNESCAPED_SLASHES) as u8
+}
+
+#[inline]
+fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
+    bytes
+        .iter()
+        .position(|&b| ESCAPE_BYTES[b as usize] & mask != 0)
+        .unwrap_or(bytes.len())
+}
+
 /// `php_json_escape_string`. Returns false on failure.
 fn escape_string(
     vm: &Vm,
@@ -272,7 +305,7 @@ fn escape_string(
     }
     buf.push(b'"');
     let copy_ascii_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
-    let escape_slashes = options & UNESCAPED_SLASHES == 0;
+    let mask = escape_mask(options);
     let mut i = 0;
     while i < s.len() {
         if crate::mem::overflow_pending() {
@@ -284,15 +317,7 @@ fn escape_string(
         // keep the bytewise growth points of the hex-encoding path.
         if copy_ascii_runs || i == 0 {
             let tail = &s[i..];
-            let ordinary = tail
-                .iter()
-                .position(|&c| {
-                    !(0x20..0x80).contains(&c)
-                        || matches!(c, b'"' | b'\\')
-                        || (escape_slashes && c == b'/')
-                        || (!copy_ascii_runs && matches!(c, b'<' | b'>' | b'&' | b'\''))
-                })
-                .unwrap_or(tail.len());
+            let ordinary = unescaped_prefix(tail, mask);
             if ordinary != 0 {
                 buf.extend_from_slice(&tail[..ordinary]);
             }
@@ -741,21 +766,14 @@ impl SmallJson {
     }
 
     #[inline]
-    fn quoted(&mut self, text: &[u8], options: i64) -> Result<(), ()> {
+    fn quoted(&mut self, text: &[u8], mask: u8) -> Result<(), ()> {
         let end = self.len + text.len() + 2;
         let dest = self.bytes.get_mut(self.len..end).ok_or(())?;
-        dest[0] = b'"';
-        for (&byte, slot) in text.iter().zip(&mut dest[1..]) {
-            if !(0x20..0x80).contains(&byte)
-                || matches!(byte, b'"' | b'\\')
-                || (byte == b'/' && options & UNESCAPED_SLASHES == 0)
-                || (matches!(byte, b'<' | b'>' | b'&' | b'\'')
-                    && options & (HEX_TAG | HEX_AMP | HEX_APOS) != 0)
-            {
-                return Err(());
-            }
-            *slot = byte;
+        if unescaped_prefix(text, mask) != text.len() {
+            return Err(());
         }
+        dest[0] = b'"';
+        super::string::copy_short_span(&mut dest[1..text.len() + 1], text);
         dest[text.len() + 1] = b'"';
         self.len = end;
         Ok(())
@@ -763,6 +781,7 @@ impl SmallJson {
 
     fn encode(array: &ZArray, options: i64) -> Option<ZStr> {
         let object = options & FORCE_OBJECT != 0 || !array.is_list();
+        let mask = escape_mask(options);
         let mut buf = Self {
             bytes: [0; 256 - STRING_OVERHEAD - 1],
             len: 1,
@@ -774,10 +793,8 @@ impl SmallJson {
             }
             if object {
                 match key {
-                    Key::Str(s) => buf.quoted(s, options)?,
-                    Key::Int(i) => {
-                        buf.quoted(itoa::Buffer::new().format(*i).as_bytes(), options)?
-                    }
+                    Key::Str(s) => buf.quoted(s, mask)?,
+                    Key::Int(i) => buf.quoted(itoa::Buffer::new().format(*i).as_bytes(), mask)?,
                 }
                 buf.put(b":")?;
             }
@@ -786,7 +803,7 @@ impl SmallJson {
                 Zval::Bool(true) => buf.put(b"true"),
                 Zval::Bool(false) => buf.put(b"false"),
                 Zval::Long(n) => buf.put(itoa::Buffer::new().format(*n).as_bytes()),
-                Zval::Str(s) => buf.quoted(s, options),
+                Zval::Str(s) => buf.quoted(s, mask),
                 _ => Err(()),
             }
         });

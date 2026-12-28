@@ -45,31 +45,52 @@ fn strlen(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
 pub(crate) fn url_encode(st: &[u8], raw: bool) -> ByteBuffer {
-    // php_url_encode_helper: string_safe_alloc(3, len, 0, false), then
-    // string_truncate — so `memory_limit` sees a 3x request (gh15179)
-    let mut out = ByteBuffer::with_capacity(3 * st.len());
-    encode_bytes(st, raw, |byte| out.push(byte));
+    encode_url_bytes(st, raw).unwrap_or_else(|| ByteBuffer::from_slice(st))
+}
+
+// Plain inputs can be copied directly into the caller's result type.
+// PHP returns a distinct owner even when every input byte is unreserved.
+fn encode_url_bytes(st: &[u8], raw: bool) -> Option<ByteBuffer> {
+    // php_url_encode_helper requests 3x the length before truncation.
+    // Preserve that request for huge strings and tight memory limits.
+    let maximum = 3 * st.len();
+    let first = st.iter().position(|&c| !url_unreserved(c, raw));
+    if first.is_none() && crate::mem::has_string_result_headroom(maximum) {
+        return None;
+    }
+    let start = first.unwrap_or(st.len());
+    let mut out = ByteBuffer::with_capacity(maximum);
+    out.extend_from_slice(&st[..start]);
+    encode_bytes(&st[start..], raw, |span| out.extend_from_slice(span));
     out.shrink_to_fit();
-    out
+    Some(out)
 }
 
 #[inline]
-fn encode_bytes(st: &[u8], raw: bool, mut push: impl FnMut(u8)) {
+fn url_unreserved(c: u8, raw: bool) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_') || (raw && c == b'~')
+}
+
+#[inline]
+fn encode_bytes(st: &[u8], raw: bool, mut emit: impl FnMut(&[u8])) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &c in st {
-        if !raw && c == b' ' {
-            push(b'+');
-        } else if (c < b'0' && c != b'-' && c != b'.')
-            || (c < b'A' && c > b'9')
-            || (c > b'Z' && c < b'a' && c != b'_')
-            || (c > b'z' && (!raw || c != b'~'))
-        {
-            push(b'%');
-            push(HEX[(c >> 4) as usize]);
-            push(HEX[(c & 15) as usize]);
-        } else {
-            push(c);
+    let mut start = 0;
+    for (i, &c) in st.iter().enumerate() {
+        if url_unreserved(c, raw) {
+            continue;
         }
+        if i != start {
+            emit(&st[start..i]);
+        }
+        if !raw && c == b' ' {
+            emit(b"+");
+        } else {
+            emit(&[b'%', HEX[(c >> 4) as usize], HEX[(c & 15) as usize]]);
+        }
+        start = i + 1;
+    }
+    if start < st.len() {
+        emit(&st[start..]);
     }
 }
 
@@ -81,29 +102,43 @@ pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
 fn decode_from(st: &[u8], plus: bool, start: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     out.extend_from_slice(&st[..start]);
-    decode_bytes(&st[start..], plus, |byte| out.push(byte));
+    decode_bytes(&st[start..], plus, |span| out.extend_from_slice(span));
     out
 }
 
 #[inline]
-fn decode_bytes(st: &[u8], plus: bool, mut push: impl FnMut(u8)) {
-    let mut i = 0;
-    while i < st.len() {
-        let c = st[i];
-        if plus && c == b'+' {
-            push(b' ');
-        } else if c == b'%'
-            && i + 2 < st.len()
-            && st[i + 1].is_ascii_hexdigit()
-            && st[i + 2].is_ascii_hexdigit()
-        {
-            let hex = |b: u8| (b as char).to_digit(16).unwrap() as u8;
-            push(hex(st[i + 1]) << 4 | hex(st[i + 2]));
-            i += 2;
-        } else {
-            push(c);
+fn decode_marker(st: &[u8], plus: bool) -> Option<usize> {
+    if plus {
+        memchr::memchr2(b'%', b'+', st)
+    } else {
+        memchr::memchr(b'%', st)
+    }
+}
+
+#[inline]
+fn decode_bytes(mut st: &[u8], plus: bool, mut emit: impl FnMut(&[u8])) {
+    while let Some(i) = decode_marker(st, plus) {
+        if i != 0 {
+            emit(&st[..i]);
         }
-        i += 1;
+        st = &st[i..];
+        if st[0] == b'+' {
+            emit(b" ");
+        } else if let [_, a, b, rest @ ..] = st
+            && let Some(hi) = (*a as char).to_digit(16)
+            && let Some(lo) = (*b as char).to_digit(16)
+        {
+            emit(&[((hi << 4) | lo) as u8]);
+            st = rest;
+            continue;
+        } else {
+            // Consume only the '%' so a following marker can still decode.
+            emit(b"%");
+        }
+        st = &st[1..];
+    }
+    if !st.is_empty() {
+        emit(st);
     }
 }
 
@@ -117,10 +152,14 @@ pub(super) fn transform_bytes(
     use crate::func::FastBuiltin;
     match builtin {
         FastBuiltin::Rawurlencode | FastBuiltin::Urlencode => {
-            encode_bytes(bytes, builtin == FastBuiltin::Rawurlencode, push);
+            encode_bytes(bytes, builtin == FastBuiltin::Rawurlencode, |span| {
+                span.iter().copied().for_each(&mut push)
+            });
         }
         FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => {
-            decode_bytes(bytes, builtin == FastBuiltin::Urldecode, push);
+            decode_bytes(bytes, builtin == FastBuiltin::Urldecode, |span| {
+                span.iter().copied().for_each(&mut push)
+            });
         }
         FastBuiltin::Strtolower => bytes.iter().for_each(|b| push(b.to_ascii_lowercase())),
         FastBuiltin::Strtoupper => bytes.iter().for_each(|b| push(b.to_ascii_uppercase())),
@@ -143,10 +182,8 @@ pub(crate) fn url_decode_string(st: &[u8], plus: bool) -> ZStr {
             x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
         };
         (contains(b'%') || (plus && contains(b'+'))).then_some(0)
-    } else if plus {
-        memchr::memchr2(b'%', b'+', st)
     } else {
-        memchr::memchr(b'%', st)
+        decode_marker(st, plus)
     };
     let Some(start) = first else {
         return ZStr::from_slice(st);
@@ -164,19 +201,24 @@ fn decode_suffix(st: &[u8], plus: bool, start: usize) -> ZStr {
         return ZStr::new(decode_from(st, plus, start));
     }
     let mut len = 0;
-    decode_bytes(suffix, plus, |byte| {
-        decoded[len] = byte;
-        len += 1;
+    decode_bytes(suffix, plus, |span| {
+        let end = len + span.len();
+        copy_short_span(&mut decoded[len..end], span);
+        len = end;
     });
     ZStr::concat_bytes(prefix, &decoded[..len], false)
 }
 
+fn url_encode_string(st: &[u8], raw: bool) -> Zval {
+    Zval::Str(encode_url_bytes(st, raw).map_or_else(|| ZStr::from_slice(st), ZStr::from_buffer))
+}
+
 fn urlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(ZStr::from_buffer(url_encode(&s(args, 0), false)))
+    url_encode_string(&s(args, 0), false)
 }
 
 fn rawurlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(ZStr::from_buffer(url_encode(&s(args, 0), true)))
+    url_encode_string(&s(args, 0), true)
 }
 
 fn urldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -243,11 +285,19 @@ fn strtol_prefix(s: &[u8]) -> Option<i64> {
         Some(b'+') => (false, &t[1..]),
         _ => (false, t),
     };
-    let n = t.iter().take_while(|c| c.is_ascii_digit()).count();
-    if n == 0 {
+    // Both port parsers bound the field to five bytes.
+    debug_assert!(s.len() <= 5);
+    let (&first, rest) = t.split_first()?;
+    if !first.is_ascii_digit() {
         return None;
     }
-    let v: i64 = std::str::from_utf8(&t[..n]).ok()?.parse().ok()?;
+    let mut v = i64::from(first - b'0');
+    for &digit in rest {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        v = v * 10 + i64::from(digit - b'0');
+    }
     Some(if neg { -v } else { v })
 }
 
@@ -258,10 +308,10 @@ enum Flow {
 }
 
 pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
-    parse_url_parts(s, memchr::memchr(b':', s))
+    parse_url_parts(s, memchr::memchr(b':', s), -1)
 }
 
-fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
+fn parse_url_parts(s: &[u8], colon: Option<usize>, key: i64) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;
@@ -269,14 +319,11 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
     let flow;
     if let Some(e) = colon.filter(|&e| e != 0) {
         // scheme = 1*[ lowalpha | digit | "+" | "-" | "." ]
-        let mut bad = None;
-        for (p, &c) in s[..e].iter().enumerate() {
-            if !c.is_ascii_alphanumeric() && c != b'+' && c != b'.' && c != b'-' {
-                bad = Some(p);
-                break;
-            }
-        }
-        if bad.is_some() {
+        // A validated scheme already consists entirely of printable ASCII.
+        if !s[..e]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+        {
             let qmark = memchr::memchr2(b'?', b'#', s);
             if e + 1 < ue && qmark.is_none_or(|q| e < q) {
                 flow = Flow::Port;
@@ -287,7 +334,7 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
             }
         } else if e + 1 == ue {
             // only scheme is available
-            ret.scheme = Some(ctrl_strip(&s[..e]));
+            ret.scheme = Some(Cow::Borrowed(&s[..e]));
             return Some(ret);
         } else if s[e + 1] != b'/' {
             // mailto: and zlib: have no /; a.com:80 is a port
@@ -298,11 +345,11 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
             if (p == ue || s[p] == b'/') && p - e < 7 {
                 flow = Flow::Port;
             } else {
-                ret.scheme = Some(ctrl_strip(&s[..e]));
+                ret.scheme = Some(Cow::Borrowed(&s[..e]));
                 flow = Flow::Path(e + 1);
             }
         } else {
-            ret.scheme = Some(ctrl_strip(&s[..e]));
+            ret.scheme = Some(Cow::Borrowed(&s[..e]));
             if e + 2 < ue && s[e + 2] == b'/' {
                 let mut p = e + 3;
                 let mut host = true;
@@ -360,7 +407,7 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
 
     let mut sp = match flow {
         Flow::Path(p) => {
-            just_path(&mut ret, s, p);
+            just_path(&mut ret, s, p, key);
             return Some(ret);
         }
         Flow::Host(p) => p,
@@ -370,11 +417,13 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
     // parse_host
     let e = memchr::memchr3(b'/', b'?', b'#', &s[sp..]).map_or(ue, |i| sp + i);
     if let Some(p) = memchr::memrchr(b'@', &s[sp..e]).map(|i| sp + i) {
-        if let Some(pp) = memchr::memchr(b':', &s[sp..p]).map(|i| sp + i) {
-            ret.user = Some(ctrl_strip(&s[sp..pp]));
-            ret.pass = Some(ctrl_strip(&s[pp + 1..p]));
-        } else {
-            ret.user = Some(ctrl_strip(&s[sp..p]));
+        if key < 0 || matches!(key, 3 | 4) {
+            if let Some(pp) = memchr::memchr(b':', &s[sp..p]).map(|i| sp + i) {
+                ret.user = (key != 4).then(|| ctrl_strip(&s[sp..pp]));
+                ret.pass = (key != 3).then(|| ctrl_strip(&s[pp + 1..p]));
+            } else if key != 4 {
+                ret.user = Some(ctrl_strip(&s[sp..p]));
+            }
         }
         sp = p + 1;
     }
@@ -408,11 +457,11 @@ fn parse_url_parts(s: &[u8], colon: Option<usize>) -> Option<UrlParts<'_>> {
     if host_end - sp < 1 {
         return None;
     }
-    ret.host = Some(ctrl_strip(&s[sp..host_end]));
+    ret.host = (key < 0 || key == 1).then(|| ctrl_strip(&s[sp..host_end]));
     if e == ue {
         return Some(ret);
     }
-    just_path(&mut ret, s, e);
+    just_path(&mut ret, s, e, key);
     Some(ret)
 }
 
@@ -433,8 +482,16 @@ fn split_url_path(input: &[u8]) -> [Option<&[u8]>; 3] {
     }
 }
 
-fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
-    [ret.path, ret.query, ret.fragment] = split_url_path(&s[sp..]).map(|v| v.map(ctrl_strip));
+fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize, key: i64) {
+    // Authority validation is complete. An earlier component needs no
+    // path scan or locale checks on the remaining bytes.
+    if key < 0 {
+        [ret.path, ret.query, ret.fragment] = split_url_path(&s[sp..]).map(|v| v.map(ctrl_strip));
+    } else if (5..=7).contains(&key) {
+        let index = key as usize - 5;
+        let fields = [&mut ret.path, &mut ret.query, &mut ret.fragment];
+        *fields[index] = split_url_path(&s[sp..])[index].map(ctrl_strip);
+    }
 }
 
 fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -483,7 +540,7 @@ fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
             }
         };
     }
-    let Some(r) = parse_url_parts(url, colon) else {
+    let Some(r) = parse_url_parts(url, colon, key) else {
         return Some(Zval::Bool(false));
     };
     let port = |p: u16| Zval::Long(i64::from(p));
@@ -909,29 +966,42 @@ pub fn char_mask(vm: &mut Vm, m: &[u8]) -> [bool; 256] {
 
 fn trim_impl(vm: &mut Vm, args: &CallArgs, left: bool, right: bool) -> Zval {
     let st = s(args, 0);
-    let mask = if has_arg(args, 1) {
-        let m = s(args, 1);
-        char_mask(vm, &m)
-    } else {
-        let mut m = [false; 256];
-        for c in b" \t\n\r\0\x0B" {
-            m[*c as usize] = true;
+    let chars = args.string_value(1);
+    match chars.as_deref() {
+        None | Some(b" \n\r\t\x0b\0") => trim_bytes(st, left, right, |b| {
+            matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 0x0b | 0)
+        }),
+        Some([]) => Zval::Str(st),
+        Some([ch]) => trim_bytes(st, left, right, |b| b == *ch),
+        Some(chars) => {
+            // Ranges must be parsed even when the input is empty.
+            let mask = char_mask(vm, chars);
+            trim_bytes(st, left, right, |b| mask[b as usize])
         }
-        m
-    };
+    }
+}
+
+#[inline]
+fn trim_bytes(st: ZStr, left: bool, right: bool, trim: impl Fn(u8) -> bool) -> Zval {
     let mut a = 0;
     let mut e = st.len();
     if left {
-        while a < e && mask[st[a] as usize] {
+        while a < e && trim(st[a]) {
             a += 1;
         }
     }
     if right {
-        while e > a && mask[st[e - 1] as usize] {
+        while e > a && trim(st[e - 1]) {
             e -= 1;
         }
     }
-    Zval::Str(ZStr::from_slice(&st[a..e]))
+    Zval::Str(if e - a == st.len() {
+        st
+    } else if e == a {
+        ZStr::interned_empty()
+    } else {
+        ZStr::from_slice(&st[a..e])
+    })
 }
 
 fn trim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -998,16 +1068,16 @@ fn replace_bounded(
     }
     if let ([from], [to]) = (search, replace) {
         let first = memchr::memchr(*from, subject)?;
-        let mut out = subject.to_vec();
+        let mut out = ZStr::from_slice(subject);
         let mut hits = 0;
-        for byte in &mut out[first..] {
+        for byte in &mut out.unique_bytes_mut()[first..] {
             if *byte == *from {
                 *byte = *to;
                 hits += 1;
             }
         }
         *count += hits;
-        return Some(ZStr::new(out));
+        return Some(out);
     }
     let finder = (search.len() > 1).then(|| memchr::memmem::Finder::new(search));
     let find = |bytes: &[u8]| match &finder {
@@ -1150,9 +1220,7 @@ fn replacement_text<'a>(vm: &mut Vm, value: &'a Zval) -> Cow<'a, ZStr> {
 }
 
 fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
-    let search = arg(args, 0);
-    let replace = arg(args, 1);
-    let subject = arg(args, 2);
+    let [search, replace, subject] = args.deref_prefix();
     let mut count = 0i64;
     let do_subject = |vm: &mut Vm, mut subject: ZStr, count: &mut i64| -> ZStr {
         if subject.is_empty() {
@@ -1352,23 +1420,29 @@ fn explode_parts(st: &ZStr, width: usize, mut matches: impl Iterator<Item = usiz
         };
         return Zval::arr(ZArray::from_exact_values(std::iter::once(Zval::Str(value))));
     };
-    // A single split (including limit=2) has a known packed size. Fill
-    // both buckets without doing an append lookup for either piece.
-    let second = matches.next();
-    if second.is_none()
-        && !crate::mem::overflow_pending()
-        && crate::mem::has_string_result_headroom(st.len())
-    {
-        let pieces = [&st[..first], &st[first + width..]];
-        return Zval::arr(ZArray::from_exact_values(
-            pieces
-                .into_iter()
-                .map(|s| Zval::Str(ZStr::from_slice_fast(s))),
-        ));
+    // Stage only delimiters, up to the first packed table's capacity.
+    // An exhausted iterator also covers a positive limit reached mid-input.
+    let mut ends = [0; 8];
+    ends[0] = first;
+    let mut n = 1;
+    while n < ends.len() {
+        let Some(next) = matches.next() else {
+            if crate::mem::overflow_pending() || !crate::mem::has_string_result_headroom(st.len()) {
+                break;
+            }
+            ends[n] = st.len();
+            let pieces = (0..n + 1).map(|i| {
+                let start = if i == 0 { 0 } else { ends[i - 1] + width };
+                Zval::Str(ZStr::from_slice_fast(&st[start..ends[i]]))
+            });
+            return Zval::arr(ZArray::from_exact_values(pieces));
+        };
+        ends[n] = next;
+        n += 1;
     }
     let mut start = 0;
     let mut out = ZArray::new();
-    for end in std::iter::once(first).chain(second).chain(matches) {
+    for end in ends[..n].iter().copied().chain(matches) {
         if crate::mem::overflow_pending() {
             return Zval::arr(out);
         }
