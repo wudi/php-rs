@@ -379,11 +379,9 @@ impl PropertyQuery {
                 }
             }
             Query::Lookup(default) => {
-                if let Some(value) = default {
-                    emit_operand_ptr(a, value, ARG3);
-                } else {
-                    a.mov_imm64(ARG3, 0);
-                }
+                let default = default.filter(|v| {
+                    !matches!(v, Operand::Const(i) if matches!(literals[*i as usize], Zval::Null))
+                });
                 // The literal pool lives as long as the caller's code. Keep
                 // numeric strings on the PHP offset conversion path.
                 if let Operand::Const(i) = self.key
@@ -397,8 +395,18 @@ impl PropertyQuery {
                     })
                 {
                     a.mov_imm64(ARG1, std::ptr::from_ref(name) as u64);
-                    lookup_literal as *const ()
+                    if let Some(value) = default {
+                        emit_operand_ptr(a, value, ARG3);
+                        lookup_literal_or as *const ()
+                    } else {
+                        lookup_literal as *const ()
+                    }
                 } else {
+                    if let Some(value) = default {
+                        emit_operand_ptr(a, value, ARG3);
+                    } else {
+                        a.mov_imm64(ARG3, 0);
+                    }
                     emit_operand_ptr(a, self.key, ARG1);
                     property_lookup as *const ()
                 }
@@ -447,15 +455,37 @@ extern "C" fn lookup_literal(
     property: &Zval,
     name: &crate::zval::ZStr,
     out: &mut std::mem::MaybeUninit<Zval>,
-    default: Option<&Zval>,
+) -> usize {
+    read_literal(property, name, out, || Zval::Null)
+}
+
+extern "C" fn lookup_literal_or(
+    property: &Zval,
+    name: &crate::zval::ZStr,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    default: &Zval,
+) -> usize {
+    read_literal(property, name, out, || default.clone())
+}
+
+#[inline]
+fn read_literal(
+    property: &Zval,
+    name: &crate::zval::ZStr,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    missing: impl FnOnce() -> Zval,
 ) -> usize {
     let Zval::Arr(array) = property else { return 0 };
-    let value = array.query_zstr(name, |v| match v {
-        Zval::Str(s) => Zval::Str(s.clone()),
-        Zval::Long(n) => Zval::Long(*n),
-        other => other.deref(),
-    });
-    out.write(value.unwrap_or_else(|| default.cloned().unwrap_or(Zval::Null)));
+    // Write through the projection so the probe needs only a hit bit.
+    // Zval::deref copies plain slots and retains a counted string once.
+    if array
+        .query_zstr(name, |value| {
+            out.write(value.deref());
+        })
+        .is_none()
+    {
+        out.write(missing());
+    }
     #[cfg(test)]
     LITERALS.set(LITERALS.get() + 1);
     1

@@ -61,9 +61,10 @@ extern "C" fn next_pair(
 ) -> Step {
     use crate::vm::iter::FeIter;
 
-    let Some((id, cursor)) = vm.frames[fi]
-        .cold
-        .as_deref_mut()
+    let Some((id, cursor)) = vm
+        .frames
+        .get_mut(fi)
+        .and_then(|frame| frame.cold.as_deref_mut())
         .and_then(|c| c.iters.last_mut())
     else {
         return Step::Retry;
@@ -82,8 +83,8 @@ extern "C" fn next_pair(
                 let (_, value) = out.write(entry);
                 // Only SPL returns reference wrappers. Keep the ordinary
                 // object pair in its output storage across the leaf check.
-                if let Zval::Ref(reference) = value {
-                    *value = reference.get();
+                if value.is_ref() {
+                    unwrap_spl_reference(value);
                 }
             }
             Some(None) => return Step::End,
@@ -107,6 +108,12 @@ extern "C" fn next_pair(
     }
 }
 
+// Keep the reference borrow and release off the ordinary object path.
+#[cold]
+fn unwrap_spl_reference(value: &mut Zval) {
+    *value = std::mem::take(value).unref();
+}
+
 #[cfg(test)]
 thread_local! {
     static OBJECT_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -127,13 +134,13 @@ impl Pair {
     ) {
         let abi = ZvalAbi::get();
         let ordinary = a.label();
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+        a.uxtb(MJ_SCR0, MJ_SCR0);
         a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
         a.b_cond(Cond::Ne, ordinary);
         a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.tmp, MJ_SCR3);
         a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
         a.b_cond(Cond::Ne, slow);
-        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
         a.ldr_w(MJ_SCR0, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
         a.cbz_w(MJ_SCR0, slow);
         a.ldr(MJ_SCR0, MJ_SCR1, 0);
@@ -155,23 +162,23 @@ impl Pair {
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
         a.cmp_imm(RET0, Step::End as u16);
         a.b_cond(Cond::Hs, no_entry);
-        a.mov(MJ_SCR5, RET0);
 
-        // Reload the count because the fetched value may be the same object.
+        // Keep the step in RET0 through both writes. Reload the count
+        // because the fetched value may be the same object.
         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-        a.ldr(MJ_SCR0, MJ_SCR1, 0);
-        a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
-        a.str(MJ_SCR0, MJ_SCR1, 0);
-        a.ldp(RET0, RET1, SP, VALUE);
-        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-        a.ldp(RET0, RET1, SP, KEY);
+        a.ldr(MJ_SCR3, MJ_SCR1, 0);
+        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
+        a.str(MJ_SCR3, MJ_SCR1, 0);
+        a.ldp(MJ_SCR1, MJ_SCR2, SP, VALUE);
+        a.stp_slot(MJ_SCR1, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
+        a.ldp(RET1, MJ_SCR5, SP, KEY);
         let assign = a.label();
         emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
-        a.stp_slot(RET0, RET1, MJ_SLOTS, self.cv, MJ_SCR3);
-        a.cbz(MJ_SCR5, checked);
+        a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.cv, MJ_SCR3);
+        a.cbz(RET0, checked);
         a.b(self.next);
         a.bind(assign);
-        a.stp_slot(RET0, RET1, MJ_SLOTS, self.tmp, MJ_SCR3);
+        a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.tmp, MJ_SCR3);
         a.b(self.assign);
         a.bind(no_entry);
         // The comparison above also distinguishes exhaustion from retry.
