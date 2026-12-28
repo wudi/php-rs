@@ -638,7 +638,7 @@ pub(super) fn promote_nested_user_calls(
         }
         let mut continuation = None;
         if pending.is_some() {
-            let (_, func, body) = &resolved[0];
+            let (ce_id, func, body) = &resolved[0];
             let Some(site) = pending_argument(ops, i, &virtual_user_calls[&nip], end, func) else {
                 i += 1;
                 continue;
@@ -654,12 +654,12 @@ pub(super) fn promote_nested_user_calls(
                 i += 1;
                 continue;
             }
-            body.jit().compile_frameless_now(
+            body.jit().compile_frameless_for_class(
                 vm,
                 func,
                 body,
                 func.scope.map(crate::class::class_by_id),
-                None,
+                *ce_id,
             );
             continuation = Some(site);
         }

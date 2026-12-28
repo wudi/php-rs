@@ -375,12 +375,12 @@ pub(super) fn analyze_virtual_user_calls(
                 // Publish the native entry before a caller tries its first direct send.
                 if is_frameless_eligible(&callee_func, &callee_oa) {
                     let callee_scope = callee_func.scope.map(crate::class::class_by_id);
-                    callee_oa.jit().compile_frameless_now(
+                    callee_oa.jit().compile_frameless_for_class(
                         vm,
                         &callee_func,
                         &callee_oa,
                         callee_scope,
-                        None,
+                        ce_id,
                     );
                 }
                 if receiver == UserCallReceiver::None

@@ -187,8 +187,9 @@ fn classify_inlined_leaf(
         return None;
     }
     // An eagerly compiled getter can read its own declared slot without
-    // ever filling the VM cache. Require an exact declaring class in that
-    // case. Inherited and shadowed slots still need a scoped cache hit.
+    // ever filling the VM cache. The receiver guard also covers subclasses
+    // that share the declaration. A redeclaration or a shadowing property
+    // needs the VM's scoped lookup, even when its offset happens to match.
     let prop_slot = oa
         .property_cache
         .get(cache_slot, ce.id, func.scope)
@@ -200,8 +201,8 @@ fn classify_inlined_leaf(
                 return None;
             };
             let prop = ce.props.get(name)?;
-            (func.scope == Some(ce.id)
-                && prop.ce == ce.id
+            (func.scope == Some(prop.ce)
+                && crate::class::PropInfoRef::ptr_eq(ce.slots.get(prop.slot as usize)?, prop)
                 && !ce.has_internal_property_handlers
                 && prop.flags & acc::DEPRECATED == 0
                 && !prop.has_hooks()
@@ -661,6 +662,34 @@ impl LeafResult {
 mod tests {
     use super::super::collect_jump_targets;
     use super::*;
+
+    #[test]
+    fn cold_inherited_getters_require_the_same_declaration() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Owner {
+                public int $number = 4;
+                function number(): int { return $this->number; }
+            }
+            class Shared extends Owner { public int $other { get => 1; } }
+            class Replaced extends Owner { public int $number = 7; }
+            class Hooked extends Owner { public int $number { get => $this->number + 1; } }
+        "#
+            ),
+            0
+        );
+        let method = &vm.classes[b"owner".as_slice()].methods[b"number".as_slice()];
+        let body = method.op_array().unwrap();
+        for (name, eligible) in [("shared", true), ("replaced", false), ("hooked", false)] {
+            let ce = &vm.classes[name.as_bytes()];
+            let plan = classify_inlined_leaf(&vm, Some(ce), method, body);
+            assert_eq!(plan.is_some(), eligible, "{name}");
+        }
+    }
+
     #[test]
     fn typed_getters_can_feed_assignments_after_keyed_fetches() {
         let _request = crate::RequestGuard::begin();

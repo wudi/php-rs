@@ -12,10 +12,11 @@ pub(super) fn fused_verify(ops: &[Op], ip: usize) -> bool {
             .is_some_and(|ret| ret.code == Opcode::Return && ret.op1 == verify.result)
 }
 
-/// Frameless methods enter with only their arguments populated and never
-/// resume natively after materialization. Include all operands on all paths,
-/// even across backedges. A fused verifier returns directly from its input,
-/// so its result needs storage only if some other instruction uses that slot.
+/// Include all operands on all paths, even across backedges. A fused
+/// verifier returns directly from its input. Its output needs storage only
+/// if some other instruction uses that slot. An interpreted verification
+/// either proceeds straight to RETURN or throws, so a framed method with
+/// exception handlers must retain the ordinary cleanup on resumption.
 fn temporary_slots(ops: &[Op]) -> u128 {
     let mut slots = 0;
     let mut ip = 0;
@@ -65,46 +66,58 @@ impl Cleanup {
 
 pub(super) struct ReturnExits {
     full: Label,
+    framed: bool,
     cleanup: Option<Cleanup>,
     shorter: Vec<(u32, Label)>,
 }
 
 impl ReturnExits {
     pub(super) fn new(a: &mut Assembler, mode: EmitMode, oa: &OpArray) -> Self {
-        // Keep a single release sequence for methods with active iterators.
-        let cleanup = match mode {
-            EmitMode::Frameless {
-                num_slots,
-                num_fe_iters: 0,
-                ..
-            } if num_slots <= u128::BITS => Some(Cleanup {
-                slots: num_slots,
-                locals: oa.vars.len() as u32,
-                temps: temporary_slots(&oa.ops),
-            }),
-            _ => None,
+        // Framed returns pass a suffix count to the VM. Frameless returns
+        // branch to a cleanup stub and share a full exit for active iterators.
+        let eligible = match mode {
+            EmitMode::Framed => oa.try_catch.is_empty() && !oa.is_generator,
+            EmitMode::Frameless { num_fe_iters, .. } => num_fe_iters == 0,
         };
+        let cleanup = (eligible && oa.num_slots <= u128::BITS).then(|| Cleanup {
+            slots: oa.num_slots,
+            locals: oa.vars.len() as u32,
+            temps: temporary_slots(&oa.ops),
+        });
         Self {
             full: a.label(),
+            framed: !mode.is_frameless(),
             cleanup,
             shorter: Vec::new(),
         }
     }
 
-    pub(super) fn target(&mut self, a: &mut Assembler, source: Operand, ret: &Op) -> Label {
+    pub(super) fn target(
+        &mut self,
+        a: &mut Assembler,
+        source: Operand,
+        ret: &Op,
+    ) -> (Label, Option<u32>) {
+        if self.framed {
+            let tail = self
+                .cleanup
+                .as_ref()
+                .map_or(ret.jmp, |plan| plan.slots - plan.prefix(source, ret.jmp));
+            return (self.full, (tail != 0).then_some(tail));
+        }
         let Some(cleanup) = &self.cleanup else {
-            return self.full;
+            return (self.full, None);
         };
         let count = cleanup.prefix(source, ret.jmp);
         if count == cleanup.prefix(Operand::Unused, 0) {
-            return self.full;
+            return (self.full, None);
         }
         if let Some(&(_, label)) = self.shorter.iter().find(|&&(n, _)| n == count) {
-            return label;
+            return (label, None);
         }
         let label = a.label();
         self.shorter.push((count, label));
-        label
+        (label, None)
     }
 
     pub(super) fn full(&self) -> Label {

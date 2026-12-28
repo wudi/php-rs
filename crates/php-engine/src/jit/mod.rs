@@ -108,6 +108,7 @@ thread_local! {
     static TEST_CLOSURE_TAILS: Cell<usize> = const { Cell::new(0) };
     static TEST_CLOSURE_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_SEND_RUNS: Cell<usize> = const { Cell::new(0) };
+    static TEST_FRAMED_TAILS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_PAIR_FETCHES: Cell<usize> = const { Cell::new(0) };
@@ -454,6 +455,20 @@ impl OpArrayJit {
         scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
         this_obj: Option<&ZObj>,
     ) -> usize {
+        self.compile_frameless_for_class(vm, func, oa_ref, scope, this_obj.map(|o| o.ce().id))
+    }
+
+    /// A resolved instance arm already knows the concrete receiver class.
+    /// Use it for the same guarded property layout as a VM-initiated call.
+    /// No receiver is retained and every other class still takes its guards.
+    fn compile_frameless_for_class(
+        &self,
+        vm: &Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        expected_this_ce: Option<crate::class::ClassId>,
+    ) -> usize {
         if !enabled() || !self.check_or_bind_scope(scope.as_ref().map(|s| s.id)) {
             return 0;
         }
@@ -476,7 +491,8 @@ impl OpArrayJit {
         }
         EAGER_DEPTH.with(|d| d.set(depth + 1));
         self.dirty.set(true);
-        let compiled = method_jit::compile_frameless_method(vm, func, oa_ref, scope, this_obj);
+        let compiled =
+            method_jit::compile_frameless_method(vm, func, oa_ref, scope, expected_this_ce);
         EAGER_DEPTH.with(|d| d.set(depth));
         match compiled {
             Some(f) => {
@@ -555,9 +571,17 @@ impl OpArrayJit {
         self.frameless_recompiles
             .set(self.frameless_recompiles.get() + 1);
         self.frameless_hits.set(0);
-        if let Some(f) =
-            method_jit::compile_frameless_method(vm, &meta.func, &meta.oa, meta.scope.clone(), None)
-        {
+        let receiver = match &*self.frameless_state.borrow() {
+            FramelessState::Compiled(f) => f.expected_this_ce,
+            _ => return,
+        };
+        if let Some(f) = method_jit::compile_frameless_method(
+            vm,
+            &meta.func,
+            &meta.oa,
+            meta.scope.clone(),
+            receiver,
+        ) {
             // Nested compilation can invalidate a shared trait's scope.
             if self.compiled_scope.get() == Self::encode_scope(meta.scope.as_ref().map(|ce| ce.id))
             {
@@ -674,7 +698,7 @@ impl OpArrayJit {
             || ce.has_internal_property_handlers
             || self.frameless_recompiles.get() != 0
             || !matches!(&*self.frameless_state.borrow(), FramelessState::Compiled(f)
-                if FuncRef::ptr_eq(&frame.func, &f.meta.func))
+                if f.expected_this_ce != Some(ce.id) && FuncRef::ptr_eq(&frame.func, &f.meta.func))
         {
             return false;
         }
@@ -684,7 +708,7 @@ impl OpArrayJit {
             &frame.func,
             oa,
             frame.scope.clone(),
-            Some(receiver),
+            Some(ce.id),
         ) else {
             return false;
         };
@@ -857,7 +881,13 @@ impl OpArrayJit {
             }
             self.frameless_hits.set(0);
         }
-        match method_jit::compile_frameless_method(vm, func, oa_ref, scope, this_obj) {
+        match method_jit::compile_frameless_method(
+            vm,
+            func,
+            oa_ref,
+            scope,
+            this_obj.map(|o| o.ce().id),
+        ) {
             Some(f) => {
                 #[cfg(test)]
                 TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
@@ -989,7 +1019,7 @@ impl OpArrayJit {
                         &frame.func,
                         oa_ref,
                         frame.scope.clone(),
-                        frame.this.as_ref(),
+                        frame.this.as_ref().map(|o| o.ce().id),
                     ) {
                         self.replace_frameless_state(FramelessState::Compiled(f));
                     } else if !need_recompile {
@@ -1078,6 +1108,17 @@ impl OpArrayJit {
             *timeout_countdown = exit.timeout_remaining as u32;
         }
         if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
+            #[cfg(test)]
+            if out_ret.untouched != 0 {
+                let frame = &vm.frames[fi];
+                let end = frame.oa.as_ref().unwrap().num_slots as usize;
+                assert!(
+                    frame.slots[end - out_ret.untouched as usize..end]
+                        .iter()
+                        .all(Zval::is_undef)
+                );
+                TEST_FRAMED_TAILS.set(TEST_FRAMED_TAILS.get() + 1);
+            }
             if self.frameless_pause.get() != 0 {
                 self.observe_framed_return(vm, fi, start_ip);
             }
@@ -1216,6 +1257,14 @@ impl OpArrayJit {
         outcome
     }
 
+    /// A fresh stack reservation contains only Undef. Each send owns a
+    /// distinct destination, including a possible tail beyond the locals.
+    #[inline(always)]
+    fn install_argument(dst: &mut Zval, value: Zval) {
+        debug_assert!(dst.is_undef());
+        std::mem::forget(std::mem::replace(dst, value));
+    }
+
     /// Execute a hot user method/function directly on `VmStack` from adjacent
     /// `SEND_*` ops (`try_method_at`, `try_function_at`, `try_static_method_at`)
     /// with ZERO `Frame` struct allocation!
@@ -1265,12 +1314,13 @@ impl OpArrayJit {
             let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
             for (i, send) in sends.iter().enumerate() {
                 let idx = if i == params { num_slots as usize } else { i };
-                dst[idx] = match send.op1 {
+                let value = match send.op1 {
                     Operand::Cv(i) => frame.slots[i as usize].clone(),
                     Operand::Tmp(i) => std::mem::take(&mut frame.slots[i as usize]),
                     Operand::Const(i) => caller_oa.literals[i as usize].clone(),
                     _ => unreachable!(),
                 };
+                Self::install_argument(&mut dst[idx], value);
             }
         }
         // SAFETY: all slots are initialized and the tail matches the extra flag.
@@ -1458,7 +1508,7 @@ impl OpArrayJit {
             let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
             for (i, value) in args.into_iter().enumerate() {
                 let slot = if i == params { num_slots as usize } else { i };
-                dst[slot] = value.unref();
+                Self::install_argument(&mut dst[slot], value.unref());
             }
         }
         // SAFETY: all slots are initialized and the tail matches the extra flag.
@@ -2878,6 +2928,30 @@ mod tests {
             after > before,
             "Method JIT did NOT compile Scanner::step (before={before}, after={after})"
         );
+    }
+
+    #[test]
+    fn framed_two_argument_returns_skip_empty_verifier_and_moved_slots() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = super::TEST_FRAMED_TAILS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function projectPair($prefix, $items): array {
+                static $n = 0;
+                ++$n;
+                return array_map(function ($v) use ($prefix) { return $prefix . $v; }, $items);
+            }
+            for ($i = 0; $i < 160; ++$i) $out = projectPair('v', [$i, $i + 1]);
+            echo implode(',', $out);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"v159,v160");
+        assert!(super::TEST_FRAMED_TAILS.get() - before > 100);
     }
 
     #[test]
