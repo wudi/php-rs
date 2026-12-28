@@ -1022,10 +1022,11 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
             && a.is_list()
-            && let Some(Zval::Arr(input)) = vm.frame().args.copy_value(0)
-            && ArrayHandle::ptr_eq(&input, &a)
+            && vm.frame().args.matching_prefix(
+                1,
+                |arg| matches!(arg, Zval::Arr(input) if ArrayHandle::ptr_eq(input, &a)),
+            ) == 1
         {
-            drop(input);
             return filter_list(vm, a, &invoker);
         }
         return filter_packed(vm, &a, &invoker, 0, ZArray::new());
@@ -1042,6 +1043,13 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
         a.query_int(i as i64, crate::kernel::vec::clone_slot)
             .expect("dense temporary list")
     };
+    // Short prefixes need no iterator over the input while constructing
+    // the output. Keep the frame's original arguments for interrupt handlers.
+    let prefix = |count| match count {
+        0 => ZArray::new(),
+        1 => ZArray::from_exact_values(std::iter::once(read(0))),
+        _ => ZArray::from_exact_values((0..count).map(read)),
+    };
     for pos in 0..len {
         let Some(result) = invoker.invoke(vm, [read(pos)]) else {
             return Zval::Null;
@@ -1051,7 +1059,7 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
         };
         if !keep {
             drop(result);
-            let out = ZArray::from_exact_values((0..pos).map(read));
+            let out = prefix(pos);
             return if pos + 1 == len {
                 Zval::arr(out)
             } else {
@@ -1064,7 +1072,7 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) ->
     if ArrayHandle::strong_count(&a) == 2 && a.ip() == 0 && a.next_index() == len as i64 {
         Zval::Arr(a)
     } else {
-        Zval::arr(ZArray::from_exact_values((0..len).map(read)))
+        Zval::arr(prefix(len))
     }
 }
 
@@ -1598,18 +1606,37 @@ fn array_pop(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .unref()
 }
 
+/// A dense table ends at its last physical bucket. Sparse tables may
+/// need to walk back over holes before reading or deleting that bucket.
+#[inline]
+fn last_position(a: &ZArray) -> Option<usize> {
+    let used = a.used();
+    if used == a.len() {
+        used.checked_sub(1)
+    } else {
+        a.prev_pos(used)
+    }
+}
+
 // Keep the element wrapped until the caller releases the array borrow.
 // The last element can be a reference to the array itself.
 pub(crate) fn pop_element(a: &mut ZArray) -> Zval {
-    let Some(k) = a
-        .prev_pos(a.used())
-        .and_then(|position| a.query_entry_at(position, |key, _| key.clone()))
-    else {
+    let Some(pos) = last_position(a) else {
         return Zval::Null;
     };
-    let v = a.remove(&k).unwrap_or(Zval::Null);
-    // nNextFreeElement only decreases when the popped key was the last one.
-    if let Key::Int(i) = k
+    // array.c:3616 deletes the located bucket directly. Only a numeric
+    // tail can affect the next append, so never retain a string key.
+    let index = if a.is_packed() {
+        Some(pos as i64)
+    } else {
+        a.query_entry_at(pos, |key, _| match key {
+            Key::Int(i) => Some(*i),
+            Key::Str(_) => None,
+        })
+        .flatten()
+    };
+    let v = a.remove_at(pos);
+    if let Some(i) = index
         && i.checked_add(1) == Some(a.next_index())
     {
         a.set_next_free(i);
@@ -4197,7 +4224,7 @@ pub(crate) fn pointer_element(a: &mut ZArray, op: u8) -> Zval {
         b'n' => a.set_ip(a.valid_pos(a.ip() + 1)),
         b'p' => a.set_ip(a.prev_pos(a.ip()).unwrap_or(a.used())),
         b'r' => a.reset_ip(),
-        b'e' => a.end_ip(),
+        b'e' => a.set_ip(last_position(a).unwrap_or(0)),
         _ => return Zval::Null,
     }
     a.query_entry_at(a.ip(), |_, v| v.clone())

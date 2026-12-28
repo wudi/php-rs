@@ -94,11 +94,16 @@ pub fn with_data<R>(o: &ZObj, f: impl FnOnce(&mut SplArrayData) -> R) -> Option<
     o.native(f)
 }
 
-pub fn is_spl_array(o: &ZObj) -> bool {
-    match &*o.extra.borrow() {
-        Extra::Native(b) => b.is::<SplArrayData>(),
-        _ => false,
+#[inline]
+fn array_data(extra: &Extra) -> Option<&SplArrayData> {
+    match extra {
+        Extra::Native(data) => data.downcast_ref(),
+        _ => None,
     }
+}
+
+pub fn is_spl_array(o: &ZObj) -> bool {
+    array_data(&o.extra.borrow()).is_some()
 }
 
 /// `SPL_ARRAY_STD_PROP_LIST`: dump the object's own properties, not the store.
@@ -629,27 +634,27 @@ pub(crate) fn try_fetch_array(
     if o.gc_idx.get() == 0 {
         return None;
     }
-    with_data(o, |d| {
-        if !d.cursor.initialized {
-            return None;
-        }
-        // No PHP runs during a bucket read. Resolve the cursor cell once
-        // for both the lookup and commit, including registered views.
-        let slot = d.cursor.slot();
-        let advance = !*first;
-        let (pos, entry) = match d.direct_array() {
-            Some(a) => a.cursor_entry(slot.get(), advance, need_key),
-            None => fetch_view(o, d, slot.get(), advance, need_key)?,
-        };
-        // Rewind already positioned the first entry. A read may skip a
-        // hole, but only an advance changes the object's shared cursor.
-        if advance {
-            slot.set(pos);
-        } else {
-            *first = false;
-        }
-        Some(entry)
-    })?
+    // Fetch only updates the position cell. Keep the native payload
+    // borrowed directly so the bucket result can go straight to foreach.
+    let extra = o.extra.borrow();
+    let d = array_data(&extra)?;
+    if !d.cursor.initialized {
+        return None;
+    }
+    let slot = d.cursor.slot();
+    let advance = !*first;
+    let (pos, entry) = match d.direct_array() {
+        Some(a) => a.cursor_entry(slot.get(), advance, need_key),
+        None => fetch_view(o, d, slot.get(), advance, need_key)?,
+    };
+    // Rewind already positioned the first entry. A read may skip a
+    // hole, but only an advance changes the object's shared cursor.
+    if advance {
+        slot.set(pos);
+    } else {
+        *first = false;
+    }
+    Some(entry)
 }
 
 /// A view needs a second native borrow and a live cursor registration.
@@ -669,16 +674,16 @@ fn fetch_view(
     {
         return None;
     }
-    with_data(owner, |root| {
-        // Leave registration after a store change to set_position.
-        if !view.cursor.bound_to(&root.cursor) {
-            return None;
-        }
-        Some(
-            root.direct_array()?
-                .cursor_entry(position, advance, need_key),
-        )
-    })?
+    let extra = owner.extra.borrow();
+    let root = array_data(&extra)?;
+    // Leave registration after a store change to set_position.
+    if !view.cursor.bound_to(&root.cursor) {
+        return None;
+    }
+    Some(
+        root.direct_array()?
+            .cursor_entry(position, advance, need_key),
+    )
 }
 
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
