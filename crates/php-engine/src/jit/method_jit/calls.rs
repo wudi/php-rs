@@ -2,20 +2,19 @@
 //! framed fallback, parent recovery and result publication.
 
 use super::{
-    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, BLOCKED_OBJ_FLAGS, BuiltinLeaf, CALL_TMP, Cond,
-    EmitMode, InMask, Label, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MJ_SAVED_SP, MJ_SCR0,
-    MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM,
-    OFF_ARG_PTRS, OFF_ARGV, OFF_CALL_TARGET, OFF_CALLED_SCOPE, OFF_CALLEE_ENTRY, OFF_CALLEE_SLOTS,
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, BLOCKED_OBJ_FLAGS, CALL_TMP, Cond, EmitMode,
+    InMask, Label, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MJ_SAVED_SP, MJ_SCR0, MJ_SCR1,
+    MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, OFF_ARG_PTRS,
+    OFF_ARGV, OFF_CALL_TARGET, OFF_CALLED_SCOPE, OFF_CALLEE_ENTRY, OFF_CALLEE_SLOTS,
     OFF_CALLEE_THIS, OFF_FE_ITERS, OFF_FL_LINK, OFF_PREV_CLOSURE, OFF_SAVED_SP, OFF_SCRATCH_ZVAL,
     Op, Operand, OutsideMask, PinnedTables, RET0, RET1, Reg, SP, SlowSite, UserCallArm,
     UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualInterOp, VirtualUserCall,
     Vm, Zval, ZvalAbi, array_predicate, emit_called_class, emit_drop_slot_already_guarded,
-    emit_guard_plain_value, emit_guard_scalar_slot, emit_leaf_capacity,
-    emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain, emit_store_undef,
-    emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
-    is_inline_literal_copyable, jit_builtin_test, jit_new_initialized_obj, jit_new_plain_obj,
-    jit_note_obj_possible_root, load_fi_or_depth, make_dtor_exit, make_slow, method_stubs,
-    plain_tag_mask, stack_header,
+    emit_guard_plain_value, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
+    emit_read_owned_value, emit_retain_plain, emit_store_undef, emit_subtype_check, emit_varg_ptr,
+    emit_virtual_inter_ops, guarded_read, is_inline_literal_copyable, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_note_obj_possible_root, load_fi_or_depth, make_dtor_exit, make_slow,
+    method_stubs, plain_tag_mask, stack_header,
 };
 use crate::jit::abi::{
     self, ClosurePic, jit_call_user_framed_direct, jit_free_vm_stack_slots_slow,
@@ -452,6 +451,20 @@ pub(super) fn emit_virtual_user_call(
         a.b_cond(Cond::Hs, slow_init);
     }
 
+    // A resolved wrapper takes one borrowed CV or literal. A hit needs no
+    // send guards, entry spill or reservation packet. A miss continues with
+    // the same register call and framed fallback as any other fixed target.
+    let leaf_done = if let Some(leaf) = &ucall.builtin_leaf
+        && let [arm] = ucall.arms.as_slice()
+        && let [input] = ucall.args.as_slice()
+        && let Operand::Tmp(dst) = do_op.result
+    {
+        debug_assert!(ucall.receiver == UserCallReceiver::None);
+        Some(leaf.emit(a, *arm, *input, dst))
+    } else {
+        None
+    };
+
     // Resolve receiver (`callee_this`) and select matching PIC arm `(entry_ptr, slots_and_params)`!
     let is_dynamic_closure = matches!(
         ucall.receiver,
@@ -510,7 +523,6 @@ pub(super) fn emit_virtual_user_call(
         && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. })
         && ucall.nested_user_call.is_none()
         && (ucall.inter_ops.is_empty() || shared_sends)
-        && ucall.builtin_leaf.is_none()
         && ucall.array_predicate.is_none()
         && ucall.args.iter().all(|arg| match arg {
             VirtualArg::Op(Operand::Const(i)) => is_inline_literal_copyable(&literals[*i as usize]),
@@ -1059,42 +1071,6 @@ pub(super) fn emit_virtual_user_call(
     if !shared_sends {
         prepare_sends(a, pinned_consts, pinned_tables);
     }
-
-    // A resolved function or static method can expose its entire return
-    // expression. Keep the normal call below for coercions and guard misses.
-    let leaf_done = if let Some(leaf) = &ucall.builtin_leaf
-        && let Operand::Tmp(dst) = do_op.result
-    {
-        let done = a.label();
-        let miss = a.label();
-        a.cmp_imm(MJ_TIMEOUT, 1);
-        a.b_cond(Cond::Ls, miss);
-        debug_assert_eq!(ucall.arms.len(), 1);
-        // BuiltinLeaf requires frameless eligibility (at most 128 slots).
-        // Check the tail here and the live VM inside the operation's bridge.
-        emit_leaf_capacity(a, ucall.arms[0].callee_num_slots, miss);
-        match leaf {
-            BuiltinLeaf::Table(table) => {
-                table.emit::<true>(a, ucall.args[0], miss);
-            }
-            BuiltinLeaf::Test(plan) => {
-                a.mov(ARG0, MJ_VM);
-                a.mov_imm64(ARG1, *plan as u64);
-                emit_varg_ptr(a, ucall.args[0], ARG2);
-                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_builtin_test as *const () as usize);
-                a.cbz(RET0, miss);
-            }
-        }
-        a.load_scratch(RET0, RET1);
-        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-        a.sub_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
-        a.b(done);
-        a.bind(miss);
-        Some(done)
-    } else {
-        None
-    };
 
     // No nested argument evaluation remains once the reservation starts.
     let hdr = stack_header(a, MJ_SCR0);

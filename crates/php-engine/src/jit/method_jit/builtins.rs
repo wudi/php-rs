@@ -8,6 +8,7 @@ use super::{
     identity::emit_string_edge, request::emit_scalar_inputs,
 };
 use crate::jit::abi;
+use std::mem::MaybeUninit;
 
 pub(super) fn emit_builtin_inputs(a: &mut Assembler, args: &[VirtualArg]) {
     for (&arg, reg) in args.iter().zip([ARG3, ARG4, ARG5]) {
@@ -295,6 +296,87 @@ fn emit_scalar_builtin(
     Some(done)
 }
 
+/// These two-argument forms have exact input types and dedicated engine
+/// implementations. Select the bridge at compile time for both call tiers.
+type PairBridge = extern "C" fn(&Vm<'_>, &Zval, &Zval, &mut MaybeUninit<Zval>) -> usize;
+
+fn pair_bridge(builtin: FastBuiltin) -> Option<PairBridge> {
+    match builtin {
+        FastBuiltin::PregMatch => Some(match_pair),
+        FastBuiltin::Explode => Some(split_pair),
+        FastBuiltin::Implode | FastBuiltin::Join => Some(join_pair),
+        _ => None,
+    }
+}
+
+#[inline]
+fn pair_allowed(vm: &Vm<'_>) -> bool {
+    vm.sandbox.is_none() && !(vm.timer.armed() && vm.timer.expired())
+}
+
+extern "C" fn match_pair(
+    vm: &Vm<'_>,
+    pattern: &Zval,
+    subject: &Zval,
+    out: &mut MaybeUninit<Zval>,
+) -> usize {
+    let (Zval::Str(pattern), Zval::Str(subject)) = (pattern, subject) else {
+        return 0;
+    };
+    if !pair_allowed(vm) {
+        return 0;
+    }
+    let Some(value) = crate::builtins::pcre::fast_preg_match_2(vm, pattern, subject.as_bytes())
+    else {
+        return 0;
+    };
+    out.write(value);
+    1
+}
+
+extern "C" fn split_pair(
+    vm: &Vm<'_>,
+    separator: &Zval,
+    subject: &Zval,
+    out: &mut MaybeUninit<Zval>,
+) -> usize {
+    let (Zval::Str(separator), Zval::Str(subject)) = (separator, subject) else {
+        return 0;
+    };
+    if separator.is_empty() || !pair_allowed(vm) {
+        return 0;
+    }
+    let value = crate::builtins::string::explode_value(separator, subject, i64::MAX);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
+    out.write(value);
+    1
+}
+
+extern "C" fn join_pair(
+    vm: &Vm<'_>,
+    glue: &Zval,
+    pieces: &Zval,
+    out: &mut MaybeUninit<Zval>,
+) -> usize {
+    let (Zval::Str(separator), Zval::Arr(array)) = (glue, pieces) else {
+        return 0;
+    };
+    if !pair_allowed(vm) {
+        return 0;
+    }
+    let Some(joined) = crate::builtins::string::implode_strings(separator, array) else {
+        // Preserve the borrowed scalar-conversion path for mixed arrays.
+        return abi::jit_builtin_two(vm, FastBuiltin::Implode as usize, out, glue, pieces);
+    };
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
+    out.write(Zval::Str(joined));
+    1
+}
+
 /// Top-level and nested calls share the same borrowed argument layout.
 /// Callers guard property access and keep all inputs live through the call.
 pub(super) fn emit_fast_builtin(
@@ -310,6 +392,18 @@ pub(super) fn emit_fast_builtin(
         VirtualArg::ThisDim { key, .. } => Some((index, *key)),
         _ => None,
     });
+    if projected.is_none()
+        && let [first, second] = args
+        && let Some(bridge) = pair_bridge(builtin)
+    {
+        emit_varg_ptr(a, *first, ARG1);
+        emit_varg_ptr(a, *second, ARG2);
+        a.mov(ARG0, MJ_VM);
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, bridge as usize);
+        a.cbz(RET0, abort);
+        return;
+    }
     if projected.is_none() && args.len() <= 3 {
         let helper = match args.len() {
             1 => abi::jit_builtin_one as *const (),
@@ -379,7 +473,7 @@ mod tests {
 
     /// Exercise the generated probe without the Rust fallback masking misses.
     /// Status 2 indicates a damaged argument packet on the fallback edge.
-    fn scalar_probe(
+    fn native_probe(
         vm: &Vm<'_>,
         builtin: FastBuiltin,
     ) -> extern "C" fn(&Vm<'_>, &[Zval; 2], &mut Zval) -> usize {
@@ -400,15 +494,25 @@ mod tests {
         a.mov(MJ_SLOTS, ARG1);
         a.mov(MJ_THIS, ARG2);
         let exit = a.label();
-        let done = emit_scalar_builtin(&mut a, vm, builtin, &args[..n], &[]).unwrap();
-        a.mov_imm64(RET0, 2);
-        a.cmp(ARG3, MJ_SLOTS);
-        a.b_cond(Cond::Ne, exit);
-        if n == 2 {
-            a.slot_addr(MJ_SCR3, MJ_SLOTS, 1);
-            a.cmp(ARG4, MJ_SCR3);
+        let done = if pair_bridge(builtin).is_some() {
+            let miss = a.label();
+            let done = a.label();
+            emit_fast_builtin(&mut a, vm, &[], builtin, &args, miss);
+            a.b(done);
+            a.bind(miss);
+            done
+        } else {
+            let done = emit_scalar_builtin(&mut a, vm, builtin, &args[..n], &[]).unwrap();
+            a.mov_imm64(RET0, 2);
+            a.cmp(ARG3, MJ_SLOTS);
             a.b_cond(Cond::Ne, exit);
-        }
+            if n == 2 {
+                a.slot_addr(MJ_SCR3, MJ_SLOTS, 1);
+                a.cmp(ARG4, MJ_SCR3);
+                a.b_cond(Cond::Ne, exit);
+            }
+            done
+        };
         a.mov_imm64(RET0, 0);
         a.b(exit);
         a.bind(done);
@@ -424,13 +528,49 @@ mod tests {
     }
 
     #[test]
+    fn native_pairs_borrow_inputs_and_publish_only_on_success() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(vm.run_direct("preg_match('/^a/u', 'abc');"), 0);
+        let split = native_probe(&vm, FastBuiltin::Explode);
+        let join = native_probe(&vm, FastBuiltin::Join);
+        let test = native_probe(&vm, FastBuiltin::PregMatch);
+        let mut out = Zval::Undef;
+        let strings = [Zval::from("::"), Zval::from("a::::b::")];
+        assert_eq!(split(&vm, &strings, &mut out), 1);
+        let pieces = [Zval::from("|"), out];
+        let mut out = Zval::Undef;
+        assert_eq!(join(&vm, &pieces, &mut out), 1);
+        assert!(matches!(out, Zval::Str(s) if s.as_bytes() == b"a||b|"));
+        assert!(matches!(&pieces[1], Zval::Arr(a) if a.len() == 4));
+        let pattern = Zval::from("/^a/u");
+        for (subject, expected) in [("abc", 1), ("b", 0)] {
+            let mut out = Zval::Undef;
+            assert_eq!(
+                test(&vm, &[pattern.clone(), Zval::from(subject)], &mut out),
+                1
+            );
+            assert!(matches!(out, Zval::Long(hit) if hit == expected));
+        }
+        let mut out = Zval::Undef;
+        assert_eq!(test(&vm, &[pattern, Zval::from(vec![0xff])], &mut out), 0);
+        assert_eq!(split(&vm, &[Zval::from(""), Zval::from("x")], &mut out), 0);
+        assert_eq!(join(&vm, &strings, &mut out), 0);
+        vm.sandbox = Some(Default::default());
+        assert_eq!(split(&vm, &strings, &mut out), 0);
+        assert_eq!(join(&vm, &pieces, &mut out), 0);
+        assert!(out.is_undef());
+    }
+
+    #[test]
     fn native_edges_bound_reads_and_preserve_borrowed_inputs() {
         use crate::zval::ZStr;
         let _request = crate::RequestGuard::begin();
         let vm = Vm::new();
         let text = |bytes: &[u8]| Zval::Str(ZStr::from_slice(bytes));
         for builtin in [FastBuiltin::StrStartsWith, FastBuiltin::StrEndsWith] {
-            let probe = scalar_probe(&vm, builtin);
+            let probe = native_probe(&vm, builtin);
             let hay: Vec<u8> = (0..73).map(|i| (i * 31) as u8).collect();
             for len in 0..=65 {
                 let mut needle = if builtin == FastBuiltin::StrStartsWith {
@@ -467,7 +607,7 @@ mod tests {
         use crate::{object::ZObj, zval::ZStr};
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
-        let probe = scalar_probe(&vm, FastBuiltin::GetClass);
+        let probe = native_probe(&vm, FastBuiltin::GetClass);
         let ce = vm.find_class_noload(b"stdclass").unwrap();
         let count = ce.name.rc_count();
         let obj = ZObj::new_unregistered_for_probe(ce.clone(), vec![]);
