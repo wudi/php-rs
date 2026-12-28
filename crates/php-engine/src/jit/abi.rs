@@ -3629,14 +3629,15 @@ fn direct_frame_result(
             return output.value;
         }
         Some(super::MethodRunOutcome::FrameDone) => {}
-        resume => {
-            if let Some(super::MethodRunOutcome::ResumeAt(next_ip)) = resume
-                && vm.frames.len() > child_fi
-            {
-                vm.frames[child_fi].ip = next_ip as u32;
+        // Match the exits separately so the native path never has to
+        // repack a FramedReturn into another optional outcome for resumption.
+        Some(super::MethodRunOutcome::ResumeAt(next_ip)) => {
+            if let Some(child) = vm.frames.get_mut(child_fi) {
+                child.ip = next_ip as u32;
             }
             vm.execute(child_fi);
         }
+        None => vm.execute(child_fi),
     }
     // A return through the VM delivers its value in nested_ret instead.
     std::mem::replace(&mut vm.nested_ret, saved_nested)
@@ -5236,39 +5237,18 @@ unsafe fn assign_array_dim(
     rhs_slot: *mut Zval,
     move_rhs: usize,
 ) -> usize {
-    let rhs_ref = unsafe { &*rhs_slot };
-    if matches!(rhs_ref, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+    if matches!(
+        unsafe { &*rhs_slot },
+        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+    ) {
         return 0;
     }
-    if key_or_null.is_null() {
-        if owner.next_index() == i64::MAX {
-            return 0;
-        }
-        let val = if move_rhs != 0 {
-            unsafe { std::mem::take(&mut *rhs_slot) }
-        } else {
-            rhs_ref.clone()
-        };
-        let arr = ArrayHandle::make_mut(owner);
-        arr.push(val);
-        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-            2
-        } else {
-            1
-        };
+    // The emitter may reuse a CV for the key and value, but a moved TMP
+    // must stay distinct from the borrowed key until insertion completes.
+    if move_rhs != 0 && std::ptr::eq(rhs_slot, key_or_null) {
+        return 0;
     }
-    enum KeyRef<'a> {
-        Int(i64),
-        Str(&'a ZStr),
-    }
-    let kref = match unsafe { &*key_or_null } {
-        Zval::Long(i) => KeyRef::Int(*i),
-        Zval::Str(s) => match crate::array::numeric_key(s) {
-            Some(i) => KeyRef::Int(i),
-            None => KeyRef::Str(s),
-        },
-        _ => return 0,
-    };
+    let key = unsafe { key_or_null.as_ref() };
     let produce = || {
         if move_rhs != 0 {
             unsafe { std::mem::take(&mut *rhs_slot) }
@@ -5276,25 +5256,55 @@ unsafe fn assign_array_dim(
             unsafe { (&*rhs_slot).clone() }
         }
     };
-    let ok = if let Some(arr) = ArrayHandle::get_mut(owner) {
-        match kref {
-            KeyRef::Int(i) => arr.try_set_int_releasable(i, produce, can_replace_dimension),
-            KeyRef::Str(s) => arr.try_set_zstr_releasable(s, produce, can_replace_dimension),
+    let ok = if let Some(array) = ArrayHandle::get_mut(owner) {
+        match key {
+            None => {
+                // A reserved packed append has no displaced owner. The
+                // producer runs only after the next index and capacity fit.
+                array.push_reserved(produce) || {
+                    let next = array.next_index();
+                    next != i64::MAX && array.try_set_int_releasable(next, produce, |_| false)
+                }
+            }
+            Some(Zval::Long(i)) => array.try_set_int_releasable(*i, produce, can_replace_dimension),
+            Some(Zval::Str(s)) => match crate::array::numeric_key(s) {
+                Some(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
+                None => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
+            },
+            _ => return 0,
         }
     } else {
-        let key = match kref {
-            KeyRef::Int(i) => Key::Int(i),
-            KeyRef::Str(s) => Key::Str(s.clone()),
-        };
-        owner.try_set_shared_releasable(key, produce, can_replace_dimension)
+        assign_shared_dim(owner, key, produce)
     };
     if !ok {
         return 0;
     }
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 2; // mutated + overflow pending: exit JIT at next IP
-    }
-    1
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+/// Keep the separating copy off the unique writer's stack. An append can
+/// reserve its new hash bucket during the copy just like a keyed insertion,
+/// but must never displace a live bucket or consume its RHS on a miss.
+#[inline(never)]
+fn assign_shared_dim(
+    owner: &mut ArrayHandle,
+    key: Option<&Zval>,
+    produce: impl FnOnce() -> Zval,
+) -> bool {
+    let append = key.is_none();
+    let key = match key {
+        None => {
+            let next = owner.next_index();
+            if next == i64::MAX {
+                return false;
+            }
+            Key::Int(next)
+        }
+        Some(Zval::Long(i)) => Key::Int(*i),
+        Some(Zval::Str(s)) => Key::from_zstr(s),
+        _ => return false,
+    };
+    owner.try_set_shared_releasable(key, produce, |old| !append && can_replace_dimension(old))
 }
 
 /// Decoded destinations for an immediately following by-value fetch.
@@ -6420,21 +6430,25 @@ pub(crate) unsafe extern "C" fn jit_init_array(
         } else {
             vref.clone()
         };
+        // Explicit zero (including "0") is the same dense list as [v].
+        // Keep the compact singleton hash allocation for string keys.
         match key {
-            None => crate::array::ZArray::from_exact_values(std::iter::once(val)),
+            None | Some(Key::Int(0)) => ZArray::from_exact_values(std::iter::once(val)),
             Some(k) => {
-                let mut body = crate::array::ZArray::new();
+                let mut body = ZArray::new();
                 body.set(k, val);
                 body
             }
         }
     };
-    let handle = ArrayHandle::new(body);
-    unsafe { *out = Zval::Arr(handle) };
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 2;
-    }
-    1
+    // INIT_ARRAY supplies Undef scratch. Virtual calls guard all produced
+    // temporaries as non-owning scalars before evaluating their operands.
+    debug_assert!(matches!(
+        unsafe { &*out },
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ));
+    unsafe { out.write(Zval::arr(body)) };
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
 }
 
 /// Fast `AddArrayElement` onto a freshly-built `Zval::Arr` temporary.
@@ -6448,44 +6462,9 @@ pub(crate) unsafe extern "C" fn jit_add_array_elem(
     let Zval::Arr(owner) = (unsafe { &mut *arr_slot }) else {
         return 0;
     };
-    let vref = unsafe { &*val_slot };
-    if matches!(vref, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-        return 0;
-    }
-    let key = if key_or_null.is_null() {
-        None
-    } else {
-        match unsafe { &*key_or_null } {
-            Zval::Long(i) => Some(Key::Int(*i)),
-            Zval::Str(s) => Some(Key::from_zstr(s)),
-            _ => return 0,
-        }
-    };
-    if let Some(ref k) = key
-        && owner
-            .query(k, crate::vm::execute::can_release_slot)
-            .is_some_and(|ok| !ok)
-    {
-        return 0;
-    }
-    let val = if move_val != 0 {
-        unsafe { std::mem::take(&mut *val_slot) }
-    } else {
-        vref.clone()
-    };
-    let arr = ArrayHandle::make_mut(owner);
-    match key {
-        None => {
-            arr.push(val);
-        }
-        Some(k) => {
-            arr.set(k, val);
-        }
-    }
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 2;
-    }
-    1
+    // The literal owns its table. Use the same single-probe replacement
+    // and deferred operand transfer as a dimension assignment.
+    unsafe { assign_array_dim(owner, key_or_null, val_slot, move_val) }
 }
 
 /// Fast `RopeInit` (`is_init != 0`) and `RopeAdd` (`is_init == 0`) for string/int parts.
