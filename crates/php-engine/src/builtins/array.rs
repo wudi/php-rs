@@ -733,15 +733,20 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     // Only a multi-row packed transform needs a full Call for bulk
     // evaluation. Other by-value closures can use their binding directly.
     if let Some(callback) = vm.closure_callback(&cb, |body| {
-        let n = a.len();
-        n > 1
-            && matches!(
-                body.leaf_plan(),
-                crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
-            )
+        matches!(
+            body.leaf_plan(),
+            crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+        ) && a.len() > 1
             && a.is_packed()
-            && a.used() == n
+            && a.is_list()
     }) {
+        // Direct closures have by-value parameters. A single bucket at
+        // key zero needs neither a result builder nor a general Call.
+        if a.len() == 1
+            && let Some(value) = a.query_int(0, Zval::deref)
+        {
+            return map_one(vm, &callback, value);
+        }
         return map_bound(vm, a, &callback);
     }
     map_call(vm, &cb, a)
@@ -793,6 +798,11 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zv
     let Some(value) = packed_argument(&a, 0) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
+    map_one(vm, callback, value)
+}
+
+#[inline]
+fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, value: Zval) -> Zval {
     let Some(result) = vm.invoke_fixed_callback(callback, [value]) else {
         return Zval::Null;
     };
@@ -1068,7 +1078,10 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
-    let read = |i| packed_argument(&a, i).expect("dense temporary list");
+    let read = |i: usize| {
+        a.query_int(i as i64, Zval::deref)
+            .expect("dense temporary list")
+    };
     // Once the prefix length is known, fill its final slots in one pass.
     let prefix = |count| ZArray::from_exact_values((0..count).map(read));
     for pos in 0..len {
@@ -4213,42 +4226,73 @@ fn extract(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 // ---- internal pointer -----------------------------------------------------------------------------------
 
-fn ptr_op(args: &mut CallArgs, op: u8) -> Zval {
-    let Some(r) = ref_arr(args, 0) else {
-        // by-value object/array: current()/key() read only
-        if let Some(Zval::Arr(a)) = args.first().map(|v| v.deref()) {
-            let p = a.ip();
-            return match (op, a.entry_at(p)) {
-                (b'c', Some((_, v))) => v.deref(),
-                (b'k', Some((k, _))) => k.to_zval(),
-                (b'k', None) => Zval::Null,
-                _ => Zval::Bool(false),
-            };
-        }
-        return Zval::Bool(false);
-    };
-    // A self-reference must only be read after releasing the array borrow.
-    with_ref_array(&r, |a| pointer_element(a, op))
-        .unwrap_or(Zval::Bool(false))
-        .unref()
+/// Read-only operations never separate the input or promote its buckets.
+fn read_pointer(vm: &mut Vm, args: &CallArgs, op: u8) -> Zval {
+    match arg(args, 0) {
+        Zval::Arr(a) if op == b'k' => pointer_key(&a),
+        Zval::Arr(a) => a
+            .query_entry_at(a.ip(), |_, value| value.deref())
+            .unwrap_or(Zval::Bool(false)),
+        Zval::Obj(o) => obj_ptr_op(vm, &o, op),
+        _ => Zval::Bool(false),
+    }
 }
 
 #[inline]
-pub(crate) fn pointer_element(a: &mut ZArray, op: u8) -> Zval {
-    match op {
-        b'c' => {}
-        b'k' => {
-            return a
-                .query_entry_at(a.ip(), |k, _| k.to_zval())
-                .unwrap_or(Zval::Null);
+fn pointer_key(a: &ZArray) -> Zval {
+    a.query_entry_at(a.ip(), |key, _| key.to_zval())
+        .unwrap_or(Zval::Null)
+}
+
+fn move_pointer(vm: &mut Vm, args: &CallArgs, op: u8) -> Zval {
+    let object = match args.copy_value(0) {
+        Some(Zval::Ref(r)) => {
+            let mut inner = r.borrow_mut();
+            match &mut *inner {
+                Zval::Arr(a) => {
+                    let value = pointer_element(ArrayHandle::make_mut(a), op);
+                    // The selected bucket may reference the array itself.
+                    drop(inner);
+                    return value.unref();
+                }
+                Zval::Obj(o) => o.clone(),
+                _ => return Zval::Bool(false),
+            }
         }
-        b'n' => a.set_ip(a.valid_pos(a.ip() + 1)),
-        b'p' => a.set_ip(a.prev_pos(a.ip()).unwrap_or(a.used())),
-        b'r' => a.reset_ip(),
-        b'e' => a.set_ip(last_position(a).unwrap_or(0)),
+        Some(Zval::Obj(o)) => o,
+        _ => return Zval::Bool(false),
+    };
+    obj_ptr_op(vm, &object, op)
+}
+
+#[inline(always)]
+pub(crate) fn pointer_element(a: &mut ZArray, op: u8) -> Zval {
+    // Reuse the selected bucket for the return value. Reading ip() again
+    // would normalize the same position a second time.
+    let position = match op {
+        b'c' => a.ip(),
+        b'k' => return pointer_key(a),
+        b'n' | b'p' => {
+            // hash.c:2998,3037: neither direction leaves an exhausted cursor.
+            let current = a.ip();
+            let used = a.used();
+            if current >= used {
+                return Zval::Bool(false);
+            }
+            if op == b'n' {
+                a.valid_pos(current + 1)
+            } else {
+                a.prev_pos(current).unwrap_or(used)
+            }
+        }
+        b'r' => a.valid_pos(0),
+        b'e' => last_position(a).unwrap_or(0),
         _ => return Zval::Null,
+    };
+    if op != b'c' {
+        a.set_ip(position);
     }
-    a.query_entry_at(a.ip(), |_, v| v.clone())
+    a.query_entry_at(position, |_, value| crate::kernel::vec::clone_slot(value))
         .unwrap_or(Zval::Bool(false))
 }
 
@@ -4324,40 +4368,22 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
 }
 
 fn current(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'c');
-    }
-    ptr_op(a, b'c')
+    read_pointer(vm, a, b'c')
 }
 fn key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'k');
-    }
-    ptr_op(a, b'k')
+    read_pointer(vm, a, b'k')
 }
 fn next(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'n');
-    }
-    ptr_op(a, b'n')
+    move_pointer(vm, a, b'n')
 }
 fn prev(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'p');
-    }
-    ptr_op(a, b'p')
+    move_pointer(vm, a, b'p')
 }
 fn reset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'r');
-    }
-    ptr_op(a, b'r')
+    move_pointer(vm, a, b'r')
 }
 fn end(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Obj(o) = arg(a, 0).deref() {
-        return obj_ptr_op(vm, &o, b'e');
-    }
-    ptr_op(a, b'e')
+    move_pointer(vm, a, b'e')
 }
 
 fn array_multisort(vm: &mut Vm, args: &mut CallArgs) -> Zval {

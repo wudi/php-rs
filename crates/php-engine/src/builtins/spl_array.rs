@@ -28,7 +28,37 @@ const DEFAULT_ITERATOR: &str = "ArrayIterator";
 enum Backing {
     Empty,
     Array(ArrayHandle),
+    /// A private copy with no holes or reference buckets. Only direct
+    /// reads are allowed until materialize exposes the table to a writer.
+    Dense(ArrayHandle),
     Object(ZObj),
+}
+
+impl Backing {
+    fn from_argument(a: ArrayHandle) -> Self {
+        // The frame and the dereferenced argument are the only owners
+        // when PHP can reuse the input. It may still have writable slots.
+        if ArrayHandle::strong_count(&a) == 2 {
+            return Self::Array(a);
+        }
+        // array_dup preserves packed holes but compacts a mixed table.
+        let mut copy = (*a).clone();
+        if !copy.is_packed() && copy.len() != copy.used() {
+            copy.compact();
+        }
+        // Only a fresh duplicate excludes outstanding writable bucket
+        // locations. The table flags usually rule out references directly.
+        let mut dense = copy.len() == copy.used();
+        if dense {
+            copy.for_each_direct_ref(|_| dense = false);
+        }
+        let table = ArrayHandle::new(copy);
+        if dense {
+            Self::Dense(table)
+        } else {
+            Self::Array(table)
+        }
+    }
 }
 
 pub struct SplArrayData {
@@ -48,13 +78,15 @@ impl SplArrayData {
     fn materialize(&mut self) -> &Backing {
         if matches!(self.backing, Backing::Empty) && self.flags & SPL_ARRAY_IS_SELF == 0 {
             self.init_array(ZArray::new());
+        } else if let Backing::Dense(a) = &self.backing {
+            self.backing = Backing::Array(a.clone());
         }
         &self.backing
     }
 
     fn direct_array(&self) -> Option<&ZArray> {
         match &self.backing {
-            Backing::Array(a) => Some(a),
+            Backing::Array(a) | Backing::Dense(a) => Some(a),
             _ => None,
         }
     }
@@ -70,7 +102,7 @@ impl SplArrayData {
     pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
         match &self.backing {
             Backing::Empty => {}
-            Backing::Array(a) => f(&Zval::Arr(a.clone())),
+            Backing::Array(a) | Backing::Dense(a) => f(&Zval::Arr(a.clone())),
             Backing::Object(o) => f(&Zval::Obj(o.clone())),
         }
     }
@@ -145,7 +177,7 @@ fn store(o: &ZObj) -> Store {
         }
         match backing {
             Backing::Empty => unreachable!("a direct table was materialized"),
-            Backing::Array(a) => return Store::Arr(owner.clone(), a),
+            Backing::Array(a) | Backing::Dense(a) => return Store::Arr(owner.clone(), a),
             Backing::Object(b) if flags & SPL_ARRAY_USE_OTHER != 0 => {
                 current = b;
                 owner = &current;
@@ -274,7 +306,7 @@ fn back_zval(o: &ZObj) -> Zval {
     with_data(o, |d| match d.materialize() {
         Backing::Empty => Zval::Null,
         Backing::Object(b) => Zval::Obj(b.clone()),
-        Backing::Array(a) => Zval::Arr(a.native_alias()),
+        Backing::Array(a) | Backing::Dense(a) => Zval::Arr(a.native_alias()),
     })
     .unwrap_or(Zval::Null)
 }
@@ -341,6 +373,13 @@ fn resolve_store_back(vm: &mut Vm, obj: &ZObj) -> Option<ZObj> {
 
 /// `spl_array_get_hash_table` lookup, initializing a lazy backing object.
 pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
+    // A direct read needs neither a temporary store owner nor a writable
+    // table. Preserve the general path's first GC root registration.
+    if o.gc_idx.get() != 0
+        && let Some(a) = array_data(&o.extra.borrow()).and_then(SplArrayData::direct_array)
+    {
+        return a.query(key, crate::kernel::vec::clone_slot);
+    }
     match store(o) {
         Store::Arr(_, a) => a.query(key, Zval::clone),
         Store::Obj(obj) => resolve_store_back(vm, &obj)
@@ -553,16 +592,18 @@ fn store_count(o: &ZObj) -> i64 {
 /// `spl_array_create_ht_iter` and rewind both save the first live bucket.
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
-    // As in try_fetch_array, preserve the temporary owner's GC root
-    // registration on a first visit to an unbuffered object.
-    if o.gc_idx.get() != 0
-        && let Some(first) = with_data(o, |d| {
-            let first = d.direct_array()?.valid_pos(0);
-            d.cursor.move_to(first);
-            Some(first)
-        })
-        .flatten()
+    if let Some(first) = with_data(o, |d| {
+        let first = d.direct_array()?.valid_pos(0);
+        d.cursor.move_to(first);
+        Some(first)
+    })
+    .flatten()
     {
+        // Match the temporary store owner's release on the first visit,
+        // without exposing the private table to the general store path.
+        if o.gc_idx.get() == 0 {
+            drop(o.clone());
+        }
         return first;
     }
     match store(o) {
@@ -643,9 +684,18 @@ pub(crate) fn try_fetch_array(
     }
     let slot = d.cursor.slot();
     let advance = !*first;
-    let (pos, entry) = match d.direct_array() {
-        Some(a) => a.cursor_entry(slot.get(), advance, need_key),
-        None => fetch_view(o, d, slot.get(), advance, need_key)?,
+    let (pos, entry) = match &d.backing {
+        Backing::Dense(a) => {
+            // No deleted current bucket to normalize, and by-value fetch
+            // cannot strip a reference here. Read the live cursor after reentry.
+            let pos = slot.get() + usize::from(advance);
+            match a.next_valid_entry(pos, need_key) {
+                Some((_, key, value)) => (pos, Some((key, value))),
+                None => (a.used(), None),
+            }
+        }
+        Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
+        _ => fetch_view(o, d, slot.get(), advance, need_key)?,
     };
     // Rewind already positioned the first entry. A read may skip a
     // hole, but only an advance changes the object's shared cursor.
@@ -1258,22 +1308,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
     }
     let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
     let mut backing = match array {
-        Zval::Arr(a) => {
-            // The dereferenced argument is our temporary owner. PHP reuses
-            // only an otherwise unique argument table; shared input is duped.
-            let storage = if ArrayHandle::strong_count(&a) == 2 {
-                a
-            } else {
-                // array_dup preserves packed holes but compacts a mixed
-                // table. The difference is visible after a sort or swap.
-                let mut copy = (*a).clone();
-                if !copy.is_packed() && copy.len() != copy.used() {
-                    copy.compact();
-                }
-                ArrayHandle::new(copy)
-            };
-            Backing::Array(storage)
-        }
+        Zval::Arr(a) => Backing::from_argument(a),
         Zval::Obj(src) => {
             let (file, line) = vm.current_location();
             let fname = vm.current_function_name();
@@ -1343,9 +1378,12 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null; /* nothing to do */
     }
     // parse_parameters("|AlC") validates every argument before the body
-    let flags = match arg(args, 1) {
-        Zval::Long(i) => i,
-        _ => 0,
+    let flags = if nargs > 1
+        && let Zval::Long(i) = arg(args, 1)
+    {
+        i
+    } else {
+        0
     };
     if nargs > 2 {
         let Some(iter_class) = parse_class_arg(vm, args, 3, DEFAULT_ITERATOR) else {
