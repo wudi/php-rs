@@ -150,6 +150,7 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
 
 /// Short masks are common and need no table or range parser. Leave ranges
 /// and malformed masks to the framed handler for diagnostics.
+#[inline(never)]
 fn trim_string(builtin: FastBuiltin, s: &ZStr, rest: &[&Zval]) -> Option<Zval> {
     let mask = match rest {
         [] => None,
@@ -1613,7 +1614,12 @@ impl Vm<'_> {
                 }
                 break 'leaf Some(const_val.clone());
             }
-            // Zero-frame execution for compile-time classified trivial leaf methods.
+            // Ordinary methods do not need the temporary receiver checks or
+            // the argument and return guards of a frameless leaf.
+            let plan = callee_oa.leaf_plan();
+            if matches!(plan, crate::opcode::LeafPlan::None) {
+                break 'leaf None;
+            }
             let recv_is_safe_tmp = match op.op1 {
                 Operand::Tmp(_) => {
                     recv_ref.ce().magic.dtor.is_none()
@@ -1624,7 +1630,7 @@ impl Vm<'_> {
             if !recv_is_safe_tmp || func.returns_ref() {
                 break 'leaf None;
             }
-            if callee_oa.leaf_plan().accepts_value_args(nargs)
+            if plan.accepts_value_args(nargs)
                 && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
                 && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
             {
@@ -1677,7 +1683,7 @@ impl Vm<'_> {
                     accepts_plain_object(ty, ce, Some(&callee_oa.ret_ce_cache))
                 })
             };
-            match callee_oa.leaf_plan() {
+            match plan {
                 crate::opcode::LeafPlan::EmptyPropertyReturn {
                     cache_slot,
                     literal,
@@ -3027,6 +3033,15 @@ impl Vm<'_> {
         builtin: FastBuiltin,
         args: &[&Zval],
     ) -> Option<Zval> {
+        // The pattern cache and matcher have their own scratch space.
+        // Dispatch the exact pair before probing scalar queries, and keep
+        // capture arguments and conversions on their ordinary paths.
+        if builtin == FastBuiltin::PregMatch {
+            let [Zval::Str(pattern), Zval::Str(subject)] = args else {
+                return None;
+            };
+            return crate::builtins::pcre::fast_preg_match_2(self, pattern, subject.as_bytes());
+        }
         if let Some(result) = pure_query(builtin, args) {
             return Some(result);
         }
@@ -3038,9 +3053,6 @@ impl Vm<'_> {
     #[inline(never)]
     fn eval_short_builtin(&self, builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
         match (builtin, args) {
-            (FastBuiltin::PregMatch, [Zval::Str(pat), Zval::Str(subj)]) => {
-                crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
-            }
             (FastBuiltin::MbStrlen | FastBuiltin::MbCheckEncoding, [Zval::Str(s)]) => {
                 crate::builtins::mbstring::fast_utf8_query(
                     self,

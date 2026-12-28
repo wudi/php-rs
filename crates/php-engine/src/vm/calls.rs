@@ -66,12 +66,13 @@ impl Frame {
     }
 }
 
-/// Fixed inputs can be copied directly from the validated SEND buffer.
-/// The internal frame still owns the original arguments through reentry.
-enum CallbackInputs {
-    Map([Zval; 2]),
-    Filter([Zval; 2], i64),
-    Replace([Zval; 3], i64, i64),
+/// Only scalar options need to travel through frame installation. Snapshot
+/// callback arguments from the installed frame just before invoking PHP.
+#[derive(Clone, Copy)]
+enum CallbackPlan {
+    Map,
+    Filter(i64),
+    Replace { limit: i64, flags: i64 },
 }
 
 impl Call {
@@ -148,40 +149,10 @@ impl Call {
         Some(n)
     }
 
-    /// A bound closure and one array satisfy both positional parameters.
-    /// A map without captures can still be a bulk string transform, so
-    /// leave it to the checked evaluator before committing to a frame.
+    /// Inspect the handler once, without reading through references or
+    /// retaining any inputs. A plan is usable only after validation.
     #[inline]
-    fn framed_array_callback(&self) -> bool {
-        use crate::builtins::array;
-        use crate::func::BuiltinFn;
-
-        let FuncBody::Builtin(handler) = self.func.body else {
-            return false;
-        };
-        let (callback, map) = match &*self.args {
-            [Zval::Obj(cb), Zval::Arr(_)]
-                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) =>
-            {
-                (cb, true)
-            }
-            [Zval::Arr(_), Zval::Obj(cb)]
-                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) =>
-            {
-                (cb, false)
-            }
-            _ => return false,
-        };
-        self.func.plain_builtin_arity(2)
-            && matches!(&*callback.extra.borrow(), crate::object::Extra::Closure(c)
-                if !map || c.func.op_array().is_some_and(|oa| !oa.statics.is_empty()))
-    }
-
-    /// A checked handler can read omitted scalar options straight from its
-    /// declaration. Keep only supplied arguments in the visible frame, so
-    /// there are no padding slots to write, share or retire after reentry.
-    #[inline]
-    fn callback_inputs(&self) -> Option<CallbackInputs> {
+    fn callback_plan(&self) -> Option<CallbackPlan> {
         use crate::builtins::{array, pcre};
         use crate::func::BuiltinFn;
 
@@ -195,32 +166,46 @@ impl Call {
                 })
         };
         match &*self.args {
-            [cb, input] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
-                Some(CallbackInputs::Map([cb.deref(), input.deref()]))
+            [_, _] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
+                Some(CallbackPlan::Map)
             }
-            [input, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
+            [_, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
+                // deref_prefix supplies null for an omitted callback.
+                if self.args.len() == 1 && !matches!(option(1)?, Zval::Null) {
+                    return None;
+                }
                 let Zval::Long(mode) = option(2)? else {
                     return None;
                 };
-                Some(CallbackInputs::Filter(
-                    [input.deref(), option(1)?.deref()],
-                    *mode,
-                ))
+                Some(CallbackPlan::Filter(*mode))
             }
-            [regex, cb, subject, ..]
+            [_, _, _, ..]
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
             {
                 let (Zval::Long(limit), Zval::Long(flags)) = (option(3)?, option(5)?) else {
                     return None;
                 };
-                Some(CallbackInputs::Replace(
-                    [regex.deref(), cb.deref(), subject.deref()],
-                    *limit,
-                    *flags,
-                ))
+                Some(CallbackPlan::Replace {
+                    limit: *limit,
+                    flags: *flags,
+                })
             }
             _ => None,
         }
+    }
+
+    /// A closure and an array satisfy both parameters. Leave maps without
+    /// captures to the bulk transform check before committing to a frame.
+    #[inline]
+    fn framed_array_callback(&self, plan: CallbackPlan) -> bool {
+        let (callback, map) = match (plan, &*self.args) {
+            (CallbackPlan::Map, [Zval::Obj(cb), Zval::Arr(_)]) => (cb, true),
+            (CallbackPlan::Filter(_), [Zval::Arr(_), Zval::Obj(cb)]) => (cb, false),
+            _ => return false,
+        };
+        self.func.plain_builtin_arity(2)
+            && matches!(&*callback.extra.borrow(), crate::object::Extra::Closure(c)
+                if !map || c.func.op_array().is_some_and(|oa| !oa.statics.is_empty()))
     }
 
     /// A surplus scalar has no destructor or reference identity. Keep it
@@ -264,40 +249,56 @@ impl Call {
         }
         // Most sends fall inside the declaration's by-value prefix. Only
         // positions at or after its first reference need the parameter table.
-        let by_ref = !self.func.accepts_positional_values(argno) && self.func.arg_by_ref(argno - 1);
+        if !self.func.accepts_positional_values(argno) && self.func.arg_by_ref(argno - 1) {
+            return self.send_positional_reference(pool, slots, op, argno);
+        }
         let value = match op.op1 {
-            Operand::Cv(i) => match &mut slots[i as usize] {
+            Operand::Cv(i) => match &slots[i as usize] {
                 Zval::Ref(r) if op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
-                    if by_ref {
-                        Zval::Ref(r.clone())
-                    } else {
-                        let inner = r.borrow();
-                        if inner.is_undef() {
-                            return false;
-                        }
-                        inner.clone()
-                    }
-                }
-                Zval::Ref(_) | Zval::Indirect(_) => return false,
-                slot if by_ref && op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
-                    if !crate::mem::has_reference_headroom() {
+                    let inner = r.borrow();
+                    if inner.is_undef() {
                         return false;
                     }
-                    Zval::Ref(super::make_ref(slot))
+                    inner.clone()
                 }
-                Zval::Undef => return false,
-                v if !by_ref => v.clone(),
-                _ => return false,
-            },
-            _ if by_ref => return false,
-            Operand::Tmp(i) => match &slots[i as usize] {
-                Zval::Undef | Zval::Ref(_) => return false,
-                _ => std::mem::replace(&mut slots[i as usize], Zval::Undef),
+                Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return false,
+                value => value.clone(),
             },
             Operand::Const(i) => literals[i as usize].clone(),
+            Operand::Tmp(i) => {
+                let slot = &mut slots[i as usize];
+                if matches!(slot, Zval::Undef | Zval::Ref(_)) {
+                    return false;
+                }
+                std::mem::take(slot)
+            }
             _ => return false,
         };
         self.push_positional(pool, value);
+        true
+    }
+
+    /// Only a plain variable send can bind a writable alias. In particular
+    /// an undefined CV can be initialized here without a read diagnostic.
+    #[inline(never)]
+    fn send_positional_reference(
+        &mut self,
+        pool: &mut crate::value_buffer::SlotPool,
+        slots: &mut [Zval],
+        op: &Op,
+        argno: usize,
+    ) -> bool {
+        let Operand::Cv(i) = op.op1 else { return false };
+        if op.code != Opcode::SendVarEx || op.ext != argno as u32 {
+            return false;
+        }
+        let reference = match &mut slots[i as usize] {
+            Zval::Ref(r) => r.clone(),
+            Zval::Indirect(_) => return false,
+            slot if crate::mem::has_reference_headroom() => super::make_ref(slot),
+            _ => return false,
+        };
+        self.push_positional(pool, Zval::Ref(reference));
         true
     }
 
@@ -3010,8 +3011,9 @@ impl Vm<'_> {
                 && self.sandbox.is_none()
                 && self.bundled_function_semantics(&call.func)
             {
-                if call.framed_array_callback() {
-                    self.enter_positional_builtin(fi, op.result, unused, Some(2));
+                let callback = call.callback_plan();
+                if callback.is_some_and(|plan| call.framed_array_callback(plan)) {
+                    self.enter_positional_builtin(fi, op.result, unused, Some(2), callback);
                     return;
                 }
                 // A fully checked call has had no opportunity to reenter PHP.
@@ -3019,7 +3021,7 @@ impl Vm<'_> {
                 let mut method = None;
                 let checked = call.checked_positional_builtin_prefix(self, &mut method);
                 if checked == Some(call.args.len())
-                    && let Some(value) = self.checked_builtin_result(call, method.take())
+                    && let Some(value) = self.checked_builtin_result(call, method.take(), callback)
                 {
                     // Unused results retire before the arguments. As in
                     // finish_builtin_frame, argument release cannot add GC roots.
@@ -3045,7 +3047,9 @@ impl Vm<'_> {
                     return;
                 }
                 drop(method);
-                self.enter_positional_builtin(fi, op.result, unused, checked);
+                // Coercion can reenter PHP and change later arguments.
+                let callback = callback.filter(|_| checked == Some(call.args.len()));
+                self.enter_positional_builtin(fi, op.result, unused, checked, callback);
                 return;
             }
         }
@@ -3061,16 +3065,12 @@ impl Vm<'_> {
         ret: Operand,
         unused: bool,
         checked: Option<usize>,
+        callback: Option<CallbackPlan>,
     ) {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let n = call.args.len();
-        let inputs = if checked == Some(n) {
-            call.callback_inputs()
-        } else {
-            None
-        };
         let deferred_defaults =
-            inputs.is_none() && checked.is_some() && !call.fill_reserved_defaults();
+            callback.is_none() && checked.is_some() && !call.fill_reserved_defaults();
         let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
         let idx = self.frames.len();
         self.frames.push_with(init);
@@ -3081,12 +3081,17 @@ impl Vm<'_> {
             self.frames.pop();
             return;
         }
-        let result = match inputs {
-            Some(CallbackInputs::Map(values)) => crate::builtins::array::map_single(self, values),
-            Some(CallbackInputs::Filter(values, mode)) => {
+        let result = match callback {
+            Some(CallbackPlan::Map) => {
+                let values = self.frames[idx].args.deref_prefix();
+                crate::builtins::array::map_single(self, values)
+            }
+            Some(CallbackPlan::Filter(mode)) => {
+                let values = self.frames[idx].args.deref_prefix();
                 crate::builtins::array::filter_values(self, values, mode)
             }
-            Some(CallbackInputs::Replace(values, limit, flags)) => {
+            Some(CallbackPlan::Replace { limit, flags }) => {
+                let values = self.frames[idx].args.deref_prefix();
                 // Only the optional count is writable. Read its live slot
                 // after the last callback, including on exceptional return.
                 let count = (n > 4).then(|| self.frames[idx].args.share());
@@ -3145,7 +3150,12 @@ impl Vm<'_> {
 
     /// These handlers need the complete positional signature check, including
     /// callable visibility. Keep the caller on top until that check finishes.
-    fn checked_builtin_result(&self, call: &Call, method: Option<FuncRef>) -> Option<Zval> {
+    fn checked_builtin_result(
+        &self,
+        call: &Call,
+        method: Option<FuncRef>,
+        plan: Option<CallbackPlan>,
+    ) -> Option<Zval> {
         use crate::builtins::{array, pcre, string};
         use crate::func::BuiltinFn;
 
@@ -3170,21 +3180,19 @@ impl Vm<'_> {
                 Some(Zval::Null)
             }
             [Zval::Null, Zval::Arr(input)]
-                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
+                if matches!(plan, Some(CallbackPlan::Map)) && can_omit() =>
             {
                 Some(Zval::Arr(input.clone()))
             }
             // The transform validates both frame omissions after recognizing
             // the body. Ordinary capturing callbacks need neither probe.
-            [Zval::Obj(callback), Zval::Arr(input)]
-                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) =>
-            {
+            [Zval::Obj(callback), Zval::Arr(input)] if matches!(plan, Some(CallbackPlan::Map)) => {
                 self.map_string_closure(callback, input)
             }
             [Zval::Arr(input)]
             | [Zval::Arr(input), Zval::Null]
             | [Zval::Arr(input), Zval::Null, Zval::Long(_)]
-                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn)
+                if matches!(plan, Some(CallbackPlan::Filter(_)))
                     && can_omit()
                     && input.used() <= 64
                     && input.has_only_scalars()
@@ -3236,22 +3244,16 @@ impl Vm<'_> {
                 }
                 Some(Zval::Str(result))
             }
-            [Zval::Str(pattern), callback, Zval::Str(subject), tail @ ..]
-                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
+            [Zval::Str(pattern), callback, Zval::Str(subject), ..]
+                if let Some(CallbackPlan::Replace { limit, flags }) = plan =>
             {
-                let (limit, count, flags) = match tail {
-                    [] => (-1, None, 0),
-                    [Zval::Long(limit)] => (*limit, None, 0),
-                    [Zval::Long(limit), Zval::Ref(r), rest @ ..]
+                let count = match call.args.get(4) {
+                    None => None,
+                    Some(Zval::Ref(r))
                         if !r.has_sources()
                             && super::execute::slot_is_safe_overwrite(&r.borrow()) =>
                     {
-                        let flags = match rest {
-                            [] => 0,
-                            [Zval::Long(flags)] => *flags,
-                            _ => return None,
-                        };
-                        (*limit, Some(r), flags)
+                        Some(r)
                     }
                     _ => return None,
                 };
