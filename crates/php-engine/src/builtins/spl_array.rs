@@ -43,15 +43,16 @@ impl Backing {
         }
         // array_dup preserves packed holes but compacts a mixed table.
         let mut copy = (*a).clone();
-        if !copy.is_packed() && copy.len() != copy.used() {
+        if copy.len() != copy.used() {
+            if copy.is_packed() {
+                return Self::Array(ArrayHandle::new(copy));
+            }
             copy.compact();
         }
         // Only a fresh duplicate excludes outstanding writable bucket
         // locations. The table flags usually rule out references directly.
-        let mut dense = copy.len() == copy.used();
-        if dense {
-            copy.for_each_direct_ref(|_| dense = false);
-        }
+        let mut dense = true;
+        copy.for_each_direct_ref(|_| dense = false);
         let table = ArrayHandle::new(copy);
         if dense {
             Self::Dense(table)
@@ -388,6 +389,23 @@ pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
     }
 }
 
+/// Project a plain offset without allocating a Key or exposing the private
+/// table to a writer. A missing bucket is distinct from a coercion or an
+/// indirect store, which must go through hash_key and the full store path.
+#[inline]
+fn direct_offset<R>(o: &ZObj, offset: &Zval, read: impl FnOnce(&Zval) -> R) -> Option<Option<R>> {
+    if o.gc_idx.get() == 0 {
+        return None;
+    }
+    let extra = o.extra.borrow();
+    let array = array_data(&extra)?.direct_array()?;
+    match offset {
+        Zval::Long(i) => Some(array.query_int(*i, read)),
+        Zval::Str(s) => Some(array.query_string_offset(s, read)),
+        _ => None,
+    }
+}
+
 /// Only array-backed iterators use bucket positions. An object's visible
 /// properties still use an ordinal because its property table is rebuilt.
 #[derive(Default)]
@@ -593,7 +611,11 @@ fn store_count(o: &ZObj) -> i64 {
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
     if let Some(first) = with_data(o, |d| {
-        let first = d.direct_array()?.valid_pos(0);
+        let first = match &d.backing {
+            Backing::Dense(_) => 0,
+            Backing::Array(a) => a.valid_pos(0),
+            _ => return None,
+        };
         d.cursor.move_to(first);
         Some(first)
     })
@@ -689,9 +711,14 @@ pub(crate) fn try_fetch_array(
             // No deleted current bucket to normalize, and by-value fetch
             // cannot strip a reference here. Read the live cursor after reentry.
             let pos = slot.get() + usize::from(advance);
-            match a.next_valid_entry(pos, need_key) {
-                Some((_, key, value)) => (pos, Some((key, value))),
-                None => (a.used(), None),
+            let entry = a.query_entry_at(pos, |key, value| {
+                let key = if need_key { key.to_zval() } else { Zval::Undef };
+                (key, crate::kernel::vec::clone_slot(value))
+            });
+            if entry.is_some() {
+                (pos, entry)
+            } else {
+                (a.used(), None)
             }
         }
         Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
@@ -1016,6 +1043,9 @@ pub(crate) fn has_property(
 pub(crate) fn read_dim_is(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
     if !is_spl_array(o) || overrides(o, b"offsetget") || overrides(o, b"offsetexists") {
         return None;
+    }
+    if let Some(value) = direct_offset(o, d, Zval::deref) {
+        return Some(value.unwrap_or(Zval::Undef));
     }
     let key = hash_key(vm, o, d, OffsetCtx::Isset)?;
     Some(match store_get_vm(vm, o, &key) {
@@ -1368,12 +1398,29 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
 }
 
 fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Some(o) = this_spl(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
     // the args vec is nparams wide after default filling, so "given" must come
     // from NUM_ARGS(), not has_arg (spl_array.c:1006, 1016, 1022)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    // An untouched store has no lazy owner to initialize, cursor to
+    // retire or displaced value to release. Install it in one native borrow.
+    if nargs == 1
+        && with_data(&o, |d| {
+            if !matches!(d.backing, Backing::Empty) || d.flags != 0 || d.sorting != 0 {
+                return false;
+            }
+            let [Zval::Arr(a)] = args.deref_prefix() else {
+                return false;
+            };
+            d.backing = Backing::from_argument(a);
+            true
+        }) == Some(true)
+    {
+        return Zval::Null;
+    }
+    init_store(vm, &o);
     if nargs == 0 {
         return Zval::Null; /* nothing to do */
     }
@@ -1401,6 +1448,9 @@ fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let raw = arg(args, 0);
+    if let Some(value) = direct_offset(&o, &raw, |_| ()) {
+        return Zval::Bool(value.is_some());
+    }
     let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Isset) else {
         return Zval::Bool(false);
     };
@@ -1413,6 +1463,12 @@ fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let raw = arg(args, 0);
+    if let Some(value) = direct_offset(&o, &raw, crate::kernel::vec::clone_slot) {
+        return value.unwrap_or_else(|| {
+            undefined_key(vm, &zval_to_key(&raw));
+            Zval::Null
+        });
+    }
     let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Read) else {
         return Zval::Null;
     };

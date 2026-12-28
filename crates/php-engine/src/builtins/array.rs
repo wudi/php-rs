@@ -243,7 +243,21 @@ fn merge_preserves_keys(a: &ZArray) -> bool {
 
 /// Numeric keys are renumbered, including across holes. Packed unpacking
 /// already implements array.c:4165's rule for lone and shared references.
+#[inline]
 pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
+    // Both callers reserve the combined size. A single numeric bucket
+    // can fill its final slot without entering the bulk unpack loop.
+    if input.used() == 1
+        && input.query_entry_at(0, |key, value| {
+            key.is_int() && out.push_reserved(|| crate::array::unref_copy(value))
+        }) == Some(true)
+    {
+        return;
+    }
+    merge_entries(out, input);
+}
+
+fn merge_entries(out: &mut ZArray, input: &ZArray) {
     if out.unpack_packed(input) {
         return;
     }
