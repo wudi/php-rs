@@ -1987,9 +1987,7 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    // The return sites already have the frame index and VM state live.
-    // Share their native prologue and keep storage recycling out of line.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
         self.pop_or_recycle_frame_used(fi, used);
     }
