@@ -1386,6 +1386,27 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
     }
 }
 
+/// Copy a join fragment into its exact scratch span. Overlapping ends
+/// avoid a variable-size copy call for short pieces and separators.
+#[inline]
+fn copy_join_span(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    match src {
+        [] => {}
+        [byte] => dst[0] = *byte,
+        [a, b] => [dst[0], dst[1]] = [*a, *b],
+        _ if (4..=8).contains(&src.len()) => {
+            *dst.first_chunk_mut().unwrap() = *src.first_chunk::<4>().unwrap();
+            *dst.last_chunk_mut().unwrap() = *src.last_chunk::<4>().unwrap();
+        }
+        _ if (9..=16).contains(&src.len()) => {
+            *dst.first_chunk_mut().unwrap() = *src.first_chunk::<8>().unwrap();
+            *dst.last_chunk_mut().unwrap() = *src.last_chunk::<8>().unwrap();
+        }
+        _ => dst.copy_from_slice(src),
+    }
+}
+
 // Borrow both live buckets through the join. With room for the separator
 // and the shorter side, the longer one goes straight to the result storage.
 fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
@@ -1397,12 +1418,12 @@ fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
     if short + glue.len() <= scratch.len() {
         let span = &mut scratch[..short + glue.len()];
         if left.len() <= right.len() {
-            span[..short].copy_from_slice(left);
-            span[short..].copy_from_slice(glue);
+            copy_join_span(&mut span[..short], left);
+            copy_join_span(&mut span[short..], glue);
             return ZStr::concat_bytes(span, right, false);
         }
-        span[..glue.len()].copy_from_slice(glue);
-        span[glue.len()..].copy_from_slice(right);
+        copy_join_span(&mut span[..glue.len()], glue);
+        copy_join_span(&mut span[glue.len()..], right);
         return ZStr::concat_bytes(left, span, false);
     }
     let mut out = ZStr::with_capacity(len);
@@ -1433,13 +1454,8 @@ fn implode_many(glue: &[u8], pieces: &ZArray, mut remaining: usize) -> Option<ZS
             } else {
                 let next = end.checked_add(glue.len()).ok_or(())?;
                 if next <= prefix.len() {
-                    prefix[len..end].copy_from_slice(s);
-                    match glue {
-                        [] => {}
-                        [byte] => prefix[end] = *byte,
-                        [a, b] => [prefix[end], prefix[end + 1]] = [*a, *b],
-                        bytes => prefix[end..next].copy_from_slice(bytes),
-                    }
+                    copy_join_span(&mut prefix[len..end], s);
+                    copy_join_span(&mut prefix[end..next], glue);
                 }
                 len = next;
             }
@@ -3322,8 +3338,34 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
     map
 }
 
+/// For short inputs, translate both ends into registers. Overlap is
+/// harmless because both groups read the original input. Only copy the
+/// non-overlapping suffix, and keep the original owner on an identity map.
+#[inline]
+fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> Zval {
+    let bytes = input.as_bytes();
+    let first = bytes.first_chunk::<N>().unwrap();
+    let last = bytes.last_chunk::<N>().unwrap();
+    let translate = |b: u8| map[usize::from(b)];
+    let left = first.map(translate);
+    let right = last.map(translate);
+    if (left == *first) & (right == *last) {
+        return Zval::Str(input.clone());
+    }
+    Zval::Str(ZStr::concat_bytes(
+        &left,
+        &right[2 * N - bytes.len()..],
+        false,
+    ))
+}
+
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     let bytes = input.as_bytes();
+    match bytes.len() {
+        4..=8 => return translate_short::<4>(input, map),
+        9..=16 => return translate_short::<8>(input, map),
+        _ => {}
+    }
     // A table maps every unchanged byte to itself. Start at the first
     // changed block without locating an individual byte inside that block.
     let translate = |b: u8| map[b as usize];

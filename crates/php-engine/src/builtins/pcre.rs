@@ -123,6 +123,9 @@ type MatchLimits = (u32, u32, bool);
 /// previously matched length. Leave all other searches to PCRE2.
 struct ByteClass {
     members: [Cell<bool>; 256],
+    // One exact success per length covered by two overlapping words.
+    // The corresponding lengths bit guards both initialization and limits.
+    examples: [Cell<[u64; 2]>; 9],
     lengths: Cell<u64>,
     limits: Cell<Option<MatchLimits>>,
 }
@@ -160,6 +163,7 @@ impl ByteClass {
         let _metadata = crate::mem::pause();
         Some(Box::new(Self {
             members: [const { Cell::new(false) }; 256],
+            examples: [const { Cell::new([0; 2]) }; 9],
             lengths: Cell::new(0),
             limits: Cell::new(None),
         }))
@@ -169,6 +173,11 @@ impl ByteClass {
     fn accepts(&self, subject: &[u8], limits: Option<MatchLimits>) -> bool {
         if self.limits.get() != limits || self.lengths.get() & (1 << subject.len()) == 0 {
             return false;
+        }
+        if (8..=16).contains(&subject.len())
+            && self.examples[subject.len() - 8].get() == subject_ends(subject)
+        {
+            return true;
         }
         // Independent table loads avoid a variable shift and branch per byte.
         let known = |b: u8| self.members[usize::from(b)].get();
@@ -186,6 +195,9 @@ impl ByteClass {
         }
         for &b in subject {
             self.members[usize::from(b)].set(true);
+        }
+        if (8..=16).contains(&subject.len()) {
+            self.examples[subject.len() - 8].set(subject_ends(subject));
         }
         self.lengths.set(self.lengths.get() | (1 << subject.len()));
     }
@@ -282,59 +294,50 @@ struct ShortMatch {
     result: ShortResult,
 }
 
-/// Byte-only JIT callers and PHP string owners must select the same set.
-/// A string scanned by multiple patterns can reuse its full content hash.
-#[derive(Clone, Copy)]
-enum MatchSubject<'a> {
-    Bytes(&'a [u8]),
-    String(&'a ZStr),
+#[inline]
+fn subject_ends(subject: &[u8]) -> [u64; 2] {
+    [
+        u64::from_le_bytes(*subject.first_chunk().unwrap()),
+        u64::from_le_bytes(*subject.last_chunk().unwrap()),
+    ]
 }
 
-impl<'a> MatchSubject<'a> {
-    #[inline]
-    fn bytes(self) -> &'a [u8] {
-        match self {
-            Self::Bytes(bytes) => bytes,
-            Self::String(s) => s.as_bytes(),
+// Both PHP strings and borrowed byte slices select a set with bounded
+// loads. Longer inputs need a full byte comparison on a candidate hit,
+// so avoid hashing the whole subject before comparing it again.
+#[inline(always)]
+fn subject_word(subject: &[u8]) -> u64 {
+    match subject {
+        [] => 0,
+        [a] => u64::from(*a),
+        [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
+        _ if subject.len() <= INLINE_SUBJECT => {
+            let first = u32::from_le_bytes(*subject.first_chunk().unwrap());
+            let last = u32::from_le_bytes(*subject.last_chunk().unwrap());
+            u64::from(first) | (u64::from(last) << 32)
+        }
+        _ => {
+            let [first, last] = subject_ends(subject);
+            let ends = first ^ last.rotate_left(29);
+            if subject.len() <= 16 {
+                return ends;
+            }
+            let middle = (subject.len() - 8) / 2;
+            let word = u64::from_le_bytes(*subject[middle..].first_chunk().unwrap());
+            ends ^ word.rotate_left(43)
         }
     }
+}
 
-    #[inline]
-    fn word(self) -> u64 {
-        let subject = self.bytes();
-        // Length is checked separately. Overlapping loads preserve all
-        // bytes of a short input, including embedded or trailing NULs.
-        match subject {
-            [] => 0,
-            [a] => u64::from(*a),
-            [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
-            [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
-            _ if subject.len() <= INLINE_SUBJECT => {
-                let first = u32::from_le_bytes(*subject.first_chunk().unwrap());
-                let last = u32::from_le_bytes(*subject.last_chunk().unwrap());
-                u64::from(first) | (u64::from(last) << 32)
-            }
-            _ if subject.len() <= 16 => {
-                let first = u64::from_le_bytes(*subject.first_chunk().unwrap());
-                let last = u64::from_le_bytes(*subject.last_chunk().unwrap());
-                first ^ last.rotate_left(29)
-            }
-            _ => match self {
-                Self::Bytes(bytes) => crate::array::hash_bytes(bytes),
-                Self::String(s) => s.array_hash(),
-            },
-        }
-    }
-
-    #[inline]
-    fn index(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
-        let word = word ^ (len as u64).rotate_left(17);
-        // Mix aligned pattern addresses and subject bytes before selecting
-        // the set. The index alone never establishes equality.
-        let pattern = (std::ptr::from_ref(pce) as usize >> 4) ^ start;
-        let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
-    }
+#[inline]
+fn match_set(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
+    let word = word ^ (len as u64).rotate_left(17);
+    // Mix aligned pattern addresses and subject bytes before selecting
+    // the set. The index alone never establishes equality.
+    let pattern = (std::ptr::from_ref(pce) as usize >> 4) ^ start;
+    let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
 }
 
 // Keep the immutable compiled entry borrowed while updating match state.
@@ -998,17 +1001,15 @@ struct MatchSlot {
 impl MatchState {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
-    /// Inline to specialize byte slices versus string owners and fold the
-    /// zero offset used by predicate and replacement callers.
+    /// Inline to fold the zero offset used by predicate and replacement callers.
     #[inline(always)]
     fn probe_match(
         &mut self,
         pce: &Pce,
-        input: MatchSubject<'_>,
+        subject: &[u8],
         options: u32,
         start: usize,
     ) -> (Option<MatchSlot>, Option<&ShortResult>) {
-        let subject = input.bytes();
         if subject.len() > CACHED_SUBJECT || start > subject.len() {
             return (None, None);
         }
@@ -1021,11 +1022,13 @@ impl MatchState {
             u8::from(options == 0),
             self.limit_epoch,
         ]);
-        let word = input.word();
-        let set = MatchSubject::index(word, subject.len(), pce, start);
+        let word = subject_word(subject);
+        let set = match_set(word, subject.len(), pce, start);
         let entries = &self.short_matches[set];
         let recent = &mut self.recent_way[set];
-        let lookup = |way: bool| {
+        let mut result = None;
+        for way in [*recent, !*recent] {
+            *recent = way;
             let i = usize::from(way);
             // Weak reserves the address even after cache eviction. Only
             // read the offset vector if the caller actually needs captures.
@@ -1036,15 +1039,10 @@ impl MatchState {
                 && (subject.len() <= INLINE_SUBJECT
                     || cached_bytes_equal(&self.subjects[2 * set + i][..subject.len()], subject))
             {
-                Some(&entry.result)
-            } else {
-                None
+                result = Some(&entry.result);
+                break;
             }
-        };
-        let result = lookup(*recent).or_else(|| {
-            *recent = !*recent;
-            lookup(*recent)
-        });
+        }
         (
             Some(MatchSlot {
                 word,
@@ -1170,7 +1168,7 @@ impl<T: Copy + Default + From<u8> + TryFrom<usize> + Into<usize>> ReplacementSpa
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let (index, cached) = g.probe_match(pce, MatchSubject::String(subject), options, 0);
+            let (index, cached) = g.probe_match(pce, subject, options, 0);
             let mut run = Self::default();
             let mut first = match cached.copied() {
                 Some(ShortResult::Miss) => return Some(run),
@@ -1350,7 +1348,7 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
             return None;
         }
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-        let matched = g.test_pattern::<true>(pce, MatchSubject::String(subject), options)?;
+        let matched = g.test_pattern::<true>(pce, subject, options)?;
         (!matched).then_some(pce.utf())
     })
 }
@@ -1360,10 +1358,9 @@ impl MatchState {
     fn test_pattern<const KEEP_CAPTURES: bool>(
         &mut self,
         pce: &Pce,
-        input: MatchSubject<'_>,
+        subject: &[u8],
         options: u32,
     ) -> Option<bool> {
-        let subject = input.bytes();
         let class = if !KEEP_CAPTURES && subject.len() < u64::BITS as usize {
             pce.byte_class.as_deref()
         } else {
@@ -1372,7 +1369,7 @@ impl MatchState {
         if class.is_some_and(|c| c.accepts(subject, self.applied_limits)) {
             return Some(true);
         }
-        let (index, cached) = self.probe_match(pce, input, options, 0);
+        let (index, cached) = self.probe_match(pce, subject, options, 0);
         if let Some(result) = cached {
             return match result {
                 ShortResult::Miss => Some(false),
@@ -1457,7 +1454,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        g.test_pattern::<false>(pce, MatchSubject::Bytes(subject), options)
+        g.test_pattern::<false>(pce, subject, options)
             .map(|matched| Zval::Long(matched.into()))
     })
 }
@@ -1482,12 +1479,7 @@ pub(crate) fn fast_preg_match_matches(
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let (index, cached) = g.probe_match(
-            pce,
-            MatchSubject::Bytes(subject),
-            options,
-            start_offset as usize,
-        );
+        let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize);
         let cached = cached.map(|r| r.for_captures(pce));
         Some((pce.clone(), g.mctx, options, index, cached))
     })?;
@@ -1558,7 +1550,7 @@ impl<'a> Matcher<'a> {
         with_g(|g| {
             let g = &mut g.matches;
             let context = apply_match_limits(vm, g);
-            let (index, first) = g.probe_match(pce, MatchSubject::String(subject), options, start);
+            let (index, first) = g.probe_match(pce, subject, options, start);
             let first = first.map(|r| r.for_captures(pce));
             let mut matcher = Self::with_context(pce, subject, context);
             match first {
