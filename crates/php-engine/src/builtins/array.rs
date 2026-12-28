@@ -171,48 +171,32 @@ pub(crate) fn array_values_from(a: ArrayHandle) -> Zval {
 }
 
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // Keep the two inputs across the size check, empty-side shortcut and
+    // copy. Reading each argument again would reacquire both array owners.
+    if args.len() == 2
+        && let [Zval::Arr(left), Zval::Arr(right)] = args.deref_prefix()
+    {
+        let count = left.len() as u64 + right.len() as u64;
+        if count >= HT_MAX_SIZE {
+            return merge_size_error(vm);
+        }
+        if left.is_empty() && merge_preserves_keys(&right) {
+            return Zval::Arr(right);
+        }
+        if right.is_empty() && merge_preserves_keys(&left) {
+            return Zval::Arr(left);
+        }
+        let mut out = ZArray::with_capacity(count as usize);
+        merge_into(&mut out, &left);
+        merge_into(&mut out, &right);
+        return Zval::arr(out);
+    }
     // array.c:4346: the total is checked before anything is copied
     let count: u64 = (0..args.len())
         .map(|i| arg(args, i).as_arr().map_or(0, |a| a.len() as u64))
         .sum();
     if count >= HT_MAX_SIZE {
-        vm.plain_error(format!(
-            "The total number of elements must be lower than {HT_MAX_SIZE}"
-        ));
-        return Zval::Null;
-    }
-    // array_merge_wrapper can return the nonempty operand unchanged when
-    // two arguments need no numeric-key renumbering. Preserve its references,
-    // internal cursor and next-free index, just as PHP's ZVAL_COPY does.
-    if args.len() == 2 {
-        let left = arg(args, 0);
-        let right = arg(args, 1);
-        if let (Zval::Arr(left), Zval::Arr(right)) = (left, right) {
-            let candidate = if left.is_empty() {
-                Some(right)
-            } else if right.is_empty() {
-                Some(left)
-            } else {
-                None
-            };
-            if let Some(a) = candidate {
-                let unchanged = if a.is_packed() {
-                    a.is_list()
-                } else {
-                    a.try_for_each_entry(|key, _| {
-                        if matches!(key, Key::Str(_)) {
-                            Ok(())
-                        } else {
-                            Err(())
-                        }
-                    })
-                    .is_ok()
-                };
-                if unchanged {
-                    return Zval::Arr(a);
-                }
-            }
-        }
+        return merge_size_error(vm);
     }
     let mut out = ZArray::with_capacity(count as usize);
     for i in 0..args.len() {
@@ -221,6 +205,27 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     Zval::arr(out)
+}
+
+#[cold]
+fn merge_size_error(vm: &mut Vm) -> Zval {
+    vm.plain_error(format!(
+        "The total number of elements must be lower than {HT_MAX_SIZE}"
+    ));
+    Zval::Null
+}
+
+/// With an empty peer, PHP keeps the original references, cursor and
+/// append index only for a packed list or a table of string keys.
+fn merge_preserves_keys(a: &ZArray) -> bool {
+    if a.is_packed() {
+        return a.is_list();
+    }
+    a.try_for_each_entry(|key, _| match key {
+        Key::Str(_) => Ok(()),
+        Key::Int(_) => Err(()),
+    })
+    .is_ok()
 }
 
 /// Numeric keys are renumbered, including across holes. Packed unpacking
@@ -741,7 +746,7 @@ fn map_bulk_transform(body: &crate::opcode::OpArrayRef) -> bool {
 fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
     // Both callers checked the packed length and live count. Read the
     // single argument directly, before any callback can change the table.
-    let Some(value) = a.query_int(0, Zval::deref) else {
+    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
         return Zval::arr(ZArray::with_capacity(1));
     };
     let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
@@ -1039,16 +1044,24 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
-    let read = |i: usize| {
-        a.query_int(i as i64, crate::kernel::vec::clone_slot)
+    // Physical positions are the keys. Use the same keyless cursor as
+    // map_packed, releasing the bucket borrow before each callback.
+    let read = |i| {
+        a.next_valid_entry(i, false)
             .expect("dense temporary list")
+            .2
     };
-    // Short prefixes need no iterator over the input while constructing
-    // the output. Keep the frame's original arguments for interrupt handlers.
     let prefix = |count| match count {
         0 => ZArray::new(),
         1 => ZArray::from_exact_values(std::iter::once(read(0))),
-        _ => ZArray::from_exact_values((0..count).map(read)),
+        _ => {
+            let mut out = ZArray::with_capacity(count);
+            let _ = a.try_for_each_entry(|_, v| {
+                assert!(out.push_reserved(|| crate::kernel::vec::clone_slot(v)));
+                if out.len() == count { Err(()) } else { Ok(()) }
+            });
+            out
+        }
     };
     for pos in 0..len {
         let Some(result) = invoker.invoke(vm, [read(pos)]) else {

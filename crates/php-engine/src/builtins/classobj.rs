@@ -1788,9 +1788,16 @@ fn iterator_to_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             }
         }
         Zval::Obj(o) => {
+            let Some(it) = vm.get_iterator(&o) else {
+                return Zval::Null;
+            };
+            drop(o);
+            if let Some(out) = super::spl_array::collect_array(&it, preserve) {
+                return Zval::arr(out);
+            }
             let mut out = ZArray::new();
             let mut bad = false;
-            vm.iterate_object(&o, &mut |vm, k, v| {
+            vm.iterate_object_with_key(&it, |_| preserve, &mut |vm, k, v| {
                 if preserve {
                     match k {
                         Zval::Long(_)

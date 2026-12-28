@@ -688,17 +688,67 @@ fn fetch_view(
 
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
 pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
-    let pos = with_data(o, |d| {
+    let (key, value) = current_bucket(vm, o, true)?;
+    let key = match key {
+        Zval::Long(i) => Key::Int(i),
+        Zval::Str(s) => Key::Str(s),
+        _ => unreachable!("array bucket keys are integers or strings"),
+    };
+    Some((key, value))
+}
+
+/// Read through the same live-bucket cursor as foreach. A deletion may
+/// expose a successor, but only next() advances the saved position.
+fn current_bucket(vm: &mut Vm, o: &ZObj, need_key: bool) -> Option<(Zval, Zval)> {
+    let pos = {
+        let extra = o.extra.borrow();
+        let d = array_data(&extra)?;
         let pos = d.cursor.initialized.then(|| d.cursor.position());
-        match (d.direct_array(), pos) {
-            (Some(a), Some(pos)) => Ok(array_entry(a, pos)),
-            _ => Err(pos),
+        if let (Some(a), Some(pos)) = (d.direct_array(), pos) {
+            return a.cursor_entry(pos, false, need_key).1;
         }
-    })?;
-    match pos {
-        Ok(entry) => entry,
-        Err(pos) => entry_at_vm(vm, o, pos.unwrap_or_else(|| it_rewind(o))),
+        pos
+    };
+    // Rewind can register a view on another owner. Release the native
+    // borrow before resolving that store or initializing lazy properties.
+    let pos = pos.unwrap_or_else(|| it_rewind(o));
+    match store(o) {
+        Store::Arr(_, a) => a.cursor_entry(pos, false, need_key).1,
+        Store::Obj(obj) => {
+            let obj = resolve_store_back(vm, &obj)?;
+            obj_table(&obj)
+                .iter()
+                .filter(|(k, _)| visible(k))
+                .nth(pos)
+                .map(|(k, v)| (k.to_zval(), v.clone()))
+        }
     }
+}
+
+/// Native iterator_to_array reads buckets, including reference wrappers.
+/// With no user methods or property handlers the entire walk is callback-free,
+/// so one table borrow suffices. The iterator ends just past the last bucket.
+pub(super) fn collect_array(it: &ZObj, preserve: bool) -> Option<ZArray> {
+    if !it.ce().is_internal() || !is_spl_array(it) {
+        return None;
+    }
+    let Store::Arr(owner, array) = store(it) else {
+        return None;
+    };
+    let mut out = ZArray::with_capacity(array.len());
+    array.for_each_entry(|key, value| {
+        if preserve {
+            let key = match key {
+                Key::Int(i) => Key::Int(*i),
+                Key::Str(s) => Key::from_zstr(s),
+            };
+            out.set(key, value.clone());
+        } else {
+            assert!(out.push_reserved(|| value.clone()));
+        }
+    });
+    set_position(it, &owner, array.used());
+    Some(out)
 }
 
 /// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
@@ -769,32 +819,6 @@ pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
             with_data(o, |d| d.cursor.move_to((pos + 1).min(n)));
         }
     }
-}
-
-fn array_entry(a: &ZArray, pos: usize) -> Option<(Key, Zval)> {
-    // Rewind and next already point at a live bucket. Only a deletion
-    // between positioning and reading requires a search for a successor.
-    let read = |k: &Key, v: &Zval| (k.clone(), crate::kernel::vec::clone_slot(v));
-    a.query_entry_at(pos, read).or_else(|| {
-        let next = pos.checked_add(1)?;
-        a.query_entry_at(a.valid_pos(next), read)
-    })
-}
-
-fn entry_at_vm(vm: &mut Vm, o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
-    match store(o) {
-        Store::Arr(_, a) => array_entry(&a, pos),
-        Store::Obj(obj) => object_entry(vm, &obj, pos),
-    }
-}
-
-fn object_entry(vm: &mut Vm, obj: &ZObj, pos: usize) -> Option<(Key, Zval)> {
-    let obj = resolve_store_back(vm, obj)?;
-    obj_table(&obj)
-        .iter()
-        .filter(|(k, _)| visible(k))
-        .nth(pos)
-        .map(|(k, v)| (k.clone(), v.clone()))
 }
 
 fn visible_count(vm: &mut Vm, obj: &ZObj) -> usize {
@@ -1943,16 +1967,14 @@ fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let pos = read_position(&o);
-    entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(_, v)| v.deref())
+    current_bucket(vm, &o, false).map_or(Zval::Null, |(_, v)| v.unref())
 }
 
 fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let pos = read_position(&o);
-    entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(k, _)| k.to_zval())
+    current_bucket(vm, &o, true).map_or(Zval::Null, |(key, _)| key)
 }
 
 fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -2023,9 +2045,8 @@ fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// The current element, dereferenced (`spl_array_get_current_data`).
 fn current_entry(vm: &mut Vm) -> Option<(ZObj, Zval)> {
     let o = this_obj(vm)?;
-    let pos = read_position(&o);
-    let v = entry_at_vm(vm, &o, pos)?.1;
-    Some((o, v.deref()))
+    let (_, value) = current_bucket(vm, &o, false)?;
+    Some((o, value.unref()))
 }
 
 fn has_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
