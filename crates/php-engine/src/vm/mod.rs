@@ -897,6 +897,11 @@ pub struct VmState {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
+    pub(crate) jit_property_writes: Option<Box<crate::jit::abi::PropertyWriteCache>>,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     pub(crate) jit_code: crate::jit::memory::RequestCode,
     /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
     pub sapi_last_char: u8,
@@ -1431,6 +1436,11 @@ impl Vm<'_> {
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
             jit_materialization_depth: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            jit_property_writes: None,
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")

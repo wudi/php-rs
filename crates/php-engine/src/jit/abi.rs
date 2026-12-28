@@ -2011,18 +2011,24 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     1
 }
 
+enum PendingDispatch {
+    General,
+    User,
+    Entered,
+}
+
 /// A positional SEND can reserve the callee's complete local area. If its
 /// framed entry is already published, transfer those owners straight into
 /// the child frame. Never retain a borrow of the call buffer across entry.
 #[inline]
-fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
+fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch {
     use crate::func::acc;
     use crate::vm::fflags;
     let Some(call) = vm.frames[fi].calls.last() else {
-        return false;
+        return PendingDispatch::General;
     };
     let Some(oa) = call.func.op_array() else {
-        return false;
+        return PendingDispatch::General;
     };
     let jit = oa.jit();
     let native = jit.frameless_entry.get() != 0;
@@ -2046,7 +2052,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
         || !can_push_direct_frame(vm, fi)
         || !pending_context_allowed(vm)
     {
-        return false;
+        return PendingDispatch::User;
     }
     let scope = call.func.scope.map(
         #[inline(always)]
@@ -2074,7 +2080,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
             .try_call_pending(vm, &mut call, &oa, scope.as_ref())
         {
             super::FramelessCallOutcome::Skipped(()) => {}
-            super::FramelessCallOutcome::Unwound => return true,
+            super::FramelessCallOutcome::Unwound => return PendingDispatch::Entered,
             super::FramelessCallOutcome::Returned(value) => {
                 #[cfg(test)]
                 if call.is_ctor {
@@ -2089,19 +2095,19 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
                 } else {
                     vm.set(fi, op.result, value);
                 }
-                return true;
+                return PendingDispatch::Entered;
             }
         }
         let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
             vm.frames[fi].calls.push(call);
-            return false;
+            return PendingDispatch::User;
         };
         (call, entry)
     } else {
         // Resolve while the call is still pending. A refresh or scope miss
         // leaves the original reservation in place for normal VM dispatch.
         let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
-            return false;
+            return PendingDispatch::User;
         };
         (vm.frames[fi].calls.pop().unwrap(), entry)
     };
@@ -2137,7 +2143,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
     #[cfg(test)]
     super::TEST_PREPARED_METHODS.set(super::TEST_PREPARED_METHODS.get() + 1);
     run_pending_entry(vm, fi + 1, &oa, entry);
-    true
+    PendingDispatch::Entered
 }
 
 /// The prepared path already checked pending events in can_push_direct_frame.
@@ -2262,18 +2268,21 @@ fn dispatch_framed_call(
     }
     debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
     vm.frames[fi].ip = ip as u32 + 1;
-    // A pending internal call already owns its arguments. Go directly
-    // to the VM's builtin dispatcher, including its callback and OOM checks.
-    let builtin = pinned_builtin
-        || vm.frames[fi]
-            .calls
-            .last()
-            .is_some_and(|call| call.func.builtin_handler().is_some());
-    let prepared = !builtin && enter_prepared_method(vm, fi, op);
-    let entered_user = !builtin && !prepared && vm.try_fast_do_fcall_user(fi, op);
-    if !prepared && !entered_user {
-        vm.op_do_fcall(fi, op);
-    }
+    // Classify the pending target once. Only a user body that declined
+    // prepared entry needs the VM's positional-call fast path.
+    let dispatch = if pinned_builtin {
+        PendingDispatch::General
+    } else {
+        enter_prepared_method(vm, fi, op)
+    };
+    let entered_user = match dispatch {
+        PendingDispatch::Entered => false,
+        PendingDispatch::User if vm.try_fast_do_fcall_user(fi, op) => true,
+        _ => {
+            vm.op_do_fcall(fi, op);
+            false
+        }
+    };
     if vm.frames.len() == depth {
         return usize::from(vm.jit_has_pending_events());
     }
@@ -2892,6 +2901,29 @@ pub(crate) unsafe extern "C" fn jit_substr_compare(
     1
 }
 
+// Share the vectorized scan across all short needle lengths.
+#[inline(never)]
+fn find_byte(byte: u8, hay: &[u8]) -> Option<usize> {
+    memchr::memchr(byte, hay)
+}
+
+/// Alternate ends after a mismatch so a common first byte doesn't force
+/// a probe at every position. Both windows index the same candidate starts.
+#[inline]
+fn find_short<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usize> {
+    let end = hay.len() - (N - 1);
+    let mut next = 0;
+    for byte in [0, N - 1, 0, N - 1] {
+        let at = next + find_byte(needle[byte], &hay[next + byte..end + byte])?;
+        if hay[at..].starts_with(needle) {
+            return Some(at);
+        }
+        next = at + 1;
+    }
+    // Both bytes are dense. Preserve overlaps when resuming the general search.
+    memchr::memmem::find(&hay[next..], needle).map(|pos| next + pos)
+}
+
 /// Direct leaf `strpos` bypassing `jit_eval_fast_builtin` + `eval_other_builtin`.
 pub(crate) unsafe extern "C" fn jit_strpos(
     hay: *const Zval,
@@ -2923,17 +2955,20 @@ pub(crate) unsafe extern "C" fn jit_strpos(
         }
     };
     let nb = n.as_bytes();
-    let val = match nb {
-        [] => Zval::Long(start as i64),
-        [b0] => match memchr::memchr(*b0, &hb[start..]) {
-            Some(p) => Zval::Long((start + p) as i64),
-            None => Zval::Bool(false),
-        },
-        _ => match memchr::memmem::find(&hb[start..], nb) {
-            Some(p) => Zval::Long((start + p) as i64),
-            None => Zval::Bool(false),
-        },
+    let hay = &hb[start..];
+    let pos = if nb.len() > hay.len() {
+        None
+    } else {
+        match nb {
+            [] => Some(0),
+            [a] => find_byte(*a, hay),
+            [a, b] => find_short(hay, &[*a, *b]),
+            [a, b, c] => find_short(hay, &[*a, *b, *c]),
+            [a, b, c, d] => find_short(hay, &[*a, *b, *c, *d]),
+            _ => memchr::memmem::find(hay, nb),
+        }
     };
+    let val = pos.map_or(Zval::Bool(false), |p| Zval::Long((start + p) as i64));
     unsafe { out.write(val) };
     1
 }
@@ -3333,6 +3368,10 @@ fn direct_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuff
 
 #[inline(never)]
 fn direct_heap_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuffer {
+    // A zero-slot callee needs no heap reservation or pool traffic.
+    if count == 0 {
+        return crate::value_buffer::ValueBuffer::new();
+    }
     let mut slots = vm.slot_pool.acquire(count);
     slots.resize_undef(count);
     slots
@@ -3361,19 +3400,27 @@ unsafe fn call_fixed(
     {
         return 0;
     }
-    let this = match site.receiver {
-        ShortReceiver::None => None,
+    // Carry the receiver's frame flags with the owner across compilation
+    // and slot allocation. The frame installer need not decode the site again.
+    use crate::vm::fflags;
+    let (this, flags) = match site.receiver {
+        ShortReceiver::None => (None, 0),
         ShortReceiver::This => {
             let Some(receiver) = vm.frames[fi].this.as_ref() else {
                 return 0;
             };
-            Some(receiver.clone())
+            (Some(receiver.clone()), fflags::BORROWED_THIS)
         }
         ShortReceiver::Local(i) | ShortReceiver::Constructor(i) => {
             let Zval::Obj(receiver) = &vm.frames[fi].slots[i as usize] else {
                 return 0;
             };
-            Some(receiver.clone())
+            let flags = if matches!(site.receiver, ShortReceiver::Constructor(_)) {
+                fflags::CTOR
+            } else {
+                0
+            };
+            (Some(receiver.clone()), flags)
         }
         ShortReceiver::Temporary(i) => {
             // All guards have passed. Transfer this owner exactly once, even
@@ -3385,7 +3432,7 @@ unsafe fn call_fixed(
             let Zval::Obj(receiver) = std::mem::take(slot) else {
                 unreachable!()
             };
-            Some(receiver)
+            (Some(receiver), 0)
         }
     };
     let oa = &site.oa;
@@ -3419,8 +3466,7 @@ unsafe fn call_fixed(
             this,
             entry: site.entry,
             argc: argc as u32,
-            implicit_this: matches!(site.receiver, ShortReceiver::This),
-            is_ctor: matches!(site.receiver, ShortReceiver::Constructor(_)),
+            flags,
             line: site.line,
         }
         .into_frame(slots)
@@ -3575,8 +3621,8 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             this,
             entry,
             argc: argc as u32,
-            implicit_this,
-            is_ctor,
+            flags: (u32::from(implicit_this) * crate::vm::fflags::BORROWED_THIS)
+                | (u32::from(is_ctor) * crate::vm::fflags::CTOR),
             line: target.call_line,
         }
         .into_frame(slots)
@@ -3600,8 +3646,7 @@ struct DirectFrame<'a> {
     this: Option<ZObj>,
     entry: u32,
     argc: u32,
-    implicit_this: bool,
-    is_ctor: bool,
+    flags: u32,
     line: u32,
 }
 
@@ -3622,13 +3667,7 @@ impl DirectFrame<'_> {
         frame.ip = self.entry;
         frame.num_args = self.argc;
         frame.this = self.this;
-        frame.flags |= crate::vm::fflags::NESTED;
-        if self.implicit_this {
-            frame.flags |= crate::vm::fflags::BORROWED_THIS;
-        }
-        if self.is_ctor {
-            frame.flags |= crate::vm::fflags::CTOR;
-        }
+        frame.flags = crate::vm::fflags::NESTED | self.flags;
         frame.call_line = self.line;
         frame
     }
@@ -3948,8 +3987,81 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
     1
 }
 
-/// Polymorphic `AssignObj` for `$obj->prop = $rhs` when `$obj` has multiple subclasses
-/// (e.g., CommonMark `Node::insertAfter` across 15 `Node` subclasses).
+/// The write ABI passes a literal instead of a pinned site. Share a bounded
+/// table across the request. A literal address only selects a line, since
+/// code from a later eval may reuse the address for a different name.
+#[derive(Clone, Copy)]
+struct WriteLine {
+    scope_plus_1: usize,
+    class: ClassId,
+    slot: u32,
+}
+
+const WRITE_LINES: usize = 256;
+pub(crate) struct PropertyWriteCache([WriteLine; WRITE_LINES]);
+
+impl PropertyWriteCache {
+    #[cold]
+    fn allocate() -> Box<Self> {
+        let _pause = crate::mem::pause();
+        Box::new(Self(
+            [WriteLine {
+                scope_plus_1: usize::MAX,
+                class: 0,
+                slot: 0,
+            }; WRITE_LINES],
+        ))
+    }
+}
+
+#[inline]
+fn writable_property<'a>(
+    vm: &mut Vm<'_>,
+    ce: &'a std::rc::Rc<crate::class::ClassEntry>,
+    name: &ZStr,
+    scope_plus_1: usize,
+) -> Option<&'a crate::class::PropInfo> {
+    // Spread adjacent literals over separate groups of receiver classes.
+    let literal = std::ptr::from_ref(name).addr() / size_of::<Zval>();
+    let index = (literal.wrapping_mul(37) ^ ce.id as usize) % WRITE_LINES;
+    if let Some(cache) = &vm.jit_property_writes {
+        let line = cache.0[index];
+        if line.class == ce.id
+            && line.scope_plus_1 == scope_plus_1
+            && let Some(info) = ce.slots.get(line.slot as usize)
+            && info.name == *name
+        {
+            return Some(info);
+        }
+    }
+    let scope = scope_plus_1
+        .checked_sub(1)
+        .map(|id| crate::class::class_by_id(id as ClassId));
+    let crate::vm::objects::PropLookup::Slot(slot, info) =
+        vm.prop_lookup_inner(ce, name.as_bytes(), scope.as_ref(), true)
+    else {
+        return None;
+    };
+    let declared = ce.slots.get(slot)?;
+    if info.is_virtual()
+        || info.is_readonly()
+        || !Vm::has_set_access(&info, scope.as_ref())
+        || !crate::class::PropInfoRef::ptr_eq(declared, &info)
+    {
+        return None;
+    }
+    let cache = vm
+        .jit_property_writes
+        .get_or_insert_with(PropertyWriteCache::allocate);
+    cache.0[index] = WriteLine {
+        scope_plus_1,
+        class: ce.id,
+        slot: info.slot,
+    };
+    Some(declared)
+}
+
+/// Polymorphic `AssignObj` for `$obj->prop = $rhs`.
 /// `flags`: bit 0 = `is_rhs_tmp`, bit 1 = `is_frameless`.
 /// Returns: `0` = miss, `1` = written cleanly, `2` = written + dtor/exc exit needed.
 pub(crate) unsafe extern "C" fn jit_assign_obj_poly(
@@ -3975,18 +4087,11 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_poly(
         return 0;
     }
     let name = unsafe { &*name_ptr };
-    let scope = scope_id_plus_1
-        .checked_sub(1)
-        .map(|id| crate::class::class_by_id(id as ClassId));
     let vm = unsafe { &mut *vm };
-    let crate::vm::objects::PropLookup::Slot(slot, info) =
-        vm.prop_lookup_inner(ce, name.as_bytes(), scope.as_ref(), true)
-    else {
+    let Some(info) = writable_property(vm, ce, name, scope_id_plus_1) else {
         return 0;
     };
-    if info.is_virtual() || info.is_readonly() || !Vm::has_set_access(&info, scope.as_ref()) {
-        return 0;
-    }
+    let slot = info.slot as usize;
     if o.slot_flag(slot) != 0 {
         return 0;
     }
@@ -5158,12 +5263,10 @@ pub(crate) unsafe extern "C" fn jit_array_key_exists(
     1
 }
 
-/// 1-entry inline PIC for `$obj->prop[$k] = $v` / `unset($obj->prop[$k])`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
+/// The compiled dimension site fixes the property name and lexical scope.
+#[derive(Default)]
 pub(crate) struct ObjDimPic {
-    pub(crate) ce_id: u32,
-    pub(crate) prop_slot: u32,
+    entries: [Option<(ClassId, u32)>; PROPERTY_READ_LINES],
 }
 
 #[inline(always)]
@@ -5180,8 +5283,11 @@ fn resolve_obj_dim_slot(
     {
         return None;
     }
-    let slot = if pic.ce_id == o.ce.id && pic.ce_id != 0 {
-        pic.prop_slot as usize
+    let entry = &mut pic.entries[o.ce.id as usize % PROPERTY_READ_LINES];
+    let slot = if let Some((id, slot)) = *entry
+        && id == o.ce.id
+    {
+        slot as usize
     } else {
         let name = unsafe { &*name_ptr };
         let scope = scope_plus_1.checked_sub(1).map(|id| id as ClassId);
@@ -5210,8 +5316,7 @@ fn resolve_obj_dim_slot(
         {
             return None;
         }
-        pic.ce_id = o.ce.id;
-        pic.prop_slot = info.slot;
+        *entry = Some((o.ce.id, info.slot));
         info.slot as usize
     };
     if slot < 8 {
@@ -5224,7 +5329,7 @@ fn resolve_obj_dim_slot(
     Some(slot)
 }
 
-/// Fast `$obj->prop[$k] = $v` / `$obj->prop[] = $v` with 1-entry `(ce_id, prop_slot)` PIC.
+/// Fast `$obj->prop[$k] = $v` / `$obj->prop[] = $v` with cached declared slots.
 /// `tagged_pic` packs `move_rhs` in bit 63 and `*mut ObjDimPic` in bits `0..63`.
 /// Returns `1` = ok, `0` = miss (run slow path), `2` = mutated + overflow pending.
 pub(crate) unsafe extern "C" fn jit_assign_obj_dim_pic(
@@ -5250,7 +5355,7 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_dim_pic(
     unsafe { jit_assign_dim(container, key_or_null, rhs_slot, move_rhs) }
 }
 
-/// Fast `unset($obj->prop[$k])` with 1-entry `(ce_id, prop_slot)` PIC.
+/// Fast `unset($obj->prop[$k])` with cached declared slots.
 /// Returns `1` = ok, `0` = miss (run slow path), `2` = mutated + overflow pending.
 pub(crate) unsafe extern "C" fn jit_unset_obj_dim_pic(
     obj_slot: *const Zval,
@@ -7377,7 +7482,7 @@ pub(super) struct PropertyReadSite {
     pub(super) entries: [std::cell::Cell<[usize; 2]>; PROPERTY_READ_LINES],
 }
 
-pub(super) const PROPERTY_READ_LINES: usize = 8;
+pub(super) const PROPERTY_READ_LINES: usize = 32;
 
 /// Only unresolved local receivers in frameless code need to sample
 /// successful reads. The old activation and its pinned site stay live when

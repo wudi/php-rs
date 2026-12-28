@@ -213,17 +213,17 @@ impl StorePlan {
 
     #[inline]
     fn accepts(&self, value: &Zval) -> bool {
-        if value.is_undef() {
-            return false;
-        }
-        if self.plain_mask & plain_type_mask_pub(value) != 0 {
-            return true;
-        }
-        let Zval::Obj(obj) = value else { return false };
+        let Zval::Obj(obj) = value else {
+            return !value.is_undef() && self.plain_mask & plain_type_mask_pub(value) != 0;
+        };
         let ce = obj.ce();
-        if ce.id != 0 && self.accepted_class.get() == ce.id {
-            return true;
-        }
+        self.plain_mask & mask::OBJECT != 0
+            || (ce.id != 0 && self.accepted_class.get() == ce.id)
+            || self.accepts_uncached(ce)
+    }
+
+    #[inline(never)]
+    fn accepts_uncached(&self, ce: &ClassEntry) -> bool {
         // Cache only the intersection. A parameter hit alone says nothing
         // about a narrower property declaration.
         let accepted = [&self.parameter, &self.property]
@@ -234,6 +234,20 @@ impl StorePlan {
             self.accepted_class.set(ce.id);
         }
         accepted
+    }
+
+    // Ordinary setter methods never need to inspect the hook stack or
+    // borrow a static property. Keep both checks off their store path.
+    #[inline(never)]
+    fn hook_allowed(&self, vm: &Vm<'_>, receiver: &ZObject) -> bool {
+        let frames = &vm.frames;
+        let recent = &frames[frames.len().saturating_sub(8)..];
+        if recent.iter().rev().any(|f| f.func.hook.is_some()) {
+            return false;
+        }
+        self.condition.is_none_or(|(slot, expected)| {
+            matches!(receiver.ce.statics[slot].try_borrow().as_deref(), Ok(Zval::Bool(b)) if *b == expected)
+        })
     }
 }
 
@@ -324,19 +338,7 @@ pub(super) unsafe extern "C" fn jit_store(
         || !plan.accepts(value)
         || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
         || vm.const_expr_loc.is_some()
-    {
-        return 0;
-    }
-    if plan.hook {
-        // Bound the suffix once so each iteration only tests for a hook.
-        let frames = &vm.frames;
-        let recent = &frames[frames.len().saturating_sub(8)..];
-        if recent.iter().rev().any(|f| f.func.hook.is_some()) {
-            return 0;
-        }
-    }
-    if let Some((slot, expected)) = plan.condition
-        && !matches!(receiver.ce.statics[slot].try_borrow().as_deref(), Ok(Zval::Bool(b)) if *b == expected)
+        || (plan.hook && !plan.hook_allowed(vm, receiver))
     {
         return 0;
     }
