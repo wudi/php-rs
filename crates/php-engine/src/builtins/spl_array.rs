@@ -320,47 +320,66 @@ struct Cursor {
     // An untouched iterator has no hash position yet. Bucket zero can be
     // a real position even if that bucket has since been deleted.
     initialized: bool,
-    pos: Rc<Cell<usize>>,
+    local: usize,
+    shared: Option<Rc<Cell<usize>>>,
     owner: Weak<Cell<usize>>,
     views: Vec<Weak<Cell<usize>>>,
 }
 
 impl Cursor {
+    // A standalone iterator keeps its position inline. A view registration
+    // or a compaction that retains positions needs a stable cell instead.
+    fn position(&self) -> usize {
+        self.shared.as_ref().map_or(self.local, |pos| pos.get())
+    }
+
+    fn share(&mut self) -> &Rc<Cell<usize>> {
+        self.shared
+            .get_or_insert_with(|| Rc::new(Cell::new(self.local)))
+    }
+
     fn reset_store(&mut self) {
         // A former owner must no longer adjust this position when its
         // table shrinks or compacts. Other views of this object stay live.
         if self.owner.strong_count() != 0 {
-            self.pos = Rc::default();
+            self.shared = None;
         }
         self.owner = Weak::new();
+        self.move_to(0);
         self.initialized = false;
-        self.pos.set(0);
     }
 
     fn move_to(&mut self, position: usize) {
         self.initialized = true;
-        self.pos.set(position);
+        match &self.shared {
+            Some(pos) => pos.set(position),
+            None => self.local = position,
+        }
     }
 
     fn bound_to(&self, owner: &Cursor) -> bool {
-        self.owner.as_ptr() == Rc::as_ptr(&owner.pos)
+        owner
+            .shared
+            .as_ref()
+            .is_some_and(|pos| self.owner.as_ptr() == Rc::as_ptr(pos))
     }
 
     fn set(&mut self, position: usize, owner: &mut Cursor) {
         if !self.bound_to(owner) {
             // Rebinding retires any registration on the previous store.
-            self.pos = Rc::new(Cell::new(position));
-            self.owner = Rc::downgrade(&owner.pos);
+            let pos = Rc::new(Cell::new(position));
+            self.owner = Rc::downgrade(owner.share());
             if owner.views.len() == owner.views.capacity() {
                 owner.views.retain(|p| p.strong_count() != 0);
             }
-            owner.views.push(Rc::downgrade(&self.pos));
+            owner.views.push(Rc::downgrade(&pos));
+            self.shared = Some(pos);
         }
         self.move_to(position);
     }
 
     fn for_each(&mut self, mut visit: impl FnMut(&Rc<Cell<usize>>)) {
-        visit(&self.pos);
+        visit(self.share());
         self.views.retain(|weak| {
             let Some(pos) = weak.upgrade() else {
                 return false;
@@ -501,6 +520,18 @@ fn store_count(o: &ZObj) -> i64 {
 /// `spl_array_create_ht_iter` and rewind both save the first live bucket.
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
+    // As in try_fetch_array, preserve the temporary owner's GC root
+    // registration on a first visit to an unbuffered object.
+    if o.gc_idx.get() != 0
+        && let Some(first) = with_data(o, |d| {
+            let first = d.direct_array()?.valid_pos(0);
+            d.cursor.move_to(first);
+            Some(first)
+        })
+        .flatten()
+    {
+        return first;
+    }
     match store(o) {
         Store::Arr(owner, a) => {
             let first = a.valid_pos(0);
@@ -515,7 +546,7 @@ pub(crate) fn it_rewind(o: &ZObj) -> usize {
 }
 
 fn read_position(o: &ZObj) -> usize {
-    with_data(o, |d| d.cursor.initialized.then(|| d.cursor.pos.get()))
+    with_data(o, |d| d.cursor.initialized.then(|| d.cursor.position()))
         .flatten()
         .unwrap_or_else(|| it_rewind(o))
 }
@@ -574,7 +605,7 @@ pub(crate) fn try_fetch_array(
         if !d.cursor.initialized {
             return None;
         }
-        let position = d.cursor.pos.get();
+        let position = d.cursor.position();
         let (pos, entry) = match d.direct_array() {
             Some(a) => a.cursor_entry(position, !*first, need_key),
             None => fetch_view(o, d, position, !*first, need_key)?,
@@ -582,7 +613,7 @@ pub(crate) fn try_fetch_array(
         // Rewind already positioned the first entry. A read may skip a
         // hole, but only an advance changes the object's shared cursor.
         if !*first {
-            d.cursor.pos.set(pos);
+            d.cursor.move_to(pos);
         } else {
             *first = false;
         }
@@ -622,7 +653,7 @@ fn fetch_view(
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
 pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| {
-        let pos = d.cursor.initialized.then(|| d.cursor.pos.get());
+        let pos = d.cursor.initialized.then(|| d.cursor.position());
         match (d.direct_array(), pos) {
             (Some(a), Some(pos)) => Ok(array_entry(a, pos)),
             _ => Err(pos),
@@ -685,7 +716,7 @@ pub(crate) fn it_current_ref_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
 /// moving. A cursor at the end may become valid after an append.
 pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
     let pos = with_data(o, |d| {
-        let pos = d.cursor.pos.get();
+        let pos = d.cursor.position();
         if let Some(a) = d.direct_array() {
             let next = a.next_live_bucket(pos);
             d.cursor.move_to(next);

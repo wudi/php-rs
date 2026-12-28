@@ -116,6 +116,16 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
+/// Project each live bucket directly into its final packed slot. Neither
+/// projection can invoke PHP while the input table is borrowed.
+fn packed_projection(a: &ZArray, project: impl Fn(&Key, &Zval) -> Zval) -> Zval {
+    let mut out = ZArray::with_capacity(a.len());
+    a.for_each_entry(|key, value| {
+        assert!(out.push_reserved(|| project(key, value)));
+    });
+    Zval::arr(out)
+}
+
 fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = arr(args, 0);
     if has_arg(args, 1) {
@@ -135,7 +145,7 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(ZArray::from_list(out));
     }
-    Zval::arr(a.keys().map(|key| key_zval(&key)).collect())
+    packed_projection(&a, |key, _| key_zval(key))
 }
 
 fn array_values(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -150,9 +160,7 @@ pub(crate) fn array_values_from(a: ArrayHandle) -> Zval {
     if a.is_packed() && a.is_list() && a.next_index() == a.len() as i64 {
         return Zval::Arr(a);
     }
-    Zval::arr(ZArray::from_owned_list(
-        a.map_entries_owned(|_, value| crate::array::unref_copy(value)),
-    ))
+    packed_projection(&a, |_, value| crate::array::unref_copy(value))
 }
 
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2523,6 +2531,50 @@ fn sort_source_unchanged(a: &ZArray, source: &[(Key, Zval)]) -> bool {
             .all(|((ak, av), (bk, bv))| *ak == *bk && same_sort_value(&av, bv))
 }
 
+/// Integer keys have a total order in both regular and numeric mode.
+/// No comparison can enter PHP, so the table stays exclusively borrowed.
+fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
+    let mut previous = None;
+    let mut ordered = true;
+    let integers = a.try_for_each_entry(|key, value| {
+        let Key::Int(key) = key else { return Err(()) };
+        if matches!(value, Zval::Indirect(_)) {
+            return Err(());
+        }
+        if let Some(prev) = previous {
+            ordered &= if reverse { prev > *key } else { prev < *key };
+        }
+        previous = Some(*key);
+        Ok(())
+    });
+    if integers.is_err() {
+        return false;
+    }
+    if ordered {
+        // hash_sort_internal still unpacks, removes holes and rewinds.
+        // Converting first preserves the integer keys of sparse lists.
+        a.make_hash();
+        a.compact();
+    } else {
+        let mut entries = a.map_entries_owned(|key, value| (key.clone(), value.clone()));
+        entries.sort_by_key(|(key, _)| {
+            let Key::Int(i) = key else { unreachable!() };
+            if reverse { !*i } else { *i }
+        });
+        let mut out = ZArray::from_unique_str_keys(entries.len(), []);
+        for (key, value) in entries {
+            out.set(key, value);
+        }
+        // A key-preserving sort retains the append index even if the
+        // highest integer key was deleted before the sort.
+        out.set_next_free(a.next_index());
+        out.inherit_rebuilt_identity(a, true);
+        *a = out;
+    }
+    a.set_ip(0);
+    true
+}
+
 fn do_sort(
     vm: &mut Vm,
     args: &mut CallArgs,
@@ -2564,35 +2616,14 @@ fn do_sort(
                 return None;
             }
         }
-        let mut entries = a.map_entries_owned(|k, v| (k.clone(), v.clone()));
-        // A small integer-key sort has a total order and cannot call PHP.
-        // Sort its only snapshot in place, without a second source snapshot,
-        // an index permutation or a validation walk over the live table.
         if !user
             && by == SortBy::Key
             && matches!(flags & !8, 0 | 1)
-            && entries.len() <= 16
-            && entries
-                .iter()
-                .all(|(k, v)| matches!(k, Key::Int(_)) && !matches!(v, Zval::Indirect(_)))
+            && sort_integer_keys(a, reverse)
         {
-            entries.sort_by_key(|(k, _)| {
-                let Key::Int(i) = k else { unreachable!() };
-                // Complement reverses signed order even at the integer limits.
-                if reverse { !*i } else { *i }
-            });
-            // Key-preserving sorts always finish with mixed storage. Start
-            // there even if the first few integer keys form a packed prefix.
-            let mut out = ZArray::from_unique_str_keys(entries.len(), []);
-            for (k, v) in entries {
-                out.set(k, v);
-            }
-            out.inherit_rebuilt_identity(a, true);
-            *a = out;
-            a.set_ip(0);
             return None;
         }
-        Some(entries)
+        Some(a.map_entries_owned(|k, v| (k.clone(), v.clone())))
     }) {
         Some(Some(entries)) => entries,
         _ => return Zval::Bool(true),
