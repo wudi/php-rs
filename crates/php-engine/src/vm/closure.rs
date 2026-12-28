@@ -150,10 +150,16 @@ pub fn closure_lexical_line(c: &ZObj) -> u32 {
 }
 
 impl Vm<'_> {
+    #[inline]
     pub fn closure_ce(&mut self) -> Rc<ClassEntry> {
-        if let Some(ce) = &self.closure_ce_cache {
-            return ce.clone();
+        match &self.closure_ce_cache {
+            Some(ce) => ce.clone(),
+            None => self.load_closure_ce(),
         }
+    }
+
+    #[cold]
+    fn load_closure_ce(&mut self) -> Rc<ClassEntry> {
         let ce = self.find_class_noload(b"closure").expect("Closure class");
         self.closure_ce_cache = Some(ce.clone());
         ce
@@ -301,6 +307,7 @@ impl Vm<'_> {
         })
     }
 
+    #[inline]
     fn scoped_closure_func(
         &mut self,
         f: &FuncRef,
@@ -310,27 +317,38 @@ impl Vm<'_> {
             && f.flags & acc::CLOSURE != 0
             && (target_scope.is_none() || f.flags & acc::PUBLIC != 0)
         {
-            f.clone()
-        } else if let Some(sid) = target_scope {
+            return f.clone();
+        }
+        if let Some(sid) = target_scope {
             let key = (std::ptr::from_ref(&**f) as usize, sid);
             if let Some(cached) = self.scoped_closure_cache.get(&key) {
-                cached.clone()
-            } else {
-                let mut nf = (**f).clone();
-                nf.scope = Some(sid);
-                nf.flags |= acc::CLOSURE | acc::PUBLIC;
-                let created = FuncRef::new(nf);
-                if self.scoped_closure_cache.len() < 4096 {
-                    self.scoped_closure_cache.insert(key, created.clone());
-                }
-                created
+                return cached.clone();
             }
-        } else {
-            let mut nf = (**f).clone();
-            nf.scope = None;
-            nf.flags |= acc::CLOSURE;
-            FuncRef::new(nf)
         }
+        self.rebind_closure_func(f, target_scope)
+    }
+
+    // Keep cloning a declaration off the cache-hit path.
+    #[inline(never)]
+    fn rebind_closure_func(
+        &mut self,
+        f: &FuncRef,
+        target_scope: Option<crate::class::ClassId>,
+    ) -> FuncRef {
+        let mut nf = (**f).clone();
+        nf.scope = target_scope;
+        nf.flags |= acc::CLOSURE;
+        if target_scope.is_some() {
+            nf.flags |= acc::PUBLIC;
+        }
+        let created = FuncRef::new(nf);
+        if let Some(sid) = target_scope
+            && self.scoped_closure_cache.len() < 4096
+        {
+            let key = (std::ptr::from_ref(&**f) as usize, sid);
+            self.scoped_closure_cache.insert(key, created.clone());
+        }
+        created
     }
 
     /// A static closure from a constant expression.

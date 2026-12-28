@@ -1615,7 +1615,10 @@ fn cached_pending_call(
         }
         Opcode::InitStaticMethodCall => {
             let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
-            let ce = crate::class::class_by_id(id);
+            let ce = match &frame.scope {
+                Some(scope) if scope.id == id => scope.clone(),
+                _ => crate::class::class_by_id(id),
+            };
             (
                 ce.methods.get_index(index)?.1.clone(),
                 Some(ce),
@@ -2048,11 +2051,6 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
     {
         return false;
     }
-    let scope = call
-        .func
-        .scope
-        .map(|sid| vm.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
-    let oa = oa.clone();
     let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
     let can_omit = native
         && if call.is_ctor {
@@ -2065,10 +2063,25 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
             unused
                 || matches!(op.result, Operand::Tmp(i) if vm.frames[fi].slots[i as usize].is_undef())
         };
-    let (mut call, entry) = if can_omit {
-        // A frameless call can reenter PHP. Detach its owners first and
-        // recheck the published framed entry only if it declines the call.
-        let mut call = vm.frames[fi].calls.pop().unwrap();
+    // Check a framed target before retaining its scopes or detaching the
+    // reservation. A frameless attempt can reenter PHP and needs a fresh
+    // lookup only if it declines the call.
+    let framed = if can_omit {
+        None
+    } else if let Some(entry) = jit.fast_method_entry(call.func.scope) {
+        Some(entry)
+    } else {
+        return false;
+    };
+    let scope = call
+        .func
+        .scope
+        .map(|sid| vm.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+    let oa = oa.clone();
+    let mut call = vm.frames[fi].calls.pop().unwrap();
+    let entry = if let Some(entry) = framed {
+        entry
+    } else {
         match oa
             .jit()
             .try_call_pending(vm, &mut call, &oa, scope.as_ref())
@@ -2096,21 +2109,15 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> bool {
             vm.frames[fi].calls.push(call);
             return false;
         };
-        (call, entry)
-    } else {
-        // Resolve while the call is still pending. A refresh or scope miss
-        // leaves the original reservation in place for normal VM dispatch.
-        let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
-            return false;
-        };
-        (vm.frames[fi].calls.pop().unwrap(), entry)
+        entry
     };
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
     call.args.resize_undef(oa.num_slots as usize);
-    vm.frames.push_with(|| {
+    let child_oa = oa.clone();
+    vm.frames.push_with(move || {
         let mut child =
-            crate::vm::Frame::with_slots_and_scope(call.func, Some(oa.clone()), call.args, scope);
+            crate::vm::Frame::with_slots_and_scope(call.func, Some(child_oa), call.args, scope);
         child.ip = start;
         child.num_args = count;
         child.this = call.this;
@@ -2493,8 +2500,7 @@ pub(super) extern "C" fn jit_send_closure(
         for &(src, dst) in &site.captures {
             // The declaration preallocated each bound static as Undef.
             debug_assert!(statics[dst].is_undef());
-            let value = crate::kernel::vec::clone_slot(&frame.slots[src]);
-            std::mem::forget(std::mem::replace(&mut statics[dst], value));
+            bind_capture(&mut statics[dst], &frame.slots[src]);
         }
     }
     let send = ip + 1 + site.captures.len();
@@ -3332,6 +3338,32 @@ fn direct_heap_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::Valu
     slots
 }
 
+/// Both register and packet callers supply a validated positional prefix.
+/// Each marked argument owns a distinct writable TMP. All other pointers
+/// remain readable until the prefix is installed.
+#[inline(always)]
+unsafe fn direct_arguments(
+    vm: &mut Vm<'_>,
+    count: usize,
+    args: &[*const Zval],
+    moves: u8,
+) -> crate::value_buffer::ValueBuffer {
+    let mut slots = direct_slots(vm, count);
+    // Write straight to each fresh slot. Keep moved and copied arguments
+    // separate so neither needs a common intermediate Zval.
+    for (i, (dst, &arg)) in slots[..args.len()].iter_mut().zip(args).enumerate() {
+        debug_assert!(dst.is_undef());
+        if moves & (1 << i) != 0 {
+            let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
+            std::mem::forget(std::mem::replace(dst, moved));
+        } else {
+            let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
+            std::mem::forget(std::mem::replace(dst, copy));
+        }
+    }
+    slots
+}
+
 #[inline(always)]
 unsafe fn call_fixed(
     vm: &mut Vm<'_>,
@@ -3388,24 +3420,12 @@ unsafe fn call_fixed(
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
     let argc = args.len();
-    let mut slots = direct_slots(vm, oa.num_slots as usize);
-    // Write straight to each fresh slot. Keep moved and copied arguments
-    // separate so neither needs a common intermediate Zval.
-    for (i, (dst, &arg)) in slots[..argc].iter_mut().zip(args).enumerate() {
-        debug_assert!(dst.is_undef());
-        if site.moves & (1 << i) != 0 {
-            let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
-            std::mem::forget(std::mem::replace(dst, moved));
-        } else {
-            let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
-            std::mem::forget(std::mem::replace(dst, copy));
-        }
-    }
+    let slots = unsafe { direct_arguments(vm, oa.num_slots as usize, args, site.moves) };
     let frames = &mut vm.frames;
     frames[fi].ip = site.resume;
     // Carry the pinned site through growth, then read its metadata once
     // in the initializer for the final frame slot.
-    frames.push_with(|| {
+    frames.push_with(move || {
         DirectFrame {
             func: &site.func,
             oa,
@@ -3513,12 +3533,8 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
-    let mut slots = vm.slot_pool.frame_with_args(
-        capacity,
-        argv.iter()
-            .enumerate()
-            .map(|(i, &p)| unsafe { target.take_argument(i, p) }),
-    );
+    let moves = (target.argc_and_resume >> 40) as u8;
+    let mut slots = unsafe { direct_arguments(vm, capacity, argv, moves) };
     if extra {
         slots.swap(num_params, count);
     }
@@ -3561,7 +3577,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
     let scope_id = scope.as_ref().map(|s| s.id);
-    vm.frames.push_with(|| {
+    vm.frames.push_with(move || {
         DirectFrame {
             func,
             oa,
@@ -5042,26 +5058,6 @@ pub(crate) unsafe extern "C" fn jit_eval_preg_match_matches(
     1
 }
 
-/// Share the VM's single-borrow string and integer read, including
-/// numeric string conversion and dereferencing on a hit. Return
-/// 0 for an unsupported key, 1 for a hit and 2 for the missing branch.
-#[inline(always)]
-fn copy_dimension<const ISSET: bool>(
-    array: &ZArray,
-    key: &Zval,
-    out: &mut std::mem::MaybeUninit<Zval>,
-) -> usize {
-    match array.read_dimension(key) {
-        None => 0,
-        Some(None) => 2,
-        Some(Some(value)) if ISSET && value.is_null() => 2,
-        Some(Some(value)) => {
-            out.write(value);
-            1
-        }
-    }
-}
-
 /// Read a dimension without observable side effects. List reads require an array.
 /// A miss leaves the operands and output untouched for the interpreter.
 pub(crate) extern "C" fn jit_fetch_dim_r(
@@ -5070,18 +5066,6 @@ pub(crate) extern "C" fn jit_fetch_dim_r(
     out: &mut std::mem::MaybeUninit<Zval>,
     flags: usize,
 ) -> usize {
-    if let Zval::Arr(array) = container
-        && !key.is_ref()
-    {
-        return match copy_dimension::<false>(array, key, out) {
-            2 if flags & 1 != 0 => {
-                out.write(Zval::Null);
-                1
-            }
-            2 => 0,
-            status => status,
-        };
-    }
     if flags & 2 != 0 && !matches!(container, Zval::Arr(_)) {
         return 0;
     }
@@ -5137,7 +5121,15 @@ pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
     let Zval::Arr(array) = container else {
         return 0;
     };
-    copy_dimension::<ISSET>(array, key, out)
+    match array.read_dimension(key) {
+        None => 0,
+        Some(None) => 2,
+        Some(Some(value)) if ISSET && value.is_null() => 2,
+        Some(Some(value)) => {
+            out.write(value);
+            1
+        }
+    }
 }
 
 /// Missing keys produce false and null-valued entries produce true.
@@ -5284,14 +5276,13 @@ pub(crate) unsafe extern "C" fn jit_note_overflow_at(vm: *mut Vm<'_>, fi: usize,
     }
 }
 
-/// Replacing a one-element list of scalars cannot trigger a PHP destructor,
-/// even if the bucket owns its last handle. Keep the check local to writes
-/// that retire the displaced value after releasing the table borrow.
-#[inline]
-fn can_replace_dimension(value: &Zval) -> bool {
+/// A final array owner is safe to retire after the bucket borrow ends
+/// when the table can only release scalars and strings. The array query
+/// rejects shared backing storage, promoted slots and conflicting borrows.
+#[inline(always)]
+fn can_release_after_read(value: &Zval) -> bool {
     crate::vm::execute::can_release_slot(value)
-        || matches!(value, Zval::Arr(a) if a.is_packed() && a.used() == 1
-            && a.query_int(0, crate::vm::execute::slot_is_safe_overwrite) == Some(true))
+        || matches!(value, Zval::Arr(a) if a.has_only_scalars())
 }
 
 /// A by-reference builtin can leave an ordinary array property wrapped.
@@ -5346,7 +5337,7 @@ unsafe fn assign_array_dim(
         if move_rhs != 0 {
             unsafe { std::mem::take(&mut *rhs_slot) }
         } else {
-            unsafe { (&*rhs_slot).clone() }
+            crate::kernel::vec::clone_slot(unsafe { &*rhs_slot })
         }
     };
     let ok = if let Some(array) = ArrayHandle::get_mut(owner) {
@@ -5359,10 +5350,12 @@ unsafe fn assign_array_dim(
                     next != i64::MAX && array.try_set_int_releasable(next, produce, |_| false)
                 }
             }
-            Some(Zval::Long(i)) => array.try_set_int_releasable(*i, produce, can_replace_dimension),
+            Some(Zval::Long(i)) => {
+                array.try_set_int_releasable(*i, produce, can_release_after_read)
+            }
             Some(Zval::Str(s)) => match crate::array::numeric_key(s) {
-                Some(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
-                None => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
+                Some(i) => array.try_set_int_releasable(i, produce, can_release_after_read),
+                None => array.try_set_zstr_releasable(s, produce, can_release_after_read),
             },
             _ => return 0,
         }
@@ -5397,7 +5390,7 @@ fn assign_shared_dim(
         Some(Zval::Str(s)) => Key::from_zstr(s),
         _ => return false,
     };
-    owner.try_set_shared_releasable(key, produce, |old| !append && can_replace_dimension(old))
+    owner.try_set_shared_releasable(key, produce, |old| !append && can_release_after_read(old))
 }
 
 /// Decoded destinations for an immediately following by-value fetch.
@@ -5572,7 +5565,7 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     } else {
         (&mut frame.slots[dst as usize], None)
     };
-    if !crate::vm::execute::can_release_slot(value_dst) {
+    if !can_release_after_read(value_dst) {
         return 2;
     }
     let Some(cold) = frame.cold.as_deref_mut() else {
@@ -5666,11 +5659,12 @@ pub(super) fn overwrite_scalar_slot(dst: &mut Zval, value: Zval) {
     }
 }
 
-/// The caller checked can_release_slot and has not run PHP since then.
+/// The caller checked can_release_after_read or the stricter can_release_slot
+/// and has not run PHP since then.
 /// A buffered object cannot add a root and still has another owner.
 #[inline(always)]
 pub(super) fn release_guarded_slot(old: Zval) {
-    debug_assert!(crate::vm::execute::can_release_slot(&old));
+    debug_assert!(can_release_after_read(&old));
     match old {
         Zval::Obj(obj) => obj.drop_borrow(),
         Zval::Arr(array) => drop(array),
@@ -5865,9 +5859,23 @@ pub(super) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>(
     }
     let slots = unsafe { std::slice::from_raw_parts_mut(dst, count) };
     for (slot, value) in slots.iter_mut().zip(values) {
-        *slot = value.clone();
+        bind_capture(slot, value);
     }
     1
+}
+
+/// The emitter guards each destination with the non-owning scalar mask
+/// before entry. Retain the capture, including any reference wrapper, once.
+#[inline(always)]
+fn bind_capture(dst: &mut Zval, value: &Zval) {
+    debug_assert!(matches!(
+        dst,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ));
+    std::mem::forget(std::mem::replace(
+        dst,
+        crate::kernel::vec::clone_slot(value),
+    ));
 }
 
 /// Fast `BindStatic` for closure lexical captures (both by-value and by-reference).
@@ -5898,7 +5906,7 @@ pub(crate) unsafe extern "C" fn jit_bind_static_closure(
     if bind_ref != 0 && !v.is_ref() {
         return 0;
     }
-    unsafe { *dst = v.clone() };
+    bind_capture(unsafe { &mut *dst }, v);
     1
 }
 
@@ -6679,7 +6687,7 @@ pub(crate) unsafe extern "C" fn jit_bind_static_frameless(
     if bind_ref != 0 && !v.is_ref() {
         return 0;
     }
-    unsafe { *dst = v.clone() };
+    bind_capture(unsafe { &mut *dst }, v);
     1
 }
 
