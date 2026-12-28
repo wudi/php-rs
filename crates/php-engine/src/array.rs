@@ -256,6 +256,13 @@ impl std::hash::Hasher for FastHasher {
         self.0 = fold_mul(self.0 ^ hash_words(bytes), 0x9e37_79b9_7f4a_7c15);
     }
 
+    // str::hash appends a one-byte terminator. Let constant bytes fold
+    // away without calling the variable-length word loop.
+    #[inline(always)]
+    fn write_u8(&mut self, byte: u8) {
+        self.0 = fold_mul(self.0 ^ hash_word_span(&[byte]), 0x9e37_79b9_7f4a_7c15);
+    }
+
     #[inline(always)]
     fn write_usize(&mut self, i: usize) {
         self.0 = fold_mul(self.0 ^ (i as u64), 0x9e37_79b9_7f4a_7c15);
@@ -571,48 +578,26 @@ impl ArrayBody {
                 // Leave room for that insertion and, after unsets, for
                 // replacing holes at the tail. Keep PHP's capacity intact.
                 let used = buckets.len();
-                let spare = (used - self.n_live as usize)
-                    .clamp(usize::from(inserting), 8)
-                    .min(self.bucket_capacity().saturating_sub(used));
-                let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
-                let copy = if scalar_vals {
-                    buckets.clone_hash_scalars(used + spare)
-                } else if self.is_inline_complex_leaf() {
-                    Self::copy_leaf_buckets(buckets, used + spare)
-                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
-                    buckets.clone_hash_no_refs_memcpy(used + spare)
+                let holes = used - self.n_live as usize;
+                let capacity = if holes == 0 && !inserting {
+                    used
                 } else {
-                    Self::copy_shared_buckets(buckets, used + spare, source, no_refs)
+                    used + holes
+                        .clamp(usize::from(inserting), 8)
+                        .min(self.bucket_capacity().saturating_sub(used))
+                };
+                let copy = if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+                    buckets.clone_hash_scalars(capacity)
+                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                    // Reserve from the source slab for object leaves too.
+                    buckets.clone_hash_no_refs_memcpy(capacity)
+                } else {
+                    Self::copy_shared_buckets(buckets, capacity, source, no_refs)
                 };
                 ArrayData::Hash(copy, ix.duplicate(inserting))
             }
         };
         self.copy_with_data(source, data)
-    }
-
-    /// These tables can contain objects and resources, but no references,
-    /// nested arrays or promoted slots. A mutable escape sets all value flags.
-    #[inline(always)]
-    fn is_inline_complex_leaf(&self) -> bool {
-        self.flags.get()
-            & (Self::MAY_HAVE_COMPLEX_VAL | Self::MAY_HAVE_NESTED_ARR | Self::HAS_PROMOTED_SLOT)
-            == Self::MAY_HAVE_COMPLEX_VAL
-    }
-
-    /// Retain object handles directly without materializing a general Zval
-    /// copy for each bucket. Mixed leaves can still contain scalars and holes.
-    #[inline(never)]
-    fn copy_leaf_buckets(buckets: &[Bucket], capacity: usize) -> OwnedVec<Bucket> {
-        OwnedVec::from_exact_iter_with_capacity(
-            capacity,
-            buckets.iter().map(|bucket| Bucket {
-                key: ArraySlot::new(bucket.key.inline_key().clone()),
-                val: match bucket.val.inline_object() {
-                    Some(object) => ArraySlot::new(Zval::Obj(object.clone())),
-                    None => bucket.val.copy_inline(),
-                },
-            }),
-        )
     }
 
     /// Keep read-version resolution and reference separation outside the
@@ -1014,11 +999,12 @@ impl ArrayBody {
         capacity: usize,
         entries: impl IntoIterator<Item = (ZStr, Zval)>,
     ) -> Self {
-        let mut body = Self::new();
-        body.set_bucket_capacity(capacity);
-        let cap = body.bucket_capacity();
-        let mut buckets = OwnedVec::with_capacity(cap);
-        let mut index = HashIndex::with_capacity(cap);
+        let shift = Self::capacity_shift(capacity);
+        let mut buckets = OwnedVec::with_capacity(1 << shift);
+        // The probe buffer has its own load factor and power-of-two
+        // rounding. Size it for the producer's bound, not the rounded
+        // PHP bucket allocation.
+        let mut index = HashIndex::with_capacity(capacity);
         let mut flags = 0;
         index.fill_unique(entries.into_iter().map(|(key, value)| {
             flags |= Self::value_flags(&value);
@@ -1029,11 +1015,11 @@ impl ArrayBody {
             });
             hash
         }));
-        body.set_flag(flags);
+        let mut body = Self::new();
+        body.flags.set(flags);
         body.n_live = buckets.len() as u32;
-        if body.n_live != 0 {
-            body.storage_flags.set(body.storage_flags.get() | 0x80);
-        }
+        body.storage_flags
+            .set((shift << 1) | if body.n_live > 0 { 0x80 } else { 0 });
         body.data = ArrayData::Hash(buckets, index);
         body
     }
@@ -1628,16 +1614,22 @@ impl ArrayBody {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
     }
 
-    fn maybe_compact(&mut self) {
+    /// Only compaction invalidates an existing mixed-table probe.
+    #[inline]
+    fn maybe_compact(&mut self) -> bool {
         // hash_do_fresize: only a full table is compacted/resized. A
         // compaction reuses the buffer; growth allocates another buffer.
-        if self.data.len() >= self.bucket_capacity() {
-            let live = self.n_live as usize;
-            if self.data.len() > live + (live >> 5) {
-                self.compact();
-            } else {
-                self.grow_bucket_capacity(self.data.len().saturating_add(1));
-            }
+        let used = self.data.len();
+        if used < self.bucket_capacity() {
+            return false;
+        }
+        let live = self.n_live as usize;
+        if used > live + (live >> 5) {
+            self.compact();
+            true
+        } else {
+            self.grow_bucket_capacity(used.saturating_add(1));
+            false
         }
     }
 
@@ -1680,7 +1672,7 @@ impl ArrayBody {
             .map_err(Some)
     }
 
-    #[inline(never)]
+    #[inline]
     fn probe_indexed_string(
         buckets: &[Bucket],
         index: &HashIndex,
@@ -1722,12 +1714,12 @@ impl ArrayBody {
     #[inline(never)]
     fn insert_string_at(&mut self, name: ZStr, value: Zval, slot: index::Vacancy) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
-        // Compaction can move buckets and invalidate the probe. A full
-        // mixed table already has the right representation for resizing.
-        if self.data.len() >= self.bucket_capacity() {
-            return self.hash_insert_new(Key::Str(name), value);
-        }
         self.note_val(&value);
+        if self.maybe_compact() {
+            let hash = name.array_hash();
+            return self
+                .append_hash_bucket(Key::Str(name), value, |ix, pos| ix.insert_unique(hash, pos));
+        }
         self.append_hash_bucket(Key::Str(name), value, |ix, pos| ix.insert_vacant(slot, pos))
     }
 
@@ -2657,6 +2649,18 @@ mod entry_read_tests {
             }
             other.push(0);
             assert!(!equal_key_bytes(key, &other));
+        }
+    }
+
+    #[test]
+    fn byte_writes_match_single_byte_hash_spans() {
+        use std::hash::{BuildHasher, Hasher};
+        let mut bytes = FastBuildHasher.build_hasher();
+        let mut spans = FastBuildHasher.build_hasher();
+        for byte in 0..=u8::MAX {
+            bytes.write_u8(byte);
+            spans.write(&[byte]);
+            assert_eq!(bytes.finish(), spans.finish());
         }
     }
 

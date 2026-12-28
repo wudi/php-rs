@@ -1040,22 +1040,39 @@ impl ZArray {
         can_release: impl FnOnce(&Zval) -> bool,
     ) -> bool {
         let displaced = {
-            let mut body = self.body.borrow_mut();
-            match body.probe_string_write(key) {
-                Ok(pos) => {
-                    if !can_release(body.val_slot(pos)) {
-                        return false;
-                    }
-                    let v = val();
-                    body.note_val(&v);
-                    Some(body.val_slot_mut_known(pos).displace(v))
-                }
+            // Exclusive access covers inline storage. Escaped bucket
+            // tokens can still borrow a shared body independently.
+            let mut shared;
+            let body = if let Some(cell) = self.body.shared.get() {
+                shared = cell.borrow_mut();
+                &mut *shared
+            } else {
+                let body = self.body.inline.get_mut();
+                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+                body
+            };
+            let pos = match body.probe_string_write(key) {
+                Ok(pos) => pos,
                 Err(vacant) => {
                     let v = val();
                     body.insert_probed(Key::Str(key.clone()), v, vacant);
-                    None
+                    return true;
                 }
+            };
+            // A string hit always identifies a mixed bucket. Keep its
+            // slot through the release check and the operand transfer.
+            let ArrayData::Hash(buckets, _) = &mut body.data else {
+                unreachable!("string key in packed storage");
+            };
+            let slot = &mut buckets[pos].val;
+            if !can_release(slot.indexed_value()) {
+                return false;
             }
+            let value = val();
+            let flags = ArrayBody::value_flags(&value);
+            let old = slot.displace(value);
+            body.set_flag(flags);
+            old
         };
         drop(displaced);
         true
@@ -2151,6 +2168,39 @@ mod scalar_tests {
             ));
             drop(read);
             assert_eq!(reference.refcount(), 2);
+        }
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_string_writes_preserve_tokens_until_bucket_growth() {
+        let _request = crate::RequestGuard::begin();
+        for escaped in [false, true] {
+            let key = ZStr::from_slice(b"field\0name");
+            let mut table = ZArray::from_unique_str_keys(1, [(key.clone(), Zval::Long(1))]);
+            let token = if escaped {
+                table.escaping_bucket_token(0)
+            } else {
+                table.bucket_token(0)
+            };
+            assert!(!table.try_set_zstr_releasable(&key, || panic!(), |_| false));
+            assert!(table.try_set_zstr_releasable(
+                &key,
+                || Zval::Str(key.clone()),
+                |v| matches!(v, Zval::Long(1))
+            ));
+            // The smaller index rehashes before the eight PHP buckets grow.
+            for i in 1..=8 {
+                let name = ZStr::from(format!("field{i}"));
+                assert!(table.try_set_zstr_releasable(&name, || Zval::Long(i), |_| panic!()));
+                let read = |v: &Zval| matches!(v, Zval::Str(s) if s == &key);
+                assert_eq!(table.query_bucket(&token, read), (i < 8).then_some(true));
+                assert_eq!(table.query_zstr(&key, read), Some(true));
+            }
+            assert_eq!(table.len(), 9);
         }
     }
 

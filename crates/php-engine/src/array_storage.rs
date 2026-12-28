@@ -216,9 +216,11 @@ impl ArraySlot<crate::zval::Zval> {
     /// of live Undef values. The caller has ruled out reference separation.
     #[inline(always)]
     pub(crate) fn copy_inline(&self) -> Self {
+        use crate::zval::Zval;
         match &self.0 {
-            // Zval::clone retains the owner and copies the entire value,
-            // including the tag, for objects and nested arrays too.
+            // Retain the handle directly on object maps. The remaining
+            // owners use the normal slot copy, including nested arrays.
+            Repr::Inline(Zval::Obj(object)) => Self::new(Zval::Obj(object.clone())),
             Repr::Inline(value) => Self::new(value.clone()),
             Repr::Hole => Self::hole(),
             _ => unreachable!("expected an unpromoted array slot"),
@@ -271,26 +273,23 @@ impl ArraySlot<crate::zval::Zval> {
                 key.release_inline_key();
                 drop(text);
             }
-            _ => {
+            Repr::Inline(
+                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
+            )
+            | Repr::Hole => {
+                // Nothing needs to survive the potentially final key release.
+                std::mem::forget(self);
                 key.release_inline_key();
-                self.release_leaf();
             }
+            _ => self.release_other_leaf(key),
         }
     }
 
-    /// Skip drop glue only for non-owning slots. Resources and other
-    /// owning variants still run their normal destructors.
-    #[inline(always)]
-    pub(crate) fn release_leaf(self) {
-        use crate::zval::Zval;
-        if matches!(
-            self.0,
-            Repr::Inline(
-                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-            ) | Repr::Hole
-        ) {
-            std::mem::forget(self);
-        }
+    // Keep resource and indirect-property drop glue outside the bucket loop.
+    #[inline(never)]
+    fn release_other_leaf(self, key: ArraySlot<crate::array::Key>) {
+        key.release_inline_key();
+        drop(self);
     }
 
     /// Release non-array owners in place. A promoted array can be handed
