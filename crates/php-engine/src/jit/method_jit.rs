@@ -30,19 +30,21 @@ mod builtins;
 mod byte_table;
 mod call_result;
 mod calls;
+mod declared_write;
 mod dispatch;
 mod foreach;
 mod guarded_read;
 mod identity;
 mod leaf;
 mod nested_calls;
+mod properties;
 mod property_dim;
 mod request;
 mod returns;
 mod stubs;
 mod user_plan;
 
-use array_dim::{emit_string_offset, integer_offset_candidate};
+use array_dim::integer_offset_candidate;
 use assertions::{assertion_sends, assertion_target};
 use builtin_call::emit_virtual_builtin_call;
 use builtin_leaf::BuiltinLeaf;
@@ -61,6 +63,14 @@ use leaf::{
 use nested_calls::{
     DeferredDispatch, deferred_argument, promote_nested_builtin_calls, promote_nested_user_calls,
 };
+use properties::{
+    concat_property_slot, declared_this_prop_slot, emit_cached_property_read,
+    emit_clone_defined_prop_to_slot, emit_guard_obj_slot_writable, emit_guard_prop_write_type,
+    emit_property_comparison, emit_resolve_cv_obj_props, property_write_type_guard,
+    resolve_static_prop_cell, resolve_static_prop_write, resolve_this_prop_slot,
+    resolve_this_prop_write,
+};
+use property_dim::{emit_coalesced_offset, emit_property_offset};
 pub(super) use stubs::MethodStubs;
 use stubs::method_stubs;
 use user_plan::{analyze_virtual_user_calls, lexical_constructor};
@@ -101,7 +111,7 @@ use crate::kernel::stack::VM_STACK_ACTIVE_CLOSURE_OFFSET;
 use crate::object::{ZObj, ZObject, oflags};
 use crate::opcode::{
     FUSE_NEXT_BRANCH, INTEGER_PROPERTY_UPDATE, METHOD_NAME_LOWERCASE, Op, OpArray, OpArrayRef,
-    Opcode, Operand, PropertyWrite, fetch_class, path_base,
+    Opcode, Operand, fetch_class, path_base,
 };
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
@@ -2957,6 +2967,7 @@ fn emit_method_code(
                     && ops[ip + 1].code == Opcode::PathObj
                     && matches!(ops[ip + 1].op2, Operand::Const(_))
                     && ops[ip + 2].code == Opcode::AssignObj
+                    && ops[ip + 2].ext == 0
                     && ops[ip + 2].op1 == Operand::Path
                     && matches!(ops[ip + 2].op2, Operand::Const(_))
                     && ops[ip + 2].result.is_unused()
@@ -2975,14 +2986,12 @@ fn emit_method_code(
                     a.cbz(MJ_THIS, slow);
                     a.mov(ARG1, MJ_THIS);
                 }
-                a.mov(ARG0, MJ_VM);
-                emit_operand_ptr(&mut a, ops[ip + 1].op2, ARG2);
-                emit_operand_ptr(&mut a, ops[ip + 2].op2, ARG3);
-                emit_operand_ptr(&mut a, val_op, ARG4);
-                a.mov_imm64(ARG5, scope_id.map_or(0, |id| id as u64 + 1));
-                a.call_abs(
-                    CALL_TMP,
-                    super::abi::jit_assign_nested_obj_prop as *const () as usize,
+                declared_write::emit_nested(
+                    &mut a,
+                    &mut pinned_tables,
+                    scope_id,
+                    literals,
+                    [ops[ip + 1].op2, ops[ip + 2].op2, val_op],
                 );
                 a.cbz(RET0, slow);
                 if let Operand::Tmp(t) = val_op {
@@ -3283,6 +3292,15 @@ fn emit_method_code(
                         let lbl_done = a.label();
                         a.b(lbl_done);
                         a.bind(lbl_poly);
+                        declared_write::emit_inherited(
+                            &mut a,
+                            &mut pinned_tables,
+                            scope_id,
+                            literals,
+                            op,
+                            rhs_op,
+                            lbl_done,
+                        );
                         let Operand::Const(name_ci) = op.op2 else {
                             unreachable!()
                         };
@@ -6911,340 +6929,6 @@ fn emit_split_loop(
     a.bind(miss);
 }
 
-/// Resolve a static property's `RefCell<Zval>` cell pointer at compile time for
-/// `self::$prop` or `ClassName::$prop` when `ce.statics_ready` is already true.
-fn resolve_static_prop_cell(
-    vm: &Vm<'_>,
-    scope_id: Option<ClassId>,
-    op: &Op,
-    literals: &[Zval],
-) -> Option<usize> {
-    let Operand::Const(pi) = op.op2 else {
-        return None;
-    };
-    let Zval::Str(pname) = literals.get(pi as usize)? else {
-        return None;
-    };
-    let ce = if op.op1.is_unused() {
-        let mode = op.ext & 0xFF;
-        if mode == fetch_class::SELF {
-            crate::class::class_by_id(scope_id?)
-        } else {
-            return None;
-        }
-    } else if let Operand::Const(ci) = op.op1
-        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
-    {
-        let b = cname.as_bytes();
-        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-        vm.classes
-            .get(trimmed.to_ascii_lowercase().as_slice())?
-            .clone()
-    } else {
-        return None;
-    };
-    if !ce.statics_ready.get() {
-        return None;
-    }
-    let info = ce.props.get(pname)?;
-    if !info.is_static() || info.has_hooks() {
-        return None;
-    }
-    let visible = if info.flags & acc::PUBLIC != 0 {
-        true
-    } else if info.flags & acc::PRIVATE != 0 {
-        scope_id == Some(info.ce)
-    } else {
-        scope_id.is_some_and(|sid| sid == ce.id || sid == info.ce)
-    };
-    if !visible {
-        return None;
-    }
-    let cell = ce.statics.get(info.slot as usize)?;
-    Some(Rc::as_ptr(cell) as usize)
-}
-
-fn resolve_static_prop_write(
-    vm: &Vm<'_>,
-    scope_id: Option<ClassId>,
-    abi: &ZvalAbi,
-    op: &Op,
-    literals: &[Zval],
-) -> Option<(usize, u32, Option<ClassId>)> {
-    let Operand::Const(pi) = op.op2 else {
-        return None;
-    };
-    let Zval::Str(pname) = literals.get(pi as usize)? else {
-        return None;
-    };
-    let ce = if op.op1.is_unused() {
-        let mode = op.ext & 0xFF;
-        if mode == fetch_class::SELF {
-            crate::class::class_by_id(scope_id?)
-        } else {
-            return None;
-        }
-    } else if let Operand::Const(ci) = op.op1
-        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
-    {
-        let b = cname.as_bytes();
-        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-        vm.classes
-            .get(trimmed.to_ascii_lowercase().as_slice())?
-            .clone()
-    } else {
-        return None;
-    };
-    if !ce.statics_ready.get() {
-        return None;
-    }
-    let info = ce.props.get(pname)?;
-    if !info.is_static() || info.has_hooks() || info.is_readonly() {
-        return None;
-    }
-    let visible = if info.flags & acc::PUBLIC != 0 {
-        true
-    } else if info.flags & acc::PRIVATE != 0 {
-        scope_id == Some(info.ce)
-    } else {
-        scope_id.is_some_and(|sid| sid == ce.id || sid == info.ce)
-    };
-    if !visible {
-        return None;
-    }
-    if info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) != 0 && scope_id != Some(info.ce) {
-        return None;
-    }
-    let cell = ce.statics.get(info.slot as usize)?;
-    let cell_ptr = Rc::as_ptr(cell) as usize;
-    if let Some(ty) = &info.ty {
-        let tag_mask = type_decl_fast_tag_mask(abi, ty);
-        let target_ce = if ty.classes.is_empty() {
-            None
-        } else if ty.classes.len() == 1 {
-            match &ty.classes[0] {
-                crate::types::TypeClass::Name(cname) => {
-                    let b = cname.as_bytes();
-                    if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
-                        Some(ce.id)
-                    } else {
-                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                        vm.classes
-                            .get(trimmed.to_ascii_lowercase().as_slice())
-                            .map(|c| c.id)
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if tag_mask != 0 || target_ce.is_some() {
-            return Some((cell_ptr, tag_mask, target_ce));
-        }
-        None
-    } else {
-        let all_plain =
-            abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
-        Some((cell_ptr, all_plain, None))
-    }
-}
-
-/// Require a writable string slot declared by the exact calling class.
-/// The helper also checks the live slot, including reference wrappers.
-fn concat_property_slot(scope: ClassId, operand: Operand, literals: &[Zval]) -> Option<usize> {
-    let Operand::Const(index) = operand else {
-        return None;
-    };
-    let Zval::Str(name) = literals.get(index as usize)? else {
-        return None;
-    };
-    crate::class::query_class_by_id(scope, |ce| {
-        let prop = ce.props.get(name)?;
-        (!ce.has_internal_property_handlers
-            && prop.ce == scope
-            && prop.flags & acc::DEPRECATED == 0
-            && !prop.is_static()
-            && !prop.is_readonly()
-            && !prop.is_virtual()
-            && !prop.has_hooks()
-            && prop
-                .ty
-                .as_ref()
-                .is_none_or(|ty| ty.mask & mask::STRING != 0))
-        .then_some(prop.slot as usize)
-    })?
-}
-
-/// Declared slots keep their offsets in plain subclasses. The method
-/// prologue checks this invariant before setting MJ_THIS_PROPS.
-fn declared_this_prop_slot(
-    scope: Option<ClassId>,
-    operand: Operand,
-    literals: &[Zval],
-) -> Option<usize> {
-    let Operand::Const(index) = operand else {
-        return None;
-    };
-    let Zval::Str(name) = literals.get(index as usize)? else {
-        return None;
-    };
-    crate::class::query_class_by_id(scope?, |ce| {
-        let info = ce.props.get(name)?;
-        (!info.is_static() && info.hooks[0].is_none() && !info.is_virtual())
-            .then_some(info.slot as usize)
-    })?
-}
-
-fn resolve_this_prop_slot(
-    oa: &OpArray,
-    scope_id: Option<ClassId>,
-    expected_this_ce: Option<ClassId>,
-    cache_site: u32,
-    prop_name_op: Operand,
-    literals: &[Zval],
-) -> Option<usize> {
-    if let Some(slot) = declared_this_prop_slot(scope_id, prop_name_op, literals) {
-        return Some(slot);
-    }
-    if cache_site != 0
-        && let Some(ce_id) = expected_this_ce
-        && scope_id.is_none_or(|sid| sid == ce_id)
-    {
-        return oa.property_cache.get(cache_site, ce_id, scope_id);
-    }
-    None
-}
-
-/// Resolve a `$this->prop` write target `(slot, rhs_tag_mask, optional_single_class_id)`
-/// directly from `scope_ce.props` (invariant across ALL plain subclasses!) with
-/// `property_cache` fallback.
-#[allow(clippy::too_many_arguments)]
-fn resolve_this_prop_write(
-    vm: &Vm<'_>,
-    oa: &OpArray,
-    abi: &ZvalAbi,
-    scope_id: Option<ClassId>,
-    expected_this_ce: Option<ClassId>,
-    cache_site: u32,
-    prop_name_op: Operand,
-    literals: &[Zval],
-    backing_write: bool,
-) -> Option<(usize, u32, Option<ClassId>)> {
-    if let Some(sid) = scope_id
-        && let Operand::Const(ci) = prop_name_op
-        && let Some(Zval::Str(name)) = literals.get(ci as usize)
-        && let Some(info) = crate::class::query_class_by_id(sid, |ce| {
-            let info = ce.props.get(name)?;
-            if !info.is_static()
-                && (!info.has_hooks() || (backing_write && info.ce == sid))
-                && !info.is_virtual()
-                && !info.is_readonly()
-                && (info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) == 0 || info.ce == sid)
-            {
-                Some((info.slot as usize, info.ty.clone()))
-            } else {
-                None
-            }
-        })
-        .flatten()
-    {
-        let (slot, ty_opt) = info;
-        if let Some(ty) = ty_opt {
-            let tag_mask = type_decl_fast_tag_mask(abi, &ty);
-            let target_ce = if ty.classes.is_empty() {
-                None
-            } else if ty.classes.len() == 1 {
-                match &ty.classes[0] {
-                    crate::types::TypeClass::Name(cname) => {
-                        let b = cname.as_bytes();
-                        if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
-                            Some(sid)
-                        } else {
-                            let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                            vm.classes
-                                .get(trimmed.to_ascii_lowercase().as_slice())
-                                .map(|c| c.id)
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if tag_mask != 0 || target_ce.is_some() {
-                return Some((slot, tag_mask, target_ce));
-            }
-        } else {
-            let all_plain =
-                abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
-            return Some((slot, all_plain, None));
-        }
-    }
-    if cache_site != 0
-        && let Some(ce_id) = expected_this_ce
-        && scope_id.is_none_or(|sid| sid == ce_id)
-        && let Some((slot, accepted)) = oa.property_cache.get_write(cache_site, ce_id, scope_id)
-        && let Some((tag_mask, target_ce)) = property_write_type_guard(abi, accepted, None)
-    {
-        return Some((slot, tag_mask, target_ce));
-    }
-    None
-}
-
-fn property_write_type_guard(
-    abi: &ZvalAbi,
-    accepted: PropertyWrite,
-    target_ce: Option<ClassId>,
-) -> Option<(u32, Option<ClassId>)> {
-    let target_ce = target_ce.or_else(|| accepted.classes.map(|c| c[0]));
-    let tag_mask = type_mask_to_tag_mask(abi, accepted.mask);
-    if tag_mask != 0 || target_ce.is_some() {
-        Some((tag_mask, target_ce))
-    } else {
-        None
-    }
-}
-
-fn emit_guard_prop_write_type(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    literals: &[Zval],
-    rhs_op: Operand,
-    (tag_mask, target_ce): (u32, Option<ClassId>),
-    slow: Label,
-    pinned_tables: &mut PinnedTables,
-) {
-    let lbl_ok = a.label();
-    emit_load_operand_tag(a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-    a.b_cond(Cond::Eq, slow);
-    if tag_mask != 0 {
-        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_ok));
-    }
-    if let Some(ce_id) = target_ce
-        && matches!(rhs_op, Operand::Cv(_) | Operand::Tmp(_))
-    {
-        let idx = match rhs_op {
-            Operand::Cv(i) | Operand::Tmp(i) => i,
-            _ => unreachable!(),
-        };
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, slow);
-        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, idx, MJ_SCR3);
-        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-        a.cmp_u32(MJ_SCR2, ce_id, MJ_SCR3);
-        a.b_cond(Cond::Eq, lbl_ok);
-        emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, ce_id, pinned_tables);
-        a.cbnz(RET0, lbl_ok);
-    }
-    a.b(slow);
-    a.bind(lbl_ok);
-}
-
 /// Only the VM publishes these sites, after evaluating a lexical default.
 /// Preserve the cache's declaring scope and leave coercion to RECV_INIT.
 fn cached_lexical_default(
@@ -8016,103 +7700,6 @@ fn emit_load_operand_tag(a: &mut Assembler, literals: &[Zval], op: Operand, dst:
     }
 }
 
-/// Forward two plain integer property reads to a branch. No slot has been
-/// modified at a miss, so the ordinary fetches can still run in source order
-/// (including hooks, references, type coercion and temporary destruction).
-fn emit_property_comparison(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    oa: &OpArray,
-    scope: Option<ClassId>,
-    ip: usize,
-    labels: &[Label],
-) {
-    let [first, second, cmp, branch, ..] = &oa.ops[ip..] else {
-        return;
-    };
-    if second.code != Opcode::FetchObjR
-        || cmp.ext != FUSE_NEXT_BRANCH
-        || !matches!(cmp.result, Operand::Tmp(_))
-        || !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
-        || branch.op1 != cmp.result
-        || branch.jmp as usize <= ip + 3
-        || branch.jmp as usize >= oa.ops.len()
-        || first.result == second.result
-    {
-        return;
-    }
-    let cond = match cmp.code {
-        Opcode::IsSmaller => Cond::Lt,
-        Opcode::IsSmallerOrEqual => Cond::Le,
-        Opcode::IsEqual => Cond::Eq,
-        Opcode::IsNotEqual => Cond::Ne,
-        _ => return,
-    };
-    let (left, right) = if (cmp.op1, cmp.op2) == (first.result, second.result) {
-        (MJ_SCR5, MJ_SCR4)
-    } else if (cmp.op2, cmp.op1) == (first.result, second.result) {
-        (MJ_SCR4, MJ_SCR5)
-    } else {
-        return;
-    };
-    let resolve = |fetch: &Op| {
-        let (Operand::Tmp(dst), Operand::Const(_)) = (fetch.result, fetch.op2) else {
-            return None;
-        };
-        if fetch.ext == 0 {
-            return None;
-        }
-        match fetch.op1 {
-            Operand::Cv(cv) => {
-                let (ce, slot) = oa.property_cache.recent_for_scope(fetch.ext, scope)?;
-                Some((dst, Some((cv, ce)), slot))
-            }
-            // The prologue validates MJ_THIS_PROPS against the declaring scope.
-            // A declared slot may never have populated a runtime cache entry.
-            Operand::Unused => {
-                let slot = declared_this_prop_slot(scope, fetch.op2, &oa.literals)?;
-                Some((dst, None, slot))
-            }
-            _ => None,
-        }
-    };
-    let (Some(x), Some(y)) = (resolve(first), resolve(second)) else {
-        return;
-    };
-    let fallback = a.label();
-    for ((dst, receiver, slot), payload) in [(x, MJ_SCR5), (y, MJ_SCR4)] {
-        // The ordinary comparison consumes both temporaries, leaving them undefined.
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-        a.b_cond(Cond::Ne, fallback);
-        let base = if let Some((cv, ce)) = receiver {
-            emit_resolve_cv_obj_props(a, abi, cv, ce, fallback);
-            a.ldr(MJ_SCR2, SP, OFF_CV_PROPS);
-            MJ_SCR2
-        } else {
-            a.cbz(MJ_THIS_PROPS, fallback);
-            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
-            a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
-            a.tst_w(MJ_SCR0, MJ_SCR1);
-            a.b_cond(Cond::Ne, fallback);
-            MJ_THIS_PROPS
-        };
-        a.ldp_slot(MJ_SCR3, payload, base, slot as u32, MJ_SCR1);
-        a.uxtb(MJ_SCR3, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_long as u16);
-        a.b_cond(Cond::Ne, fallback);
-    }
-    a.cmp(left, right);
-    let taken = if branch.code == Opcode::JmpZ {
-        cond.invert()
-    } else {
-        cond
-    };
-    a.b_cond(taken, labels[branch.jmp as usize]);
-    a.b(labels[ip + 4]);
-    a.bind(fallback);
-}
-
 /// A run of by-value list assignments from the same temporary. Keep the
 /// source alive through the normal final FREE, including on a partial list.
 struct PackedList {
@@ -8266,432 +7853,6 @@ impl PackedList {
         a.b(done);
         a.bind(miss);
     }
-}
-
-/// Identify the true edge of a property membership test. Only boolean
-/// conversions may separate the probe and the branch. In particular a
-/// negated test can jump over arbitrary code on the *other* edge.
-struct PropertyProbe {
-    key: Operand,
-    isset: bool,
-    value: u32,
-    unused: Vec<u32>,
-    hit: Label,
-    missing: Label,
-}
-
-impl PropertyProbe {
-    fn analyze(ops: &[Op], ip: usize, labels: &[Label]) -> Option<Self> {
-        let prop = &ops[ip];
-        if !matches!(prop.op2, Operand::Const(_)) {
-            return None;
-        }
-        let test = &ops[ip + 1];
-        let (key, isset) = match test.code {
-            Opcode::ArrayKeyExists if test.op2 == prop.result => (test.op1, false),
-            Opcode::IssetIsEmptyDimObj if test.ext & 1 == 0 && test.op1 == prop.result => {
-                (test.op2, true)
-            }
-            _ => return None,
-        };
-        if !matches!(key, Operand::Cv(_) | Operand::Const(_)) {
-            return None;
-        }
-        let mut inverted = false;
-        let mut condition = test.result;
-        let mut at = ip + 2;
-        while let Some(op) = ops.get(at)
-            && matches!(op.code, Opcode::Bool | Opcode::QmAssign | Opcode::BoolNot)
-            && op.op1 == condition
-            && matches!(op.result, Operand::Tmp(_))
-        {
-            inverted ^= op.code == Opcode::BoolNot;
-            condition = op.result;
-            at += 1;
-        }
-        let branch = ops.get(at)?;
-        if !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
-            || branch.op1 != condition
-            || !branch.result.is_unused()
-            || branch.jmp as usize <= at
-        {
-            return None;
-        }
-        let jump_on_hit = (branch.code == Opcode::JmpNz) ^ inverted;
-        // Straight-line isset on $this already has a short-circuit lowering.
-        if isset && prop.op1.is_unused() && !jump_on_hit && !inverted {
-            return None;
-        }
-        let (read, missing) = if jump_on_hit {
-            (branch.jmp as usize, at + 1)
-        } else {
-            (at + 1, branch.jmp as usize)
-        };
-        let [again, fetch, ..] = ops.get(read..)? else {
-            return None;
-        };
-        if again.code != Opcode::FetchObjR
-            || again.op1 != prop.op1
-            || again.op2 != prop.op2
-            || fetch.code != Opcode::FetchDimR
-            || fetch.op1 != again.result
-            || fetch.op2 != key
-        {
-            return None;
-        }
-        let Operand::Tmp(value) = fetch.result else {
-            return None;
-        };
-        let mut unused = Vec::new();
-        for op in ops[ip + 1..at].iter().chain([again, fetch]) {
-            let Operand::Tmp(tmp) = op.result else {
-                return None;
-            };
-            if op.result != prop.result && !unused.contains(&tmp) {
-                unused.push(tmp);
-            }
-        }
-        Some(Self {
-            key,
-            isset,
-            value,
-            unused,
-            hit: *labels.get(read + 2)?,
-            missing: *labels.get(missing)?,
-        })
-    }
-
-    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot: u32, tmp: u32) {
-        let fallback = a.label();
-        // No skipped instruction may own a live temporary. A missing key
-        // never writes the destination, even if it aliases the first TMP.
-        for &t in &self.unused {
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-            a.b_cond(Cond::Ne, fallback);
-        }
-        a.slot_addr(ARG0, base, slot);
-        emit_operand_ptr(a, self.key, ARG1);
-        a.slot_addr(ARG2, MJ_SLOTS, self.value);
-        let helper = if self.isset {
-            super::abi::jit_guarded_dim::<true> as *const ()
-        } else {
-            super::abi::jit_guarded_dim::<false> as *const ()
-        };
-        a.call_abs(CALL_TMP, helper as usize);
-        if base == MJ_SCR5 {
-            a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-        }
-        a.cbz(RET0, fallback);
-        if tmp != self.value {
-            emit_store_undef(a, abi, MJ_SLOTS, tmp);
-        }
-        a.cmp_imm(RET0, 1);
-        a.b_cond(Cond::Eq, self.hit);
-        if tmp == self.value {
-            emit_store_undef(a, abi, MJ_SLOTS, tmp);
-        }
-        a.b(self.missing);
-        a.bind(fallback);
-    }
-}
-
-/// Forward a non-null array element directly to the result of ?? or ??=.
-/// The null edge enters the original fallback expression, which may have
-/// arbitrary side effects. Keep both bytecode entries for independent entry,
-/// unsupported offsets and non-array containers.
-fn emit_coalesced_offset(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    ops: &[Op],
-    ip: usize,
-    labels: &[Label],
-    base: Reg,
-    slot: u32,
-) {
-    let [dim, test, _, ..] = &ops[ip..] else {
-        return;
-    };
-    let (Operand::Tmp(tmp), Operand::Tmp(dst)) = (dim.result, test.result) else {
-        return;
-    };
-    if dim.code != Opcode::FetchDimIs
-        || dim.ext != 0
-        || !matches!(dim.op2, Operand::Cv(_) | Operand::Const(_))
-        || test.code != Opcode::Coalesce
-        || test.op1 != dim.result
-        || test.jmp as usize <= ip + 1
-        || test.jmp as usize >= labels.len()
-    {
-        return;
-    }
-    // Skipped temporaries must already be empty. The property path has
-    // guarded its first slot as scalar, so clear it after a committed read.
-    let property = match dim.op1 {
-        Operand::Tmp(t) if t != dst => Some(t),
-        Operand::Tmp(_) => return,
-        _ => None,
-    };
-    let miss = a.label();
-    if tmp != dst && property != Some(tmp) {
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, tmp, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-        a.b_cond(Cond::Ne, miss);
-    }
-    emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, miss);
-    a.slot_addr(ARG0, base, slot);
-    emit_operand_ptr(a, dim.op2, ARG1);
-    a.slot_addr(ARG2, MJ_SLOTS, dst);
-    a.call_abs(
-        CALL_TMP,
-        super::abi::jit_guarded_dim::<true> as *const () as usize,
-    );
-    if base == MJ_SCR5 {
-        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-    }
-    a.cbz(RET0, miss);
-    if let Some(t) = property {
-        emit_store_undef(a, abi, MJ_SLOTS, t);
-    }
-    a.cmp_imm(RET0, 1);
-    a.b_cond(Cond::Eq, labels[test.jmp as usize]);
-    if tmp == dst {
-        emit_store_undef(a, abi, MJ_SLOTS, tmp);
-    }
-    a.b(labels[ip + 2]);
-    a.bind(miss);
-}
-
-/// Borrow the guarded property through a callback-free read. The caller
-/// has already checked the property temporary. Keep both original opcode
-/// entries for misses, including uninitialized, hooked and reference reads.
-fn emit_property_offset(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    oa: &OpArray,
-    ip: usize,
-    base: Reg,
-    slot: u32,
-    labels: &[Label],
-) {
-    let [read, dim, _, ..] = &oa.ops[ip..] else {
-        return;
-    };
-    let (Operand::Tmp(tmp), Operand::Tmp(dst)) = (read.result, dim.result) else {
-        return;
-    };
-    if let Some(probe) = PropertyProbe::analyze(&oa.ops, ip, labels) {
-        probe.emit(a, abi, base, slot, tmp);
-        return;
-    }
-    if !matches!(dim.code, Opcode::FetchDimR | Opcode::FetchDimIs)
-        || dim.op1 != read.result
-        || dim.op2 == read.result
-        || dim.ext != 0
-    {
-        return;
-    }
-    emit_coalesced_offset(a, abi, &oa.ops, ip + 1, labels, base, slot);
-    let string = integer_offset_candidate(&oa.literals, dim.op2);
-    // The existing property_dim lowering covers implicit array receivers.
-    let array = base == MJ_SCR5 && matches!(dim.op2, Operand::Cv(_) | Operand::Const(_));
-    if !string && !array {
-        return;
-    }
-    let fallback = a.label();
-    let hit = a.label();
-    if dst != tmp {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, fallback);
-    }
-    a.ldrb_slot(MJ_SCR0, base, slot, MJ_SCR3);
-    if array {
-        let other = a.label();
-        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-        a.b_cond(Cond::Ne, other);
-        a.slot_addr(ARG0, base, slot);
-        emit_operand_ptr(a, dim.op2, ARG1);
-        a.slot_addr(ARG2, MJ_SLOTS, dst);
-        a.mov_imm64(ARG3, u64::from(dim.code == Opcode::FetchDimIs));
-        a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
-        a.cbnz(RET0, hit);
-        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-        a.b(fallback);
-        a.bind(other);
-    }
-    if string {
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        a.b_cond(Cond::Hs, fallback);
-        a.ldr_slot_payload(MJ_SCR2, base, slot, MJ_SCR3);
-        emit_string_offset(a, abi, &oa.literals, dim.op2, dst, fallback);
-    } else {
-        a.b(fallback);
-    }
-    a.bind(hit);
-    if tmp != dst {
-        emit_store_undef(a, abi, MJ_SLOTS, tmp);
-    }
-    a.b(labels[ip + 2]);
-    a.bind(fallback);
-}
-
-/// The resolver populates a line only after a declared, visible, unhooked
-/// lookup. An exact class hit can reuse the offset, but the object, backing
-/// store, borrow state and value must all be checked on every read.
-fn emit_cached_property_read(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    receiver: u32,
-    temporary: bool,
-    site: *const super::abi::PropertyReadSite,
-    loaded: Label,
-) {
-    use super::abi::{PROPERTY_READ_LINES, PropertyReadSite};
-    const { assert!(PROPERTY_READ_LINES.is_power_of_two() && size_of::<[usize; 2]>() == 16) };
-    let miss = a.label();
-    let heap = a.label();
-    let bounds = a.label();
-    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
-    if temporary {
-        a.ldr(MJ_SCR1, MJ_SCR0, 0);
-        a.cmp_imm(MJ_SCR1, 1);
-        a.b_cond(Cond::Ls, miss);
-    }
-    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
-    a.and_mask(MJ_SCR2, MJ_SCR1, (PROPERTY_READ_LINES - 1) as u64, MJ_SCR3);
-    let lines = site as usize + std::mem::offset_of!(PropertyReadSite, entries);
-    a.mov_imm64(MJ_SCR5, lines as u64);
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR2, 4);
-    a.ldp_slot(MJ_SCR2, MJ_SCR3, MJ_SCR5, 0, MJ_SCR4);
-    a.cmp(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
-    a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
-    a.tst_w(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
-    a.cbnz(MJ_SCR1, miss);
-    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
-    a.cmp_w_imm(MJ_SCR1, 5);
-    a.b_cond(Cond::Eq, heap);
-    a.add_imm(MJ_SCR5, MJ_SCR0, abi.zobj_props_inline_off as u16);
-    a.b(bounds);
-    a.bind(heap);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
-    a.ldr(MJ_SCR5, MJ_SCR0, abi.zobj_props_ptr_off);
-    a.bind(bounds);
-    a.cmp(MJ_SCR3, MJ_SCR1);
-    a.b_cond(Cond::Hs, miss);
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
-    a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR4);
-    a.uxtb(MJ_SCR3, RET0);
-    a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(miss));
-    emit_retain_plain(a, abi, plain_tag_mask(abi));
-    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-    a.b(loaded);
-    a.bind(miss);
-}
-
-fn emit_resolve_cv_obj_props(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    obj_cv: u32,
-    cached_ce: ClassId,
-    slow: Label,
-) {
-    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, slow);
-    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
-    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
-    a.cmp_u32(MJ_SCR1, cached_ce, MJ_SCR2);
-    a.b_cond(Cond::Ne, slow);
-    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
-    a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
-    a.tst_w(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Ne, slow);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
-    a.cbnz(MJ_SCR1, slow);
-    a.str(MJ_SCR0, SP, OFF_CV_OBJ);
-    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
-    let lbl_heap = a.label();
-    let lbl_done = a.label();
-    a.cmp_w_imm(MJ_SCR1, 5);
-    a.b_cond(Cond::Eq, lbl_heap);
-    a.cbz_w(MJ_SCR1, slow);
-    a.add_imm(MJ_SCR2, MJ_SCR0, abi.zobj_props_inline_off as u16);
-    a.b(lbl_done);
-    a.bind(lbl_heap);
-    a.ldr(MJ_SCR2, MJ_SCR0, abi.zobj_props_ptr_off);
-    a.bind(lbl_done);
-    a.str(MJ_SCR2, SP, OFF_CV_PROPS);
-}
-
-fn emit_guard_obj_slot_writable(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    obj_reg: Reg,
-    prop_slot: usize,
-    slow: Label,
-) {
-    a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_flags_off);
-    let flag_mask = if prop_slot < 8 {
-        BLOCKED_OBJ_FLAGS
-    } else {
-        BLOCKED_OBJ_FLAGS | oflags::HAS_OVERFLOW_SLOT_FLAGS
-    };
-    a.mov_imm64(MJ_SCR1, flag_mask as u64);
-    a.tst_w(MJ_SCR0, MJ_SCR1);
-    a.b_cond(Cond::Ne, slow);
-    if prop_slot < 8 {
-        a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_slot_flags_off);
-        a.mov_imm64(MJ_SCR1, 0xFu64 << (prop_slot * 4));
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, slow);
-    }
-}
-
-fn emit_clone_defined_prop_to_slot(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    dst: u32,
-    slow: Label,
-    lbl_stub_clone: Label,
-    this_prop: Option<usize>,
-) {
-    a.uxtb(MJ_SCR3, RET0);
-    a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-    let done = a.label();
-    if let Some(slot) = this_prop {
-        let plain = a.label();
-        a.b_cond(Cond::Ne, plain);
-        a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
-        a.slot_addr(ARG1, MJ_SLOTS, dst);
-        a.call_abs(
-            CALL_TMP,
-            super::abi::jit_read_array_reference as *const () as usize,
-        );
-        a.cbz(RET0, slow);
-        a.b(done);
-        a.bind(plain);
-    } else {
-        a.b_cond(Cond::Eq, slow);
-    }
-    let lbl_store = a.label();
-    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_store));
-    a.bl(lbl_stub_clone);
-    a.bind(lbl_store);
-    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-    a.bind(done);
 }
 
 fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {

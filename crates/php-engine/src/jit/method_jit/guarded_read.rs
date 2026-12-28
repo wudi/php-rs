@@ -9,11 +9,74 @@ use crate::jit::abi::jit_guarded_dim;
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
+/// Locate the first operation on each edge of a membership test. A
+/// negative guard can jump over an arbitrary miss handler to the read.
+/// Only conversions of the test itself may precede the branch.
+pub(super) struct Membership {
+    pub(super) branch: usize,
+    pub(super) hit: usize,
+    pub(super) miss: usize,
+}
+
+impl Membership {
+    pub(super) fn analyze(ops: &[Op], test: usize) -> Option<Self> {
+        let mut condition = ops.get(test)?.result;
+        if !matches!(condition, Operand::Tmp(_)) {
+            return None;
+        }
+        let mut inverted = false;
+        let mut at = test + 1;
+        while let Some(op) = ops.get(at)
+            && matches!(op.code, Opcode::Bool | Opcode::QmAssign | Opcode::BoolNot)
+            && op.op1 == condition
+            && matches!(op.result, Operand::Tmp(_))
+        {
+            inverted ^= op.code == Opcode::BoolNot;
+            condition = op.result;
+            at += 1;
+        }
+        let branch = ops.get(at)?;
+        if !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+            || branch.op1 != condition
+            || !branch.result.is_unused()
+            || branch.jmp as usize <= at + 1
+        {
+            return None;
+        }
+        let (hit, miss) = if (branch.code == Opcode::JmpNz) ^ inverted {
+            (branch.jmp as usize, at + 1)
+        } else {
+            (at + 1, branch.jmp as usize)
+        };
+        Some(Self {
+            branch: at,
+            hit,
+            miss,
+        })
+    }
+}
+
+/// Equal literal keys can have different pool indices. Keep string and
+/// integer keys distinct even when PHP would normalize them to one key.
+pub(super) fn same_key(literals: &[Zval], key: Operand, other: Operand) -> bool {
+    if key == other {
+        return matches!(key, Operand::Cv(_) | Operand::Const(_));
+    }
+    let (Operand::Const(x), Operand::Const(y)) = (key, other) else {
+        return false;
+    };
+    match (literals.get(x as usize), literals.get(y as usize)) {
+        (Some(Zval::Long(x)), Some(Zval::Long(y))) => x == y,
+        (Some(Zval::Str(x)), Some(Zval::Str(y))) => x.as_bytes() == y.as_bytes(),
+        _ => false,
+    }
+}
+
 pub(super) struct GuardedRead {
     array: Operand,
     key: Operand,
     test: u32,
-    condition: u32,
+    copies: Vec<u32>,
     value: u32,
     hit: Label,
     miss: Label,
@@ -39,35 +102,21 @@ impl GuardedRead {
         let Operand::Tmp(test_slot) = test.result else {
             return None;
         };
-        let mut branch_ip = ip + 1;
-        let mut condition = test.result;
-        let next = ops.get(branch_ip)?;
-        if matches!(next.code, Opcode::Bool | Opcode::QmAssign) && next.op1 == condition {
-            condition = next.result;
-            branch_ip += 1;
-        }
-        let Operand::Tmp(condition) = condition else {
-            return None;
-        };
-        let branch = ops.get(branch_ip)?;
-        let fetch = ops.get(branch_ip + 1)?;
-        if branch.code != Opcode::JmpZ
-            || branch.op1 != Operand::Tmp(condition)
-            || branch.jmp as usize <= branch_ip + 1
-            || fetch.code != Opcode::FetchDimR
+        let edges = Membership::analyze(ops, ip)?;
+        let fetch = ops.get(edges.hit)?;
+        if fetch.code != Opcode::FetchDimR
             || fetch.op1 != array
+            || !same_key(literals, key, fetch.op2)
         {
             return None;
         }
-        if key != fetch.op2 {
-            // Literal operands can occupy distinct entries in the pool.
-            let (Operand::Const(x), Operand::Const(y)) = (key, fetch.op2) else {
+        let mut copies = Vec::new();
+        for op in &ops[ip + 1..edges.branch] {
+            let Operand::Tmp(tmp) = op.result else {
                 return None;
             };
-            match (literals.get(x as usize)?, literals.get(y as usize)?) {
-                (Zval::Long(x), Zval::Long(y)) if x == y => {}
-                (Zval::Str(x), Zval::Str(y)) if x.as_bytes() == y.as_bytes() => {}
-                _ => return None,
+            if tmp != test_slot && !copies.contains(&tmp) {
+                copies.push(tmp);
             }
         }
         let Operand::Tmp(value) = fetch.result else {
@@ -77,10 +126,10 @@ impl GuardedRead {
             array,
             key,
             test: test_slot,
-            condition,
+            copies,
             value,
-            hit: *labels.get(branch_ip + 2)?,
-            miss: *labels.get(branch.jmp as usize)?,
+            hit: *labels.get(edges.hit + 1)?,
+            miss: *labels.get(edges.miss)?,
             isset: test.code == Opcode::IssetIsEmptyDimObj,
             charge_call: test.code == Opcode::DoFcall,
         })
@@ -89,10 +138,10 @@ impl GuardedRead {
     pub(super) fn emit(self, a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
         // The caller already guarded the test result. No owner may be
         // displaced by a skipped conversion or by the read itself.
-        if self.condition != self.test {
-            emit_guard_scalar_slot(a, abi, MJ_SLOTS, self.condition, fallback);
+        for &tmp in &self.copies {
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, tmp, fallback);
         }
-        if self.value != self.test && self.value != self.condition {
+        if self.value != self.test && !self.copies.contains(&self.value) {
             emit_guard_scalar_slot(a, abi, MJ_SLOTS, self.value, fallback);
         }
         emit_operand_ptr(a, self.array, ARG0);
@@ -108,19 +157,115 @@ impl GuardedRead {
         if self.charge_call {
             a.sub_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
         }
-        // Both boolean temporaries are consumed. A hit may have already
+        // The boolean temporaries are consumed. A hit may have already
         // reused one of their slots for the fetched value.
         if self.test != self.value {
             emit_store_undef(a, abi, MJ_SLOTS, self.test);
         }
-        if self.condition != self.test && self.condition != self.value {
-            emit_store_undef(a, abi, MJ_SLOTS, self.condition);
+        for &tmp in &self.copies {
+            if tmp != self.value {
+                emit_store_undef(a, abi, MJ_SLOTS, tmp);
+            }
         }
         a.cmp_imm(RET0, 1);
         a.b_cond(Cond::Eq, self.hit);
-        if self.test == self.value || self.condition == self.value {
+        if self.test == self.value || self.copies.contains(&self.value) {
             emit_store_undef(a, abi, MJ_SLOTS, self.value);
         }
         a.b(self.miss);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::ZArray;
+    use crate::jit::arch::{MJ_SAVE_BYTES, align_frame_size};
+    use crate::jit::memory::emit_code;
+    use crate::opcode::Operand::{Const, Cv, Tmp, Unused};
+    use crate::zval::ZRef;
+
+    #[test]
+    fn early_return_edges_keep_literals_distinct_and_reject_intervening_work() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let mut ops = [
+            Op::new(Opcode::IssetIsEmptyDimObj, Cv(0), Const(0), Tmp(1), 1),
+            Op::new(Opcode::JmpNz, Tmp(1), Unused, Unused, 1),
+            Op::new(Opcode::Return, Const(0), Unused, Unused, 1),
+            Op::new(Opcode::FetchDimR, Cv(0), Const(1), Tmp(1), 1),
+            Op::new(Opcode::Return, Tmp(1), Unused, Unused, 1),
+        ];
+        ops[1].jmp = 3;
+        let mut a = Assembler::new();
+        let labels = ops.each_ref().map(|_| a.label());
+        let analyze = |ops: &[Op], second: Zval| {
+            GuardedRead::analyze(ops, &[Zval::str("7"), second], &labels, 0, Cv(0), Const(0))
+        };
+        assert!(analyze(&ops, Zval::str("7")).is_some());
+        assert!(analyze(&ops, Zval::Long(7)).is_none());
+        assert!(analyze(&ops, Zval::str("07")).is_none());
+        ops[1].jmp = 1;
+        assert!(analyze(&ops, Zval::str("7")).is_none());
+        ops[1].jmp = 2;
+        assert!(analyze(&ops, Zval::str("7")).is_none());
+    }
+
+    #[test]
+    fn inverted_guard_commits_only_the_selected_edge_and_preserves_live_owners() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let mut ops = [
+            Op::new(Opcode::IssetIsEmptyDimObj, Cv(0), Cv(1), Tmp(2), 1),
+            Op::new(Opcode::BoolNot, Tmp(2), Unused, Tmp(3), 1),
+            Op::new(Opcode::QmAssign, Tmp(3), Unused, Tmp(4), 1),
+            Op::new(Opcode::JmpZ, Tmp(4), Unused, Unused, 1),
+            Op::new(Opcode::Return, Cv(1), Unused, Unused, 1),
+            Op::new(Opcode::FetchDimR, Cv(0), Cv(1), Tmp(3), 1),
+            Op::new(Opcode::Return, Tmp(3), Unused, Unused, 1),
+        ];
+        ops[3].jmp = 5;
+        let mut a = Assembler::new();
+        let frame = align_frame_size(MJ_SAVE_BYTES);
+        let labels = ops.each_ref().map(|_| a.label());
+        let fallback = a.label();
+        let read = GuardedRead::analyze(&ops, &[], &labels, 0, Cv(0), Cv(1)).unwrap();
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        read.emit(&mut a, ZvalAbi::get(), fallback);
+        for (edge, result) in [(fallback, 0), (labels[6], 1), (labels[4], 2)] {
+            a.bind(edge);
+            a.mov_imm64(RET0, result);
+            a.emit_func_epilogue(frame);
+        }
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the C entry takes five disjoint live slots and returns
+        // the chosen continuation. The caller supplies a scalar test slot.
+        let run: extern "C" fn(&mut [Zval; 5]) -> usize = unsafe { std::mem::transmute(entry) };
+        let array = ZArray::from_exact_values(
+            [Zval::Ref(ZRef::new(Zval::str("kept"))), Zval::Null].into_iter(),
+        );
+        let mut slots = [
+            Zval::arr(array),
+            Zval::Long(0),
+            Zval::Null,
+            Zval::Null,
+            Zval::Long(9),
+        ];
+        assert_eq!(run(&mut slots), 1);
+        assert!(matches!(&slots[3], Zval::Str(s) if s.as_bytes() == b"kept"));
+        assert!(slots[2].is_undef() && slots[4].is_undef());
+        assert_eq!(run(&mut slots), 0);
+        assert!(matches!(&slots[3], Zval::Str(s) if s.as_bytes() == b"kept"));
+        for key in [1, 99] {
+            slots[1] = Zval::Long(key);
+            slots[3] = Zval::Null;
+            assert_eq!(run(&mut slots), 2);
+            assert!(slots[2..].iter().all(Zval::is_undef));
+        }
+        slots[1] = Zval::Null;
+        slots[4] = Zval::Long(9);
+        assert_eq!(run(&mut slots), 0);
+        assert!(matches!(slots[4], Zval::Long(9)));
     }
 }
