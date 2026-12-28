@@ -4,6 +4,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -252,6 +253,10 @@ pub fn notify_freed(o: &crate::object::ZObject) {
         let Ok(registry) = maps.try_borrow() else {
             return;
         };
+        // A WeakReference alone also sets HAS_WEAK.
+        if registry.is_empty() {
+            return;
+        }
         let snapshot = live_map_snapshot(&registry);
         drop(registry);
         let mut dropped = Vec::new();
@@ -1259,48 +1264,57 @@ fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(false)
 }
 
-fn class_exists_kind(vm: &mut Vm, args: &CallArgs, kind: u8) -> Zval {
-    let n = vm.zval_to_bytes_silent(&arg(args, 0));
+/// Snapshot short names on the stack. An autoloader can inspect the
+/// original argument's refcount or change the variable it came from.
+fn class_name_arg<'a>(
+    vm: &Vm,
+    args: &CallArgs,
+    index: usize,
+    buffer: &'a mut [u8],
+) -> Cow<'a, [u8]> {
+    let value = arg(args, index);
+    if let Zval::Str(name) = &value
+        && let Some(bytes) = buffer.get_mut(..name.len())
+    {
+        bytes.copy_from_slice(name);
+        return Cow::Borrowed(bytes);
+    }
+    Cow::Owned(vm.zval_to_bytes_silent(&value))
+}
+
+fn class_exists_kind(
+    vm: &mut Vm,
+    args: &CallArgs,
+    accepts: impl FnOnce(&ClassEntry) -> bool,
+) -> Zval {
+    let mut buffer = [0; 128];
+    let name = class_name_arg(vm, args, 0, &mut buffer);
     let autoload = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let ce = if autoload {
-        vm.find_class(&n)
+        vm.find_class(&name)
     } else {
-        vm.find_class_noload(&n)
+        vm.find_class_noload(&name)
     };
-    Zval::Bool(match ce {
-        Some(c) => match kind {
-            0 => !c.is_interface() && !c.is_trait() && !c.is_enum() || (c.is_enum() && false),
-            1 => c.is_interface(),
-            2 => c.is_trait(),
-            _ => c.is_enum(),
-        },
-        None => false,
-    })
+    Zval::Bool(ce.as_deref().is_some_and(accepts))
 }
 
 fn class_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let n = vm.zval_to_bytes_silent(&arg(a, 0));
-    let autoload = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1));
-    let ce = if autoload {
-        vm.find_class(&n)
-    } else {
-        vm.find_class_noload(&n)
-    };
-    Zval::Bool(ce.is_some_and(|c| !c.is_interface() && !c.is_trait()))
+    class_exists_kind(vm, a, |c| !c.is_interface() && !c.is_trait())
 }
 fn interface_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    class_exists_kind(vm, a, 1)
+    class_exists_kind(vm, a, ClassEntry::is_interface)
 }
 fn trait_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    class_exists_kind(vm, a, 2)
+    class_exists_kind(vm, a, ClassEntry::is_trait)
 }
 fn enum_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    class_exists_kind(vm, a, 3)
+    class_exists_kind(vm, a, ClassEntry::is_enum)
 }
 
 fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
     let v = arg(args, 0);
-    let cname = vm.zval_to_bytes_silent(&arg(args, 1));
+    let mut buffer = [0; 128];
+    let cname = class_name_arg(vm, args, 1, &mut buffer);
     let allow_string = if has_arg(args, 2) {
         crate::vm::ops::truthy(&arg(args, 2))
     } else {

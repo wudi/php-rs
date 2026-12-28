@@ -365,12 +365,17 @@ fn array_merge_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// A pending call still owns both tables. Only a mutable temporary can
 /// receive replacements in place (array.c:4300).
 pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
-    if ArrayHandle::strong_count(first) == 1 && !first.is_immutable() {
-        if second.is_empty() {
+    replace_two(first, second, ArrayHandle::strong_count(first) == 1)
+}
+
+fn replace_two(first: &ArrayHandle, second: &ZArray, private: bool) -> Zval {
+    let len = second.len();
+    if private && !first.is_immutable() {
+        if len == 0 {
             return Zval::Arr(first.clone());
         }
         // No external bucket locations or displaced destructors can
-        // observe a partially updated table. Keep source references intact.
+        // observe a partially updated table.
         if first.has_only_scalars()
             && ArrayHandle::weak_count(first) == 0
             && !std::ptr::eq(&**first, second)
@@ -379,22 +384,53 @@ pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
             return Zval::Arr(first.clone());
         }
     }
-    let out = (**first).clone();
-    if !second.is_empty() {
-        replace_entries(&out, second);
+    // Even with an empty overlay, array_dup separates lone references
+    // and can rewind an exhausted internal pointer.
+    if len == 0 {
+        return Zval::arr((**first).clone());
     }
+    // Probe a single update while separating, so a new string key has
+    // room in the copied buckets and does not detach the index again.
+    // The original table still owns every displaced value.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if len == 1
+        && let Some(out) = second
+            .query_entry_at(0, |key, value| {
+                let mut out = first.clone();
+                out.try_set_shared_releasable(key.clone(), || dup_value(value), |_| true)
+                    .then_some(out)
+            })
+            .flatten()
+    {
+        return Zval::Arr(out);
+    }
+    // Inserting 0..n into an empty table sets the append index to n.
+    // The packed copier also applies zval_add_ref to lone references.
+    if second.is_packed() && first.is_empty() && second.used() == len {
+        return reindex_values(second, len);
+    }
+    let out = (**first).clone();
+    replace_entries(&out, second);
     Zval::arr(out)
 }
 
 fn replace_entries(out: &ZArray, source: &ZArray) {
-    source.for_each_entry(|k, v| drop(out.native_replace(k.clone(), v.clone())));
+    // hash_merge calls zval_add_ref, which unwraps a lone reference.
+    source.for_each_entry(|k, v| drop(out.native_replace(k.clone(), dup_value(v))));
 }
 
 pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let out = match args.copy_value(0) {
         Some(Zval::Arr(first)) => {
-            // array.c:4300 can reuse a mutable temporary. With no entries
-            // to replace, the frame and this local are its only owners.
+            // The frame and this local own a temporary between them.
+            if args.len() == 2
+                && let Some(Zval::Arr(second)) = args.deref_value(1)
+            {
+                return replace_two(&first, &second, ArrayHandle::strong_count(&first) == 2);
+            }
             if ArrayHandle::strong_count(&first) == 2
                 && !first.is_immutable()
                 && (1..args.len())
@@ -407,7 +443,7 @@ pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => (*arr(args, 0)).clone(),
     };
     // Only the destination changes. Read each source under one borrow and
-    // preserve numeric keys and reference wrappers when copying values.
+    // preserve numeric keys and shared references when copying values.
     for i in 1..args.len() {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
             replace_entries(&out, &a);

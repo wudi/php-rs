@@ -38,12 +38,13 @@ impl Backing {
         if ArrayHandle::strong_count(&a) == 2 {
             return Self::Array(a);
         }
-        // array_dup preserves packed holes but compacts a mixed table.
-        let mut copy = (*a).clone();
+        // array_dup retains the append index even on an empty input.
+        // Only a mixed table with holes needs a compaction pass.
+        let mut copy = ArrayHandle::new((*a).clone());
         if !copy.is_packed() && copy.len() != copy.used() {
-            copy.compact();
+            ArrayHandle::get_mut(&mut copy).unwrap().compact();
         }
-        Self::Array(ArrayHandle::new(copy))
+        Self::Array(copy)
     }
 }
 
@@ -730,22 +731,42 @@ pub(crate) fn try_fetch_array(
     // borrowed directly so the bucket result can go straight to foreach.
     let extra = o.extra.borrow();
     let d = array_data(&extra)?;
-    let slot = d.cursor.slot()?;
-    let advance = !*first;
-    // The cursor reader handles dense storage and holes under one borrow,
-    // retaining reference wrappers until foreach assigns the destination.
-    let (pos, entry) = match &d.backing {
-        Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
-        _ => fetch_view(o, d, slot.get(), advance, need_key)?,
+    let (Backing::Array(a), Cursor::Local(slot)) = (&d.backing, &d.cursor) else {
+        return fetch_registered(o, d, first, need_key);
     };
+    // Keep the direct result separate from the fallible view lookup.
+    let (pos, entry) = a.cursor_entry(slot.get(), !*first, need_key);
+    commit_fetch(slot, first, pos);
+    Some(entry)
+}
+
+/// Registering a view promotes both positions. The owner still reads
+/// its own array, while the view must validate its current registration.
+#[inline(never)]
+fn fetch_registered(
+    o: &ZObj,
+    d: &SplArrayData,
+    first: &mut bool,
+    need_key: bool,
+) -> Option<Option<(Zval, Zval)>> {
+    let slot = d.cursor.slot()?;
+    let (pos, entry) = match &d.backing {
+        Backing::Array(a) => a.cursor_entry(slot.get(), !*first, need_key),
+        _ => fetch_view(o, d, slot.get(), !*first, need_key)?,
+    };
+    commit_fetch(slot, first, pos);
+    Some(entry)
+}
+
+#[inline]
+fn commit_fetch(slot: &Cell<usize>, first: &mut bool, pos: usize) {
     // Rewind already positioned the first entry. A read may skip a
     // hole, but only an advance changes the object's shared cursor.
-    if advance {
-        slot.set(pos);
-    } else {
+    if *first {
         *first = false;
+    } else {
+        slot.set(pos);
     }
-    Some(entry)
 }
 
 /// A view needs a second native borrow and a live cursor registration.
@@ -1439,15 +1460,24 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = frame.num_args as usize;
     // An untouched store has no lazy owner to initialize, cursor to
     // retire or displaced value to release. Install it in one native borrow.
-    if nargs == 1
+    if matches!(nargs, 1 | 2)
         && with_data(o, |d| {
             if !matches!(d.backing, Backing::Empty) || d.flags != 0 || d.sorting != 0 {
                 return false;
             }
-            let [Zval::Arr(a)] = args.deref_prefix() else {
-                return false;
+            let (a, flags) = if nargs == 1 {
+                let [Zval::Arr(a)] = args.deref_prefix() else {
+                    return false;
+                };
+                (a, 0)
+            } else {
+                let [Zval::Arr(a), Zval::Long(flags)] = args.deref_prefix() else {
+                    return false;
+                };
+                (a, flags & !SPL_ARRAY_INT_MASK)
             };
             d.backing = Backing::from_argument(a);
+            d.flags = flags;
             true
         }) == Some(true)
     {
