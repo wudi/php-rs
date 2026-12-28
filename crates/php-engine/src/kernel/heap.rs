@@ -294,17 +294,6 @@ thread_local! {
     static RETIRED_CHUNKS: Cell<Option<RetiredChunks>> = const { Cell::new(None) };
 }
 
-/// Allocate and charge a slab in one TLS lookup.
-/// Returns `(ptr, bin, actual_cap, epoch)`.
-#[inline(always)]
-pub(crate) unsafe fn alloc_bytes_and_charge_slab(
-    size: usize,
-    packed: bool,
-    raw: bool,
-) -> (NonNull<u8>, u8, usize, u64) {
-    crate::mem::with_heap(|local| unsafe { alloc_charged_on(local, size, packed, raw) })
-}
-
 /// Use the current accounting state even if the source was created in a
 /// compiler pause or an earlier request.
 #[inline(always)]
@@ -359,7 +348,7 @@ pub(super) unsafe fn slab_accounting<T>(
 pub(crate) unsafe fn free_storage_and_unaccount_slab(
     ptr: NonNull<u8>,
     bin: u8,
-    cap: usize,
+    bytes: usize,
     free_info: Option<(u64, usize, bool)>,
 ) {
     if bin != LARGE_BIN {
@@ -383,24 +372,24 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
     // Pass the charge by value so an ordinary bin return need not spill a
     // ticket or preserve its fields across a call to the retired heap.
     let (epoch, size, raw) = free_info.unwrap_or_default();
-    unsafe { release_unpooled_buffer(ptr, bin, cap, epoch, size, raw) };
+    unsafe { release_unpooled_buffer(ptr, bin, bytes, epoch, size, raw) };
 }
 
-// SAFETY: ptr owns either a large allocation of the given aligned capacity
+// SAFETY: ptr owns either a large allocation of the requested byte size
 // or a slot in a retired chunk. The last retired free can destroy the chunk.
 #[cold]
 #[inline(never)]
 unsafe fn release_unpooled_buffer(
     ptr: NonNull<u8>,
     bin: u8,
-    cap: usize,
+    bytes: usize,
     epoch: u64,
     size: usize,
     raw: bool,
 ) {
     let address = ptr.as_ptr() as usize;
     if bin == LARGE_BIN {
-        unsafe { free_large(ptr, cap) };
+        unsafe { free_large(ptr, bytes.next_multiple_of(8)) };
     } else {
         free_retired_slot();
     }

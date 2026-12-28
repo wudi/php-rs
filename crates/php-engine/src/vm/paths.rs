@@ -1725,7 +1725,8 @@ impl Vm<'_> {
             d => vm.rd(fi, d),
         };
         if !compound && let Loc::Ptr(p) = &w.loc {
-            match p.kind(self) {
+            let mut kind = p.kind(self);
+            match kind {
                 Kind::Other => {
                     self.plain_error("Cannot use a scalar value as an array");
                     consume_tmp(self, op.op2);
@@ -1743,7 +1744,7 @@ impl Vm<'_> {
                         consume_tmp(self, data);
                         return;
                     }
-                    let was_false = p.kind(self) == Kind::False;
+                    let was_false = kind == Kind::False;
                     let promoted = ArrayHandle::new(crate::array::ZArray::new());
                     drop(p.replace(self, Zval::Arr(ArrayHandle::clone(&promoted))));
                     if was_false {
@@ -1760,14 +1761,16 @@ impl Vm<'_> {
                             return;
                         }
                     }
+                    // A deprecation handler may have replaced the container.
+                    kind = p.kind(self);
                 }
                 _ => {}
             }
-            if p.kind(self) == Kind::Array {
-                p.array_update(self, |array| {
+            if kind == Kind::Array {
+                let mut arr_guard = p.array_update(self, |array| {
                     ArrayHandle::make_mut(array);
+                    ArrayHandle::clone(array)
                 });
-                let mut arr_guard = p.array_read(self, ArrayHandle::clone);
                 let resolved_key = if matches!(op.op2, Operand::Unused) {
                     None
                 } else {
@@ -1944,83 +1947,67 @@ impl Vm<'_> {
         // The offset and RHS have been evaluated. Release the guard before
         // writing so a uniquely owned string can be changed in place.
         drop(held_str);
-        // `handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
-        // container is promoted to an array, which a typed property (or a
-        // reference held by one) may forbid
-        if let Loc::Ptr(p) = &w.loc
-            && matches!(p.kind(self), Kind::Null | Kind::False)
-            && self.promotion_forbidden(&w.keep, p)
-        {
-            return;
-        }
-        let p = match w.loc {
-            Loc::Ptr(p) => p,
-            Loc::Temp(Zval::Ref(r)) => {
-                // a magic `__get` returns a reference to the real container;
-                // the write goes through it (ZVAL_DEREF), not into a copy
-                let owner = ReferenceOwner::value(r);
-                let p = Slot::reference(&owner);
-                let r = if compound {
-                    self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
-                } else {
-                    self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
-                };
+        // Reclassify after reading both operands. Only promotion can change
+        // the kind again before dispatch. Keep temporary owners live through
+        // result publication, including references returned by __get.
+        let assign = |vm: &mut Self, p: Slot, keep: &[Keep]| {
+            let mut kind = p.kind(vm);
+            if matches!(kind, Kind::Null | Kind::False) {
+                // FETCH_DIM_WRITE applies to a plain write. ASSIGN_DIM_OP
+                // fetches the property read-write and promotes it directly.
+                if !compound && vm.promotion_forbidden(keep, &p) {
+                    return None;
+                }
+                if kind == Kind::False {
+                    vm.deprecated("Automatic conversion of false to array is deprecated");
+                }
+                drop(p.replace(vm, Zval::new_arr()));
+                kind = p.kind(vm);
+            }
+            if compound {
+                vm.assign_dim_op_at(p, kind, key, v, opcode_from_ext(op.ext))
+            } else {
+                vm.assign_dim_at(p, kind, key, v, !op.result.is_unused())
+            }
+        };
+        match w.loc {
+            Loc::Ptr(p) => {
+                let r = assign(self, p, &w.keep);
+                drop(w.keep);
                 if let Some(r) = r
                     && self.exception.is_none()
                 {
                     self.set(fi, op.result, r);
                 }
-                return;
             }
-            Loc::Temp(t) => {
-                // writes to a temporary still go through objects
-                let owner = TemporaryOwner::new(t);
-                let p = Slot::temporary(&owner);
-                let r = if compound {
-                    self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
-                } else {
-                    self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
-                };
-                if let Some(r) = r {
+            Loc::Temp(Zval::Ref(r)) => {
+                let owner = ReferenceOwner::value(r);
+                if let Some(r) = assign(self, Slot::reference(&owner), &[])
+                    && self.exception.is_none()
+                {
                     self.set(fi, op.result, r);
                 }
-                return;
             }
-            _ => return,
-        };
-        let r = if compound {
-            self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
-        } else {
-            self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
-        };
-        drop(w.keep);
-        if let Some(r) = r
-            && self.exception.is_none()
-        {
-            self.set(fi, op.result, r);
+            Loc::Temp(t) => {
+                let owner = TemporaryOwner::new(t);
+                if let Some(r) = assign(self, Slot::temporary(&owner), &[]) {
+                    self.set(fi, op.result, r);
+                }
+            }
+            _ => {}
         }
     }
 
     /// `assign_to_dim` on the container at `p`.
-    pub(crate) fn assign_dim_at(
+    fn assign_dim_at(
         &mut self,
-        p: impl Into<Slot>,
+        p: Slot,
+        kind: Kind,
         key: Option<Zval>,
         v: Zval,
         produce_result: bool,
     ) -> Option<Zval> {
-        let p = p.into();
-        match p.kind(self) {
-            Kind::Null => {
-                drop(p.replace(self, Zval::new_arr()));
-            }
-            Kind::False => {
-                self.deprecated("Automatic conversion of false to array is deprecated");
-                drop(p.replace(self, Zval::new_arr()));
-            }
-            _ => {}
-        }
-        match p.kind(self) {
+        match kind {
             Kind::Retired => None,
             Kind::Array => {
                 // SEPARATE_ARRAY precedes the offset conversion. A slow
@@ -2083,16 +2070,9 @@ impl Vm<'_> {
         v: Zval,
         produce_result: bool,
     ) -> Option<Zval> {
-        let self_ref = {
-            p.array_read(self, |array| match &v {
-                Zval::Ref(reference) => match &*reference.borrow() {
-                    Zval::Arr(value) => ArrayHandle::ptr_eq(array, value),
-                    _ => false,
-                },
-                _ => false,
-            })
-        }
-        .unwrap_or(false);
+        let self_ref = matches!(&v, Zval::Ref(reference) if p.array_read(self, |array| {
+            matches!(&*reference.borrow(), Zval::Arr(value) if ArrayHandle::ptr_eq(array, value))
+        }) == Some(true));
         let mut slot = p.replace(self, Zval::Undef).into_value();
         let Zval::Arr(rc) = &mut slot else {
             return None;
@@ -2213,23 +2193,13 @@ impl Vm<'_> {
 
     fn assign_dim_op_at(
         &mut self,
-        p: impl Into<Slot>,
+        p: Slot,
+        kind: Kind,
         key: Option<Zval>,
         v: Zval,
         code: Opcode,
     ) -> Option<Zval> {
-        let p = p.into();
-        match p.kind(self) {
-            Kind::Null => {
-                drop(p.replace(self, Zval::new_arr()));
-            }
-            Kind::False => {
-                self.deprecated("Automatic conversion of false to array is deprecated");
-                drop(p.replace(self, Zval::new_arr()));
-            }
-            _ => {}
-        }
-        match p.kind(self) {
+        match kind {
             Kind::Retired => None,
             Kind::Array => {
                 let k = match &key {

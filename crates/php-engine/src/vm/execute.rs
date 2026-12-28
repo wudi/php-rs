@@ -5465,6 +5465,87 @@ impl Vm<'_> {
         }
     }
 
+    /// Enter an already installed child without another interpreter dispatch.
+    /// NESTED frames use nested_ret. Ordinary calls deliver to ret_op and
+    /// leave the enclosing interpreter's result untouched.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn run_jit_child(&mut self, fi: usize) {
+        use crate::jit::MethodRunOutcome;
+
+        // Match the JIT's private MAX_MATERIALIZATION_DEPTH. The native
+        // recursion limit in finish_jit_dispatch bounds a different stack.
+        if self.frames.len() != fi + 1
+            || self.jit_materialization_depth >= 12
+            || !self.nested_ret.is_null()
+            || self.const_expr_loc.is_some()
+            || !self.can_omit_direct_call()
+        {
+            return;
+        }
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return;
+        }
+        let frame = &self.frames[fi];
+        let Some(oa) = &frame.oa else { return };
+        if oa.is_generator
+            || frame.func.returns_ref()
+            || frame.flags
+                & (fflags::NESTED
+                    | fflags::SHARED_SYMBOLS
+                    | fflags::ATTACHED
+                    | fflags::MAIN
+                    | fflags::EVAL
+                    | fflags::INCLUDE)
+                != 0
+            || !frame.calls.is_empty()
+        {
+            return;
+        }
+        let Some(entry) = oa
+            .jit()
+            .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))
+        else {
+            return;
+        };
+
+        // Keep the code alive if a slow opcode pops the frame. Match execute's
+        // depth through return cleanup, including reentrant destructors.
+        let oa = oa.clone();
+        let start = frame.ip as usize;
+        let mut countdown = crate::timer::POLL_INTERVAL;
+        self.depth += 1;
+        match oa
+            .jit()
+            .run_compiled_method(self, fi, entry, start, &mut countdown)
+        {
+            Some(MethodRunOutcome::Returned(output)) => {
+                if self.frames[fi].flags & fflags::CTOR != 0 {
+                    // NEW already published the object in the caller.
+                    drop(output.value);
+                    self.retire_compiled_frame(fi, (oa.num_slots - output.untouched) as usize);
+                    if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                        self.run_dtors_safe();
+                    }
+                } else {
+                    self.deliver_return(fi, fi, oa, output.untouched, output.value);
+                }
+            }
+            Some(MethodRunOutcome::ResumeAt(ip)) if self.frames.len() > fi => {
+                self.frames[fi].ip = ip as u32;
+                if countdown == 0 {
+                    self.timer_tick_at(true);
+                }
+            }
+            _ => {}
+        }
+        self.depth -= 1;
+    }
+
     // All framed bridges share call-tail fusion, event handling and unwind.
     #[cfg(all(
         not(target_os = "wasi"),
@@ -5484,7 +5565,12 @@ impl Vm<'_> {
                 if self.depth >= 24 {
                     return (0, 2);
                 }
-                self.execute(depth);
+                self.run_jit_child(depth);
+                // A side exit can leave the child or a deeper call live.
+                // Resume only those frames, at their published IPs.
+                if self.frames.len() > depth {
+                    self.execute(depth);
+                }
                 if self.frames.len() != depth {
                     return (0, 2);
                 }

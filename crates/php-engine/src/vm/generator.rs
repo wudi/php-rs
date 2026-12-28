@@ -2225,23 +2225,87 @@ impl Vm<'_> {
         }
     }
 
+    fn call_get_iterator(&mut self, receiver: &ZObj) -> Option<Zval> {
+        // Keep a PHP owner across the call, including materialization. Its
+        // release can register a GC root even on a frameless return.
+        let obj = Zval::Obj(receiver.clone());
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        {
+            use crate::func::acc;
+            use crate::jit::FramelessCallOutcome;
+            let ce = receiver.ce();
+            #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+            let observed = !self.can_skip_dispatch_for_coverage();
+            #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+            let observed = false;
+            if !ce.has_internal_handlers
+                && let Some(func) = ce.find_method(b"getiterator")
+                && let Some(oa) = func.op_array()
+                && func.scope == Some(ce.id)
+                && func.flags
+                    & (acc::PPP_MASK
+                        | acc::STATIC
+                        | acc::CHANGED
+                        | acc::ABSTRACT
+                        | acc::DEPRECATED
+                        | acc::NODISCARD
+                        | acc::RETURN_REFERENCE
+                        | acc::CLOSURE)
+                    == acc::PUBLIC
+                && func.params.is_empty()
+                && func.hook.is_none()
+                && !oa.is_generator
+                && oa.auto_globals.is_empty()
+                && ce
+                    .parent
+                    .as_ref()
+                    .is_none_or(|p| p.find_method(b"getiterator").is_none())
+                && !observed
+                && self.const_expr_loc.is_none()
+                && self.direct_call_context()
+                && self.can_omit_prefix_frame()
+                && crate::jit::enabled()
+            {
+                match oa.jit().try_call_frameless_args(
+                    self,
+                    func,
+                    oa,
+                    Some(ce.clone()),
+                    Some(receiver),
+                    0,
+                    [],
+                ) {
+                    FramelessCallOutcome::Returned(value) => return Some(value),
+                    FramelessCallOutcome::Unwound => return None,
+                    FramelessCallOutcome::Skipped([]) => {}
+                }
+            }
+        }
+        self.call_method_by_name(&obj, b"getiterator", vec![])
+    }
+
     /// Resolve IteratorAggregate chains to an Iterator object.
     pub fn get_iterator(&mut self, o: &ZObj) -> Option<ZObj> {
         let mut cur = o.clone();
         let mut guard = 0;
         loop {
-            if cur.ce().is_subclass_of_name(b"iterator")
-                || Self::is_generator(&cur)
-                || crate::builtins::classes::has_native_iterator(&cur)
-            {
+            if cur.ce().is_subclass_of_name(b"iterator") || Self::is_generator(&cur) {
                 return Some(cur);
             }
-            if crate::builtins::datetime::uses_native_period_iterator(&cur) {
-                return crate::builtins::datetime::native_period_iterator(self, cur);
+            // This flag includes inherited handlers on user subclasses.
+            if cur.ce().has_internal_handlers {
+                if crate::builtins::classes::has_native_iterator(&cur) {
+                    return Some(cur);
+                }
+                if crate::builtins::datetime::uses_native_period_iterator(&cur) {
+                    return crate::builtins::datetime::native_period_iterator(self, cur);
+                }
             }
             if cur.ce().is_subclass_of_name(b"iteratoraggregate") {
-                let r =
-                    self.call_method_by_name(&Zval::Obj(cur.clone()), b"getiterator", vec![])?;
+                let r = self.call_get_iterator(&cur)?;
                 match r {
                     Zval::Obj(n) if n.ce().is_subclass_of_name(b"traversable") => {
                         cur = n;

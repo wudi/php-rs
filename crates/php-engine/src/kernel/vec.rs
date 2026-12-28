@@ -17,8 +17,8 @@ use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
 use super::heap::{
-    LARGE_BIN, alloc_bytes_and_charge_slab, alloc_charged_on, alloc_storage_from, free_bytes,
-    free_storage_and_unaccount_slab, slab_accounting,
+    LARGE_BIN, alloc_charged_on, alloc_storage_from, free_bytes, free_storage_and_unaccount_slab,
+    slab_accounting,
 };
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
@@ -47,10 +47,10 @@ const STACK_BIN: u8 = 0xFD;
 const MIN_PACKED_BYTES: usize = 8 * size_of::<crate::array_storage::ArraySlot<Zval>>();
 
 #[inline(never)]
-fn first_packed_slab(raw: bool) -> (NonNull<u8>, u64) {
+fn first_packed_slab(heap: &crate::mem::HeapAccounting) -> (NonNull<u8>, u64) {
     // SAFETY: the packed slots fit the slab alignment and size limits.
     const { assert!(MIN_PACKED_BYTES <= super::heap::MAX_SMALL_SIZE) };
-    let (ptr, _, _, epoch) = unsafe { alloc_bytes_and_charge_slab(MIN_PACKED_BYTES, true, raw) };
+    let (ptr, _, _, epoch) = unsafe { alloc_charged_on(heap, MIN_PACKED_BYTES, true, true) };
     (ptr, epoch)
 }
 
@@ -63,8 +63,12 @@ fn first_buffer(
     source: Option<&crate::mem::HeapAccounting>,
 ) -> (NonNull<u8>, u8, SlabAllocation) {
     let raw = crate::mem::take_slab_raw();
-    let (ptr, bin, epoch) = if source.is_none() && packed && bytes == MIN_PACKED_BYTES {
-        let (ptr, epoch) = first_packed_slab(raw);
+    let (ptr, bin, epoch) = if packed && bytes == MIN_PACKED_BYTES {
+        // Copies can use the same constant bin and charge as new arrays.
+        let (ptr, epoch) = match source {
+            Some(heap) => first_packed_slab(heap),
+            None => crate::mem::with_heap(first_packed_slab),
+        };
         (
             ptr,
             super::heap::size_to_bin(MIN_PACKED_BYTES).unwrap(),
@@ -921,7 +925,7 @@ macro_rules! take_slot_owner {
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let owners = reset_stack_prefix(slots);
     if !owners.is_empty() {
-        reset_stack_owners(owners);
+        reset_stack_owners(owners, None);
     }
 }
 
@@ -974,9 +978,11 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
 }
 
 /// Start at the first owner and guard the entire remaining suffix. Aliases
-/// may become final owners as earlier slots are destroyed.
+/// may become final owners as earlier slots are destroyed. Share the
+/// guarded loop with frame release, keeping its reservation until the
+/// last owner has been cleared even if a destructor unwinds.
 #[inline(never)]
-fn reset_stack_owners(slots: &mut [Zval]) {
+fn reset_stack_owners(slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
     reset_slot_owners::<true>(slots, |_, _| {});
 }
 
@@ -1108,7 +1114,7 @@ unsafe fn release_partial_stack_frame(ptr: NonNull<Zval>, start: usize, end: usi
 /// SAFETY: ptr owns cap stack slots with a live prefix of len values.
 #[inline(never)]
 unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags: u8) {
-    if len != cap && flags & FLAG_UNDEF_TAIL == 0 {
+    if flags & FLAG_UNDEF_TAIL == 0 && len != cap {
         // SAFETY: only the prefix is initialized after a move.
         unsafe { release_partial_stack_frame(ptr, 0, len, cap) };
         return;
@@ -1118,15 +1124,8 @@ unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags:
     let owners = reset_stack_prefix(live);
     let reservation = StackFreeGuard { ptr, cap };
     if !owners.is_empty() {
-        release_stack_owners(owners, reservation);
+        reset_stack_owners(owners, Some(reservation));
     }
-}
-
-/// Transfer the reservation with the live suffix. Only this path needs
-/// to preserve the stack address and capacity across destructor calls.
-#[inline(never)]
-fn release_stack_owners(owners: &mut [Zval], _reservation: StackFreeGuard) {
-    reset_slot_owners::<true>(owners, |_, _| {});
 }
 
 impl<T> Drop for KernelVec<T> {
@@ -1205,7 +1204,7 @@ impl<T> Drop for HeapBacking<'_, T> {
 #[inline(never)]
 unsafe fn release_buffer(ptr: NonNull<u8>, bin: u8, bytes: usize, ticket: &SlabAllocation) {
     let free_info = ticket.unpack_free(ptr.as_ptr() as usize, bytes);
-    unsafe { free_storage_and_unaccount_slab(ptr, bin, bytes.next_multiple_of(8), free_info) };
+    unsafe { free_storage_and_unaccount_slab(ptr, bin, bytes, free_info) };
 }
 
 impl<T> Deref for KernelVec<T> {
