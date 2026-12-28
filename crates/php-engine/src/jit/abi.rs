@@ -5285,7 +5285,8 @@ impl FirstFetch {
 
     #[inline]
     fn fetch(&self, vm: &mut Vm<'_>, fi: usize) -> bool {
-        let hit = fetch_framed::<true>(vm, fi, self.iter, self.dst, self.key, self.temporary) == 0;
+        let hit =
+            fetch_framed::<true, false>(vm, fi, self.iter, self.dst, self.key, self.temporary) == 0;
         #[cfg(test)]
         if hit {
             super::TEST_FIRST_FETCHES.set(super::TEST_FIRST_FETCHES.get() + 1);
@@ -5306,7 +5307,32 @@ pub(crate) extern "C" fn jit_fe_fetch_r<const CHECK_LEAF: bool>(
     key_tmp: u32, // `u32::MAX` if key unused
     dst_is_tmp: usize,
 ) -> usize {
-    let result = fetch_framed::<false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0);
+    let result = fetch_framed::<false, false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0);
+    if CHECK_LEAF && result == 0 && !leaf_context_available(vm) {
+        return 3;
+    }
+    result
+}
+
+/// FE_FETCH_R followed by a key assignment into a distinct CV. The
+/// temporary stays Undef throughout. Validate both destinations before
+/// advancing and exclude callback-backed cursors from this fused step.
+pub(super) extern "C" fn jit_fe_fetch_pair<const CHECK_LEAF: bool>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    iter: u32,
+    dst: u32,
+    key_tmp: u32,
+    key_cv: u32,
+) -> usize {
+    if !vm.frames[fi].slots[key_tmp as usize].is_undef() {
+        return 2;
+    }
+    let result = fetch_framed::<false, true>(vm, fi, iter, dst, key_cv, false);
+    #[cfg(test)]
+    if result == 0 {
+        super::TEST_PAIR_FETCHES.set(super::TEST_PAIR_FETCHES.get() + 1);
+    }
     if CHECK_LEAF && result == 0 && !leaf_context_available(vm) {
         return 3;
     }
@@ -5330,7 +5356,7 @@ impl FetchList {
 pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &FetchList) -> usize {
     use crate::vm::execute::slot_is_safe_overwrite;
     let f = &plan.fetch;
-    let result = fetch_framed::<false>(vm, fi, f.iter, f.dst, f.key, true);
+    let result = fetch_framed::<false, false>(vm, fi, f.iter, f.dst, f.key, true);
     if result != 0
         || vm.jit_has_pending_events()
         || vm.timer.armed()
@@ -5365,21 +5391,20 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
 /// A fused first step must not run PHP or commit an exhausted SPL cursor.
 /// The ordinary FETCH entry remains available on every miss.
 #[inline(always)]
-fn fetch_framed<const INITIAL: bool>(
+fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     vm: &mut Vm<'_>,
     fi: usize,
     iter_tmp: u32,
     dst: u32,
-    key_tmp: u32,
+    key_slot: u32,
     dst_is_tmp: bool,
 ) -> usize {
     let frame = &mut vm.frames[fi];
     if !crate::vm::execute::can_release_slot(&frame.slots[dst as usize]) {
         return 2;
     }
-    if key_tmp != u32::MAX
-        && !crate::vm::execute::slot_is_safe_overwrite(&frame.slots[key_tmp as usize])
-    {
+    let keyed = BIND_KEY || key_slot != u32::MAX;
+    if keyed && !crate::vm::execute::slot_is_safe_overwrite(&frame.slots[key_slot as usize]) {
         return 2;
     }
     let Some(cold) = frame.cold.as_deref_mut() else {
@@ -5398,13 +5423,13 @@ fn fetch_framed<const INITIAL: bool>(
     };
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
-            let Some((next, key, value)) = arr.next_valid_entry(*pos, key_tmp != u32::MAX) else {
+            let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
             *pos = next;
             frame.slots[dst as usize] = fetched(value);
-            if key_tmp != u32::MAX {
-                frame.slots[key_tmp as usize] = key;
+            if keyed {
+                frame.slots[key_slot as usize] = key;
             }
             0
         }
@@ -5417,9 +5442,7 @@ fn fetch_framed<const INITIAL: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            if let Some(entry) =
-                crate::builtins::spl_array::try_fetch_array(obj, first, key_tmp != u32::MAX)
-            {
+            if let Some(entry) = crate::builtins::spl_array::try_fetch_array(obj, first, keyed) {
                 let Some((key, value)) = entry else {
                     if INITIAL {
                         *first = true;
@@ -5427,14 +5450,14 @@ fn fetch_framed<const INITIAL: bool>(
                     return 1;
                 };
                 frame.slots[dst as usize] = fetched(value);
-                if key_tmp != u32::MAX {
-                    frame.slots[key_tmp as usize] = key;
+                if keyed {
+                    frame.slots[key_slot as usize] = key;
                 }
                 return 0;
             }
             // A non-array backing store may run PHP. Keep the cursor
-            // untouched for the interpreter when destructuring its rows.
-            if INITIAL || dst_is_tmp {
+            // untouched if a callback could invalidate a destination guard.
+            if INITIAL || BIND_KEY || dst_is_tmp {
                 return 2;
             }
             let obj = obj.clone();
@@ -5457,8 +5480,8 @@ fn fetch_framed<const INITIAL: bool>(
             };
             let frame = &mut vm.frames[fi];
             frame.slots[dst as usize] = fetched(value);
-            if key_tmp != u32::MAX {
-                frame.slots[key_tmp as usize] = key.to_zval();
+            if keyed {
+                frame.slots[key_slot as usize] = key.to_zval();
             }
             0
         }

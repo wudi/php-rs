@@ -110,6 +110,7 @@ thread_local! {
     static TEST_SEND_RUNS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static TEST_PAIR_FETCHES: Cell<usize> = const { Cell::new(0) };
     static TEST_FIRST_FETCHES: Cell<usize> = const { Cell::new(0) };
     static TEST_ARRAY_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_ARRAY_PREFIXES: Cell<usize> = const { Cell::new(0) };
@@ -3661,6 +3662,7 @@ mod tests {
     #[test]
     fn framed_reset_fetches_first_key_and_value_once() {
         let before = super::TEST_FIRST_FETCHES.get();
+        let pairs = super::TEST_PAIR_FETCHES.get();
         let out = eval_php(
             r#"<?php
             function walk($rows) {
@@ -3678,6 +3680,7 @@ mod tests {
         );
         assert_eq!(out, "13:0:13");
         assert!(super::TEST_FIRST_FETCHES.get() - before > 100);
+        assert!(super::TEST_PAIR_FETCHES.get() - pairs > 100);
     }
 
     #[test]

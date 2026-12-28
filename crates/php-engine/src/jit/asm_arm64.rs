@@ -159,7 +159,7 @@ struct Fixup {
 /// This keeps resume offsets and branch targets independent of placement.
 pub(crate) struct Code {
     bytes: Vec<u8>,
-    calls: Vec<(usize, usize)>,
+    calls: Vec<(usize, usize, bool)>,
 }
 
 fn encode_bl(pc: usize, target: usize) -> Option<u32> {
@@ -176,7 +176,7 @@ impl Code {
 
     pub(super) fn link(mut self, base: usize) -> Option<Vec<u8>> {
         let mut veneers = std::collections::HashMap::new();
-        for (offset, target) in self.calls {
+        for (offset, target, link) in self.calls {
             let pc = base + offset;
             let bl = if let Some(bl) = encode_bl(pc, target) {
                 bl
@@ -195,7 +195,10 @@ impl Code {
                 });
                 encode_bl(pc, veneer)?
             };
-            self.bytes[offset..offset + 4].copy_from_slice(&bl.to_le_bytes());
+            // B and BL have identical displacement fields. A tail branch
+            // passes the original caller's LR through the same BR veneer.
+            let branch = if link { bl } else { bl & !(1 << 31) };
+            self.bytes[offset..offset + 4].copy_from_slice(&branch.to_le_bytes());
         }
         Some(self.bytes)
     }
@@ -205,7 +208,7 @@ pub(crate) struct Assembler {
     #[cfg(feature = "jit-profile")]
     pub(super) profile: super::profile::Map,
     code: Vec<u32>,
-    calls: Vec<(usize, usize)>,
+    calls: Vec<(usize, usize, bool)>,
     labels: Vec<Target>,
     fixups: Vec<Fixup>,
     byte_comparison: Option<Label>,
@@ -476,12 +479,18 @@ impl Assembler {
     /// Call an absolute function pointer via scratch register `tmp` (usually `X16`).
     pub(crate) fn call_abs(&mut self, tmp: Reg, addr: usize) {
         if tmp == Reg::X16 {
-            self.calls.push((self.code.len() * 4, addr));
+            self.calls.push((self.code.len() * 4, addr, true));
             self.emit(0);
         } else {
             self.mov_imm64(tmp, addr as u64);
             self.blr(tmp);
         }
+    }
+
+    /// Return directly from a helper with the caller's SP and link register.
+    pub(super) fn tail_call_abs(&mut self, addr: usize) {
+        self.calls.push((self.code.len() * 4, addr, false));
+        self.emit(0);
     }
 
     // ---- Moves & Immediates ------------------------------------------------
@@ -1287,6 +1296,22 @@ mod tests {
         assert_eq!(encode_bl(pc, pc - (1 << 27) - 4), None);
         assert_eq!(encode_bl(pc, pc + (1 << 27)), None);
         assert_eq!(encode_bl(pc, pc + 2), None);
+    }
+
+    #[test]
+    fn tail_branches_preserve_the_callers_link_even_through_a_veneer() {
+        let mut a = Assembler::new();
+        let base = 0x2000_0000;
+        let far = 0x1_4000_0000;
+        a.tail_call_abs(base - 4);
+        a.tail_call_abs(far);
+        a.call_abs(Reg::X16, far);
+        let linked = a.finish().unwrap().link(base).unwrap();
+        let word = |i: usize| u32::from_le_bytes(linked[i..i + 4].try_into().unwrap());
+        assert_eq!(word(0), 0x17ff_ffff);
+        assert_eq!(word(4), 0x1400_0003);
+        assert_eq!(word(8), 0x9400_0002);
+        assert_eq!(word(20), 0xd61f_0200);
     }
 
     #[test]

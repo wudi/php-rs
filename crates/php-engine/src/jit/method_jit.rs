@@ -2208,11 +2208,19 @@ fn emit_method_code(
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                    emit_guard_plain_value(&mut a, abi, literals, op.op2, slow);
                     if let Operand::Tmp(res) = op.result
                         && op.op2 != Operand::Tmp(res)
                     {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, res, slow);
+                    }
+                    // Keep the checked pair live until both guards succeed.
+                    // A reference destination still needs the original source.
+                    if let Operand::Cv(src) | Operand::Tmp(src) = op.op2 {
+                        a.ldp_slot(RET0, RET1, MJ_SLOTS, src, MJ_SCR3);
+                        a.uxtb(MJ_SCR3, RET0);
+                        a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(slow));
+                    } else {
+                        emit_guard_plain_value(&mut a, abi, literals, op.op2, slow);
                     }
                     if op.op2 != op.op1 {
                         let lbl_not_safe = if op.result.is_unused() {
@@ -2221,32 +2229,35 @@ fn emit_method_code(
                             slow
                         };
                         let lbl_assign_done = a.label();
-                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                        a.ldrb_slot(MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR2, abi.tag_ref as u16);
                         a.b_cond(Cond::Eq, lbl_not_safe);
-                        emit_read_owned_value(
-                            &mut a,
-                            abi,
-                            literals,
-                            op.op2,
-                            RET0,
-                            RET1,
-                            lbl_stub_clone,
-                        );
+                        match op.op2 {
+                            Operand::Cv(_) => emit_retain_plain(&mut a, abi, plain_tag_mask(abi)),
+                            Operand::Tmp(src) => emit_store_undef(&mut a, abi, MJ_SLOTS, src),
+                            _ => emit_read_owned_value(
+                                &mut a,
+                                abi,
+                                literals,
+                                op.op2,
+                                RET0,
+                                RET1,
+                                lbl_stub_clone,
+                            ),
+                        }
                         if let Operand::Tmp(res) = op.result {
-                            // Write result Tmp first, then clone `(RET0, RET1)` if non-scalar for `dst`.
                             a.stp_slot(RET0, RET1, MJ_SLOTS, res, MJ_SCR3);
-                            let lbl_skip_clone = a.label();
-                            // Use MJ_SCR3 (never aliases RET0 on ARM64 or x86_64).
-                            a.uxtb(MJ_SCR3, RET0);
-                            a.branch_tag(
-                                MJ_SCR3,
-                                abi.scalar_tag_mask,
-                                MJ_SCR1,
-                                InMask(lbl_skip_clone),
-                            );
-                            a.bl(lbl_stub_clone);
-                            a.bind(lbl_skip_clone);
+                            // Literal guards permit values beyond the plain
+                            // mask. Keep their general clone path.
+                            if matches!(op.op2, Operand::Const(_)) {
+                                let skip = a.label();
+                                a.uxtb(MJ_SCR3, RET0);
+                                a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR1, InMask(skip));
+                                a.bl(lbl_stub_clone);
+                                a.bind(skip);
+                            } else {
+                                emit_retain_plain(&mut a, abi, plain_tag_mask(abi));
+                            }
                         }
                         emit_overwrite_slot_and_drop(
                             &mut a,
@@ -4402,10 +4413,14 @@ fn emit_method_code(
                         }
                     } else {
                         let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                        let key_tmp = match op.result {
-                            Operand::Tmp(k) => k,
-                            _ => u32::MAX,
-                        };
+                        let assignment = fe_key_assignment(ops, ip);
+                        let pair = assignment.filter(|&(key, cv)| {
+                            matches!(op.op2, Operand::Cv(_))
+                                && key != iter
+                                && key != dst
+                                && key != cv
+                                && cv != iter
+                        });
                         a.mov(ARG0, MJ_VM);
                         load_fi_or_depth(&mut a, ARG1);
                         if let Operand::Tmp(row) = op.op2
@@ -4433,35 +4448,60 @@ fn emit_method_code(
                         } else {
                             a.mov_imm64(ARG2, iter as u64);
                             a.mov_imm64(ARG3, dst as u64);
-                            a.mov_imm64(ARG4, key_tmp as u64);
-                            a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                            // A native key transfer only moves a value and can
-                            // release a non-final string. It cannot allocate,
-                            // call PHP or change the stack between the guards.
-                            let next = ip + 1 + usize::from(fe_key_assignment(ops, ip).is_some());
-                            if ops
+                            let next = ip + 1 + usize::from(assignment.is_some());
+                            let check_leaf = ops
                                 .get(next)
                                 .is_some_and(|op| op.code == Opcode::InitMethodCall)
                                 && inlined_leaf_calls
                                     .get(&next)
-                                    .is_some_and(|leaf| leaf.max_slots <= 128)
-                            {
-                                checked_leaf = Some((next, a.label()));
-                                a.call_abs(CALL_TMP, jit_fe_fetch_r::<true> as *const () as usize);
-                                // FETCH committed. A guard miss must never
-                                // fetch the next element a second time.
-                                a.cmp_imm(RET0, 3);
-                                a.b_cond(Cond::Eq, op_labels[ip + 1]);
+                                    .is_some_and(|leaf| leaf.max_slots <= 128);
+                            let helper = if let Some((key, cv)) = pair {
+                                a.mov_imm64(ARG4, key as u64);
+                                a.mov_imm64(ARG5, cv as u64);
+                                if check_leaf {
+                                    super::abi::jit_fe_fetch_pair::<true> as *const ()
+                                } else {
+                                    super::abi::jit_fe_fetch_pair::<false> as *const ()
+                                }
                             } else {
-                                a.call_abs(CALL_TMP, jit_fe_fetch_r::<false> as *const () as usize);
+                                let key = match op.result {
+                                    Operand::Tmp(k) => k,
+                                    _ => u32::MAX,
+                                };
+                                a.mov_imm64(ARG4, key as u64);
+                                a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
+                                if check_leaf {
+                                    jit_fe_fetch_r::<true> as *const ()
+                                } else {
+                                    jit_fe_fetch_r::<false> as *const ()
+                                }
+                            };
+                            a.call_abs(CALL_TMP, helper as usize);
+                            if check_leaf {
+                                checked_leaf = Some((next, a.label()));
+                            }
+                            if pair.is_some() {
+                                // The hot edge has committed both writes. A
+                                // leaf miss resumes after them with its guard.
+                                let bound =
+                                    checked_leaf.map_or(op_labels[next], |(_, label)| label);
+                                a.cbz(RET0, bound);
+                            }
+                            if check_leaf {
+                                a.cmp_imm(RET0, 3);
+                                a.b_cond(Cond::Eq, op_labels[ip + 1 + usize::from(pair.is_some())]);
                             }
                         }
-                        a.cmp_imm(RET0, 2);
-                        a.b_cond(Cond::Eq, slow);
                         a.cmp_imm(RET0, 1);
                         a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                        let checked = checked_leaf.map(|(_, label)| label);
-                        emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, checked);
+                        if pair.is_some() {
+                            a.b(slow);
+                        } else {
+                            a.cmp_imm(RET0, 2);
+                            a.b_cond(Cond::Eq, slow);
+                            let checked = checked_leaf.map(|(_, label)| label);
+                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, checked);
+                        }
                     }
                 } else {
                     emit_op_slow(
@@ -5760,8 +5800,12 @@ fn emit_method_code(
     if mode.is_frameless() && has_native_calls {
         #[cfg(feature = "jit-profile")]
         a.region("slow", None);
-        a.mov(ARG0, MJ_VM);
+        // AArch64 keeps the child status in X0 until recovery.
+        #[cfg(target_arch = "aarch64")]
+        a.mov(ARG1, RET0);
+        #[cfg(target_arch = "x86_64")]
         a.ldr(ARG1, SP, OFF_ARGV + 8);
+        a.mov(ARG0, MJ_VM);
         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
         a.add_imm(ARG3, SP, OFF_FL_LINK as u16);
         a.ldr(ARG4, SP, OFF_CALLEE_SLOTS);
@@ -5847,8 +5891,7 @@ fn emit_method_code(
             a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
             a.bind(lbl_fe_skip);
         }
-        // Inline ultra-fast slot reset loop (skips Undef, resets scalars, inline-drops Str;
-        // falls back to `jit_reset_frameless_slots` ONLY if an Obj/Arr/Ref remains!).
+        // Retire shared owners inline before handing any complex suffix to the VM.
         emit_frameless_slot_cleanup(
             &mut a,
             abi,
@@ -5995,80 +6038,90 @@ fn emit_refcount_stubs(
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
 ) {
-    a.bind(lbl_stub_clone);
-    #[cfg(feature = "jit-profile")]
-    a.region("retain", None);
-    {
-        let lbl_inc_rc = a.label();
-        let lbl_c_clone = a.label();
-        let lbl_ret = a.label();
-        a.uxtb(MJ_SCR3, RET0);
-        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-        let lbl_not_str = a.label();
-        a.b_cond(Cond::Hs, lbl_not_str);
-        a.tbnz(MJ_SCR3, 2, lbl_ret);
-        a.b(lbl_inc_rc);
-        a.bind(lbl_not_str);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
-        a.b_cond(Cond::Eq, lbl_inc_rc);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, lbl_c_clone);
-        a.bind(lbl_inc_rc);
-        a.ldr(MJ_SCR4, RET1, 0);
-        a.add_imm(MJ_SCR4, MJ_SCR4, 1);
-        a.str(MJ_SCR4, RET1, 0);
-        a.bind(lbl_ret);
-        a.ret();
-        a.bind(lbl_c_clone);
-        emit_stub_call_c_two_ret(a, jit_zval_clone_raw as *const () as usize);
-        a.ret();
-    }
-
-    a.bind(lbl_stub_drop);
-    #[cfg(feature = "jit-profile")]
-    a.region("release", None);
-    {
-        let lbl_dec_rc = a.label();
-        let lbl_c_drop = a.label();
-        let lbl_ret = a.label();
-        a.uxtb(MJ_SCR0, ARG0);
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        let lbl_not_str = a.label();
-        a.b_cond(Cond::Hs, lbl_not_str);
-        a.tbnz(MJ_SCR0, 2, lbl_ret);
-        a.b(lbl_dec_rc);
-        a.bind(lbl_not_str);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-        a.b_cond(Cond::Eq, lbl_dec_rc);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, lbl_c_drop);
-        a.ldr_w(MJ_SCR1, ARG1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-        a.cbz_w(MJ_SCR1, lbl_c_drop);
-        a.bind(lbl_dec_rc);
-        a.ldr(MJ_SCR1, ARG1, 0);
-        a.cmp_imm(MJ_SCR1, 1);
-        a.b_cond(Cond::Eq, lbl_c_drop);
-        a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
-        a.str(MJ_SCR1, ARG1, 0);
-        a.bind(lbl_ret);
-        a.mov_imm64(RET0, 0);
-        a.ret();
-        a.bind(lbl_c_drop);
-        a.mov(ARG2, MJ_VM);
-        let drop_fn = if frameless {
-            jit_zval_drop_raw_frameless as *const () as usize
+    // Counted strings fall straight through to the update. Test only the
+    // tag byte, since other bits in the first word can be scalar padding.
+    for (entry, release) in [(lbl_stub_clone, false), (lbl_stub_drop, true)] {
+        a.bind(entry);
+        #[cfg(feature = "jit-profile")]
+        a.region(if release { "release" } else { "retain" }, None);
+        let (word, owner) = if release { (ARG0, ARG1) } else { (RET0, RET1) };
+        let other = a.label();
+        let update = a.label();
+        let done = a.label();
+        let bridge = a.label();
+        #[cfg(target_arch = "aarch64")]
+        {
+            debug_assert_eq!(abi.str_tag_limit, 16);
+            let encoded = a.and_immediate(MJ_SCR3, word, 0xf0);
+            debug_assert!(encoded);
+            a.cbnz_w(MJ_SCR3, other);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            a.uxtb(MJ_SCR3, word);
+            a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+            a.b_cond(Cond::Hs, other);
+        }
+        a.tbnz(word, 2, done);
+        a.bind(update);
+        a.ldr(MJ_SCR4, owner, 0);
+        if release {
+            // Never publish a zero count. Final release still belongs to
+            // the VM, with the original words and reference count intact.
+            a.subs_imm(MJ_SCR4, MJ_SCR4, 1);
+            a.b_cond(Cond::Eq, bridge);
         } else {
-            jit_zval_drop_raw_framed as *const () as usize
-        };
-        emit_stub_call_c_void(a, drop_fn);
+            a.add_imm(MJ_SCR4, MJ_SCR4, 1);
+        }
+        a.str(MJ_SCR4, owner, 0);
+        a.bind(done);
+        if release {
+            a.mov_imm64(RET0, 0);
+        }
         a.ret();
+
+        a.bind(other);
+        #[cfg(target_arch = "aarch64")]
+        a.uxtb(MJ_SCR3, word);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
+        a.b_cond(Cond::Eq, update);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
+        if release {
+            a.b_cond(Cond::Ne, bridge);
+            a.ldr_w(MJ_SCR4, owner, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+            a.cbnz_w(MJ_SCR4, update);
+        } else {
+            a.b_cond(Cond::Eq, update);
+        }
+        a.bind(bridge);
+        let helper = if release {
+            a.mov(ARG2, MJ_VM);
+            if frameless {
+                jit_zval_drop_raw_frameless as *const ()
+            } else {
+                jit_zval_drop_raw_framed as *const ()
+            }
+        } else {
+            jit_zval_clone_raw as *const ()
+        };
+        #[cfg(target_arch = "aarch64")]
+        a.tail_call_abs(helper as usize);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !release {
+                a.mov(ARG0, RET0);
+                a.mov(ARG1, RET1);
+            }
+            a.sub_imm(SP, SP, 8);
+            a.call_abs(CALL_TMP, helper as usize);
+            a.add_imm(SP, SP, 8);
+            a.ret();
+        }
     }
 }
 
-/// Emit tight inline cleanup loop resetting `MJ_SLOTS[0..num_slots]` to `Zval::Undef`
-/// on frameless return. Handles `Undef`, scalars, `Str`, `Arr (rc > 1)`, and
-/// `Obj (rc > 1 && gc_idx != 0)` completely inline without calling C!
-/// Falls back to `jit_reset_frameless_slots` ONLY when an `rc == 1` Arr/Obj or Ref remains.
+/// Reset frameless slots in order. Leave any suffix requiring GC or
+/// destructors intact for the VM, including the first unhandled owner.
 fn emit_frameless_slot_cleanup(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -6132,50 +6185,44 @@ fn emit_frameless_slot_cleanup(
         InMask(lbl_write_undef),
     );
 
-    // Str (`tag < 16`): drop via `lbl_stub_drop` (NEVER runs PHP destructors!)
-    let lbl_check_arr = a.label();
+    // Shared strings and arrays need the same decrement. An object
+    // can join them only if the collector already knows about it.
+    let counted = a.label();
+    let not_string = a.label();
+    let final_owner = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_check_arr);
+    a.b_cond(Cond::Hs, not_string);
+    a.tbnz(MJ_SCR0, 2, lbl_write_undef);
     #[cfg(feature = "jit-profile")]
     a.span(tag, "guard");
-    a.ldr(ARG0, MJ_THIS, 0);
-    a.ldr(ARG1, MJ_THIS, 8);
-    a.bl(lbl_stub_drop);
-    a.b(lbl_write_undef);
-
-    a.bind(lbl_check_arr);
-    // Arr (`tag == tag_arr`) with `rc > 1`: inline decrement, ZERO C call!
-    let lbl_check_obj = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Ne, lbl_check_obj);
+    a.bind(counted);
     #[cfg(feature = "jit-profile")]
-    let arr = a.byte_offset();
+    let release = a.byte_offset();
     a.ldr(MJ_SCR1, MJ_THIS, 8);
     a.ldr(MJ_SCR2, MJ_SCR1, 0);
-    a.cmp_imm(MJ_SCR2, 1);
-    a.b_cond(Cond::Eq, lbl_c_cleanup);
-    a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
+    a.subs_imm(MJ_SCR2, MJ_SCR2, 1);
+    a.b_cond(Cond::Eq, final_owner);
     a.str(MJ_SCR2, MJ_SCR1, 0);
     #[cfg(feature = "jit-profile")]
-    a.span(arr, "release");
+    a.span(release, "release");
     a.b(lbl_write_undef);
 
-    a.bind(lbl_check_obj);
-    // Obj (`tag == tag_obj`) with `rc > 1 && gc_idx != 0`: inline decrement, ZERO C call!
+    a.bind(not_string);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+    a.b_cond(Cond::Eq, counted);
     a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
     a.b_cond(Cond::Ne, lbl_c_cleanup);
-    #[cfg(feature = "jit-profile")]
-    let obj = a.byte_offset();
     a.ldr(MJ_SCR1, MJ_THIS, 8);
     a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-    a.cbz_w(MJ_SCR2, lbl_c_cleanup);
-    a.ldr(MJ_SCR2, MJ_SCR1, 0);
-    a.cmp_imm(MJ_SCR2, 1);
-    a.b_cond(Cond::Eq, lbl_c_cleanup);
-    a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
-    a.str(MJ_SCR2, MJ_SCR1, 0);
-    #[cfg(feature = "jit-profile")]
-    a.span(obj, "release");
+    a.cbnz_w(MJ_SCR2, counted);
+    a.b(lbl_c_cleanup);
+
+    a.bind(final_owner);
+    // Only strings can be freed independently of the remaining slots.
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_c_cleanup);
+    a.ldp_slot(ARG0, ARG1, MJ_THIS, 0, MJ_SCR3);
+    a.bl(lbl_stub_drop);
 
     a.bind(lbl_write_undef);
     #[cfg(feature = "jit-profile")]
@@ -7844,11 +7891,7 @@ fn leaf_context_stub(vm: &Vm<'_>) -> Option<usize> {
     a.bind(check);
     // Tail-call the authoritative check with the caller's link and SP.
     a.mov(ARG0, MJ_VM);
-    a.mov_imm64(
-        CALL_TMP,
-        super::abi::jit_leaf_context as *const () as usize as u64,
-    );
-    a.br(CALL_TMP);
+    a.tail_call_abs(super::abi::jit_leaf_context as *const () as usize);
     a.bind(ready);
     a.mov_imm64(RET0, 1);
     a.ret();
@@ -12866,9 +12909,21 @@ fn emit_virtual_user_call(
     a.ldr(CALL_TMP, SP, OFF_CALLEE_ENTRY);
     a.blr(CALL_TMP);
 
-    // Save `RET0` (status) and update `MJ_TIMEOUT = RET1`
+    // The AArch64 unlink and stack pop use only scratch registers. Keep
+    // X0 live if there is no intervening receiver or argument cleanup.
+    let cleanup_tmps = ucall
+        .produced_tmps
+        .iter()
+        .copied()
+        .filter(|&t| !ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))));
+    let live_status = cfg!(target_arch = "aarch64")
+        && !may_have_extra
+        && (mode.is_frameless() || receiver_tmp.is_none())
+        && cleanup_tmps.clone().next().is_none();
     a.mov(MJ_TIMEOUT, RET1);
-    a.str(RET0, SP, OFF_ARGV + 8);
+    if !live_status {
+        a.str(RET0, SP, OFF_ARGV + 8);
+    }
 
     // A materialized parent no longer owns the link. Ordinary calls
     // can go straight to recovery. Closures and surplus sends must first
@@ -12944,6 +12999,9 @@ fn emit_virtual_user_call(
     }
 
     if deferred_resume.is_some() {
+        if cfg!(target_arch = "aarch64") && !live_status {
+            a.ldr(RET0, SP, OFF_ARGV + 8);
+        }
         a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
         a.cbnz(MJ_SCR1, lbl_resume_parent);
     }
@@ -12959,9 +13017,15 @@ fn emit_virtual_user_call(
     a.str(saved, hdr, 0);
     a.b(lbl_post_call);
     a.bind(lbl_pop_slow);
+    if live_status {
+        a.str(RET0, SP, OFF_ARGV + 8);
+    }
     a.ldr(ARG0, SP, OFF_CALLEE_SLOTS);
     a.ldr(ARG1, SP, OFF_ARGV);
     a.call_abs(CALL_TMP, jit_free_vm_stack_slots_slow as *const () as usize);
+    if live_status {
+        a.ldr(RET0, SP, OFF_ARGV + 8);
+    }
 
     a.bind(lbl_post_call);
     // A framed caller can reenter PHP while releasing the receiver. Clear
@@ -12982,17 +13046,16 @@ fn emit_virtual_user_call(
         a.str(MJ_SCR0, SP, OFF_ARGV + 8);
         a.bind(done);
     }
-    for &t in &ucall.produced_tmps {
-        if !ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
-            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-            emit_store_undef(a, abi, MJ_SLOTS, t);
-        }
+    for t in cleanup_tmps {
+        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, t);
     }
 
-    // Check callee return status (`METHOD_EXIT_RETURN` vs exception/unwind!)
-    a.ldr(MJ_SCR0, SP, OFF_ARGV + 8);
-    a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
-    a.cmp(MJ_SCR0, MJ_SCR1);
+    const { assert!(METHOD_EXIT_RETURN == usize::MAX) };
+    if !live_status {
+        a.ldr(RET0, SP, OFF_ARGV + 8);
+    }
+    a.adds_imm(RET0, RET0, 1);
     let lbl_call_ok = a.label();
     a.b_cond(Cond::Eq, lbl_call_ok);
     // Drop any owned return value written before a destructor exception unwound!
@@ -13123,12 +13186,13 @@ fn emit_virtual_user_call(
             if direct_return {
                 // A miss has already branched to replay. On unwind the
                 // bridge owns any discarded result, so skip scratch cleanup.
-                const { assert!(METHOD_EXIT_RETURN == usize::MAX) };
                 a.adds_imm(RET0, RET0, 1);
                 a.b_cond(Cond::Eq, lbl_call_ok);
                 a.b(lbl_unwind_drop_done);
             } else {
-                a.str(RET0, SP, OFF_ARGV + 8);
+                if !live_status {
+                    a.str(RET0, SP, OFF_ARGV + 8);
+                }
                 a.b(lbl_post_call);
             }
         }
@@ -14205,36 +14269,6 @@ fn emit_op_slow(
             a.b(lbl_dispatch_ip);
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn emit_stub_call_c_two_ret(a: &mut Assembler, addr: usize) {
-    a.stp_pre(Reg::Fp, Reg::Lr, SP, -16);
-    a.call_abs(CALL_TMP, addr);
-    a.ldp_post(Reg::Fp, Reg::Lr, SP, 16);
-}
-
-#[cfg(target_arch = "x86_64")]
-fn emit_stub_call_c_two_ret(a: &mut Assembler, addr: usize) {
-    a.sub_imm(SP, SP, 8);
-    a.mov(ARG0, RET0);
-    a.mov(ARG1, RET1);
-    a.call_abs(CALL_TMP, addr);
-    a.add_imm(SP, SP, 8);
-}
-
-#[cfg(target_arch = "aarch64")]
-fn emit_stub_call_c_void(a: &mut Assembler, addr: usize) {
-    a.stp_pre(Reg::Fp, Reg::Lr, SP, -16);
-    a.call_abs(CALL_TMP, addr);
-    a.ldp_post(Reg::Fp, Reg::Lr, SP, 16);
-}
-
-#[cfg(target_arch = "x86_64")]
-fn emit_stub_call_c_void(a: &mut Assembler, addr: usize) {
-    a.sub_imm(SP, SP, 8);
-    a.call_abs(CALL_TMP, addr);
-    a.add_imm(SP, SP, 8);
 }
 
 fn is_readable_op(op: Operand) -> bool {
@@ -15436,8 +15470,7 @@ fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>) {
         a.ret();
     }
     a.bind(fallback);
-    a.mov_imm64(CALL_TMP, jit_assign_ref_slot as *const () as u64);
-    a.br(CALL_TMP);
+    a.tail_call_abs(jit_assign_ref_slot as *const () as usize);
 }
 
 /// An identity cast owns a copy of a local, but can consume a temporary
