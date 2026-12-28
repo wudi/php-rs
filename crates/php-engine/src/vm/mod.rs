@@ -1872,6 +1872,20 @@ impl Vm<'_> {
         self.frames.last_mut().unwrap()
     }
 
+    /// Publish a resolved JIT INIT using the same lazy call buffer as
+    /// interpreted calls. Set the resume IP before growing either buffer.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn push_resolved_call(&mut self, fi: usize, ip: usize, init: impl FnOnce() -> Call) {
+        let state: &mut VmState = self;
+        let frame = &mut state.frames[fi];
+        frame.ip = ip as u32 + 1;
+        frame.calls.push_pooled_with(&mut state.call_buf_pool, init);
+    }
+
     /// The innermost frame running user code.
     pub fn user_frame_idx(&self) -> Option<usize> {
         self.frames.iter().rposition(|f| f.is_user())

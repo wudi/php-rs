@@ -1671,7 +1671,7 @@ pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
         return SlowOpResult { next_ip, status };
     };
-    push_resolved(vm, fi, ip, init);
+    vm.push_resolved_call(fi, ip, init);
     if vm.jit_has_pending_events() {
         return finish_committed_op(vm, fi, ip);
     }
@@ -1679,20 +1679,6 @@ pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize
         next_ip: ip + 1,
         status: 0,
     }
-}
-
-#[inline(always)]
-fn push_resolved(vm: &mut Vm<'_>, fi: usize, ip: usize, init: impl FnOnce() -> crate::vm::Call) {
-    let state: &mut crate::vm::VmState = vm;
-    let frame = &mut state.frames[fi];
-    frame.ip = ip as u32 + 1;
-    let calls = &mut frame.calls;
-    if calls.capacity() == 0
-        && let Some(buf) = state.call_buf_pool.pop()
-    {
-        calls.install_payload(buf);
-    }
-    calls.push_with(init);
 }
 
 /// Allocation can request a collection or an OOM check. The owner is
@@ -2232,6 +2218,19 @@ pub(super) extern "C" fn jit_do_fcall_framed(
     ip: usize,
     op: &Op,
 ) -> usize {
+    dispatch_framed_call(vm, fi, ip, op, false)
+}
+
+/// A fused closure send can pin a builtin at compilation. No callback
+/// intervenes between its INIT and DO_FCALL on the successful path.
+#[inline]
+fn dispatch_framed_call(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+    op: &Op,
+    pinned_builtin: bool,
+) -> usize {
     let depth = fi + 1;
     if vm.frames.len() != depth {
         return 2;
@@ -2240,10 +2239,11 @@ pub(super) extern "C" fn jit_do_fcall_framed(
     vm.frames[fi].ip = ip as u32 + 1;
     // A pending internal call already owns its arguments. Go directly
     // to the VM's builtin dispatcher, including its callback and OOM checks.
-    let builtin = vm.frames[fi]
-        .calls
-        .last()
-        .is_some_and(|call| call.func.builtin_handler().is_some());
+    let builtin = pinned_builtin
+        || vm.frames[fi]
+            .calls
+            .last()
+            .is_some_and(|call| call.func.builtin_handler().is_some());
     let prepared = !builtin && enter_prepared_method(vm, fi, op);
     let user = prepared || (!builtin && vm.try_fast_do_fcall_user(fi, op));
     if !user {
@@ -2390,7 +2390,7 @@ pub(super) extern "C" fn jit_send_closure(
         // A pinned builtin starts with an empty positional list. Until an
         // event runs, there is no need to recover and inspect that Call.
         debug_assert!(site.init);
-        push_resolved(vm, fi, ip - 1, || crate::vm::Call::new(target.clone()));
+        vm.push_resolved_call(fi, ip - 1, || crate::vm::Call::new(target.clone()));
         if vm.jit_has_pending_events() {
             return finish_committed_op(vm, fi, ip - 1);
         }
@@ -2471,21 +2471,20 @@ pub(super) extern "C" fn jit_send_closure(
                     status: 0,
                 };
             };
-            let state: &mut crate::vm::VmState = vm;
-            state.frames[fi]
-                .calls
-                .last_mut()
-                .unwrap()
-                .push_positional(&mut state.slot_pool, value);
+            // The closure already reserved the argument buffer. A plain
+            // local sent into spare capacity only retains its value.
+            let args = &mut vm.frames[fi].calls.last_mut().unwrap().args;
+            let may_allocate = tail.transform.is_some() || args.len() == args.capacity();
+            args.push(value);
             #[cfg(test)]
             super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
-            if vm.jit_has_pending_events() {
+            if may_allocate && vm.jit_has_pending_events() {
                 return finish_committed_op(vm, fi, call_ip - 1);
             }
         }
         return SlowOpResult {
             next_ip: call_ip + 1,
-            status: jit_do_fcall_framed(vm, fi, *call_ip, call),
+            status: dispatch_framed_call(vm, fi, *call_ip, call, site.target.is_some()),
         };
     }
     SlowOpResult {
@@ -3334,18 +3333,22 @@ unsafe fn call_fixed(
         std::mem::forget(std::mem::replace(dst, value));
     }
     vm.frames[fi].ip = site.resume;
-    DirectFrame {
-        func: &site.func,
-        oa,
-        scope: site.scope.clone(),
-        this,
-        entry: site.entry,
-        argc: args.len() as u32,
-        implicit_this: matches!(site.receiver, ShortReceiver::This),
-        is_ctor: matches!(site.receiver, ShortReceiver::Constructor(_)),
-        line: site.line,
-    }
-    .push(vm, slots);
+    // Carry the pinned site through growth, then read its metadata once
+    // in the initializer for the final frame slot.
+    vm.frames.push_with(|| {
+        DirectFrame {
+            func: &site.func,
+            oa,
+            scope: site.scope.clone(),
+            this,
+            entry: site.entry,
+            argc: args.len() as u32,
+            implicit_this: matches!(site.receiver, ShortReceiver::This),
+            is_ctor: matches!(site.receiver, ShortReceiver::Constructor(_)),
+            line: site.line,
+        }
+        .into_frame(slots)
+    });
     unsafe { run_direct_frame(vm, fi, oa, site.entry, site.func.scope, out) }
 }
 
@@ -3488,18 +3491,20 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
     let scope_id = scope.as_ref().map(|s| s.id);
-    DirectFrame {
-        func,
-        oa,
-        scope,
-        this,
-        entry,
-        argc: argc as u32,
-        implicit_this,
-        is_ctor,
-        line: target.call_line,
-    }
-    .push(vm, slots);
+    vm.frames.push_with(|| {
+        DirectFrame {
+            func,
+            oa,
+            scope,
+            this,
+            entry,
+            argc: argc as u32,
+            implicit_this,
+            is_ctor,
+            line: target.call_line,
+        }
+        .into_frame(slots)
+    });
     if extra {
         let frame = &mut vm.frames[fi + 1];
         if crate::vm::Call::extra_scalar(&frame.slots, count) {
@@ -3526,34 +3531,30 @@ struct DirectFrame<'a> {
 
 impl DirectFrame<'_> {
     #[inline(always)]
-    fn push(self, vm: &mut Vm<'_>, slots: crate::value_buffer::ValueBuffer) {
-        // Capture the metadata by value. Resolve the called scope after
-        // any buffer growth, alongside the other frame owners.
-        vm.frames.push_with(move || {
-            let mut frame = crate::vm::Frame::with_slots_and_scope(
-                self.func.clone(),
-                Some(self.oa.clone()),
-                slots,
-                self.scope,
-            );
-            frame.called_scope = self
-                .this
-                .as_ref()
-                .map(|o| o.ce().clone())
-                .or_else(|| frame.scope.clone());
-            frame.ip = self.entry;
-            frame.num_args = self.argc;
-            frame.this = self.this;
-            frame.flags |= crate::vm::fflags::NESTED;
-            if self.implicit_this {
-                frame.flags |= crate::vm::fflags::BORROWED_THIS;
-            }
-            if self.is_ctor {
-                frame.flags |= crate::vm::fflags::CTOR;
-            }
-            frame.call_line = self.line;
-            frame
-        });
+    fn into_frame(self, slots: crate::value_buffer::ValueBuffer) -> crate::vm::Frame {
+        let mut frame = crate::vm::Frame::with_slots_and_scope(
+            self.func.clone(),
+            Some(self.oa.clone()),
+            slots,
+            self.scope,
+        );
+        frame.called_scope = self
+            .this
+            .as_ref()
+            .map(|o| o.ce().clone())
+            .or_else(|| frame.scope.clone());
+        frame.ip = self.entry;
+        frame.num_args = self.argc;
+        frame.this = self.this;
+        frame.flags |= crate::vm::fflags::NESTED;
+        if self.implicit_this {
+            frame.flags |= crate::vm::fflags::BORROWED_THIS;
+        }
+        if self.is_ctor {
+            frame.flags |= crate::vm::fflags::CTOR;
+        }
+        frame.call_line = self.line;
+        frame
     }
 }
 
@@ -3614,8 +3615,12 @@ fn direct_frame_result(
     outcome: Option<super::MethodRunOutcome>,
 ) -> Zval {
     match outcome {
-        Some(super::MethodRunOutcome::Returned(output)) => {
-            let used = (oa.num_slots - output.untouched) as usize;
+        Some(super::MethodRunOutcome::Returned(super::method_jit::FramedReturn {
+            value,
+            untouched,
+            ..
+        })) => {
+            let used = (oa.num_slots - untouched) as usize;
             vm.pop_or_recycle_frame_used(child_fi, used);
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
@@ -3623,10 +3628,10 @@ fn direct_frame_result(
             // The native result already owns its value. Restore the caller
             // after reentrant destructors and only drop a live VM result.
             match std::mem::replace(&mut vm.nested_ret, saved_nested) {
-                Zval::Undef | Zval::Null => {}
+                empty @ (Zval::Undef | Zval::Null) => std::mem::forget(empty),
                 other => drop(other),
             }
-            return output.value;
+            return value;
         }
         Some(super::MethodRunOutcome::FrameDone) => {}
         // Match the exits separately so the native path never has to
@@ -5508,32 +5513,29 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             if INITIAL && !*first {
                 return 2;
             }
-            // Borrow the nested result in place. Moving through both Option
-            // layers separately can unpack and rebuild each tagged slot.
-            let mut step = crate::builtins::spl_array::try_fetch_array(obj, first, keyed);
-            let Some(entry) = &mut step else {
-                // Reentrant iteration needs fresh destination lookups after
-                // callbacks. It cannot participate in a fused assignment.
-                if INITIAL || BIND_KEY || dst_is_tmp {
-                    return 2;
+            // Consume both option layers together. A successful step moves
+            // both owners into the frame without leaving an empty pair to drop.
+            match crate::builtins::spl_array::try_fetch_array(obj, first, keyed) {
+                Some(Some((key, value))) => {
+                    commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
                 }
-                let obj = obj.clone();
-                let advance = !std::mem::replace(first, false);
-                return fetch_spl_slow(vm, fi, obj, advance, dst, key_slot);
-            };
-            let Some((key, value)) = entry else {
-                if INITIAL {
-                    *first = true;
+                Some(None) => {
+                    if INITIAL {
+                        *first = true;
+                    }
+                    return 1;
                 }
-                return 1;
-            };
-            commit_fetch(
-                value_dst,
-                key_dst,
-                std::mem::take(key),
-                std::mem::take(value),
-                dst_is_tmp,
-            );
+                None => {
+                    // Reentrant iteration resolves the destinations again
+                    // after callbacks and cannot fuse a key assignment.
+                    if INITIAL || BIND_KEY || dst_is_tmp {
+                        return 2;
+                    }
+                    let obj = obj.clone();
+                    let advance = !std::mem::replace(first, false);
+                    return fetch_spl_slow(vm, fi, obj, advance, dst, key_slot);
+                }
+            }
         }
         _ => return 2,
     }
