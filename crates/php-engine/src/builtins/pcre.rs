@@ -378,10 +378,11 @@ struct PatternCache {
 }
 
 struct MatchState {
-    short_matches: Box<[Option<ShortMatch>]>,
+    // Select both candidates with one bounds check. Keep the recent bits
+    // together so choosing the first way does not depend on a candidate load.
+    short_matches: Box<[[Option<ShortMatch>; 2]]>,
+    recent_way: [bool; SHORT_MATCH_SLOTS / 2],
     subject_middle: Box<[[u8; CACHED_SUBJECT - INLINE_SUBJECT]]>,
-    // Each pair shares one most-recently-used bit. No PHP owners are held.
-    recent_way: [u8; SHORT_MATCH_SLOTS / 2],
     mctx: *mut pcre2_match_context_8,
     // None is the initialized default context, including its JIT stack.
     applied_limits: Option<MatchLimits>,
@@ -430,11 +431,11 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     recent: [[usize::MAX; 2]; 64],
                 },
                 matches: MatchState {
-                    recent_way: [0; SHORT_MATCH_SLOTS / 2],
+                    recent_way: [false; SHORT_MATCH_SLOTS / 2],
                     short_matches: {
                         let _metadata = crate::mem::pause();
-                        std::iter::repeat_with(|| None)
-                            .take(SHORT_MATCH_SLOTS)
+                        std::iter::repeat_with(|| [None, None])
+                            .take(SHORT_MATCH_SLOTS / 2)
                             .collect()
                     },
                     subject_middle: {
@@ -548,7 +549,7 @@ fn update_match_limits(g: &mut MatchState, overrides: Option<MatchLimits>) {
     // together and retire old entries before their epoch can recur.
     g.limit_epoch = g.limit_epoch.wrapping_add(1);
     if g.limit_epoch == 0 {
-        g.short_matches.fill_with(|| None);
+        g.short_matches.fill_with(|| [None, None]);
     }
     configure_context(g.mctx, g.jit_stack, overrides.unwrap_or(DEFAULT_LIMITS));
     g.applied_limits = overrides;
@@ -878,7 +879,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         if g.patterns.entries.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
             g.patterns.recent.fill([usize::MAX; 2]);
-            g.matches.short_matches.fill_with(|| None);
+            g.matches.short_matches.fill_with(|| [None, None]);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.patterns.entries.retain(|_, v| {
                 if num_clean > 0 && Rc::strong_count(v) == 1 {
@@ -1021,8 +1022,8 @@ struct Matcher<'a> {
 /// validating PCRE search and a direct JIT search can have different limits.
 #[derive(Clone, Copy)]
 struct MatchSlot {
-    key: SubjectKey,
-    index: u16,
+    set: u16,
+    way: bool,
     search: u32,
 }
 
@@ -1051,52 +1052,61 @@ impl MatchState {
             self.limit_epoch,
         ]);
         let key = SubjectKey::new(subject);
-        let slot = |index| {
-            Some(MatchSlot {
-                index: index as u16,
-                search,
-                key,
-            })
-        };
         let set = key.index(input, pce, start);
-        let way = &mut self.recent_way[set];
-        let first = 2 * set + usize::from(*way);
-        for i in [first, first ^ 1] {
+        let entries = &self.short_matches[set];
+        let recent = &mut self.recent_way[set];
+        let lookup = |way: bool| {
+            let i = usize::from(way);
             // Weak reserves the address even after cache eviction. Only
             // read the offset vector if the caller actually needs captures.
-            if let Some(entry) = &self.short_matches[i]
+            if let Some(entry) = &entries[i]
                 && std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && entry.search == search
                 && entry.key == key
                 && (subject.len() <= INLINE_SUBJECT
-                    || self.subject_middle[i][..subject.len() - INLINE_SUBJECT]
+                    || self.subject_middle[2 * set + i][..subject.len() - INLINE_SUBJECT]
                         == subject[8..subject.len() - 8])
             {
-                return (slot(i), Some(&entry.result));
+                Some(&entry.result)
+            } else {
+                None
             }
-            if i == first {
-                *way ^= 1;
-            }
-        }
-        (slot(first ^ 1), None)
+        };
+        let result = lookup(*recent).or_else(|| {
+            *recent = !*recent;
+            lookup(*recent)
+        });
+        // Only a cache fill needs to retain the subject words. Keep the
+        // probe result to a slot descriptor and a borrowed result.
+        (
+            Some(MatchSlot {
+                set: set as u16,
+                way: *recent,
+                search,
+            }),
+            result,
+        )
     }
 
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
-        let i = usize::from(slot.index);
+        let set = usize::from(slot.set);
+        let way = usize::from(slot.way);
+        let key = SubjectKey::new(subject);
         if subject.len() > INLINE_SUBJECT {
             let middle = &subject[8..subject.len() - 8];
-            self.subject_middle[i][..middle.len()].copy_from_slice(middle);
+            self.subject_middle[2 * set + way][..middle.len()].copy_from_slice(middle);
         }
-        if let Some(entry) = &mut self.short_matches[i]
+        let target = &mut self.short_matches[set][way];
+        if let Some(entry) = target
             && std::ptr::eq(entry.pattern.as_ptr(), pce)
         {
-            entry.key = slot.key;
+            entry.key = key;
             entry.search = slot.search;
             entry.result = result;
         } else {
-            self.short_matches[i] = Some(ShortMatch {
+            *target = Some(ShortMatch {
                 pattern: pce.identity.clone(),
-                key: slot.key,
+                key,
                 search: slot.search,
                 result,
             });
@@ -1694,7 +1704,7 @@ pub fn reset() {
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
             globals.patterns.recent.fill([usize::MAX; 2]);
-            globals.matches.short_matches.fill_with(|| None);
+            globals.matches.short_matches.fill_with(|| [None, None]);
         }
     });
 }

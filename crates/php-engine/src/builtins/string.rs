@@ -137,10 +137,27 @@ pub(crate) fn url_decode_string(st: &[u8], plus: bool) -> ZStr {
     } else {
         memchr::memchr(b'%', st)
     };
-    match first {
-        None => ZStr::from_slice(st),
-        Some(start) => ZStr::new(decode_from(st, plus, start)),
+    let Some(start) = first else {
+        return ZStr::from_slice(st);
+    };
+    decode_suffix(st, plus, start)
+}
+
+// Decoding only shrinks the input. A short suffix fits on the stack even
+// after a long plain prefix, which we copy directly to its final location.
+#[inline(never)]
+fn decode_suffix(st: &[u8], plus: bool, start: usize) -> ZStr {
+    let (prefix, suffix) = st.split_at(start);
+    let mut decoded = [0; 128];
+    if suffix.len() > decoded.len() || !crate::mem::has_string_result_headroom(st.len()) {
+        return ZStr::new(decode_from(st, plus, start));
     }
+    let mut len = 0;
+    decode_bytes(suffix, plus, |byte| {
+        decoded[len] = byte;
+        len += 1;
+    });
+    ZStr::concat_bytes(prefix, &decoded[..len], false)
 }
 
 fn urlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3225,12 +3242,13 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
         let Some(first) = matches.next() else {
             return Zval::Str(st.clone());
         };
-        let mut out = st.to_vec();
-        out[first] = to[0];
+        let mut out = ZStr::from_slice(st);
+        let bytes = out.unique_bytes_mut();
+        bytes[first] = to[0];
         for index in matches {
-            out[index] = to[0];
+            bytes[index] = to[0];
         }
-        return zs(out);
+        return Zval::Str(out);
     }
     // A repeated pair of alphabets can reuse its complete byte map. Cache
     // only the paired prefix, since PHP ignores any excess on either side.
@@ -3283,10 +3301,19 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     let bytes = input.as_bytes();
-    let Some(first) = first_translation(bytes, |b| map[b as usize] != b) else {
-        return Zval::Str(input.clone());
+    // A table maps every unchanged byte to itself. Start at the first
+    // changed block without locating an individual byte inside that block.
+    let translate = |b: u8| map[b as usize];
+    let (blocks, tail) = bytes.as_chunks::<4>();
+    let prefix = match blocks
+        .iter()
+        .position(|block| block.map(translate) != *block)
+    {
+        Some(i) => i * 4,
+        None if tail.iter().any(|&b| translate(b) != b) => blocks.len() * 4,
+        None => return Zval::Str(input.clone()),
     };
-    Zval::Str(ZStr::from_mapped_bytes(bytes, first, map))
+    Zval::Str(ZStr::from_mapped_bytes(bytes, prefix, map))
 }
 
 fn replace_substring(sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>) -> Zval {
