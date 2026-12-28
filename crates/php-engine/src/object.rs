@@ -591,11 +591,11 @@ impl ZObject {
 
 /// Enter or leave the shutdown destructor sweep.
 pub fn set_no_reuse(v: bool) {
-    STORE.with(|s| s.borrow_mut().no_reuse = v);
+    STORE.with(|s| s.handles.borrow_mut().no_reuse = v);
 }
 
 pub fn no_reuse() -> bool {
-    STORE.with(|s| s.borrow().no_reuse)
+    STORE.with(|s| s.handles.borrow().no_reuse)
 }
 
 /// Owner-free identity for a particular object allocation. Handles alone are
@@ -611,7 +611,7 @@ static NEXT_OBJECT_SERIAL: AtomicU64 = AtomicU64::new(1);
 impl ObjectIdentity {
     pub(crate) fn capture(object: &ZObj) -> Option<Self> {
         STORE.with(|store| {
-            let mut store = store.borrow_mut();
+            let mut store = store.handles.borrow_mut();
             let handle = object.handle();
             let weak = store.objects.get(handle as usize)?.as_ref()?;
             if !std::ptr::eq(weak.as_ptr(), &**object) {
@@ -641,7 +641,7 @@ impl ObjectIdentity {
 
     pub(crate) fn resolve(self) -> Option<ReadPin<ZObj>> {
         STORE.with(|store| {
-            let store = store.borrow();
+            let store = store.handles.borrow();
             if store.serials.get(self.handle as usize) != Some(&self.serial) {
                 return None;
             }
@@ -672,7 +672,7 @@ struct Store {
 #[inline]
 pub(crate) fn set_store_gc_pending(v: bool) {
     let _ = STORE.try_with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
+        if let Ok(mut s) = s.handles.try_borrow_mut() {
             s.gc_pending = v;
         }
     });
@@ -725,7 +725,7 @@ impl Store {
 /// `start_request`, just before the request's `mem::calibrate()`.
 pub(crate) fn warm_store() {
     STORE.with(|s| {
-        let mut s = s.borrow_mut();
+        let mut s = s.handles.borrow_mut();
         let extra = 1024usize.saturating_sub(s.objects.capacity());
         if extra != 0 {
             s.objects.reserve_exact(extra);
@@ -737,9 +737,37 @@ pub(crate) fn warm_store() {
     });
 }
 
+// A nested release needs both the handle table and the destructor queue.
+// Keep them in one TLS allocation but borrow each independently. A closure
+// or native payload can release more objects while its handle is reserved.
+struct ObjectState {
+    handles: RefCell<Store>,
+    dtors: RefCell<Vec<KernelRc<ZObject>>>,
+}
+
+impl ObjectState {
+    #[inline]
+    fn release_nested(&self, object: &mut ZObject, release: impl FnOnce(&mut ZObject)) {
+        let before = self.dtors.borrow().len();
+        release(object);
+        let defer = self.dtors.borrow().len() > before;
+        if let Ok(mut store) = self.handles.try_borrow_mut() {
+            store.release_handle(object, defer);
+        }
+    }
+}
+
 thread_local! {
-    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new(), no_reuse: false, gc_pending: false }) };
-    static DTOR_QUEUE: RefCell<Vec<KernelRc<ZObject>>> = const { RefCell::new(Vec::new()) };
+    static STORE: ObjectState = const { ObjectState {
+        handles: RefCell::new(Store {
+            objects: OwnedVec::new(),
+            serials: Vec::new(),
+            free: Vec::new(),
+            no_reuse: false,
+            gc_pending: false,
+        }),
+        dtors: RefCell::new(Vec::new()),
+    } };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
     /// under `free_obj` in PHP, so such a value's handle is reused first.
@@ -804,7 +832,10 @@ impl ZObj {
                 .flags
                 .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
-            if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
+            if STORE
+                .try_with(|state| state.dtors.borrow_mut().push(rc))
+                .is_ok()
+            {
                 crate::safepoint::assign(crate::safepoint::DTORS, true);
             }
         }
@@ -838,7 +869,7 @@ pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
         let slot = info.slot as usize;
         let held = STORE
             .try_with(|store| {
-                let Ok(store) = store.try_borrow() else {
+                let Ok(store) = store.handles.try_borrow() else {
                     return true;
                 };
                 store.objects.iter().flatten().any(|weak| {
@@ -908,31 +939,48 @@ impl Drop for ZObject {
             self.props.get_mut().retire_slots();
             return;
         }
-        if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
-            && matches!(*self.extra.get_mut(), Extra::None)
-            && self
-                .dyn_props
-                .get_mut()
-                .as_ref()
-                .is_none_or(|table| table.has_only_scalars())
-            && self.try_release_ordinary_properties()
-        {
-            return;
-        }
-
-        // Look up the thread-local store once. The borrow for the identity
-        // check must end before weak notifications and nested destruction.
-        let result = STORE.try_with(|store| {
-            if let Ok(s) = store.try_borrow()
-                && !s.owns_handle(self)
+        let result = STORE.try_with(|state| {
+            if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
+                && self
+                    .dyn_props
+                    .get_mut()
+                    .as_ref()
+                    .is_none_or(|table| table.has_only_scalars())
+                && let Ok(mut store) = state.handles.try_borrow_mut()
+            {
+                if !store.owns_handle(self) {
+                    return;
+                }
+                crate::vm::gc::remove_root(&self.gc_idx);
+                // Only scalar dynamic tables and non-reentrant declared
+                // owners may be retired under the store borrow.
+                drop(self.dyn_props.get_mut().take());
+                let props = self.props.get_mut();
+                let first = crate::kernel::vec::reset_property_prefix(props);
+                if first == props.len() {
+                    std::mem::take(props).discard_cleared();
+                    if matches!(*self.extra.get_mut(), Extra::None) {
+                        store.recycle_handle(self.handle, false);
+                    } else {
+                        drop(store);
+                        state.release_nested(self, Self::release_extra);
+                    }
+                } else {
+                    drop(store);
+                    state.release_nested(self, |object| {
+                        object.release_final_slots(first);
+                        object.release_extra();
+                    });
+                }
+                return;
+            }
+            if let Ok(store) = state.handles.try_borrow()
+                && !store.owns_handle(self)
             {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = self.track_destructors(Self::release_properties);
-            if let Ok(mut s) = store.try_borrow_mut() {
-                s.release_handle(self, defer_dtor);
-            }
+            state.release_nested(self, Self::release_properties);
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
@@ -953,62 +1001,6 @@ impl ObjectProps {
 }
 
 impl ZObject {
-    /// Ordinary property buffers often contain only scalars and shared
-    /// defaults. In that case no release can reenter the store, so the
-    /// identity check and handle retirement can share one exclusive borrow.
-    #[inline]
-    fn try_release_ordinary_properties(&mut self) -> bool {
-        STORE
-            .try_with(|store| {
-                let Ok(mut guard) = store.try_borrow_mut() else {
-                    return false;
-                };
-                if !guard.owns_handle(self) {
-                    return true;
-                }
-                crate::vm::gc::remove_root(&self.gc_idx);
-                // The caller proved this table can only release strings.
-                drop(self.dyn_props.get_mut().take());
-                let props = self.props.get_mut();
-                let first = crate::kernel::vec::reset_property_prefix(props);
-                if first == props.len() {
-                    std::mem::take(props).discard_cleared();
-                    guard.recycle_handle(self.handle, false);
-                    return true;
-                }
-
-                // The root and dynamic table are already gone. Only the
-                // remaining declared slots can enqueue a destructor. End
-                // the store borrow before releasing the first such owner.
-                drop(guard);
-                let defer = self.track_destructors(|object| {
-                    object.release_final_slots(first);
-                });
-                if let Ok(mut s) = store.try_borrow_mut() {
-                    s.release_handle(self, defer);
-                }
-                true
-            })
-            .unwrap_or(false)
-    }
-
-    #[inline]
-    fn track_destructors(&mut self, mut release: impl FnMut(&mut Self)) -> bool {
-        // Nested destruction must precede reuse of this handle. Observe
-        // the queue itself across the release with one TLS lookup. Do not
-        // hold a RefCell borrow while dropping values or notifying weak maps.
-        if let Ok(defer) = DTOR_QUEUE.try_with(|queue| {
-            let before = queue.borrow().len();
-            release(self);
-            queue.borrow().len() > before
-        }) {
-            return defer;
-        }
-        // Class statics can outlive the destructor queue.
-        release(self);
-        false
-    }
-
     fn release_properties(&mut self) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
@@ -1031,6 +1023,11 @@ impl ZObject {
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
         self.release_final_slots(0);
+        self.release_extra();
+    }
+
+    #[inline]
+    fn release_extra(&mut self) {
         let extra = self.extra.get_mut();
         if !matches!(*extra, Extra::None) {
             drop(std::mem::replace(extra, Extra::None));
@@ -1155,7 +1152,7 @@ impl ZObj {
     #[inline(never)]
     fn register_handle(weak: KernelWeak<ZObject>) -> u32 {
         STORE.with(|s| {
-            let mut s = s.borrow_mut();
+            let mut s = s.handles.borrow_mut();
             let handle = match s.pop_free() {
                 Some(h) => {
                     s.objects[h as usize] = Some(weak);
@@ -1345,7 +1342,7 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
         return;
     }
     let _ = STORE.try_with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
+        if let Ok(mut s) = s.handles.try_borrow_mut() {
             if s.gc_pending {
                 return;
             }
@@ -1383,7 +1380,7 @@ pub fn dtors_pending() -> bool {
 
 pub(crate) fn take_dtor_queue() -> Vec<KernelRc<ZObject>> {
     crate::safepoint::assign(crate::safepoint::DTORS, false);
-    DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    STORE.with(|state| state.dtors.take())
 }
 
 /// Free-list pushes delayed across `weakrefs_notify`. Call after the
@@ -1394,7 +1391,7 @@ pub fn flush_deferred_handles() {
         return;
     }
     let _ = STORE.try_with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
+        if let Ok(mut s) = s.handles.try_borrow_mut() {
             for h in hs {
                 if (h as usize) < s.objects.len() {
                     s.free.push(h);
@@ -1439,7 +1436,7 @@ pub fn reset_store() {
         drop(take_dtor_queue());
     });
     STORE.with(|s| {
-        let mut s = s.borrow_mut();
+        let mut s = s.handles.borrow_mut();
         s.objects.clear();
         s.serials.clear();
         s.free.clear();
@@ -1459,7 +1456,7 @@ pub struct IterHandle(u32);
 impl IterHandle {
     pub fn take() -> IterHandle {
         IterHandle(STORE.with(|s| {
-            let mut s = s.borrow_mut();
+            let mut s = s.handles.borrow_mut();
             match s.pop_free() {
                 Some(h) => h,
                 None => {
@@ -1491,7 +1488,7 @@ impl Drop for IterHandle {
             return;
         }
         let _ = STORE.try_with(|s| {
-            if let Ok(mut s) = s.try_borrow_mut()
+            if let Ok(mut s) = s.handles.try_borrow_mut()
                 && (h as usize) < s.objects.len()
             {
                 s.free.push(h);
@@ -1503,7 +1500,8 @@ impl Drop for IterHandle {
 /// All live objects in handle order (for shutdown destructors and GC).
 pub fn live_objects() -> Vec<ZObj> {
     STORE.with(|s| {
-        s.borrow()
+        s.handles
+            .borrow()
             .objects
             .iter()
             .filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj::from_rc))
@@ -1514,7 +1512,8 @@ pub fn live_objects() -> Vec<ZObj> {
 /// Look up a live object by handle.
 pub fn object_by_handle(h: u32) -> Option<ZObj> {
     STORE.with(|s| {
-        s.borrow()
+        s.handles
+            .borrow()
             .objects
             .get(h as usize)
             .and_then(|w| w.as_ref())

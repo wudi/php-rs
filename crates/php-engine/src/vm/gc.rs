@@ -60,6 +60,44 @@ pub(crate) struct GcScratch {
     fast_newly_found: Vec<KernelRc<ZObject>>,
 }
 
+enum PlainPass {
+    Skipped,
+    Collected(usize, usize),
+    /// The object roots already own their trial holds and dense indices.
+    Mixed(usize),
+}
+
+impl GcScratch {
+    /// The plain walk discovered a mixed graph or a white destructor.
+    /// Keep the original slots (including holes) and root marks. Only
+    /// children discovered speculatively must lose their marks and holds
+    /// before the general collector samples any reference counts.
+    fn transfer_object_roots(&mut self, graph: &mut Graph, count: usize) {
+        let entries = &mut graph.registry.get_mut().entries;
+        debug_assert!(entries.is_empty());
+        debug_assert!(self.roots.is_empty() && self.refs.is_empty());
+        entries.reserve(count);
+        self.roots.reserve(count);
+        for (index, owner) in self.fast_objs.drain(..).enumerate() {
+            let owner = owner.expect("plain walk retains every discovered object");
+            debug_assert_eq!(owner.gc_mark.get() as usize, index);
+            if index >= count {
+                // This is a KernelRc held in addition to the unchanged
+                // parent edge. Its drop cannot notify GC or free the child.
+                debug_assert!(KernelRc::strong_count(&owner) > 1);
+                owner.gc_mark.set(u32::MAX);
+                continue;
+            }
+            owner.gc_idx.set(0);
+            entries.push((
+                Identity::Obj(KernelRc::as_ptr(&owner)),
+                Some(WeakNode::Obj(WeakZObj::from_rc(&owner))),
+            ));
+            self.roots.push(owner);
+        }
+    }
+}
+
 /// `hrtime()`: a monotonic nanosecond clock.
 fn hrtime() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -197,24 +235,6 @@ impl RootBuffer {
         self.first_unused = 0;
         self.unused = 0;
         std::mem::take(&mut self.slots)
-    }
-
-    /// Rebuild original offsets on fallback from the plain-object collector.
-    /// Append even when a previous position was vacant.
-    fn restore_objects(&mut self, slots: &[Option<Key>], objects: &[Option<KernelRc<ZObject>>]) {
-        self.clear();
-        for slot in slots {
-            let index = self.slots.len() + 1;
-            if let Some(k) = slot {
-                let object = objects[*k].as_ref().unwrap();
-                object.gc_idx.set(index as u32);
-                self.slots.push(Root::Obj(WeakZObj::from_rc(object)));
-            } else {
-                self.slots.push(Root::Unused(self.first_unused));
-                self.first_unused = index;
-                self.unused += 1;
-            }
-        }
     }
 }
 
@@ -1537,34 +1557,22 @@ impl Vm<'_> {
         self.gc_scratch = scratch;
         total as i64
     }
+}
 
-    /// One collection pass. Returns the count, roots scanned, and, if destructors ran, the
-    /// objects to keep as roots for the rerun.
-    fn gc_run(
-        &mut self,
-        carry: Vec<ZObj>,
-        scratch: &mut GcScratch,
-    ) -> (usize, usize, Option<Vec<ZObj>>) {
-        // The complete collection pass owns only collector bookkeeping. Keep
-        // its allocations outside the request heap accounting, including root
-        // discovery before the graph is built.
-        let _gc_pause = crate::mem::pause();
-        if let Some(result) = self.try_gc_run_plain_objects(&carry, scratch) {
-            return result;
-        }
-        let graph = Graph::default();
+impl GcScratch {
+    fn gather_roots(&mut self, graph: &Graph, carry: &[ZObj]) -> usize {
         // possible roots, in buffer order
-        let roots = &mut scratch.roots;
+        let roots = &mut self.roots;
         roots.clear();
-        let refs = &mut scratch.refs;
+        let refs = &mut self.refs;
         refs.clear();
         // slot order, holes included: `gc_compact` needs them to decide
         // which end of the buffer a white root moves to. Index zero
         // is reserved for the sentinel used by gc_compact.
-        let slots = &mut scratch.slots;
+        let slots = &mut self.slots;
         slots.clear();
         let mut root_count = 0;
-        for o in &carry {
+        for o in carry {
             o.gc_idx.set(0);
             let key = graph.object(o.rc());
             if key == root_count {
@@ -1585,19 +1593,13 @@ impl Vm<'_> {
                 (roots.take_slots(), live)
             }
         });
-        {
-            let _metadata = crate::mem::pause();
-            if root_count == 0 && live == 0 {
-                roots.clear();
-                refs.clear();
-                slots.clear();
-                return (0, 0, None);
-            }
-            graph.reserve(live);
-            slots.reserve(buffered.len() + 1);
-            slots.insert(0, None);
-            roots.reserve(live);
+        if root_count == 0 && live == 0 {
+            return 0;
         }
+        graph.reserve(live);
+        slots.reserve(buffered.len() + 1);
+        slots.insert(0, None);
+        roots.reserve(live);
         for r in buffered.drain(..) {
             match r {
                 Root::Unused(_) => slots.push(None),
@@ -1638,6 +1640,34 @@ impl Vm<'_> {
                 }
             });
         }
+        root_count
+    }
+}
+
+impl Vm<'_> {
+    /// One collection pass. Returns the count, roots scanned, and, if destructors ran, the
+    /// objects to keep as roots for the rerun.
+    fn gc_run(
+        &mut self,
+        carry: Vec<ZObj>,
+        scratch: &mut GcScratch,
+    ) -> (usize, usize, Option<Vec<ZObj>>) {
+        // The complete collection pass owns only collector bookkeeping. Keep
+        // its allocations outside the request heap accounting, including root
+        // discovery before the graph is built.
+        let _gc_pause = crate::mem::pause();
+        let mut graph = Graph::default();
+        let root_count = match self.try_gc_run_plain_objects(&carry, scratch) {
+            PlainPass::Collected(count, scanned) => return (count, scanned, None),
+            PlainPass::Skipped => scratch.gather_roots(&graph, &carry),
+            PlainPass::Mixed(count) => {
+                scratch.transfer_object_roots(&mut graph, count);
+                count
+            }
+        };
+        let roots = &mut scratch.roots;
+        let refs = &mut scratch.refs;
+        let slots = &mut scratch.slots;
         drop(carry);
         // Root discovery precedes all edge discovery, so the roots
         // occupy a contiguous prefix even when slots contain holes.
@@ -1972,13 +2002,9 @@ impl Vm<'_> {
     /// lazy/dynamic/extra state, no destructors). Uses intrusive `ZObject::gc_mark`
     /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
     /// borrow. Falls back cleanly to the general collector on any non-plain node.
-    fn try_gc_run_plain_objects(
-        &mut self,
-        carry: &[ZObj],
-        scratch: &mut GcScratch,
-    ) -> Option<(usize, usize, Option<Vec<ZObj>>)> {
+    fn try_gc_run_plain_objects(&mut self, carry: &[ZObj], scratch: &mut GcScratch) -> PlainPass {
         if !carry.is_empty() || crate::builtins::classobj::has_registered_maps() {
-            return None;
+            return PlainPass::Skipped;
         }
         // Peek whether the root buffer is empty before taking slots.
         let (mut buffered, live) = ROOTS.with(|roots| {
@@ -1993,7 +2019,7 @@ impl Vm<'_> {
             (roots.take_slots(), live)
         });
         if live == 0 || live == usize::MAX {
-            return None;
+            return PlainPass::Skipped;
         }
 
         let objs = &mut scratch.fast_objs;
@@ -2025,7 +2051,7 @@ impl Vm<'_> {
         slots.reserve(buffered.len() + 1);
         slots.push(None); // index 0 sentinel for gc_compact
 
-        // Helper closure to restore buffered roots and clear gc_mark on fallback.
+        // Roots occupy a dense prefix in original buffer order.
         let mut root_count = 0usize;
         for entry in buffered.drain(..) {
             let Root::Obj(weak) = entry else {
@@ -2066,7 +2092,7 @@ impl Vm<'_> {
         }
         if root_count == 0 {
             slots.clear();
-            return Some((0, 0, None));
+            return PlainPass::Collected(0, 0);
         }
 
         // Phase 1: mark_grey over plain objects, bailing out cleanly if any
@@ -2160,23 +2186,7 @@ impl Vm<'_> {
         }
 
         if !ok {
-            // Restore original root entries into `ROOTS` and let the general
-            // collector handle this pass. No `gc_idx` was cleared yet!
-            for o in objs.iter().flatten() {
-                o.gc_mark.set(u32::MAX);
-            }
-            ROOTS.with(|roots| {
-                roots.borrow_mut().restore_objects(&slots[1..], objs);
-            });
-            // Drop temporary holds with GC_FLAG_COLLECTING set so no extra roots are buffered.
-            set_flag(GC_FLAG_COLLECTING, true);
-            objs.clear();
-            set_flag(GC_FLAG_COLLECTING, false);
-            nodes.clear();
-            edges.clear();
-            stack.clear();
-            slots.clear();
-            return None;
+            return PlainPass::Mixed(root_count);
         }
 
         // Phase 2: scan + scan_black.
@@ -2229,20 +2239,7 @@ impl Vm<'_> {
                 node.color == Color::White && needs_dtor(objs[k].as_ref().unwrap())
             });
         if has_dtor {
-            for o in objs.iter().flatten() {
-                o.gc_mark.set(u32::MAX);
-            }
-            ROOTS.with(|roots| {
-                roots.borrow_mut().restore_objects(&slots[1..], objs);
-            });
-            set_flag(GC_FLAG_COLLECTING, true);
-            objs.clear();
-            set_flag(GC_FLAG_COLLECTING, false);
-            nodes.clear();
-            edges.clear();
-            stack.clear();
-            slots.clear();
-            return None;
+            return PlainPass::Mixed(root_count);
         }
 
         // Phase 3: two-finger compaction of white roots.
@@ -2411,7 +2408,7 @@ impl Vm<'_> {
             s.free_ns += free_ns;
             s.collected += count as i64;
         });
-        Some((count, root_count, None))
+        PlainPass::Collected(count, root_count)
     }
 }
 
@@ -2596,26 +2593,34 @@ mod request_reset_tests {
     }
 
     #[test]
-    fn fallback_restores_holes_without_reusing_them_during_rebuild() {
+    fn mixed_pass_transfers_only_roots_and_preserves_compaction_holes() {
         let _request = crate::RequestGuard::begin();
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
         let a = ZObj::new(ce.clone(), vec![], Extra::None);
-        let b = ZObj::new(ce, vec![], Extra::None);
-        let objects = [Some(a.rc().clone()), Some(b.rc().clone())];
-        ROOTS.with(|roots| {
-            let mut roots = roots.borrow_mut();
-            roots.restore_objects(&[None, Some(0), None, Some(1), None], &objects);
-            assert_eq!((a.gc_idx.get(), b.gc_idx.get()), (2, 4));
-            assert_eq!(roots.len(), 2);
-            roots.remove(3); // Already a hole. Do not link the same slot twice.
-            let mut push = || roots.push(Root::Ref(KernelWeak::new()));
-            assert_eq!([push(), push(), push(), push()], [5, 3, 1, 6]);
-            assert_eq!(roots.len(), 6);
-        });
-        drop(objects);
-        drop((a, b));
-        assert_eq!(status().3, 4);
-        reset();
+        let b = ZObj::new(ce.clone(), vec![], Extra::None);
+        let child = ZObj::new(ce, vec![], Extra::None);
+        let mut scratch = GcScratch::default();
+        scratch
+            .slots
+            .extend([None, None, Some(0), None, Some(1), None]);
+        a.gc_idx.set(2);
+        b.gc_idx.set(4);
+        for (key, object) in [&a, &b, &child].into_iter().enumerate() {
+            object.gc_mark.set(key as u32);
+            scratch.fast_objs.push(Some(object.rc().clone()));
+        }
+        let mut graph = Graph::default();
+        scratch.transfer_object_roots(&mut graph, 2);
+        assert_eq!(scratch.slots, [None, None, Some(0), None, Some(1), None]);
+        assert!(scratch.fast_objs.is_empty());
+        assert_eq!((a.gc_idx.get(), b.gc_idx.get()), (0, 0));
+        assert_eq!(graph.len(), 2);
+        assert_eq!((graph.object(a.rc()), graph.object(b.rc())), (0, 1));
+        assert_eq!((graph.strong_count(0), graph.strong_count(1)), (2, 2));
+        assert_eq!(child.gc_mark.get(), u32::MAX);
+        assert_eq!(child.refcount(), 1);
+        drop(graph);
+        assert_eq!((a.gc_mark.get(), b.gc_mark.get()), (u32::MAX, u32::MAX));
     }
 
     #[test]
