@@ -35,20 +35,21 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        match std::mem::take(slot) {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
-            Zval::Str(s) => drop(s),
-            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
-            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
+        // Leave a final owner in place for guarded release. In particular,
+        // a temporary callback need not be moved out and then restored.
+        match slot {
+            Zval::Undef => continue,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {}
+            Zval::Obj(o) if o.refcount() > 1 => {}
+            Zval::Ref(r) if r.refcount() > 1 => {}
             Zval::Arr(a)
-                if crate::array::ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() =>
-            {
-                drop(a)
-            }
-            owner => {
-                *slot = owner;
-                return &mut values[i..];
-            }
+                if crate::array::ArrayHandle::strong_count(a) > 1 || a.has_only_scalars() => {}
+            _ => return &mut values[i..],
+        }
+        match std::mem::take(slot) {
+            Zval::Obj(o) => o.drop_borrow(),
+            Zval::Ref(r) => r.drop_borrow(),
+            value => drop(value),
         }
     }
     &mut []
@@ -64,11 +65,17 @@ pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
     }
     let remaining = clear_builtin_prefix(values);
     if !remaining.is_empty() {
-        crate::vm::gc::suppress_roots(|| {
-            crate::kernel::vec::reset_slot_owners::<true>(remaining, |_, _| {});
-        });
+        clear_builtin_owners(remaining);
     }
     true
+}
+
+// Keep the suppression and unwind guards off the plain prefix's stack.
+#[inline(never)]
+fn clear_builtin_owners(values: &mut [Zval]) {
+    crate::vm::gc::suppress_roots(|| {
+        crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {});
+    });
 }
 
 #[derive(Default)]

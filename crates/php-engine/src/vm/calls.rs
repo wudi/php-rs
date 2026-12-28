@@ -66,13 +66,37 @@ impl Frame {
     }
 }
 
-/// Only scalar options need to travel through frame installation. Snapshot
-/// callback arguments from the installed frame just before invoking PHP.
+/// Keep only scalar options while attempting a frameless builtin.
 #[derive(Clone, Copy)]
 enum CallbackPlan {
     Map,
     Filter(i64),
     Replace { limit: i64, flags: i64 },
+}
+
+/// Only fully checked calls use these handlers. No defaults or coercions
+/// run between copying the SEND operands and installing the builtin frame.
+enum CallbackInputs {
+    Map([Zval; 2]),
+    Filter([Zval; 2], i64),
+    Replace([Zval; 3], i64, i64),
+}
+
+impl CallbackPlan {
+    fn snapshot(self, args: &[Zval]) -> CallbackInputs {
+        match self {
+            Self::Map => CallbackInputs::Map([args[0].deref(), args[1].deref()]),
+            Self::Filter(mode) => CallbackInputs::Filter(
+                [args[0].deref(), args.get(1).map_or(Zval::Null, Zval::deref)],
+                mode,
+            ),
+            Self::Replace { limit, flags } => CallbackInputs::Replace(
+                [args[0].deref(), args[1].deref(), args[2].deref()],
+                limit,
+                flags,
+            ),
+        }
+    }
 }
 
 /// Only these handlers can finish from the checked SEND buffer. Other
@@ -198,7 +222,7 @@ impl Call {
                 Some(BuiltinPlan::LiteralReplace)
             }
             [_, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
-                // deref_prefix supplies null for an omitted callback.
+                // The snapshot supplies null for an omitted callback.
                 if self.args.len() == 1 && !matches!(option(1)?, Zval::Null) {
                     return None;
                 }
@@ -3115,6 +3139,7 @@ impl Vm<'_> {
     ) {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let n = call.args.len();
+        let inputs = callback.map(|plan| plan.snapshot(&call.args));
         let deferred_defaults =
             callback.is_none() && checked.is_some() && !call.fill_reserved_defaults();
         let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused, n);
@@ -3127,17 +3152,12 @@ impl Vm<'_> {
             self.frames.pop();
             return;
         }
-        let result = match callback {
-            Some(CallbackPlan::Map) => {
-                let values = self.frames[idx].args.deref_prefix();
-                crate::builtins::array::map_single(self, values)
-            }
-            Some(CallbackPlan::Filter(mode)) => {
-                let values = self.frames[idx].args.deref_prefix();
+        let result = match inputs {
+            Some(CallbackInputs::Map(values)) => crate::builtins::array::map_single(self, values),
+            Some(CallbackInputs::Filter(values, mode)) => {
                 crate::builtins::array::filter_values(self, values, mode)
             }
-            Some(CallbackPlan::Replace { limit, flags }) => {
-                let values = self.frames[idx].args.deref_prefix();
+            Some(CallbackInputs::Replace(values, limit, flags)) => {
                 // Only the optional count is writable. Read its live slot
                 // after the last callback, including on exceptional return.
                 let count = (n > 4).then(|| self.frames[idx].args.share());
@@ -3205,12 +3225,7 @@ impl Vm<'_> {
         use crate::builtins::{array, pcre, string};
         use BuiltinPlan::Callback;
 
-        let can_omit = || {
-            !self.exiting
-                && !self.abandoning
-                && self.can_enter_direct_call()
-                && self.can_omit_prefix_frame()
-        };
+        let can_omit = || self.can_omit_direct_call();
         match (plan, &*call.args) {
             (BuiltinPlan::ParseQuery, [Zval::Str(query), Zval::Ref(out)])
                 if can_omit()
@@ -5367,7 +5382,7 @@ impl Vm<'_> {
         use crate::opcode::LeafPlan;
         use crate::zval::Ty;
 
-        let oa = func.op_array()?;
+        let oa = Self::positional_user_body(func, 1)?;
         if !oa.statics.is_empty() {
             return None;
         }
@@ -5398,13 +5413,18 @@ impl Vm<'_> {
         {
             return None;
         }
-        self.direct_user_body(func, 1)?;
+        // The outer user callback and its unary builtin disappear together.
+        // Validate the live dispatch state once, after recognizing the leaf.
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
         let inner = oa.cached_function(1)?;
         if inner.fast_builtin() != Some(builtin)
             || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
             || !inner.accepts_positional_values(1)
             || !self.bundled_function_semantics(&inner)
-            || !self.can_omit_prefix_frame()
+            || !self.can_omit_direct_call()
         {
             return None;
         }

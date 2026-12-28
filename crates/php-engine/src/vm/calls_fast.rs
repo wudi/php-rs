@@ -109,24 +109,29 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
     }
 }
 
-/// Match the needle type once for string scans. Neither comparisons nor
-/// reading an alias can reenter PHP. Copy a key only for a successful search.
+/// A membership scan only needs a stop bit. Keep key conversion and the
+/// owned result out of its loop, including for packed integer keys.
 fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<Zval> {
     fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
-        let hit = array.try_for_each_entry(|key, value| {
-            let found = match value {
-                Zval::Ref(r) => matches(&r.borrow()),
-                value => matches(value),
-            };
-            if !found {
-                Ok(())
-            } else if builtin == FastBuiltin::InArray {
-                Err(Zval::Bool(true))
-            } else {
-                Err(key.to_zval())
-            }
-        });
-        hit.err().unwrap_or(Zval::Bool(false))
+        let found = |value: &Zval| match value {
+            Zval::Ref(r) => matches(&r.borrow()),
+            value => matches(value),
+        };
+        if builtin == FastBuiltin::InArray {
+            let hit =
+                array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
+            return Zval::Bool(hit.is_err());
+        }
+        array
+            .try_for_each_entry(|key, value| {
+                if found(value) {
+                    Err(key.to_zval())
+                } else {
+                    Ok(())
+                }
+            })
+            .err()
+            .unwrap_or(Zval::Bool(false))
     }
 
     match needle {
@@ -135,11 +140,16 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
             builtin,
             |value| matches!(value, Zval::Str(s) if s == text),
         )),
-        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Obj(_) => {
+        Zval::Long(n) => Some(scan(
+            array,
+            builtin,
+            |value| matches!(value, Zval::Long(i) if i == n),
+        )),
+        Zval::Null | Zval::Bool(_) | Zval::Double(_) | Zval::Obj(_) => {
             Some(scan(array, builtin, |value| match (needle, value) {
                 (Zval::Null, Zval::Null) => true,
                 (Zval::Bool(x), Zval::Bool(y)) => x == y,
-                (Zval::Long(x), Zval::Long(y)) => x == y,
+                (Zval::Double(x), Zval::Double(y)) => x == y,
                 (Zval::Obj(x), Zval::Obj(y)) => ZObj::ptr_eq(x, y),
                 _ => false,
             }))
@@ -423,14 +433,29 @@ impl Vm<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn can_enter_direct_call(&self) -> bool {
+    fn direct_call_ready(&self) -> bool {
         self.delayed_oom.is_none()
             && self.exception.is_none()
             && !self.exc_handler_call
             && !self.error_handler_call
             && self.safepoint.get() == 0
-            && !crate::builtins::pcntl::interrupt_requested()
             && self.frames.len() < MAX_FRAMES
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_enter_direct_call(&self) -> bool {
+        self.direct_call_ready() && !crate::builtins::pcntl::interrupt_requested()
+    }
+
+    /// Omitting a frame already checks for pending interrupts as part of
+    /// rejecting asynchronous delivery. Check the native stack only once.
+    #[inline]
+    pub(super) fn can_omit_direct_call(&self) -> bool {
+        self.direct_call_ready()
+            && !self.exiting
+            && !self.bailout
+            && !self.abandoning
+            && self.can_omit_prefix_frame()
     }
 
     /// Observers, timeouts and stack-limit diagnostics need a real entry.
@@ -3004,11 +3029,7 @@ impl Vm<'_> {
     pub(crate) fn eval_unary_scalar(&self, builtin: FastBuiltin, value: &Zval) -> Option<Zval> {
         if value.is_undef()
             || !super::execute::slot_is_safe_overwrite(value)
-            || !self.can_enter_direct_call()
-            || !self.can_omit_prefix_frame()
-            || self.exiting
-            || self.bailout
-            || self.abandoning
+            || !self.can_omit_direct_call()
             || crate::mem::overflow_pending()
         {
             return None;
