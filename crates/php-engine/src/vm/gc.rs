@@ -55,6 +55,7 @@ pub(crate) struct GcScratch {
     fast_edges: Vec<u32>,
     fast_stack: Vec<u32>,
     mixed_nodes: Vec<Option<Node>>,
+    mixed_edges: StrongEdges,
     fast_starts: Vec<u32>,
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
@@ -377,7 +378,15 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
         return;
     }
     let full = try_with_roots(|roots| roots.borrow_mut().buffer_object(o));
-    if matches!(full, Ok(true)) && OVERFLOW.try_with(|_| ()).is_ok() {
+    if matches!(full, Ok(true)) {
+        defer_object_root(o);
+    }
+}
+
+// Keep the overflow queue's TLS lookup out of ordinary object releases.
+#[cold]
+fn defer_object_root(o: &KernelRc<ZObject>) {
+    if OVERFLOW.try_with(|_| ()).is_ok() {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
     }
 }
@@ -1080,8 +1089,7 @@ fn trace_owner(graph: &Graph, owner: Option<StrongNode>, out: &mut Vec<Key>) -> 
                         Extra::Closure(_) => {}
                         // The backing store owns one array or object. Both
                         // trace modes visit it without running callbacks.
-                        Extra::Native(data)
-                            if data.is::<crate::builtins::spl_array::SplArrayData>() => {}
+                        Extra::SplArray(_) => {}
                         // The built-in weak reference holds only a weak handle.
                         // Its tracer cannot invalidate other nodes' saved edges.
                         // It can still be a map key, checked below.
@@ -1152,6 +1160,7 @@ fn extra_children(graph: &Graph, extra: &Extra, out: &mut Vec<Key>, visible: boo
                 None => {}
             }
         }
+        Extra::SplArray(data) => data.for_each_zval(|v| zval_key(graph, v, out)),
         Extra::Native(b) => {
             if visible {
                 b.gc_trace(&mut |v| zval_key(graph, v, out));
@@ -1159,7 +1168,7 @@ fn extra_children(graph: &Graph, extra: &Extra, out: &mut Vec<Key>, visible: boo
                 b.trace(&mut |v| zval_key(graph, v, out));
             }
         }
-        _ => {}
+        Extra::None => {}
     }
 }
 
@@ -1280,6 +1289,7 @@ fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
 /// invalidate previous ranges, while conditional edges need a local
 /// revisit during the ordered scan. Limit scratch space for graphs with
 /// many duplicate edges to a linear multiple of the node count.
+#[derive(Default)]
 struct StrongEdges {
     ranges: Vec<std::ops::Range<usize>>,
     targets: Vec<Key>,
@@ -1289,6 +1299,16 @@ struct StrongEdges {
 }
 
 impl StrongEdges {
+    /// Only index storage survives a collection. Even an empty range in
+    /// the next pass must be published by that pass's own grey walk.
+    fn reset(&mut self, capacity: usize) {
+        self.ranges.clear();
+        self.targets.clear();
+        self.valid_from = 0;
+        self.ranges.reserve(capacity);
+        self.targets.reserve(capacity);
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
             ranges: Vec::with_capacity(capacity),
@@ -1583,23 +1603,28 @@ impl Collector {
     /// Follow only their live subgraphs. White traversal and release still
     /// start in compacted buffer order, with fresh counts for release.
     fn scan_snapshot(&mut self, snapshot: &StrongEdges, stack: &mut Vec<Key>) {
-        for (key, node) in self.nodes.iter_mut().enumerate() {
-            let node = node.as_mut().expect("complete strong graph");
-            debug_assert!(node.color == Color::Grey);
-            if node.rc > 0 {
-                node.color = Color::Black;
-                stack.push(key);
-            } else {
-                node.color = Color::White;
+        // Visit external owners directly. A live edge can reach either a
+        // previous white candidate or a grey node ahead of this cursor.
+        for key in 0..self.nodes.len() {
+            let node = self.nodes[key].as_mut().expect("complete strong graph");
+            if node.color == Color::Black {
+                continue;
             }
-        }
-        while let Some(key) = stack.pop() {
-            for &child in snapshot.get(key) {
-                let node = self.nodes[child].as_mut().unwrap();
-                if node.color == Color::White {
-                    node.color = Color::Black;
-                    stack.push(child);
+            if node.rc <= 0 {
+                node.color = Color::White;
+                continue;
+            }
+            node.color = Color::Black;
+            let mut next = Some(key);
+            while let Some(live) = next {
+                for &child in snapshot.get(live) {
+                    let node = self.nodes[child].as_mut().unwrap();
+                    if node.color != Color::Black {
+                        node.color = Color::Black;
+                        stack.push(child);
+                    }
                 }
+                next = stack.pop();
             }
         }
     }
@@ -2088,8 +2113,9 @@ impl Vm<'_> {
             extra: Vec::new(),
         };
         crate::builtins::classobj::prune_maps();
+        scratch.mixed_edges.reset(root_count);
         let mut work = Traversal {
-            strong: Some(StrongEdges::new(root_count)),
+            strong: Some(std::mem::take(&mut scratch.mixed_edges)),
             maps: crate::builtins::classobj::has_registered_maps(),
             ..Traversal::default()
         };
@@ -2434,6 +2460,9 @@ impl Vm<'_> {
             s.free_ns += free_ns;
             s.collected += count as i64;
         });
+        if let Some(snapshot) = work.strong {
+            scratch.mixed_edges = snapshot;
+        }
         c.nodes.clear();
         scratch.mixed_nodes = c.nodes;
         (count, root_count, zombies)

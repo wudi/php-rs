@@ -84,7 +84,7 @@ impl SplArrayData {
     }
 
     /// `spl_array_get_gc`: the backing store is the only collectable value.
-    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+    pub(crate) fn for_each_zval(&self, mut f: impl FnMut(&Zval)) {
         match &self.backing {
             Backing::Empty => {}
             Backing::Array(a) => f(&Zval::Arr(a.clone())),
@@ -98,7 +98,7 @@ impl SplArrayData {
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(SplArrayData {
+    Extra::SplArray(Box::new(SplArrayData {
         backing: Backing::Empty,
         flags: 0,
         iterator_class: None,
@@ -107,14 +107,18 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     }))
 }
 
+#[inline]
 pub fn with_data<R>(o: &ZObj, f: impl FnOnce(&mut SplArrayData) -> R) -> Option<R> {
-    o.native(f)
+    match &mut *o.extra.borrow_mut() {
+        Extra::SplArray(data) => Some(f(data)),
+        _ => None,
+    }
 }
 
 #[inline]
 fn array_data(extra: &Extra) -> Option<&SplArrayData> {
     match extra {
-        Extra::Native(data) => data.downcast_ref(),
+        Extra::SplArray(data) => Some(data),
         _ => None,
     }
 }
@@ -1169,7 +1173,7 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         flags |= SPL_ARRAY_USE_OTHER;
         Backing::Object(o.clone())
     };
-    Some(Extra::Native(Box::new(SplArrayData {
+    Some(Extra::SplArray(Box::new(SplArrayData {
         backing,
         flags,
         iterator_class: iter,
@@ -2340,9 +2344,3 @@ pub static RECURSIVE_ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-
-impl crate::object::NativeData for SplArrayData {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        self.for_each_zval(visit);
-    }
-}

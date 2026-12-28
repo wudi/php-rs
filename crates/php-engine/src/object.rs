@@ -204,6 +204,7 @@ pub enum Extra {
     None,
     Closure(crate::vm::closure::ClosureHandle),
     Generator(Box<crate::vm::generator::GeneratorData>),
+    SplArray(Box<crate::builtins::spl_array::SplArrayData>),
     Native(Box<dyn NativeData>),
 }
 
@@ -279,23 +280,39 @@ impl Default for ObjectProps {
     }
 }
 
-/// A clone separates a sole reference. Other references retain their
-/// type source and may now be shared by more than one instance.
+/// Scalars occupy a contiguous tag range. Copy those slots directly and
+/// acquire the common owners without entering reference-source handling.
 #[inline(always)]
-fn clone_property(value: &Zval) -> Zval {
-    if let Zval::Ref(reference) = value {
-        if reference.refcount() == 1 {
-            return copy_sole_reference(reference);
-        }
-        reference.0.allocation.mark_shared_source();
+fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
+    if matches!(
+        value,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ) {
+        return clone_slot(value);
     }
-    clone_slot(value)
+    if let Zval::Str(text) = value {
+        return Zval::Str(text.clone());
+    }
+    if let Zval::Arr(array) = value {
+        return Zval::Arr(array.clone());
+    }
+    if let Zval::Obj(object) = value {
+        return Zval::Obj(object.clone());
+    }
+    copy_other_property::<SEPARATE>(value)
 }
 
+/// A clone separates a sole reference. Retained references, including
+/// those in evaluated defaults, must mark their type source as shared.
 #[cold]
-#[inline(never)]
-fn copy_sole_reference(reference: &ZRef) -> Zval {
-    clone_default_slot(&reference.borrow())
+fn copy_other_property<const SEPARATE: bool>(value: &Zval) -> Zval {
+    if SEPARATE
+        && let Zval::Ref(reference) = value
+        && reference.refcount() == 1
+    {
+        return clone_default_slot(&reference.borrow());
+    }
+    clone_default_slot(value)
 }
 
 impl ObjectProps {
@@ -316,7 +333,7 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
-        Self::map_slice(slice, clone_default_slot)
+        Self::map_slice(slice, copy_property::<false>)
     }
 
     #[inline]
@@ -335,9 +352,8 @@ impl ObjectProps {
                 DefaultKind::General => {}
             }
         }
-        // clone_default_slot already copies scalars and retains arrays and
-        // strings inline. Inspect each current value once, even after a
-        // constant expression was reevaluated.
+        // A reevaluated constant can acquire a new owner. Inspect the
+        // current slots under a single borrow, including on cache hits.
         Self::from_slice(&ce.defaults.borrow())
     }
 
@@ -489,6 +505,7 @@ const _: () = {
     assert!(size_of::<WeakZObj>() == 8);
     assert!(size_of::<Option<WeakZObj>>() == 8);
     assert!(size_of::<ObjectProps>() == 40);
+    assert!(size_of::<Extra>() == 24);
     // The two KernelRc counts and the payload fit the 160-byte slab.
     assert!(size_of::<ZObject>() + 2 * size_of::<usize>() <= 160);
 };
@@ -800,6 +817,13 @@ impl Store {
                 return head;
             }
         }
+        // A growing object graph can append straight into the warmed
+        // store. Reserve handle zero and process spills on the slow path.
+        let handle = self.objects.len();
+        if self.free.is_empty() && handle != 0 && handle < self.objects.capacity() {
+            self.objects.push_retained(owner);
+            return handle as u32;
+        }
         self.insert_uncached_handle(owner)
     }
 
@@ -867,12 +891,9 @@ impl ObjectState {
     #[inline]
     fn release_property_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
         let len = slots.len();
-        while !slots.is_empty() {
-            let consumed = crate::kernel::vec::reset_property_prefix(slots);
-            slots = &mut slots[consumed..];
-            if !matches!(slots.first(), Some(Zval::Obj(_))) {
-                break;
-            }
+        loop {
+            // An object at the head can be handled here immediately. The
+            // kernel already skips buffered children in a mixed prefix.
             while let [Zval::Obj(child), ..] = slots {
                 if child.refcount() == 1 {
                     if depth == 0 || !self.release_plain_child(child, depth - 1) {
@@ -891,8 +912,15 @@ impl ObjectState {
                 child.drop_borrow();
                 slots = &mut slots[1..];
             }
+            if slots.is_empty() {
+                return len;
+            }
+            let consumed = crate::kernel::vec::reset_property_prefix(slots);
+            slots = &mut slots[consumed..];
+            if !matches!(slots.first(), Some(Zval::Obj(_))) {
+                return len - slots.len();
+            }
         }
-        len - slots.len()
     }
 
     /// The slot still owns the last strong handle. Only consume a prefix
@@ -1360,7 +1388,7 @@ impl ZObj {
     /// Other slots can acquire their owners directly, including objects.
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(clone_property);
+        let props = self.props.borrow().map_values(copy_property::<true>);
         Self::allocate(self.ce.clone(), props, extra)
     }
 
@@ -1424,6 +1452,7 @@ impl ZObj {
     pub fn downgrade(&self) -> WeakZObj {
         WeakZObj::from_rc(&self.0)
     }
+    #[inline]
     pub(crate) fn from_rc(rc: KernelRc<ZObject>) -> ZObj {
         Self(rc)
     }
