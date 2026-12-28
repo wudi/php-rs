@@ -761,7 +761,7 @@ impl SmallJson {
         Ok(())
     }
 
-    fn encode(array: &ZArray, options: i64, output: &mut JsonOutput) -> bool {
+    fn encode(array: &ZArray, options: i64) -> Option<ZStr> {
         let object = options & FORCE_OBJECT != 0 || !array.is_list();
         let mut buf = Self {
             bytes: [0; 256 - STRING_OVERHEAD - 1],
@@ -790,11 +790,12 @@ impl SmallJson {
                 _ => Err(()),
             }
         });
-        if result.is_err() || buf.put(if object { b"}" } else { b"]" }).is_err() {
-            return false;
-        }
-        output.extend_from_slice(&buf.bytes[..buf.len]);
-        true
+        result.ok()?;
+        buf.put(if object { b"}" } else { b"]" }).ok()?;
+        // The exact length is known. Copy directly into the string owner,
+        // leaving tight budgets to the normal smart_str growth checks.
+        crate::mem::has_string_result_headroom(buf.len)
+            .then(|| ZStr::from_slice(&buf.bytes[..buf.len]))
     }
 }
 
@@ -814,29 +815,34 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(3, "must be between -2147483648 and 2147483647");
         return Zval::Null;
     };
+    // No references or nested containers are followed under the table
+    // borrow. On any unsupported value, restart with the reentrant encoder.
+    let report_error = options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0;
+    if let Zval::Arr(a) = &val
+        && max_depth > 0
+        && options & (PRETTY_PRINT | NUMERIC_CHECK) == 0
+        && a.len() <= (256 - STRING_OVERHEAD) / 2
+        && !vm.stack_overflowed()
+        && !is_protected(vm, ArrayHandle::as_ptr(a) as usize)
+        && !crate::mem::overflow_pending()
+        && let Some(text) = SmallJson::encode(a, options)
+    {
+        if report_error {
+            vm.ext.json_last_error = ERROR_NONE;
+        }
+        return Zval::Str(text);
+    }
     let mut enc = Encoder {
         depth: 0,
         max_depth,
         error_code: 0,
     };
     let mut buf = JsonOutput::default();
-    // No references or nested containers are followed under the table
-    // borrow. On any unsupported value, restart with the reentrant encoder.
-    let encoded = matches!(&val, Zval::Arr(a)
-        if max_depth > 0
-            && options & (PRETTY_PRINT | NUMERIC_CHECK) == 0
-            && a.len() <= (256 - STRING_OVERHEAD) / 2
-            && !vm.stack_overflowed()
-            && !is_protected(vm, ArrayHandle::as_ptr(a) as usize)
-            && !crate::mem::overflow_pending()
-            && SmallJson::encode(a, options, &mut buf));
-    if !encoded {
-        encode_zval(vm, &mut buf, &val, options, &mut enc);
-    }
+    encode_zval(vm, &mut buf, &val, options, &mut enc);
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }
-    if options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+    if report_error {
         vm.ext.json_last_error = enc.error_code;
         if enc.error_code != ERROR_NONE && options & PARTIAL_OUTPUT_ON_ERROR == 0 {
             return Zval::Bool(false);

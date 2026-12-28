@@ -28,17 +28,13 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
     value.clone()
 }
 
-/// Retire a short builtin argument list in order, without changing the
+/// Retire the plain prefix of a builtin argument list without changing the
 /// collector's suppression flag. A nonfinal object or reference release
 /// under suppression consumes just one count, like a read handle. Check
 /// each count immediately before release, including repeated aliases.
-/// On a miss the caller drops the remaining owners under suppression.
-#[inline(never)]
-pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
-    if values.len() > 8 {
-        return false;
-    }
-    for slot in values {
+#[inline]
+fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
+    for (i, slot) in values.iter_mut().enumerate() {
         match std::mem::take(slot) {
             Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
             Zval::Str(s) => drop(s),
@@ -51,9 +47,26 @@ pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
             }
             owner => {
                 *slot = owner;
-                return false;
+                return &mut values[i..];
             }
         }
+    }
+    &mut []
+}
+
+/// A final owner (often a temporary closure) needs guarded destruction.
+/// Start there instead of handing the entire reservation back to the
+/// stack destructor for another scan. Both paths leave every slot Undef.
+#[inline(never)]
+pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
+    if values.len() > 8 {
+        return false;
+    }
+    let remaining = clear_builtin_prefix(values);
+    if !remaining.is_empty() {
+        crate::vm::gc::suppress_roots(|| {
+            crate::kernel::vec::reset_slot_owners::<true>(remaining, |_, _| {});
+        });
     }
     true
 }
@@ -1111,12 +1124,13 @@ mod tests {
             Zval::Ref(last),
             Zval::str("tail"),
         ];
-        assert!(!clear_builtin_values(&mut values));
+        assert_eq!(clear_builtin_prefix(&mut values).len(), 2);
         assert_eq!(shared.refcount(), 1);
         assert!(values[..2].iter().all(Zval::is_undef));
         assert!(matches!(&values[2], Zval::Ref(r) if r.refcount() == 1));
         assert!(matches!(&values[3], Zval::Str(s) if s.as_bytes() == b"tail"));
-        crate::vm::gc::suppress_roots(|| drop(values));
+        assert!(clear_builtin_values(&mut values));
+        assert!(values.iter().all(Zval::is_undef));
     }
 
     #[test]

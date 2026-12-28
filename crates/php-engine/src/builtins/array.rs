@@ -732,7 +732,13 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
         // PHP returns the input, including its next free integer key.
         return Zval::Arr(a);
     }
-    if a.is_packed() && n == a.used() {
+    // array.c:6915 passes the bucket itself. A by-reference parameter must
+    // see an existing alias, while an ordinary value still warns on SEND.
+    // Capturing callbacks have already passed the by-value signature check.
+    let by_ref = callback
+        .resolved_call()
+        .is_some_and(|call| call.magic_name.is_none() && call.func.arg_by_ref(0));
+    if !by_ref && a.is_packed() && n == a.used() {
         if n == 1 {
             return map_one(vm, &a, &callback);
         }
@@ -775,7 +781,13 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     }
     let mut out = ZArray::with_capacity(n);
     for position in 0..a.used() {
-        let Some((key, value)) = a.map_input_at(position) else {
+        let input = if by_ref {
+            a.entry_at(position)
+                .map(|(key, value)| (key, (*value).clone()))
+        } else {
+            a.map_input_at(position)
+        };
+        let Some((key, value)) = input else {
             continue;
         };
         let Some(r) = vm.invoke_fixed_callback(&callback, [value]) else {
@@ -2505,7 +2517,35 @@ fn do_sort(
                 return None;
             }
         }
-        Some(a.map_entries_owned(|k, v| (k.clone(), v.clone())))
+        let mut entries = a.map_entries_owned(|k, v| (k.clone(), v.clone()));
+        // A small integer-key sort has a total order and cannot call PHP.
+        // Sort its only snapshot in place, without a second source snapshot,
+        // an index permutation or a validation walk over the live table.
+        if !user
+            && by == SortBy::Key
+            && matches!(flags & !8, 0 | 1)
+            && entries.len() <= 16
+            && entries
+                .iter()
+                .all(|(k, v)| matches!(k, Key::Int(_)) && !matches!(v, Zval::Indirect(_)))
+        {
+            entries.sort_by_key(|(k, _)| {
+                let Key::Int(i) = k else { unreachable!() };
+                // Complement reverses signed order even at the integer limits.
+                if reverse { !*i } else { *i }
+            });
+            // Key-preserving sorts always finish with mixed storage. Start
+            // there even if the first few integer keys form a packed prefix.
+            let mut out = ZArray::from_unique_str_keys(entries.len(), []);
+            for (k, v) in entries {
+                out.set(k, v);
+            }
+            out.inherit_rebuilt_identity(a, true);
+            *a = out;
+            a.set_ip(0);
+            return None;
+        }
+        Some(entries)
     }) {
         Some(Some(entries)) => entries,
         _ => return Zval::Bool(true),
