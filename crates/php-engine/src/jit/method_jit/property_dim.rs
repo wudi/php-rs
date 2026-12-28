@@ -360,6 +360,7 @@ struct PropertyProbe {
     // None forwards the value directly to the key CV.
     value: Option<u32>,
     mapped: Option<MappedRead>,
+    shared_with_this: Option<(ClassId, u32)>,
     unused: Vec<u32>,
     hit: Label,
     missing: Label,
@@ -392,7 +393,6 @@ impl PropertyProbe {
             return None;
         };
         if again.code != Opcode::FetchObjR
-            || again.op1 != prop.op1
             || !same_key(&oa.literals, prop.op2, again.op2)
             || fetch.code != Opcode::FetchDimR
             || fetch.op1 != again.result
@@ -400,6 +400,27 @@ impl PropertyProbe {
         {
             return None;
         }
+        // A local and $this may share a copy-on-write array. Prove the
+        // implicit read independently, then compare the live handles.
+        let shared_with_this = if again.op1 == prop.op1 {
+            None
+        } else if matches!(prop.op1, Operand::Cv(_)) && again.op1.is_unused() {
+            let id = scope?;
+            let ce = crate::class::class_by_id(id);
+            let info = ce.props.get(literal_name(oa, again.op2)?)?;
+            if info.ce != id
+                || info.is_static()
+                || info.is_virtual()
+                || info.has_hooks()
+                || ce.has_internal_property_handlers
+                || info.flags & super::acc::DEPRECATED != 0
+            {
+                return None;
+            }
+            Some((id, info.slot))
+        } else {
+            return None;
+        };
         let Operand::Tmp(value) = fetch.result else {
             return None;
         };
@@ -410,7 +431,7 @@ impl PropertyProbe {
                     && assign.op2 == fetch.result
                     && assign.result.is_unused()
             });
-        let mapped = if replace && again.result == prop.result {
+        let mapped = if shared_with_this.is_none() && replace && again.result == prop.result {
             MappedRead::analyze(oa, scope, read, labels)
         } else {
             None
@@ -444,6 +465,7 @@ impl PropertyProbe {
             isset,
             value: (!replace).then_some(value),
             mapped,
+            shared_with_this,
             unused,
             hit: *labels.get(hit)?,
             missing: *labels.get(missing)?,
@@ -452,6 +474,26 @@ impl PropertyProbe {
 
     fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot: u32, tmp: u32) {
         let fallback = a.label();
+        if let Some((class, other)) = self.shared_with_this {
+            a.cbz(MJ_THIS_PROPS, fallback);
+            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            a.cmp_u32(MJ_SCR0, class, MJ_SCR1);
+            a.b_cond(Cond::Ne, fallback);
+            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+            a.mov_imm64(MJ_SCR1, super::BLOCKED_OBJ_FLAGS as u64);
+            a.tst_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, fallback);
+            for (table, index) in [(base, slot), (MJ_THIS_PROPS, other)] {
+                a.ldrb_slot(MJ_SCR0, table, index, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
+                a.b_cond(Cond::Ne, fallback);
+            }
+            a.ldr_slot_payload(MJ_SCR0, base, slot, MJ_SCR3);
+            a.ldr_slot_payload(MJ_SCR1, MJ_THIS_PROPS, other, MJ_SCR3);
+            a.cmp(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, fallback);
+        }
         // No skipped instruction may own a live temporary. A missing key
         // never writes the destination, even if it aliases the first TMP.
         for &t in &self.unused {
@@ -643,6 +685,40 @@ mod tests {
     use super::*;
     use crate::array::ZArray;
     use crate::zval::ZRef;
+
+    #[test]
+    fn shared_property_probe_stops_at_copy_on_write() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = KEY_ASSIGNMENTS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Index {
+                public array $names = ['a'=>'original'];
+                function lookup($other, $key) {
+                    if (isset($other->names[$key])) {
+                        $key = $this->names[$key];
+                    }
+                    return $key;
+                }
+            }
+            $index = new Index;
+            $other = clone $index;
+            for ($i = 0; $i < 160; $i++) $s = $index->lookup($other, 'a');
+            echo $s;
+            $other->names['a'] = 'changed';
+            echo ':', $index->lookup($other, 'a');
+            unset($other->names['a']);
+            echo ':', $index->lookup($other, 'a');
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"original:original:a");
+        assert!(KEY_ASSIGNMENTS.get() - before > 100);
+    }
 
     #[test]
     fn compiled_negative_guard_replaces_only_a_plain_key() {

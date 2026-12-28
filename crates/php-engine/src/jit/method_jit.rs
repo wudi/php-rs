@@ -34,6 +34,7 @@ mod call_result;
 mod callback;
 mod calls;
 mod closures;
+mod constants;
 mod constructors;
 mod declared_write;
 mod dispatch;
@@ -41,8 +42,10 @@ mod foreach;
 mod framed;
 mod guarded_read;
 mod identity;
+mod iteration;
 mod leaf;
 mod nested_calls;
+mod packed_list;
 mod properties;
 mod property_dim;
 mod request;
@@ -58,6 +61,7 @@ use arguments::{
     packed_argument, positional_cast,
 };
 use array_dim::integer_offset_candidate;
+use array_literal::{array_prefix, fresh_array_lhs};
 use assertions::{assertion_sends, assertion_target};
 use builtin_call::emit_virtual_builtin_call;
 use builtin_leaf::BuiltinLeaf;
@@ -66,14 +70,13 @@ use builtins::{emit_builtin_inputs, emit_fast_builtin, emit_final_arithmetic, em
 use byte_table::ByteTable;
 use calls::emit_virtual_user_call;
 use closures::{capture_run, closure_send};
+use constants::{cached_lexical_default, resolve_folded_class_const, resolve_folded_global_const};
 use constructors::{initializer_plan, jit_new_property_list, property_list_initializer};
-use foreach::{
-    Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator, fe_key_assignment,
-};
 use framed::{
     emit_framed_handler, emit_framed_result, emit_op_slow, framed_handler, positional_run,
 };
 use identity::{emit_strict_identity, emit_string_match};
+use iteration::{collect_fe_iter_tmps, emit_split_loop};
 use leaf::{
     InlinedLeafCall, analyze_inlined_leaf_calls, emit_inlined_leaf_call, emit_leaf_capacity,
     emit_leaf_guard,
@@ -81,6 +84,7 @@ use leaf::{
 use nested_calls::{
     DeferredDispatch, deferred_argument, promote_nested_builtin_calls, promote_nested_user_calls,
 };
+use packed_list::PackedList;
 use properties::{
     concat_property_slot, declared_this_prop_slot, emit_cached_property_read,
     emit_clone_defined_prop_to_slot, emit_guard_obj_slot_writable, emit_guard_prop_write_type,
@@ -124,14 +128,13 @@ use super::abi::{
     jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
     jit_called_scope, jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj,
     jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_exec_op_slow, jit_explode_singleton, jit_fe_fetch_r,
-    jit_fe_free_framed, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
-    jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-    jit_frameless_materialize, jit_func_num_args, jit_instanceof_ce, jit_instanceof_dynamic,
-    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_note_obj_possible_root,
-    jit_note_overflow_at, jit_reference_matches, jit_reset_frameless_slots,
-    jit_resume_materialized_parent, jit_rope_op, jit_send_positional_framed, jit_step_ref_long,
-    jit_type_check_slow, jit_unset_dim, jit_unset_obj_dim_pic,
+    jit_ensure_vm_stack_hdr, jit_exec_op_slow, jit_fetch_class_name, jit_fetch_constant,
+    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
+    jit_func_num_args, jit_instanceof_ce, jit_instanceof_dynamic, jit_isset_dim,
+    jit_new_initialized_obj, jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
+    jit_reference_matches, jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op,
+    jit_send_positional_framed, jit_step_ref_long, jit_type_check_slow, jit_unset_dim,
+    jit_unset_obj_dim_pic,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -487,6 +490,7 @@ struct VirtualUserCall {
     /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
     arms: Vec<UserCallArm>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
+    property_query: Option<array_predicate::PropertyQuery>,
     builtin_leaf: Option<BuiltinLeaf>,
     /// Runtime lookup for receiver classes missing from the compiled arms.
     megamorphic_method: Option<MethodMiss>,
@@ -513,29 +517,6 @@ impl VirtualUserCall {
             UserCallReceiver::Forwarded { .. } | UserCallReceiver::InheritedStatic(_)
         )
     }
-}
-
-/// Collect distinct `FeResetR` iterator tmp slots in `oa` (at most `MAX_INLINE_FE_ITERS`).
-/// Returns `None` if `oa` uses `FeResetRw` or exceeds `MAX_INLINE_FE_ITERS` distinct iterators.
-fn collect_fe_iter_tmps(oa: &OpArray) -> Option<Vec<u32>> {
-    let mut tmps = Vec::new();
-    for op in &oa.ops {
-        if matches!(op.code, Opcode::FeResetRw | Opcode::FeFetchRw) {
-            return None;
-        }
-        if op.code == Opcode::FeResetR {
-            let Operand::Tmp(t) = op.result else {
-                return None;
-            };
-            if !tmps.contains(&t) {
-                if tmps.len() >= MAX_INLINE_FE_ITERS {
-                    return None;
-                }
-                tmps.push(t);
-            }
-        }
-    }
-    Some(tmps)
 }
 
 /// Check whether `oa` is eligible for Frameless Direct JIT compilation.
@@ -1499,6 +1480,13 @@ fn emit_method_code(
 
         // 2. Direct Frameless JIT-to-JIT User Call (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` ... `DoFcall`)!
         if let Some(ucall) = virtual_user_calls.get(&ip) {
+            if let Some(query) = &ucall.property_query {
+                let miss = a.label();
+                let result = query.emit(&mut a, vm, ucall, miss);
+                result.publish(&mut a, abi, &op_labels, &mut slow_sites, lbl_stub_drop);
+                a.b(op_labels[ucall.do_ip + 1]);
+                a.bind(miss);
+            }
             emit_virtual_user_call(
                 &mut a,
                 abi,
@@ -2684,7 +2672,7 @@ fn emit_method_code(
                             oa,
                             ip,
                             (MJ_SCR5, prop_slot as u32),
-                            None,
+                            scope_id,
                             &op_labels,
                         );
                         a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
@@ -3976,7 +3964,8 @@ fn emit_method_code(
                     if let Some(&done) = op_labels.get(ip + 1)
                         && let Some(read) = array_dim::IntegerOffset::analyze(op, literals)
                     {
-                        read.emit(&mut a, abi, literals, done);
+                        let repeat = array_dim::RepeatRead::analyze(ops, literals, ip, &op_labels);
+                        read.emit(&mut a, abi, literals, done, repeat);
                     }
                     // Temporary inputs may alias the result or need cleanup
                     // before publishing it. CVs and literals are disjoint.
@@ -4089,296 +4078,18 @@ fn emit_method_code(
                 }
             }
 
-            Opcode::FeResetR => {
-                if let Operand::Tmp(iter) = op.result
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                    && (op.jmp as usize) < ops.len()
-                {
-                    if mode.is_frameless() {
-                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
-                            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, iter, slow);
-                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
-                            // If this iterator slot is somehow already occupied, bail to slow.
-                            a.ldr(MJ_SCR0, SP, fe_off);
-                            a.cbnz(MJ_SCR0, slow);
-                            emit_operand_ptr(&mut a, op.op1, ARG0);
-                            a.mov_imm64(ARG1, u64::from(matches!(op.op1, Operand::Tmp(_))));
-                            a.add_imm(ARG2, SP, fe_off as u16);
-                            a.call_abs(CALL_TMP, jit_fe_reset_r_inline as *const () as usize);
-                            a.cmp_imm(RET0, 2);
-                            a.b_cond(Cond::Eq, slow);
-                            a.cmp_imm(RET0, 1);
-                            a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                            a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                            a.mov_imm64(MJ_SCR1, 0);
-                            a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, iter, MJ_SCR3);
-                        } else {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip,
-                                ip + 1,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                            );
-                        }
-                    } else {
-                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, iter, slow);
-                        // Objects and references need the VM reset handler. Avoid
-                        // entering the array bridge only to reject their tag.
-                        emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-                        a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
-                        a.b_cond(Cond::Ne, slow);
-                        a.mov(ARG0, MJ_VM);
-                        load_fi_or_depth(&mut a, ARG1);
-                        emit_operand_ptr(&mut a, op.op1, ARG2);
-                        a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
-                        a.mov_imm64(ARG4, iter as u64);
-                        let first = ops
-                            .get(ip + 1)
-                            .filter(|fetch| {
-                                fetch.code == Opcode::FeFetchR
-                                    && fetch.op1 == op.result
-                                    && ip + 2 < ops.len()
-                            })
-                            .and_then(super::abi::FirstFetch::new)
-                            .map(|site| pinned_tables.pin(site));
-                        a.mov_imm64(ARG5, first.map_or(0, |site| site as u64));
-                        let end = op.jmp as usize;
-                        if ops[end].code == Opcode::FeFree
-                            && ops[end].op1 == op.result
-                            && end + 1 < ops.len()
-                        {
-                            a.call_abs(
-                                CALL_TMP,
-                                jit_fe_reset_r_framed::<true> as *const () as usize,
-                            );
-                            a.cmp_imm(RET0, 4);
-                            a.b_cond(Cond::Eq, op_labels[end + 1]);
-                        } else {
-                            a.call_abs(
-                                CALL_TMP,
-                                jit_fe_reset_r_framed::<false> as *const () as usize,
-                            );
-                        }
-                        if first.is_some() {
-                            let regular = a.label();
-                            a.cmp_imm(RET0, 3);
-                            a.b_cond(Cond::Ne, regular);
-                            emit_fe_key_assignment(&mut a, abi, ops, ip + 1, &op_labels, None);
-                            a.b(op_labels[ip + 2]);
-                            a.bind(regular);
-                        }
-                        a.cmp_imm(RET0, 2);
-                        a.b_cond(Cond::Eq, slow);
-                        a.cmp_imm(RET0, 1);
-                        a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
+            Opcode::FeResetR | Opcode::FeFetchR | Opcode::FeFree => {
+                checked_leaf = iteration::Iteration {
+                    vm,
+                    oa,
+                    scope_id,
+                    op_labels: &op_labels,
+                    jump_targets: &jump_targets,
+                    inlined_leaf_calls: &inlined_leaf_calls,
+                    inline: mode.is_frameless().then_some(fe_iter_tmps),
+                    drop_slot: lbl_stub_drop,
                 }
-                ip += 1;
-            }
-
-            Opcode::FeFetchR => {
-                if let (Operand::Tmp(iter), Operand::Cv(dst) | Operand::Tmp(dst)) = (op.op1, op.op2)
-                    && (op.result.is_unused() || matches!(op.result, Operand::Tmp(_)))
-                    && (op.jmp as usize) < ops.len()
-                {
-                    let assignment = fe_key_assignment(ops, ip);
-                    let pair = assignment.filter(|&(key, cv)| {
-                        matches!(op.op2, Operand::Cv(_))
-                            && key != iter
-                            && key != dst
-                            && key != cv
-                            && cv != iter
-                    });
-                    if mode.is_frameless() {
-                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
-                            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                            let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
-                            emit_fe_fetch_inline(
-                                &mut a,
-                                abi,
-                                fe_off,
-                                dst,
-                                matches!(op.op2, Operand::Tmp(_)),
-                                op.result,
-                                pair.map(|(tmp, cv)| Pair {
-                                    tmp,
-                                    cv,
-                                    assign: op_labels[ip + 1],
-                                    next: op_labels[ip + 2],
-                                }),
-                                op_labels[op.jmp as usize],
-                                slow,
-                                dtor_exit,
-                                lbl_stub_drop,
-                            );
-                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, None);
-                        } else {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip,
-                                ip + 1,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                            );
-                        }
-                    } else {
-                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                        a.mov(ARG0, MJ_VM);
-                        load_fi_or_depth(&mut a, ARG1);
-                        if let Operand::Tmp(row) = op.op2
-                            && ip + 1 < ops.len()
-                            && let Some(fetch) = super::abi::FirstFetch::new(op)
-                            && let Some(list) = PackedList::analyze(vm, oa, scope_id, abi, ip + 1)
-                            && list.source == row
-                            && list.owner.is_none()
-                            && list.writes.len() <= super::abi::FetchList::LIMIT
-                            && !jump_targets[ip + 1..list.end].contains(&true)
-                        {
-                            let columns = list
-                                .writes
-                                .iter()
-                                .map(|w| (w.index, w.tmp, w.dst))
-                                .collect();
-                            let plan = pinned_tables.pin(super::abi::FetchList { fetch, columns });
-                            a.mov_imm64(ARG2, plan as u64);
-                            a.call_abs(
-                                CALL_TMP,
-                                super::abi::jit_fe_fetch_list as *const () as usize,
-                            );
-                            a.cmp_imm(RET0, 3);
-                            a.b_cond(Cond::Eq, op_labels[list.end]);
-                        } else {
-                            a.mov_imm64(ARG2, iter as u64);
-                            a.mov_imm64(ARG3, dst as u64);
-                            let next = ip + 1 + usize::from(assignment.is_some());
-                            let check_leaf = ops
-                                .get(next)
-                                .is_some_and(|op| op.code == Opcode::InitMethodCall)
-                                && inlined_leaf_calls
-                                    .get(&next)
-                                    .is_some_and(|leaf| leaf.max_slots <= 128);
-                            let helper = if let Some((key, cv)) = pair {
-                                a.mov_imm64(ARG4, key as u64);
-                                a.mov_imm64(ARG5, cv as u64);
-                                if check_leaf {
-                                    super::abi::jit_fe_fetch_pair::<true> as *const ()
-                                } else {
-                                    super::abi::jit_fe_fetch_pair::<false> as *const ()
-                                }
-                            } else {
-                                let key = match op.result {
-                                    Operand::Tmp(k) => k,
-                                    _ => u32::MAX,
-                                };
-                                a.mov_imm64(ARG4, key as u64);
-                                a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                                if check_leaf {
-                                    jit_fe_fetch_r::<true> as *const ()
-                                } else {
-                                    jit_fe_fetch_r::<false> as *const ()
-                                }
-                            };
-                            a.call_abs(CALL_TMP, helper as usize);
-                            if check_leaf {
-                                checked_leaf = Some((next, a.label()));
-                            }
-                            if pair.is_some() {
-                                // The hot edge has committed both writes. A
-                                // leaf miss resumes after them with its guard.
-                                let bound =
-                                    checked_leaf.map_or(op_labels[next], |(_, label)| label);
-                                a.cbz(RET0, bound);
-                            }
-                            if check_leaf {
-                                a.cmp_imm(RET0, 3);
-                                a.b_cond(Cond::Eq, op_labels[ip + 1 + usize::from(pair.is_some())]);
-                            }
-                        }
-                        a.cmp_imm(RET0, 1);
-                        a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                        if pair.is_some() {
-                            a.b(slow);
-                        } else {
-                            a.cmp_imm(RET0, 2);
-                            a.b_cond(Cond::Eq, slow);
-                            let checked = checked_leaf.map(|(_, label)| label);
-                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels, checked);
-                        }
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
-                ip += 1;
-            }
-
-            Opcode::FeFree => {
-                if let Operand::Tmp(iter) = op.op1 {
-                    if mode.is_frameless() {
-                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
-                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
-                            emit_finish_iterator(&mut a, abi, fe_off, iter);
-                        } else {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip,
-                                ip + 1,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                            );
-                        }
-                    } else {
-                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                        a.mov(ARG0, MJ_VM);
-                        load_fi_or_depth(&mut a, ARG1);
-                        a.mov_imm64(ARG2, iter as u64);
-                        a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
-                        a.cbz(RET0, slow);
-                    }
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                    );
-                }
+                .emit(&mut a, ip, &mut slow_sites, &mut pinned_tables);
                 ip += 1;
             }
 
@@ -5783,253 +5494,6 @@ pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
         && func.accepts_positional_values(func.required as usize)
 }
 
-/// For a one-piece split, the first iteration consumes the entire array.
-/// Keep the original code at every label: the ternary's other arm, loop
-/// backedges, and splits with actual delimiters still use those instructions.
-fn emit_split_loop(
-    a: &mut Assembler,
-    oa: &OpArray,
-    call: &VirtualBuiltinCall,
-    fe_tmps: &[u32],
-    labels: &[Label],
-) {
-    let [
-        VirtualArg::Op(Operand::Const(sep)),
-        VirtualArg::Op(Operand::Cv(src)),
-    ] = call.args.as_slice()
-    else {
-        return;
-    };
-    let Some(Zval::Str(sep)) = oa.literals.get(*sep as usize) else {
-        return;
-    };
-    let [delimiter] = sep.as_bytes() else { return };
-    let ops = &oa.ops;
-    let invoke = &ops[call.do_ip];
-    if call.do_ip != call.init_ip + 3
-        || !matches!(invoke.result, Operand::Tmp(_))
-        || invoke.ext & crate::compile::stmt::RESULT_UNUSED != 0
-    {
-        return;
-    }
-    let mut ip = call.do_ip + 1;
-    let mut result = invoke.result;
-    if let Some(copy) = ops.get(ip)
-        && copy.code == Opcode::QmAssign
-        && copy.op1 == result
-        && matches!(copy.result, Operand::Tmp(_))
-    {
-        ip += 1;
-        result = copy.result;
-    }
-    // Either FE_RESET_R consumes the split directly, or a local holds it
-    // until unset($local[$key]) removes the only bucket. No PHP code can
-    // observe the intermediate array in either sequence.
-    let remaining = match ops.get(ip) {
-        Some(op) if op.code == Opcode::Assign && op.op2 == result && op.result.is_unused() => {
-            let Operand::Cv(array) = op.op1 else { return };
-            ip += 1;
-            Some(array)
-        }
-        _ => None,
-    };
-    let Some([reset, fetch, ..]) = ops.get(ip..) else {
-        return;
-    };
-    let (Operand::Tmp(iter), Operand::Cv(value)) = (reset.result, fetch.op2) else {
-        return;
-    };
-    if reset.code != Opcode::FeResetR
-        || reset.op1 != remaining.map_or(result, Operand::Cv)
-        || fetch.code != Opcode::FeFetchR
-        || fetch.op1 != reset.result
-        || !matches!(fetch.result, Operand::Tmp(_) | Operand::Unused)
-    {
-        return;
-    }
-    ip += 2;
-    let key_dst = if let Some(array) = remaining {
-        let Some([key, unset, ..]) = ops.get(ip..) else {
-            return;
-        };
-        let Operand::Cv(index) = key.op1 else { return };
-        if fetch.result.is_unused()
-            || key.code != Opcode::Assign
-            || key.op2 != fetch.result
-            || !key.result.is_unused()
-            || unset.code != Opcode::UnsetDim
-            || unset.op1 != reset.op1
-            || unset.op2 != key.op1
-            || array == index
-            || array == value
-            || value == index
-        {
-            return;
-        }
-        ip += 2;
-        key.op1
-    } else {
-        fetch.result
-    };
-    let Some(&body) = labels.get(ip) else { return };
-    let Some(fe_idx) = fe_tmps.iter().position(|&t| t == iter) else {
-        return;
-    };
-    let fe_off = OFF_FE_ITERS + fe_idx as u32 * FE_ITER_STRIDE;
-    let abi = ZvalAbi::get();
-    let miss = a.label();
-    // No hidden releases or references in the bypassed temporaries.
-    for operand in [invoke.result, result, reset.result, fetch.result] {
-        if let Operand::Tmp(slot) = operand {
-            emit_guard_scalar_slot(a, abi, MJ_SLOTS, slot, miss);
-        }
-    }
-    if let Operand::Cv(index) = key_dst {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, index, miss);
-    }
-    a.ldr(MJ_SCR0, SP, fe_off);
-    a.cbnz(MJ_SCR0, miss);
-    a.mov(ARG0, MJ_VM);
-    a.mov_imm64(ARG1, u64::from(*delimiter));
-    a.slot_addr(ARG2, MJ_SLOTS, *src);
-    if let Some(array) = remaining {
-        a.slot_addr(ARG3, MJ_SLOTS, array);
-    } else {
-        a.mov_imm64(ARG3, 0);
-    }
-    a.slot_addr(ARG4, MJ_SLOTS, value);
-    a.slot_addr(ARG5, MJ_SLOTS, iter);
-    a.call_abs(CALL_TMP, jit_explode_singleton as *const () as usize);
-    a.cbz(RET0, miss);
-    a.mov_imm64(MJ_SCR0, 1);
-    a.str(MJ_SCR0, SP, fe_off + 8);
-    if let Operand::Cv(index) | Operand::Tmp(index) = key_dst {
-        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-        a.mov_imm64(MJ_SCR1, 0);
-        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, index, MJ_SCR3);
-    }
-    a.b(body);
-    a.bind(miss);
-}
-
-/// Only the VM publishes these sites, after evaluating a lexical default.
-/// Preserve the cache's declaring scope and leave coercion to RECV_INIT.
-fn cached_lexical_default(
-    oa: &OpArray,
-    scope: Option<ClassId>,
-    op: &Op,
-    ty: Option<&TypeDecl>,
-) -> Option<Zval> {
-    let id = scope?;
-    let index = oa.class_constant_cache.get(op.jmp, id)?;
-    let (parent, name) = op.lexical_default(&oa.cexprs)?;
-    let scope = crate::class::class_by_id(id);
-    let class = if parent {
-        scope.parent.as_ref()?
-    } else {
-        &scope
-    };
-    let (key, constant) = class.consts.get_index(index)?;
-    let value = constant.value.try_borrow().ok()?;
-    (key == name
-        && is_inline_literal_copyable(&value)
-        && ty.is_none_or(|ty| crate::vm::calls::accepts_plain_value_cached(ty, &value, None)))
-    .then(|| value.clone())
-}
-
-fn resolve_folded_class_const(
-    vm: &Vm<'_>,
-    oa: &OpArray,
-    scope_id: Option<ClassId>,
-    op: &Op,
-) -> Option<Zval> {
-    if !op.op1.is_unused() {
-        if let Some(v) = oa
-            .class_constant_cache
-            .get_named_const_value(op.jmp, scope_id)
-        {
-            return Some(v);
-        }
-        if let (Operand::Const(class_ci), Operand::Const(name_ci)) = (op.op1, op.op2)
-            && let (Some(Zval::Str(cname)), Some(Zval::Str(kname))) = (
-                oa.literals.get(class_ci as usize),
-                oa.literals.get(name_ci as usize),
-            )
-            && let Some(ce) = vm.classes.get(&cname.to_ascii_lowercase())
-            && !vm.unresolved_variance.contains(&ce.id)
-        {
-            let c = ce.consts.get(kname)?;
-            if c.flags & acc::DEPRECATED != 0 {
-                return None;
-            }
-            if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope_id != Some(c.ce) {
-                return None;
-            }
-            let v = c.value.try_borrow().ok()?;
-            return if v.is_undef() { None } else { Some(v.clone()) };
-        }
-        None
-    } else if (op.ext & 0xff) == fetch_class::SELF {
-        let cid = scope_id?;
-        if op.jmp != 0
-            && let Some(v) = oa
-                .class_constant_cache
-                .get_const_value(op.jmp, cid, scope_id)
-        {
-            return Some(v);
-        }
-        if let Operand::Const(ci) = op.op2
-            && let Some(Zval::Str(name)) = oa.literals.get(ci as usize)
-        {
-            return crate::class::query_class_by_id(cid, |ce| {
-                let c = ce.consts.get(name)?;
-                if c.flags & acc::DEPRECATED != 0 {
-                    return None;
-                }
-                let v = c.value.try_borrow().ok()?;
-                if v.is_undef() { None } else { Some(v.clone()) }
-            })
-            .flatten();
-        }
-        None
-    } else {
-        None
-    }
-}
-
-fn resolve_folded_global_const(vm: &Vm<'_>, op: &Op, literals: &[Zval]) -> Option<Zval> {
-    let Operand::Const(ci) = op.op1 else {
-        return None;
-    };
-    let Zval::Str(raw) = literals.get(ci as usize)? else {
-        return None;
-    };
-    let name = raw.as_bytes().strip_prefix(b"\\").unwrap_or(raw.as_bytes());
-    let entry = vm.get_constant_entry(name).or_else(|| {
-        let p = name.iter().rposition(|&b| b == b'\\')?;
-        let mut k = name[..p].to_ascii_lowercase();
-        k.extend_from_slice(&name[p..]);
-        vm.get_constant_entry(k.as_slice())
-    })?;
-    if !entry.attrs.is_empty() {
-        return None;
-    }
-    if let Some(p) = name.iter().rposition(|&b| b == b'\\') {
-        let mut k = name[..p].to_ascii_lowercase();
-        k.extend_from_slice(&name[p..]);
-        if crate::builtins::declarations::deprecated_const(&k).is_some() {
-            return None;
-        }
-    } else if crate::builtins::declarations::deprecated_const(name).is_some() {
-        return None;
-    }
-    if is_inline_literal_copyable(&entry.value) || matches!(entry.value, Zval::Arr(_)) {
-        Some(entry.value.clone())
-    } else {
-        None
-    }
-}
-
 // ============================================================================
 // Portable Frame / Operand / Property / Type Emitters
 // ============================================================================
@@ -6186,236 +5650,6 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
         action: SlowAction::Exit,
     });
     label
-}
-
-/// Select a straight-line prefix of a literal. Stop at the first computed
-/// key, duplicate, reference or expression with its own bytecode. A partial
-/// table remains an ordinary array for the rest of the expression.
-fn array_prefix(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<(u32, usize, bool)> {
-    let init = &oa.ops[ip];
-    let Operand::Tmp(dst) = init.result else {
-        return None;
-    };
-    let keyed = !init.op2.is_unused();
-    let capacity = (init.ext >> 1) as usize;
-    // Bound both the compile-time uniqueness scan and the allocation made
-    // without an intervening opcode event check.
-    if capacity > 64 || init.ext & 1 != 0 {
-        return None;
-    }
-    let mut end = ip;
-    for op in oa.ops[ip..].iter().take(64) {
-        if end != ip
-            && (op.code != Opcode::AddArrayElement
-                || op.ext != 0
-                || op.result != init.result
-                || targets[end])
-        {
-            break;
-        }
-        let prefix = &oa.ops[ip..end];
-        match op.op1 {
-            Operand::Const(i)
-                if !matches!(
-                    oa.literals[i as usize],
-                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
-                ) => {}
-            Operand::Cv(_) => {}
-            Operand::Tmp(t) if t != dst && !prefix.iter().any(|prev| prev.op1 == op.op1) => {}
-            _ => break,
-        }
-        if keyed {
-            let Operand::Const(i) = op.op2 else { break };
-            let Zval::Str(key) = &oa.literals[i as usize] else {
-                break;
-            };
-            if crate::array::numeric_key(key).is_some() || prefix.iter().any(|prev| {
-                matches!(prev.op2, Operand::Const(j) if matches!(&oa.literals[j as usize], Zval::Str(k) if k == key))
-            }) {
-                break;
-            }
-        } else if !op.op2.is_unused() {
-            break;
-        }
-        end += 1;
-    }
-    let count = end - ip;
-    // The packed builder derives its capacity from the supplied values.
-    (count >= 2 && (keyed || count >= capacity)).then_some((dst, end, keyed))
-}
-
-/// Recognize a private literal, optionally followed by a property read
-/// supplying the other operand. Do not cross an incoming control-flow edge.
-fn fresh_array_lhs(ops: &[Op], ip: usize, targets: &[bool]) -> bool {
-    let add = &ops[ip];
-    if !matches!(add.op1, Operand::Tmp(_)) || targets[ip] || ip == 0 {
-        return false;
-    }
-    let mut start = ip - 1;
-    if ops[start].code == Opcode::FetchObjR
-        && ops[start].result == add.op2
-        && start > 0
-        && !targets[start]
-    {
-        start -= 1;
-    }
-    let init = &ops[start];
-    init.code == Opcode::InitArray && init.ext & 1 == 0 && init.result == add.op1
-}
-
-/// A run of by-value list assignments from the same temporary. Keep the
-/// source alive through the normal final FREE, including on a partial list.
-struct PackedList {
-    source: u32,
-    writes: Vec<ListWrite>,
-    owner: Option<ClassId>,
-    end: usize,
-}
-
-struct ListWrite {
-    index: u32,
-    tmp: u32,
-    base: Reg,
-    dst: u32,
-    tags: u32,
-}
-
-impl PackedList {
-    fn analyze(
-        vm: &Vm<'_>,
-        oa: &OpArray,
-        scope: Option<ClassId>,
-        abi: &ZvalAbi,
-        ip: usize,
-    ) -> Option<Self> {
-        let Operand::Tmp(source) = oa.ops[ip].op1 else {
-            return None;
-        };
-        let mut end = ip;
-        let mut writes: Vec<ListWrite> = Vec::new();
-        let mut owner = None;
-        // Bound native code size. Longer lists can start another run.
-        while writes.len() < 16 {
-            let [read, assign, rest @ ..] = &oa.ops[end..] else {
-                break;
-            };
-            let (Operand::Const(key), Operand::Tmp(tmp)) = (read.op2, read.result) else {
-                break;
-            };
-            if read.code != Opcode::FetchListR
-                || read.ext != 0
-                || read.op1 != Operand::Tmp(source)
-                || tmp == source
-                || !assign.result.is_unused()
-            {
-                break;
-            }
-            let Zval::Long(index @ 0..=4094) = oa.literals[key as usize] else {
-                break;
-            };
-            let (base, dst, tags, width) = match assign.code {
-                Opcode::Assign
-                    if assign.op2 == read.result
-                        && let Operand::Cv(dst) = assign.op1 =>
-                {
-                    (MJ_SLOTS, dst, plain_tag_mask(abi), 2)
-                }
-                Opcode::AssignObj
-                    if assign.op1.is_unused()
-                        && assign.ext == 0
-                        && let [data, free, ..] = rest
-                        && data.code == Opcode::OpData
-                        && data.op1 == read.result
-                        && free.code == Opcode::Free
-                        && free.op1 == read.result
-                        && let Some(sid) = scope
-                        && let Some((slot, tags, None)) = resolve_this_prop_write(
-                            vm,
-                            oa,
-                            abi,
-                            scope,
-                            None,
-                            0,
-                            assign.op2,
-                            &oa.literals,
-                            false,
-                        ) =>
-                {
-                    // No coercion, class resolution or property hooks during commit.
-                    owner = Some(sid);
-                    (MJ_THIS_PROPS, slot as u32, tags & plain_tag_mask(abi), 4)
-                }
-                _ => break,
-            };
-            if tags == 0 || writes.iter().any(|w| w.base == base && w.dst == dst) {
-                break;
-            }
-            writes.push(ListWrite {
-                index: index as u32,
-                tmp,
-                base,
-                dst,
-                tags,
-            });
-            end += width;
-        }
-        (writes.len() >= 2 && end < oa.ops.len()).then_some(Self {
-            source,
-            writes,
-            owner,
-            end,
-        })
-    }
-
-    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, done: Label) {
-        let miss = a.label();
-        if let Some(owner) = self.owner {
-            a.cbz(MJ_THIS_PROPS, miss);
-            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
-            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.cmp_u32(MJ_SCR0, owner, MJ_SCR1);
-            a.b_cond(Cond::Ne, miss);
-        }
-        // Check every destination before taking the packed view. An alias,
-        // final release or typed-property failure must see earlier writes
-        // performed in order by the original opcodes.
-        for w in &self.writes {
-            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, w.tmp, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-            a.b_cond(Cond::Ne, miss);
-            if w.base == MJ_THIS_PROPS {
-                emit_guard_obj_slot_writable(a, abi, MJ_THIS, w.dst as usize, miss);
-            }
-            emit_guard_scalar_slot(a, abi, w.base, w.dst, miss);
-        }
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.source, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-        a.b_cond(Cond::Ne, miss);
-        a.slot_addr(ARG0, MJ_SLOTS, self.source);
-        a.call_abs(
-            CALL_TMP,
-            super::abi::jit_packed_read_view as *const () as usize,
-        );
-        let required = self.writes.iter().map(|w| w.index).max().unwrap() + 1;
-        a.cmp_imm(RET1, required as u16);
-        a.b_cond(Cond::Lo, miss);
-        a.mov(MJ_SCR5, RET0);
-        for w in &self.writes {
-            a.ldrb_slot(MJ_SCR0, MJ_SCR5, w.index, MJ_SCR3);
-            // ArraySlot can also encode a hole or a promoted read handle.
-            a.cmp_w_imm(MJ_SCR0, 32);
-            a.b_cond(Cond::Hs, miss);
-            a.branch_tag(MJ_SCR0, w.tags, MJ_SCR1, OutsideMask(miss));
-        }
-        // Retaining a guarded element preserves the packed view in SCR5.
-        for w in &self.writes {
-            a.ldp_slot(RET0, RET1, MJ_SCR5, w.index, MJ_SCR3);
-            emit_retain_plain(a, abi, w.tags);
-            a.stp_slot(RET0, RET1, w.base, w.dst, MJ_SCR3);
-        }
-        a.b(done);
-        a.bind(miss);
-    }
 }
 
 enum ReturnOperand {

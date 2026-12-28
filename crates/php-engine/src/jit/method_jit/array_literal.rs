@@ -1,9 +1,9 @@
-//! Build empty and single-element array literals. Only a consumed key or
+//! Build array literals and identify private literal operands. Only a consumed key or
 //! an overlapping input requires staging the result on the native stack.
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR1, MJ_SCR3, MJ_SCR4, MJ_SLOTS,
-    OFF_ARGV, OFF_SCRATCH_ZVAL, Op, Operand, RET0, SP, Zval, ZvalAbi,
+    OFF_ARGV, OFF_SCRATCH_ZVAL, Op, OpArray, Opcode, Operand, RET0, SP, Zval, ZvalAbi,
     emit_drop_slot_already_guarded, emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot,
     emit_operand_ptr, emit_store_undef,
 };
@@ -92,6 +92,85 @@ extern "C" fn singleton(value: &Zval, out: &mut std::mem::MaybeUninit<Zval>) -> 
     let value = crate::kernel::vec::clone_slot(value);
     out.write(Zval::arr(ZArray::from_exact_values(std::iter::once(value))));
     1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+/// Select a straight-line prefix of a literal. Stop at the first computed
+/// key, duplicate, reference or expression with its own bytecode. A partial
+/// table remains an ordinary array for the rest of the expression.
+pub(super) fn array_prefix(
+    oa: &OpArray,
+    ip: usize,
+    targets: &[bool],
+) -> Option<(u32, usize, bool)> {
+    let init = &oa.ops[ip];
+    let Operand::Tmp(dst) = init.result else {
+        return None;
+    };
+    let keyed = !init.op2.is_unused();
+    let capacity = (init.ext >> 1) as usize;
+    // Bound both the compile-time uniqueness scan and the allocation made
+    // without an intervening opcode event check.
+    if capacity > 64 || init.ext & 1 != 0 {
+        return None;
+    }
+    let mut end = ip;
+    for op in oa.ops[ip..].iter().take(64) {
+        if end != ip
+            && (op.code != Opcode::AddArrayElement
+                || op.ext != 0
+                || op.result != init.result
+                || targets[end])
+        {
+            break;
+        }
+        let prefix = &oa.ops[ip..end];
+        match op.op1 {
+            Operand::Const(i)
+                if !matches!(
+                    oa.literals[i as usize],
+                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+                ) => {}
+            Operand::Cv(_) => {}
+            Operand::Tmp(t) if t != dst && !prefix.iter().any(|prev| prev.op1 == op.op1) => {}
+            _ => break,
+        }
+        if keyed {
+            let Operand::Const(i) = op.op2 else { break };
+            let Zval::Str(key) = &oa.literals[i as usize] else {
+                break;
+            };
+            if crate::array::numeric_key(key).is_some() || prefix.iter().any(|prev| {
+                matches!(prev.op2, Operand::Const(j) if matches!(&oa.literals[j as usize], Zval::Str(k) if k == key))
+            }) {
+                break;
+            }
+        } else if !op.op2.is_unused() {
+            break;
+        }
+        end += 1;
+    }
+    let count = end - ip;
+    // The packed builder derives its capacity from the supplied values.
+    (count >= 2 && (keyed || count >= capacity)).then_some((dst, end, keyed))
+}
+
+/// Recognize a private literal, optionally followed by a property read
+/// supplying the other operand. Do not cross an incoming control-flow edge.
+pub(super) fn fresh_array_lhs(ops: &[Op], ip: usize, targets: &[bool]) -> bool {
+    let add = &ops[ip];
+    if !matches!(add.op1, Operand::Tmp(_)) || targets[ip] || ip == 0 {
+        return false;
+    }
+    let mut start = ip - 1;
+    if ops[start].code == Opcode::FetchObjR
+        && ops[start].result == add.op2
+        && start > 0
+        && !targets[start]
+    {
+        start -= 1;
+    }
+    let init = &ops[start];
+    init.code == Opcode::InitArray && init.ext & 1 == 0 && init.result == add.op1
 }
 
 #[cfg(test)]

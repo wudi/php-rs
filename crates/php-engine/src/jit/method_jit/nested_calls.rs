@@ -726,6 +726,7 @@ pub(super) fn promote_nested_user_calls(
                 relative_scope,
                 arms: final_arms,
                 array_predicate: None,
+                property_query: None,
                 builtin_leaf: None,
                 megamorphic_method: None,
                 args: args.into_iter().map(VirtualArg::Op).collect(),

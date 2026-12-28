@@ -350,6 +350,19 @@ pub(super) fn analyze_virtual_user_calls(
         );
         let mut final_arms = Vec::new();
         let mut array_predicate = None;
+        let property_query = if let [(Some(class), func, body)] = arms.as_slice()
+            && op.code == Opcode::InitMethodCall
+            && inter_ops.is_empty()
+            && end + 1 < ops.len()
+            && crate::opcode::adjacent_call_end(ops, i) == Some(end)
+            && let Operand::Tmp(dst) = ops[end].result
+            && ops[end].ext & crate::compile::stmt::RESULT_UNUSED == 0
+            && receiver != UserCallReceiver::Tmp(dst)
+        {
+            array_predicate::PropertyQuery::analyze(*class, func, body, &args, dst)
+        } else {
+            None
+        };
         let mut builtin_leaf = None;
         use abi::ShortReceiver;
         let short_receiver = match receiver {
@@ -451,6 +464,7 @@ pub(super) fn analyze_virtual_user_calls(
                 relative_scope,
                 arms: final_arms,
                 array_predicate,
+                property_query,
                 builtin_leaf,
                 megamorphic_method,
                 args,

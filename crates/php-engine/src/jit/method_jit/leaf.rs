@@ -126,6 +126,41 @@ pub(super) fn getter_return_verification(tail: &[Op], result: Operand) -> Option
     }
 }
 
+pub(super) fn plain_property_slot(
+    ce: &crate::class::ClassEntry,
+    func: &FuncRef,
+    oa: &OpArrayRef,
+    read: &Op,
+) -> Option<usize> {
+    let cache_slot = read.ext;
+    if cache_slot == 0 {
+        return None;
+    }
+    // An eagerly compiled getter can read its own declared slot without
+    // ever filling the VM cache. The receiver guard also covers subclasses
+    // that share the declaration. A redeclaration or a shadowing property
+    // needs the VM's scoped lookup, even when its offset happens to match.
+    oa.property_cache
+        .get(cache_slot, ce.id, func.scope)
+        .or_else(|| {
+            let Operand::Const(i) = read.op2 else {
+                return None;
+            };
+            let Zval::Str(name) = oa.literals.get(i as usize)? else {
+                return None;
+            };
+            let prop = ce.props.get(name)?;
+            (func.scope == Some(prop.ce)
+                && crate::class::PropInfoRef::ptr_eq(ce.slots.get(prop.slot as usize)?, prop)
+                && !ce.has_internal_property_handlers
+                && prop.flags & acc::DEPRECATED == 0
+                && !prop.has_hooks()
+                && !prop.is_static()
+                && !prop.is_virtual())
+            .then_some(prop.slot as usize)
+        })
+}
+
 /// Classify a 0-arg user method/function into an inlineable pure leaf body.
 fn classify_inlined_leaf(
     vm: &Vm<'_>,
@@ -178,40 +213,11 @@ fn classify_inlined_leaf(
     // Use the same successful return edge as the VM. A verifier produces
     // its own temporary and the compiler can append an unreachable epilogue.
     let ce = ce?;
-    let (cache_slot, verify_ret, non_null) = match oa.leaf_plan() {
-        crate::opcode::LeafPlan::GetThisProp {
-            cache_slot,
-            verify_ret,
-        } => (cache_slot, verify_ret, false),
-        _ => (oa.ops.first()?.ext, non_null_getter_verification(oa)?, true),
+    let (verify_ret, non_null) = match oa.leaf_plan() {
+        crate::opcode::LeafPlan::GetThisProp { verify_ret, .. } => (verify_ret, false),
+        _ => (non_null_getter_verification(oa)?, true),
     };
-    if cache_slot == 0 {
-        return None;
-    }
-    // An eagerly compiled getter can read its own declared slot without
-    // ever filling the VM cache. The receiver guard also covers subclasses
-    // that share the declaration. A redeclaration or a shadowing property
-    // needs the VM's scoped lookup, even when its offset happens to match.
-    let prop_slot = oa
-        .property_cache
-        .get(cache_slot, ce.id, func.scope)
-        .or_else(|| {
-            let Operand::Const(i) = oa.ops.first()?.op2 else {
-                return None;
-            };
-            let Zval::Str(name) = oa.literals.get(i as usize)? else {
-                return None;
-            };
-            let prop = ce.props.get(name)?;
-            (func.scope == Some(prop.ce)
-                && crate::class::PropInfoRef::ptr_eq(ce.slots.get(prop.slot as usize)?, prop)
-                && !ce.has_internal_property_handlers
-                && prop.flags & acc::DEPRECATED == 0
-                && !prop.has_hooks()
-                && !prop.is_static()
-                && !prop.is_virtual())
-            .then_some(prop.slot as usize)
-        })?;
+    let prop_slot = plain_property_slot(ce, func, oa, oa.ops.first()?)?;
     let mut return_class = None;
     let required_tag_mask = if verify_ret {
         let ty = func.ret_type.as_ref()?;
@@ -412,20 +418,14 @@ pub(super) fn emit_leaf_guard(
     }
 }
 
-/// The destination is already guarded by the caller. A miss in an argument
-/// expression unwinds speculative temporaries and replays the outer INIT.
-pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
+/// Resolve the object into SCR1 and its exact class ID into SCR0.
+pub(super) fn emit_receiver<const SPECULATIVE: bool>(
     a: &mut Assembler,
     abi: &ZvalAbi,
-    leaf: &InlinedLeafCall,
-    used: bool,
+    receiver: UserCallReceiver,
     slow_init: Label,
-    lbl_stub_clone: Label,
-    pinned_tables: &mut PinnedTables,
 ) {
-    // Keep the receiver in SCR1 until the selected arm reads its properties.
-    // The result stays in RET0/RET1 across the join of all successful arms.
-    match leaf.receiver {
+    match receiver {
         UserCallReceiver::None => {}
         UserCallReceiver::This => {
             a.cbz(MJ_THIS, slow_init);
@@ -436,7 +436,7 @@ pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
             a.b_cond(Cond::Ne, slow_init);
             a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, obj_cv, MJ_SCR3);
-            if matches!(leaf.receiver, UserCallReceiver::Tmp(_)) {
+            if matches!(receiver, UserCallReceiver::Tmp(_)) {
                 debug_assert!(!SPECULATIVE);
                 // A final release can run a destructor before the caller
                 // receives the result. Keep that edge in the ordinary call.
@@ -454,12 +454,46 @@ pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
         _ => unreachable!(),
     }
 
-    let lbl_done = a.label();
-    if leaf.receiver != UserCallReceiver::None {
+    if receiver != UserCallReceiver::None {
         a.ldr(MJ_SCR0, MJ_SCR1, abi.zobj_ce_off);
         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
     }
+}
 
+/// Validate the live receiver before borrowing its property table in SCR1.
+pub(super) fn emit_property_base(a: &mut Assembler, abi: &ZvalAbi, slow_init: Label) {
+    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_flags_off);
+    a.mov_imm64(MJ_SCR3, BLOCKED_OBJ_FLAGS as u64);
+    a.tst_w(MJ_SCR2, MJ_SCR3);
+    a.b_cond(Cond::Ne, slow_init);
+    a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_props_borrow_off);
+    a.cbnz(MJ_SCR2, slow_init);
+    a.ldrb(MJ_SCR2, MJ_SCR1, abi.zobj_props_tag_off);
+    let lbl_heap = a.label();
+    let lbl_got_props = a.label();
+    a.cmp_w_imm(MJ_SCR2, 5);
+    a.b_cond(Cond::Eq, lbl_heap);
+    a.cbz_w(MJ_SCR2, slow_init);
+    a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_inline_off as u16);
+    a.b(lbl_got_props);
+    a.bind(lbl_heap);
+    a.ldr(MJ_SCR1, MJ_SCR1, abi.zobj_props_ptr_off);
+    a.bind(lbl_got_props);
+}
+
+/// The destination is already guarded by the caller. A miss in an argument
+/// expression unwinds speculative temporaries and replays the outer INIT.
+pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    leaf: &InlinedLeafCall,
+    used: bool,
+    slow_init: Label,
+    lbl_stub_clone: Label,
+    pinned_tables: &mut PinnedTables,
+) {
+    emit_receiver::<SPECULATIVE>(a, abi, leaf.receiver, slow_init);
+    let lbl_done = a.label();
     for (idx, arm) in leaf.arms.iter().enumerate() {
         let lbl_next = if idx + 1 < leaf.arms.len() {
             a.label()
@@ -483,23 +517,7 @@ pub(super) fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                 required_tag_mask,
                 return_class,
             } => {
-                a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_flags_off);
-                a.mov_imm64(MJ_SCR3, BLOCKED_OBJ_FLAGS as u64);
-                a.tst_w(MJ_SCR2, MJ_SCR3);
-                a.b_cond(Cond::Ne, slow_init);
-                a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_props_borrow_off);
-                a.cbnz(MJ_SCR2, slow_init);
-                a.ldrb(MJ_SCR2, MJ_SCR1, abi.zobj_props_tag_off);
-                let lbl_heap = a.label();
-                let lbl_got_props = a.label();
-                a.cmp_w_imm(MJ_SCR2, 5);
-                a.b_cond(Cond::Eq, lbl_heap);
-                a.cbz_w(MJ_SCR2, slow_init);
-                a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_inline_off as u16);
-                a.b(lbl_got_props);
-                a.bind(lbl_heap);
-                a.ldr(MJ_SCR1, MJ_SCR1, abi.zobj_props_ptr_off);
-                a.bind(lbl_got_props);
+                emit_property_base(a, abi, slow_init);
                 a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
                 // Check defined, non-ref, and optional return type tag mask.
                 a.uxtb(MJ_SCR3, RET0);
@@ -626,6 +644,15 @@ impl InlinedLeafCall {
 }
 
 impl LeafResult {
+    pub(super) fn temporary(call: &super::VirtualUserCall, dst: u32) -> Self {
+        Self {
+            tmp: Some(dst),
+            receiver: call.receiver,
+            next: call.do_ip + 1,
+            assign: None,
+        }
+    }
+
     pub(super) fn publish(
         self,
         a: &mut Assembler,

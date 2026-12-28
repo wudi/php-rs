@@ -92,6 +92,57 @@ pub(super) fn emit_string_offset(
     }
 }
 
+/// Reuse the first successful read on the non-null edge of a strict test.
+/// Only the native string and packed paths prove a callback-free offset.
+/// Keep the comparison and both reads available for independent entry.
+pub(super) struct RepeatRead {
+    test: u32,
+    after: Label,
+}
+
+impl RepeatRead {
+    pub(super) fn analyze(
+        ops: &[Op],
+        literals: &[Zval],
+        ip: usize,
+        labels: &[Label],
+    ) -> Option<Self> {
+        let first = ops.get(ip)?;
+        if first.code != Opcode::FetchDimR
+            || !matches!(first.op2, Operand::Const(_) | Operand::Cv(_))
+        {
+            return None;
+        }
+        let at = super::call_result::defined_target(ops, literals, ip)?;
+        let second = ops.get(at)?;
+        let Operand::Tmp(test) = ops.get(ip + 1)?.result else {
+            return None;
+        };
+        (second.code == first.code
+            && second.op1 == first.op1
+            && super::guarded_read::same_key(literals, first.op2, second.op2)
+            && second.result == first.result)
+            .then_some(Self {
+                test,
+                after: *labels.get(at + 1)?,
+            })
+    }
+
+    fn emit(self, a: &mut Assembler, abi: &ZvalAbi, dst: u32, ordinary: Label) {
+        // A discarded object may notify the collector. Forward only scalar
+        // values and strings, keeping the first read's owner in its TMP.
+        if self.test != dst {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.test, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+            a.b_cond(Cond::Ne, ordinary);
+        }
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        let tags = (abi.scalar_tag_mask | 0xffff) & !(1 << abi.tag_null | 1 << abi.tag_undef);
+        a.branch_tag(MJ_SCR0, tags, MJ_SCR1, OutsideMask(ordinary));
+        a.b(self.after);
+    }
+}
+
 pub(super) struct IntegerOffset {
     src: u32,
     key: Operand,
@@ -117,8 +168,16 @@ impl IntegerOffset {
         })
     }
 
-    pub(super) fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, literals: &[Zval], done: Label) {
+    pub(super) fn emit(
+        &self,
+        a: &mut Assembler,
+        abi: &ZvalAbi,
+        literals: &[Zval],
+        done: Label,
+        repeat: Option<RepeatRead>,
+    ) {
         let miss = a.label();
+        let hit = repeat.as_ref().map_or(done, |_| a.label());
         a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.src, MJ_SCR3);
         if !self.isset {
             let array = a.label();
@@ -126,7 +185,7 @@ impl IntegerOffset {
             a.b_cond(Cond::Hs, array);
             a.ldr_slot_payload(MJ_SCR2, MJ_SLOTS, self.src, MJ_SCR3);
             emit_string_offset(a, abi, literals, self.key, self.dst, miss);
-            a.b(done);
+            a.b(hit);
             a.bind(array);
         }
         // Larger literals still use the string path above, but cannot be
@@ -144,7 +203,15 @@ impl IntegerOffset {
             {
                 emit_store_undef(a, abi, MJ_SLOTS, t);
             }
-            a.b(done);
+            if repeat.is_none() {
+                a.b(done);
+            }
+        } else if repeat.is_some() {
+            a.b(miss);
+        }
+        if let Some(repeat) = repeat {
+            a.bind(hit);
+            repeat.emit(a, abi, self.dst, done);
         }
         a.bind(miss);
     }
@@ -223,7 +290,7 @@ mod tests {
             dst,
             isset,
         }
-        .emit(&mut a, ZvalAbi::get(), &[Zval::Long(2)], done);
+        .emit(&mut a, ZvalAbi::get(), &[Zval::Long(2)], done, None);
         a.mov_imm64(RET0, 0);
         a.emit_func_epilogue(frame);
         a.bind(done);
@@ -284,6 +351,63 @@ mod tests {
         slots[0] = Zval::new_arr();
         slots[1] = Zval::Long(0);
         assert_eq!(run(&mut slots), 0);
+    }
+
+    #[test]
+    fn repeated_offset_forwards_only_the_same_non_null_scalar() {
+        use crate::opcode::Operand::{Const, Cv, Tmp, Unused};
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let mut ops = [
+            Op::new(Opcode::FetchDimR, Cv(0), Const(0), Tmp(1), 1),
+            Op::new(Opcode::IsIdentical, Const(1), Tmp(1), Tmp(2), 1),
+            Op::new(Opcode::JmpZ, Tmp(2), Unused, Unused, 1),
+            Op::new(Opcode::Return, Const(1), Unused, Unused, 1),
+            Op::new(Opcode::FetchDimR, Cv(0), Const(2), Tmp(1), 1),
+            Op::new(Opcode::Return, Tmp(1), Unused, Unused, 1),
+        ];
+        ops[1].ext = super::super::FUSE_NEXT_BRANCH;
+        ops[2].jmp = 4;
+        let mut a = Assembler::new();
+        let labels = ops.each_ref().map(|_| a.label());
+        let literals = [Zval::Long(0), Zval::Null, Zval::Long(0)];
+        let repeat = RepeatRead::analyze(&ops, &literals, 0, &labels).unwrap();
+        ops[4].op2 = Const(1);
+        assert!(RepeatRead::analyze(&ops, &literals, 0, &labels).is_none());
+        let frame = align_frame_size(MJ_SAVE_BYTES);
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        IntegerOffset::analyze(&ops[0], &literals).unwrap().emit(
+            &mut a,
+            ZvalAbi::get(),
+            &literals,
+            labels[1],
+            Some(repeat),
+        );
+        for (i, label) in labels.iter().enumerate() {
+            a.bind(*label);
+            a.mov_imm64(RET0, i as u64);
+            a.emit_func_epilogue(frame);
+        }
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: one pointer to three live slots, returning the continuation IP.
+        let run: extern "C" fn(&mut [Zval; 3]) -> usize = unsafe { std::mem::transmute(entry) };
+        let array = |v| Zval::arr(ZArray::from_exact_values(std::iter::once(v)));
+        let mut slots = [array(Zval::str("value")), Zval::Undef, Zval::Undef];
+        assert_eq!(run(&mut slots), 5);
+        slots[0] = Zval::Undef;
+        assert!(matches!(&slots[1], Zval::Str(s) if s.as_bytes() == b"value"));
+        for (value, target) in [
+            (Zval::Null, 1),
+            (Zval::new_arr(), 1),
+            (Zval::Long(0), 5),
+            (Zval::Ref(ZRef::new(Zval::Long(1))), 0),
+        ] {
+            slots = [array(value), Zval::Undef, Zval::Undef];
+            assert_eq!(run(&mut slots), target);
+        }
+        slots = [array(Zval::Long(2)), Zval::Undef, Zval::str("live")];
+        assert_eq!(run(&mut slots), 1);
     }
 
     #[test]

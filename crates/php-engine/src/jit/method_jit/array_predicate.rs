@@ -2,8 +2,10 @@
 //! Only the selected path must be pure. All other inputs keep the native call.
 
 use super::{
-    ARG0, ARG1, ARG2, Assembler, CALL_TMP, Cond, Label, MJ_SCR2, MJ_SCR4, MJ_SLOTS, MJ_TIMEOUT,
-    OutsideMask, RET0, VirtualArg, ZvalAbi, emit_store_bool_const, jit_array_key_exists,
+    ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, ClassId, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2,
+    MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_TIMEOUT, OFF_SCRATCH_ZVAL, OutsideMask, RET0, RET1, SP,
+    VirtualArg, VirtualUserCall, Zval, ZvalAbi, emit_guard_scalar_slot, emit_operand_ptr,
+    emit_store_bool_const, jit_array_key_exists, leaf,
 };
 use crate::func::{FastBuiltin, FuncRef, acc};
 use crate::opcode::{LeafPlan, OpArrayRef, Opcode, Operand, adjacent_call_end};
@@ -196,4 +198,304 @@ fn prove_key_query(vm: &Vm<'_>, oa: &OpArrayRef) -> Option<()> {
         tail = rest;
     }
     matches!(tail, [ret, ..] if ret.code == Opcode::Return && ret.op1 == value).then_some(())
+}
+
+/// A positional string key probes one plain property. The lookup form also
+/// accepts a scalar default or an omitted literal null. Keep the two kinds
+/// of membership separate because a present null is observable.
+pub(super) struct PropertyQuery {
+    class: ClassId,
+    slot: u32,
+    key: Operand,
+    kind: Query,
+    dst: u32,
+}
+
+enum Query {
+    Exists,
+    Isset,
+    Lookup(Option<Operand>),
+}
+
+impl PropertyQuery {
+    pub(super) fn analyze(
+        class: ClassId,
+        func: &FuncRef,
+        oa: &OpArrayRef,
+        args: &[VirtualArg],
+        dst: u32,
+    ) -> Option<Self> {
+        let [
+            VirtualArg::Op(key @ (Operand::Cv(_) | Operand::Const(_))),
+            rest @ ..,
+        ] = args
+        else {
+            return None;
+        };
+        let [param, params @ ..] = func.params.as_slice() else {
+            return None;
+        };
+        if params.len() > 1
+            || func.is_variadic()
+            || func.flags & acc::CTOR != 0
+            || func.hook.is_some()
+            || func.is_closure()
+            || !oa.try_catch.is_empty()
+            || func.params.iter().any(|p| p.by_ref)
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(Ty::String))
+            || oa.ops.first()?.code != Opcode::Recv
+            || oa.ops[0].result != Operand::Cv(0)
+        {
+            return None;
+        }
+        let [prop, test, tail @ ..] = oa.ops.get(func.params.len()..)? else {
+            return None;
+        };
+        if !prop.op1.is_unused()
+            || !matches!(prop.op2, Operand::Const(_))
+            || !matches!(prop.result, Operand::Tmp(_))
+            || !matches!(test.result, Operand::Tmp(_))
+        {
+            return None;
+        }
+        let exists = match (prop.code, test.code) {
+            (Opcode::FetchObjR, Opcode::ArrayKeyExists)
+                if test.op1 == Operand::Cv(0) && test.op2 == prop.result =>
+            {
+                true
+            }
+            (Opcode::FetchObjIs, Opcode::IssetIsEmptyDimObj)
+                if test.op1 == prop.result && test.op2 == Operand::Cv(0) && test.ext & 1 == 0 =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        let kind = match params {
+            [] if rest.is_empty() => {
+                leaf::getter_return_verification(tail, test.result)?;
+                if func
+                    .ret_type
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(Ty::True) || !ty.accepts_scalar(Ty::False))
+                {
+                    return None;
+                }
+                if exists { Query::Exists } else { Query::Isset }
+            }
+            [default]
+                if exists
+                    && default.ty.as_ref().is_none_or(|ty| ty.is_mixed())
+                    && func.ret_type.as_ref().is_none_or(|ty| ty.is_mixed()) =>
+            {
+                let recv = &oa.ops[1];
+                if recv.result != Operand::Cv(1) {
+                    return None;
+                }
+                let fallback = match rest {
+                    [] if recv.code == Opcode::RecvInit
+                        && recv.ext == 0
+                        && matches!(recv.op2, Operand::Const(i) if matches!(oa.literals.get(i as usize), Some(Zval::Null))) =>
+                    {
+                        None
+                    }
+                    [VirtualArg::Op(value @ (Operand::Cv(_) | Operand::Const(_)))]
+                        if matches!(recv.code, Opcode::Recv | Opcode::RecvInit) =>
+                    {
+                        Some(*value)
+                    }
+                    _ => return None,
+                };
+                // Both arms must feed the very same return, with no other
+                // work between the membership test and the second read.
+                let [branch, again, read, _, _, missing, ret @ ..] = tail else {
+                    return None;
+                };
+                let read_ip = oa.ops.len() - tail.len() + 2;
+                let (result, join) = super::guarded_read::ternary_result(&oa.ops, read_ip)?;
+                if branch.code != Opcode::JmpZ
+                    || branch.op1 != test.result
+                    || branch.jmp as usize != read_ip + 3
+                    || join != read_ip + 4
+                    || again.code != Opcode::FetchObjR
+                    || !again.op1.is_unused()
+                    || !super::guarded_read::same_key(&oa.literals, prop.op2, again.op2)
+                    || !matches!(again.result, Operand::Tmp(_))
+                    || read.code != Opcode::FetchDimR
+                    || read.op1 != again.result
+                    || read.op2 != test.op1
+                    || !matches!(read.result, Operand::Tmp(_))
+                    || missing.code != Opcode::QmAssign
+                    || missing.op1 != recv.result
+                    || missing.result != Operand::Tmp(result)
+                {
+                    return None;
+                }
+                leaf::getter_return_verification(ret, missing.result)?;
+                Query::Lookup(fallback)
+            }
+            _ => return None,
+        };
+        if !super::is_frameless_eligible(func, oa) {
+            return None;
+        }
+        let ce = crate::class::class_by_id(class);
+        let slot = leaf::plain_property_slot(&ce, func, oa, prop)?;
+        Some(Self {
+            class,
+            slot: slot as u32,
+            key: *key,
+            kind,
+            dst,
+        })
+    }
+
+    pub(super) fn emit(
+        &self,
+        a: &mut Assembler,
+        vm: &Vm<'_>,
+        call: &VirtualUserCall,
+        miss: Label,
+    ) -> leaf::LeafResult {
+        let abi = ZvalAbi::get();
+        leaf::emit_leaf_guard(a, vm, call.arms[0].callee_num_slots, miss, None);
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, self.dst, miss);
+        leaf::emit_receiver::<false>(a, abi, call.receiver, miss);
+        a.cmp_u32(MJ_SCR0, self.class, MJ_SCR3);
+        a.b_cond(Cond::Ne, miss);
+        leaf::emit_property_base(a, abi, miss);
+        a.slot_addr(ARG0, MJ_SCR1, self.slot);
+        emit_operand_ptr(a, self.key, ARG1);
+        let helper = match self.kind {
+            Query::Exists => property_contains::<false> as *const (),
+            Query::Isset => property_contains::<true> as *const (),
+            Query::Lookup(default) => {
+                if let Some(value) = default {
+                    emit_operand_ptr(a, value, ARG3);
+                } else {
+                    a.mov_imm64(ARG3, 0);
+                }
+                property_lookup as *const ()
+            }
+        };
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, helper as usize);
+        a.cbz(RET0, miss);
+        a.load_scratch(RET0, RET1);
+        leaf::LeafResult::temporary(call, self.dst)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+extern "C" fn property_contains<const ISSET: bool>(
+    property: &Zval,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> usize {
+    let (Zval::Arr(array), Zval::Str(name)) = (property, key) else {
+        return 0;
+    };
+    let found = if ISSET {
+        let Some(found) = crate::vm::execute::query_plain_dimension_isset(array, key) else {
+            return 0;
+        };
+        found
+    } else {
+        array.contains_string_offset(name)
+    };
+    out.write(Zval::Bool(found));
+    #[cfg(test)]
+    PROBES.set(PROBES.get() + 1);
+    1
+}
+
+extern "C" fn property_lookup(
+    property: &Zval,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    default: Option<&Zval>,
+) -> usize {
+    let (Zval::Arr(array), Zval::Str(name)) = (property, key) else {
+        return 0;
+    };
+    // Even a hit receives the default. A reference, undefined CV or final
+    // object release must still go through the ordinary SEND and return.
+    if default.is_some_and(|v| !super::is_inline_literal_copyable(v)) {
+        return 0;
+    }
+    let value = array
+        .query_string_offset(name, Zval::deref)
+        .unwrap_or_else(|| default.cloned().unwrap_or(Zval::Null));
+    out.write(value);
+    #[cfg(test)]
+    LOOKUPS.set(LOOKUPS.get() + 1);
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_probes_and_default_reads_share_leaf_guards() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let counts = (PROBES.get(), LOOKUPS.get());
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Table {
+                public $items = ['a'=>null, 7=>'seven'];
+                function has(string $k): bool { return array_key_exists($k, $this->items); }
+                function present(string $k): bool { return isset($this->items[$k]); }
+                function get(string $k, mixed $d = null): mixed {
+                    return array_key_exists($k, $this->items) ? $this->items[$k] : $d;
+                }
+            }
+            class ChildTable extends Table {}
+            class OverrideTable extends Table {
+                function get(string $k, mixed $d = null): mixed { return 'override'; }
+            }
+            function query($holder, $k) {
+                $h = $holder->table->has($k);
+                $p = $holder->table->present($k);
+                $v = $holder->table->get($k, 'missing');
+                return (int)$h . (int)$p . ':' . ($v ?? 'null');
+            }
+            function getOne($a) { return $a->get('7'); }
+            $holder = (object)['table'=>new ChildTable];
+            for ($i=0; $i<180; ++$i) {
+                $result = query($holder, 'a');
+                $one = getOne($holder->table);
+            }
+            echo $result, ':', $one, ':', query($holder, '07'), ':';
+            $holder->table->items[7] =& $ref;
+            $ref = 'ref';
+            echo query($holder, '7'), ':';
+            $holder->table = new OverrideTable;
+            echo query($holder, '7');
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"10:null:seven:00:missing:11:ref:11:override"
+        );
+        assert!(PROBES.get() - counts.0 > 250, "{}", PROBES.get() - counts.0);
+        assert!(
+            LOOKUPS.get() - counts.1 > 250,
+            "{}",
+            LOOKUPS.get() - counts.1
+        );
+    }
 }
