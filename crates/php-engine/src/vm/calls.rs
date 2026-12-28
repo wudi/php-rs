@@ -80,7 +80,6 @@ enum CallbackPlan {
 enum BuiltinPlan {
     Callback(CallbackPlan),
     ParseQuery,
-    ReplacePair,
     MatchAll,
     LiteralReplace,
 }
@@ -181,59 +180,16 @@ impl PositionalBuiltin {
         Some(n)
     }
 
-    /// Inspect the handler once, without reading through references or
-    /// retaining any inputs. A plan is usable only after validation.
+    /// Read only literal options here. Conversions and references still
+    /// go through the framed parameter parser.
     #[inline]
-    fn builtin_plan(&self, handler: BuiltinFn) -> Option<BuiltinPlan> {
-        use crate::builtins::{array, pcre, string};
-
-        let option = |i: usize| {
-            self.args
-                .get(i)
-                .or_else(|| match &self.func.params.get(i)?.default {
-                    Some(crate::constexpr::CExpr::Lit(value)) => Some(value),
-                    _ => None,
-                })
-        };
-        match &*self.args {
-            [_, _] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
-                Some(BuiltinPlan::Callback(CallbackPlan::Map))
-            }
-            [_, _] if std::ptr::fn_addr_eq(handler, string::parse_str as BuiltinFn) => {
-                Some(BuiltinPlan::ParseQuery)
-            }
-            [_, _] if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn) => {
-                Some(BuiltinPlan::ReplacePair)
-            }
-            [_, _, _, _] if std::ptr::fn_addr_eq(handler, pcre::preg_match_all as BuiltinFn) => {
-                Some(BuiltinPlan::MatchAll)
-            }
-            [_, _, _, ..] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) => {
-                Some(BuiltinPlan::LiteralReplace)
-            }
-            [_, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
-                // The snapshot supplies null for an omitted callback.
-                if self.args.len() == 1 && !matches!(option(1)?, Zval::Null) {
-                    return None;
-                }
-                let Zval::Long(mode) = option(2)? else {
-                    return None;
-                };
-                Some(BuiltinPlan::Callback(CallbackPlan::Filter(*mode)))
-            }
-            [_, _, _, ..]
-                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
-            {
-                let (Zval::Long(limit), Zval::Long(flags)) = (option(3)?, option(5)?) else {
-                    return None;
-                };
-                Some(BuiltinPlan::Callback(CallbackPlan::Replace {
-                    limit: *limit,
-                    flags: *flags,
-                }))
-            }
-            _ => None,
-        }
+    fn option(&self, i: usize) -> Option<&Zval> {
+        self.args
+            .get(i)
+            .or_else(|| match &self.func.params.get(i)?.default {
+                Some(crate::constexpr::CExpr::Lit(value)) => Some(value),
+                _ => None,
+            })
     }
 
     /// A checked signature has only non-reentrant literal defaults. Finish
@@ -2120,13 +2076,15 @@ impl Vm<'_> {
     /// Check the argument slots after allocation and class initialization.
     /// If either scheduled work, resume at the normal NEW event boundary
     /// with the object and the pending constructor already installed.
-    fn direct_constructor<'a>(
-        &self,
+    #[inline]
+    fn direct_constructor<'a, 'ops>(
+        &mut self,
         fi: usize,
-        cursor: &super::execute::DispatchCursor<'_>,
+        cursor: &mut super::execute::DispatchCursor<'ops>,
         ctor: &'a FuncRef,
-    ) -> Option<&'a super::OpArrayRef> {
+    ) -> Option<(&'a super::OpArrayRef, &'ops [Op])> {
         // Internal constructors always need their parameter parser.
+        // Nonpublic constructors must go through defer_constructor for visibility.
         let FuncBody::User(oa) = &ctor.body else {
             return None;
         };
@@ -2151,14 +2109,21 @@ impl Vm<'_> {
         {
             return None;
         }
-        let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
+        let end = cursor.ip + len as usize;
+        let (call, sends) = cursor.ops[cursor.ip + 1..=end].split_last()?;
         if !oa.auto_globals.is_empty()
             || (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
         {
             return None;
         }
-        Some(oa)
+        // Commit the validated span once. Both promoted properties and
+        // a real frame resume at the instruction after DO_FCALL.
+        self.frames[fi].ip = end as u32 + 1;
+        cursor.op = call;
+        cursor.ip = end;
+        cursor.timeout_countdown -= len;
+        Some((oa, sends))
     }
 
     // Keep autoload and operand diagnostics out of a cached NEW.
@@ -2198,6 +2163,23 @@ impl Vm<'_> {
         ok
     }
 
+    // Visibility checks and ordinary SENDs need a pending constructor.
+    #[inline(never)]
+    fn defer_constructor(&mut self, fi: usize, ctor: FuncRef, o: ZObj) {
+        if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0
+            && !self.check_ctor_visibility(fi, &ctor, &o)
+        {
+            return;
+        }
+        self.push_call_with(fi, || {
+            let mut call = Call::new(ctor);
+            call.called_scope = Some(o.ce().clone());
+            call.this = Some(o);
+            call.is_ctor = true;
+            call
+        });
+    }
+
     pub(crate) fn op_new(&mut self, fi: usize, cursor: &mut super::execute::DispatchCursor<'_>) {
         let op = cursor.op;
         let ip = cursor.ip;
@@ -2229,82 +2211,59 @@ impl Vm<'_> {
         // the object (PHP does the same). With no constructor the result is
         // the only handle: cloning and then dropping this one would root an
         // object PHP leaves unrooted (`bug70805` fills the buffer two early).
-        match &o.ce().magic.ctor {
-            None => {
-                self.set(fi, op.result, Zval::Obj(o));
-                // `pass_function`: no constructor still evaluates the
-                // arguments. Zero arguments skip straight past DO_FCALL.
-                let next_is_call = cursor
-                    .ops
-                    .get(ip + 1)
-                    .is_some_and(|o| o.code == Opcode::DoFcall);
-                if next_is_call {
-                    self.frames[fi].ip = op.jmp;
-                } else {
-                    let pass = pass_func();
-                    self.push_call_with(fi, || Call::new(pass));
-                }
+        let ce = o.ce();
+        let Some(ctor) = &ce.magic.ctor else {
+            self.set(fi, op.result, Zval::Obj(o));
+            // Without a constructor, nonempty arguments still run.
+            if cursor
+                .ops
+                .get(ip + 1)
+                .is_some_and(|o| o.code == Opcode::DoFcall)
+            {
+                self.frames[fi].ip = op.jmp;
+            } else {
+                let pass = pass_func();
+                self.push_call_with(fi, || Call::new(pass));
             }
-            Some(ctor) => {
-                self.set(fi, op.result, Zval::Obj(o.clone()));
-                if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0
-                    && !self.check_ctor_visibility(fi, ctor, &o)
-                {
-                    return;
-                }
-                if let Some(oa) = self.direct_constructor(fi, cursor, ctor) {
-                    let len = op.class_call_span();
-                    let end = ip + len as usize;
-                    let sends = &cursor.ops[ip + 1..end];
-                    let call = &cursor.ops[end];
-                    self.frames[fi].ip = end as u32 + 1;
-                    cursor.op = call;
-                    cursor.ip = end;
-                    cursor.timeout_countdown -= len;
-                    if !sends.is_empty()
-                        && self
-                            .init_promoted_properties(fi, ctor, oa, &o, sends)
-                            .is_some()
-                    {
-                        return;
-                    }
-                    // Only a real frame needs its own function and code owners.
-                    let oa = oa.clone();
-                    let ctor = ctor.clone();
-                    let slots = positional_slots(&self.frames[fi], sends, oa.num_slots as usize);
-                    let ce = o.ce().clone();
-                    let scope = ctor
-                        .scope
-                        .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce)));
-                    self.frames.push_with(|| {
-                        let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
-                        frame.num_args = len - 1;
-                        if frame.num_args != 0 {
-                            frame.ip = frame.func.positional_entry(frame.num_args);
-                        }
-                        frame.this = Some(o);
-                        frame.called_scope = Some(ce);
-                        frame.flags |= fflags::CTOR;
-                        frame.ret_op = call.result;
-                        frame.call_line = call.line;
-                        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-                            frame.flags |= fflags::RESULT_UNUSED;
-                        }
-                        frame
-                    });
-                    return;
-                }
-                let ctor = ctor.clone();
-                let ce = o.ce().clone();
-                self.push_call_with(fi, || {
-                    let mut call = Call::new(ctor);
-                    call.this = Some(o);
-                    call.called_scope = Some(ce);
-                    call.is_ctor = true;
-                    call
-                });
-            }
+            return;
+        };
+        self.set(fi, op.result, Zval::Obj(o.clone()));
+        let Some((oa, sends)) = self.direct_constructor(fi, cursor, ctor) else {
+            return self.defer_constructor(fi, ctor.clone(), o);
+        };
+        if !sends.is_empty()
+            && self
+                .init_promoted_properties(fi, ctor, oa, &o, sends)
+                .is_some()
+        {
+            return;
         }
+        // The object owns the cached class handle. Retain a separate
+        // called scope only when a constructor frame actually needs it.
+        let call = cursor.op;
+        let scope = ctor
+            .scope
+            .map(|sid| self.resolve_scope_ce(fi, sid, Some(ce)));
+        let ce = ce.clone();
+        let oa = oa.clone();
+        let ctor = ctor.clone();
+        let slots = positional_slots(&self.frames[fi], sends, oa.num_slots as usize);
+        self.frames.push_with(|| {
+            let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
+            frame.num_args = sends.len() as u32;
+            if !sends.is_empty() {
+                frame.ip = frame.func.positional_entry(frame.num_args);
+            }
+            frame.this = Some(o);
+            frame.called_scope = Some(ce);
+            frame.flags = fflags::CTOR;
+            frame.ret_op = call.result;
+            frame.call_line = call.line;
+            if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                frame.flags |= fflags::RESULT_UNUSED;
+            }
+            frame
+        });
     }
 
     // ---- SEND -------------------------------------------------------------------------------------
@@ -3100,24 +3059,11 @@ impl Vm<'_> {
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
-            // Scoped builtins always run their parameter parser in a frame.
-            // The stack and attribute guards above already cover ordinary
-            // method calls, including constructors. Named and magic calls
-            // still need the argument checks in do_call.
             if call.func.scope.is_some() {
-                let call = self.frames[fi].calls.pop().unwrap();
-                self.enter_bound_builtin(
-                    fi,
-                    call.func.clone(),
-                    call,
-                    (op.result, unused, op.line),
-                    false,
-                );
-                return;
+                return self.enter_pending_method(fi, op, unused);
             }
             if !self.can_dispatch_unnamed_builtin(call) {
-                self.dispatch_pending_call(fi, op.result, unused);
-                return;
+                return self.dispatch_pending_call(fi, op.result, unused);
             }
             if let Some(value) = self.prepared_positional_result(call) {
                 self.frames[fi].calls.drop_last();
@@ -3143,6 +3089,20 @@ impl Vm<'_> {
             }
         }
         self.dispatch_pending_call(fi, op.result, unused);
+    }
+
+    // Keep the entire bound Call and the extra function owner needed
+    // across parameter coercion off the global builtin path.
+    #[inline(never)]
+    fn enter_pending_method(&mut self, fi: usize, op: &Op, unused: bool) {
+        let call = self.frames[fi].calls.pop().unwrap();
+        self.enter_bound_builtin(
+            fi,
+            call.func.clone(),
+            call,
+            (op.result, unused, op.line),
+            false,
+        );
     }
 
     /// The builtin arity cache is independent of user reference plans.
@@ -3171,7 +3131,8 @@ impl Vm<'_> {
 
     /// Adjacent sends have no observable work between INIT and DO_FCALL
     /// when SEND needs no diagnostics and the stack reservation fits.
-    /// Use the cached function owner directly and never publish a pending Call.
+    /// The caller has resolved a global bundled handler. Use its cached
+    /// function owner directly and never publish a pending Call.
     #[inline(never)]
     pub(super) fn try_adjacent_positional_builtin(
         &mut self,
@@ -3179,11 +3140,11 @@ impl Vm<'_> {
         end: usize,
         op: &Op,
         func: FuncRef,
+        handler: BuiltinFn,
         sends: &[Op],
     ) -> bool {
         let count = PositionalBuiltin::reservation(&func);
         if sends.len() > count
-            || func.scope.is_some()
             || func.flags & acc::FAST_STRING_QUERY != 0
             || self.bailout
             || self.exiting
@@ -3191,7 +3152,6 @@ impl Vm<'_> {
             || self.main_finished
             || self.const_expr_loc.is_some()
             || !self.can_omit_prefix_frame()
-            || !self.bundled_function_semantics(&func)
         {
             return false;
         }
@@ -3203,7 +3163,6 @@ impl Vm<'_> {
             Operand::Const(i) => &literals[i as usize],
             _ => unreachable!(),
         };
-        let handler = func.builtin_handler().unwrap();
         if by_value
             && let [first, second] = sends
             && std::ptr::fn_addr_eq(handler, crate::builtins::array::array_replace as BuiltinFn)
@@ -3269,11 +3228,13 @@ impl Vm<'_> {
     ) {
         let n = call.args.len();
         let dispatch = self.positional_dispatch(&call, handler);
-        if let BuiltinDispatch::Return(value) = dispatch {
-            return self.finish_direct_builtin(fi, op, call, value);
-        }
-        let deferred_defaults =
-            matches!(dispatch, BuiltinDispatch::Frame(Some(_))) && !call.fill_reserved_defaults();
+        let deferred_defaults = match dispatch {
+            BuiltinDispatch::Return(value) => {
+                return self.finish_direct_builtin(fi, op, call, value);
+            }
+            BuiltinDispatch::Frame(Some(_)) => !call.fill_reserved_defaults(),
+            _ => false,
+        };
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         let init =
             self.builtin_frame_init(fi, call.func, call.args, call.dynamic, (op.line, unused), n);
@@ -3288,10 +3249,9 @@ impl Vm<'_> {
             }
             BuiltinDispatch::Callback(plan) => self.invoke_positional_callback(idx, n, plan),
             BuiltinDispatch::Frame(checked) => {
-                if deferred_defaults {
-                    Self::fill_builtin_defaults(&mut self.frames[idx]);
-                }
-                if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
+                if (deferred_defaults || checked != Some(n))
+                    && !self.finish_positional_checks(idx, checked, n, deferred_defaults)
+                {
                     self.frames.pop();
                     return;
                 }
@@ -3306,44 +3266,88 @@ impl Vm<'_> {
     /// resolved method local: a framed conversion can reenter PHP.
     #[inline]
     fn positional_dispatch(&self, call: &PositionalBuiltin, handler: BuiltinFn) -> BuiltinDispatch {
-        let plan = call.builtin_plan(handler);
+        use crate::builtins::{array, pcre, string};
+        use BuiltinPlan::Callback;
+
+        // Test the handler and argument shape together. Exact closures
+        // can go straight to frame installation without building a plan
+        // and classifying the same arguments again.
+        let args = &*call.args;
+        let n = args.len();
         let mut method = None;
-        let checked = match (plan, &*call.args) {
-            (Some(BuiltinPlan::ReplacePair), [Zval::Arr(first), Zval::Arr(second)]) => {
+        let plan = match args {
+            [cb, input] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
+                if let (Zval::Obj(cb), Zval::Arr(input)) = (cb, input)
+                    && call.func.plain_builtin_arity(2)
+                    && let Some(entry) = self.map_callback_entry(cb, input)
+                {
+                    return entry;
+                }
+                Some(Callback(CallbackPlan::Map))
+            }
+            [input, tail @ ..]
+                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) =>
+            {
+                if let Some(Zval::Long(mode)) = call.option(2)
+                    && (!tail.is_empty() || matches!(call.option(1), Some(Zval::Null)))
+                {
+                    if let (Zval::Arr(input), [Zval::Obj(cb)] | [Zval::Obj(cb), Zval::Long(_)]) =
+                        (input, tail)
+                        && call.func.plain_builtin_arity(n)
+                        && matches!(*cb.extra.borrow(), crate::object::Extra::Closure(_))
+                    {
+                        return BuiltinDispatch::Filter(input.clone(), cb.clone(), *mode);
+                    }
+                    Some(Callback(CallbackPlan::Filter(*mode)))
+                } else {
+                    None
+                }
+            }
+            [Zval::Arr(first), Zval::Arr(second)]
+                if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn) =>
+            {
                 return if self.can_omit_direct_call() {
-                    BuiltinDispatch::Return(crate::builtins::array::replace_pair(first, second))
+                    BuiltinDispatch::Return(array::replace_pair(first, second))
                 } else {
                     BuiltinDispatch::Frame(Some(2))
                 };
             }
-            (Some(BuiltinPlan::Callback(CallbackPlan::Map)), [Zval::Obj(cb), Zval::Arr(input)])
-                if call.func.plain_builtin_arity(2)
-                    && let Some(entry) = self.map_callback_entry(cb, input) =>
+            [_, _] if std::ptr::fn_addr_eq(handler, string::parse_str as BuiltinFn) => {
+                Some(BuiltinPlan::ParseQuery)
+            }
+            [_, _, _, ..]
+                if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn) =>
             {
-                return entry;
+                match (call.option(3), call.option(5)) {
+                    (Some(Zval::Long(limit)), Some(Zval::Long(flags))) => {
+                        Some(Callback(CallbackPlan::Replace {
+                            limit: *limit,
+                            flags: *flags,
+                        }))
+                    }
+                    _ => None,
+                }
             }
-            (
-                Some(BuiltinPlan::Callback(CallbackPlan::Filter(mode))),
-                [Zval::Arr(input), Zval::Obj(cb)]
-                | [Zval::Arr(input), Zval::Obj(cb), Zval::Long(_)],
-            ) if call.func.plain_builtin_arity(call.args.len())
-                && matches!(*cb.extra.borrow(), crate::object::Extra::Closure(_)) =>
-            {
-                return BuiltinDispatch::Filter(input.clone(), cb.clone(), mode);
+            [_, _, _, _] if std::ptr::fn_addr_eq(handler, pcre::preg_match_all as BuiltinFn) => {
+                Some(BuiltinPlan::MatchAll)
             }
-            // The pattern and subject are exact strings. Only the middle
-            // argument needs validation, in the caller's visibility scope.
-            (
-                Some(BuiltinPlan::Callback(CallbackPlan::Replace { .. })),
-                [Zval::Str(_), Zval::Arr(pair), Zval::Str(_)],
-            ) if call.func.plain_builtin_arity(3) => {
-                method = self.plain_method_target(pair);
-                Some(if method.is_some() { 3 } else { 1 })
+            [_, _, _, ..] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) => {
+                Some(BuiltinPlan::LiteralReplace)
             }
-            _ => PositionalBuiltin::checked_prefix(&call.func, &call.args, self, &mut method),
+            _ => None,
+        };
+        let checked = if matches!(plan, Some(Callback(CallbackPlan::Replace { .. })))
+            && let [Zval::Str(_), Zval::Arr(pair), Zval::Str(_)] = args
+            && call.func.plain_builtin_arity(3)
+        {
+            // Only the middle argument needs validation in the caller's scope.
+            method = self.plain_method_target(pair);
+            Some(if method.is_some() { 3 } else { 1 })
+        } else {
+            PositionalBuiltin::checked_prefix(&call.func, args, self, &mut method)
         };
         if let Some(plan) = plan
-            && checked == Some(call.args.len())
+            && checked == Some(n)
         {
             if let Some(value) = self.checked_builtin_result(call, method, plan) {
                 return BuiltinDispatch::Return(value);
@@ -3445,7 +3449,19 @@ impl Vm<'_> {
     // Keep the function owner and coercion machinery off the stack of
     // exact calls. The frame can move if a conversion reenters PHP.
     #[inline(never)]
-    fn finish_positional_checks(&mut self, idx: usize, checked: Option<usize>, n: usize) -> bool {
+    fn finish_positional_checks(
+        &mut self,
+        idx: usize,
+        checked: Option<usize>,
+        n: usize,
+        deferred_defaults: bool,
+    ) -> bool {
+        if deferred_defaults {
+            Self::fill_builtin_defaults(&mut self.frames[idx]);
+            if checked == Some(n) {
+                return true;
+            }
+        }
         let frame = &self.frames[idx];
         let strict = frame.flags & fflags::STRICT_CALLER != 0;
         let func = frame.func.clone();
@@ -4058,8 +4074,9 @@ impl Vm<'_> {
         supplied: usize,
     ) -> impl FnOnce() -> Frame + use<> {
         // Only the immediate caller's declare(strict_types) applies.
-        let caller = self.frames.get(fi);
-        let strict = caller
+        let strict = self
+            .frames
+            .get(fi)
             .and_then(|f| f.oa.as_ref())
             .is_some_and(|o| o.strict_types);
         let mut flags = fflags::INTERNAL;
@@ -4076,12 +4093,7 @@ impl Vm<'_> {
         // Backtraces and handlers must distinguish omitted arguments from
         // explicitly supplied values equal to their defaults.
         let num_args = supplied as u32;
-        let args = if let Some(mut pooled) = self.args_pool.pop() {
-            pooled.refill_from_buffer(args);
-            pooled
-        } else {
-            args.into()
-        };
+        let args = Arguments::from_builtin_buffer(args, &mut self.args_pool);
         move || {
             // Bound calls install their scope alongside the receiver.
             let mut frame = Frame::with_slots_and_scope(

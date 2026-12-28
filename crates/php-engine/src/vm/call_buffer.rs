@@ -76,6 +76,23 @@ impl<T> FrameControlBuffer<T> {
         }
     }
 
+    // Test the descriptor before loading the attached vector's length.
+    // A detached frame has no slice or element address to compute.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.values.as_ref().is_none_or(|values| values.is_empty())
+    }
+
+    #[inline(always)]
+    pub fn last(&self) -> Option<&T> {
+        self.values.as_ref()?.last()
+    }
+
+    #[inline(always)]
+    pub fn last_mut(&mut self) -> Option<&mut T> {
+        self.values.as_mut()?.last_mut()
+    }
+
     #[inline(always)]
     pub fn push(&mut self, value: T) {
         self.push_with(|| value);
@@ -95,15 +112,9 @@ impl<T> FrameControlBuffer<T> {
         pool: &mut Vec<OwnedVec<T>>,
         init: impl FnOnce() -> T,
     ) {
-        if let Some(values) = &mut self.values {
-            values.push_with(init);
-        } else {
-            // Fill the detached vector before publishing its descriptor.
-            // The first push can use the pool's length and capacity directly.
-            let mut values = pool.pop().unwrap_or_default();
-            values.push_with(init);
-            self.install_payload(values);
-        }
+        self.values
+            .get_or_insert_with(|| pool.pop().unwrap_or_default())
+            .push_with(init);
     }
 
     #[inline(always)]
@@ -114,8 +125,10 @@ impl<T> FrameControlBuffer<T> {
     /// Retire a completed call in place without moving its argument buffer.
     #[inline]
     pub(crate) fn drop_last(&mut self) {
-        if let Some(values) = &mut self.values {
-            values.truncate(values.len().saturating_sub(1));
+        if let Some(values) = &mut self.values
+            && let Some(last) = values.len().checked_sub(1)
+        {
+            values.truncate(last);
         }
     }
 
