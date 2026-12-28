@@ -1,8 +1,9 @@
 //! Reference-counted copy-on-write PHP byte strings.
 //!
-//! Inline strings store their bytes immediately after the 32-byte header.
+//! Inline strings store their bytes immediately after the 24-byte header.
+//! Only allocations too large for slabs keep a capacity word before it.
 //! Transferred buffers retain their capacity and original request ownership.
-//! Both layouts start with the same header. Only shared bytes detach on write.
+//! Both handles point at the same header layout. Shared bytes detach on write.
 //!
 //! `StringHandle` is 16 bytes (`#[repr(C)]`): a 16-variant `StringViewFlags`
 //!   niche byte at offset 0 and `NonNull<PhpStringHeader>` at offset 8, keeping
@@ -14,11 +15,14 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::slice;
 
-use super::heap::{alloc_bytes, free_bytes};
+use super::heap::{LARGE_BIN, MAX_SMALL_SIZE, alloc_bytes, free_bytes};
 use crate::byte_buffer::ByteBuffer;
 use crate::heap_allocation::{FixedHeader, STRING_HEADER_REQUEST};
 
-pub(crate) const BUFFER_BIN: u8 = super::heap::LARGE_BIN - 1;
+pub(crate) const BUFFER_BIN: u8 = LARGE_BIN - 1;
+const STATIC_BIN: u8 = BUFFER_BIN - 1;
+// Keep the header and payload 8-byte aligned on both native and WASI.
+const LARGE_PREFIX: usize = 8;
 
 /// Only BUFFER_BIN headers have this layout. The header must stay first.
 #[repr(C)]
@@ -38,9 +42,10 @@ pub(crate) struct PhpStringHeader {
     pub(crate) hash: Cell<u64>,
     /// Current byte length.
     pub(crate) len: u32,
-    /// Usable inline byte capacity following this header.
-    pub(crate) cap: u32,
-    /// RequestHeap bin, `LARGE_BIN`, or `BUFFER_BIN` for transferred bytes.
+    /// Slab or static capacity. Large allocations store their full size
+    /// before this header. Transferred buffers track their own capacity.
+    cap: u16,
+    /// Slab index, LARGE_BIN, BUFFER_BIN or STATIC_BIN.
     pub(crate) bin: u8,
     /// Shared result of successful UTF-8 validation of these exact bytes.
     checked_utf8: Cell<bool>,
@@ -55,7 +60,11 @@ impl PhpStringHeader {
 }
 
 const _: () = {
-    assert!(size_of::<PhpStringHeader>() == 32);
+    assert!(size_of::<PhpStringHeader>() == 24);
+    assert!(std::mem::offset_of!(PhpStringHeader, len) == 16);
+    assert!(MAX_SMALL_SIZE - HEADER_SIZE <= u16::MAX as usize);
+    assert!(super::heap::NUM_BINS <= STATIC_BIN as usize);
+    assert!(LARGE_PREFIX >= size_of::<usize>());
     assert!(align_of::<PhpStringHeader>() == 8);
 };
 
@@ -122,8 +131,8 @@ const fn make_static_header(len: u32, hash: u64, valid_utf8: bool) -> PhpStringH
         rc: Cell::new(usize::MAX / 2),
         hash: Cell::new(hash),
         len,
-        cap: len,
-        bin: super::heap::LARGE_BIN,
+        cap: len as u16,
+        bin: STATIC_BIN,
         checked_utf8: Cell::new(valid_utf8),
     }
 }
@@ -231,11 +240,16 @@ impl CountedString<'_> {
                 unsafe { drop(Box::from_raw(ptr.cast::<BufferedString>().as_ptr())) };
                 return;
             }
-            let total_cap = HEADER_SIZE + header.cap as usize;
-            let bin = header.bin;
-            // SAFETY: the last owner releases the original header and payload
-            // together, using the allocation's recorded bin and capacity.
-            unsafe { free_bytes(ptr.cast::<u8>(), bin, total_cap) };
+            if header.bin == LARGE_BIN {
+                // SAFETY: only alloc_large_string produces this tag. Its
+                // prefix records the complete aligned allocation size.
+                let base = unsafe { ptr.cast::<u8>().sub(LARGE_PREFIX) };
+                let total = unsafe { base.cast::<usize>().read() };
+                unsafe { free_bytes(base, LARGE_BIN, total) };
+            } else {
+                // SAFETY: this is the last counted owner of a slab slot.
+                unsafe { free_bytes(ptr.cast(), header.bin, HEADER_SIZE + header.cap as usize) };
+            }
         }
 
         #[cfg(feature = "vm-profile")]
@@ -316,21 +330,60 @@ impl StringHandle {
         }
     }
 
+    /// Keep the same header-to-data offset for both allocation sizes.
+    #[cold]
+    #[inline(never)]
+    fn alloc_large_string(need_cap: usize) -> NonNull<PhpStringHeader> {
+        // Round before adding the prefix so even a near-usize::MAX
+        // request on a 32-bit target cannot wrap in the allocator.
+        let capacity = need_cap
+            .checked_next_multiple_of(8)
+            .filter(|&n| u32::try_from(n).is_ok())
+            .expect("string capacity exceeds u32::MAX");
+        let total = capacity
+            .checked_add(HEADER_SIZE + LARGE_PREFIX)
+            .expect("string allocation overflow");
+        // SAFETY: the request exceeds the largest slab. The aligned
+        // prefix and the header both fit before the requested payload.
+        let (base, bin, actual) = unsafe { alloc_bytes(total) };
+        debug_assert_eq!(bin, LARGE_BIN);
+        unsafe {
+            base.cast::<usize>().write(actual);
+            base.add(LARGE_PREFIX).cast()
+        }
+    }
+
+    #[inline(always)]
+    fn inline_capacity(&self) -> usize {
+        let header = self.header();
+        if header.bin == LARGE_BIN {
+            // SAFETY: the handle retains the allocation and its prefix.
+            let base = unsafe { self.ptr.cast::<u8>().sub(LARGE_PREFIX) };
+            unsafe { base.cast::<usize>().read() - LARGE_PREFIX - HEADER_SIZE }
+        } else {
+            header.cap as usize
+        }
+    }
+
     /// Copy the initial bytes into a new inline string.
     #[inline]
     fn alloc_with_bytes(src: &[u8], min_cap: usize) -> Self {
         let len = src.len();
         let need_cap = min_cap.max(len);
-        let total = HEADER_SIZE
-            .checked_add(need_cap)
-            .expect("string allocation overflow");
-        let (raw, bin, actual_total) = unsafe { alloc_bytes(total) };
-        let actual_cap = actual_total - HEADER_SIZE;
-        debug_assert!(actual_cap >= need_cap);
-        let cap_u32 = u32::try_from(actual_cap).expect("string capacity exceeds u32::MAX");
-        // The checked capacity covers both the initial span and any
-        // reserved suffix, so the initial length also fits in u32.
-        let header_ptr = raw.cast::<PhpStringHeader>();
+        let (header_ptr, bin, cap) = if need_cap <= MAX_SMALL_SIZE - HEADER_SIZE {
+            // SAFETY: the bounded sum fits a slab, whose full payload
+            // capacity fits the short field even in the largest bin.
+            let (raw, bin, actual) = unsafe { alloc_bytes(HEADER_SIZE + need_cap) };
+            (
+                raw.cast::<PhpStringHeader>(),
+                bin,
+                (actual - HEADER_SIZE) as u16,
+            )
+        } else {
+            (Self::alloc_large_string(need_cap), LARGE_BIN, 0)
+        };
+        // SAFETY: both paths reserved an aligned header and at least len
+        // bytes of disjoint payload. The capacity bound also covers len.
         unsafe {
             ptr::write(
                 header_ptr.as_ptr(),
@@ -338,12 +391,12 @@ impl StringHandle {
                     rc: Cell::new(1),
                     hash: Cell::new(0),
                     len: len as u32,
-                    cap: cap_u32,
+                    cap,
                     bin,
                     checked_utf8: Cell::new(false),
                 },
             );
-            copy_span(src, raw.as_ptr().add(HEADER_SIZE));
+            copy_span(src, header_ptr.as_ptr().cast::<u8>().add(HEADER_SIZE));
         }
         Self {
             flags: StringViewFlags::Plain,
@@ -418,7 +471,7 @@ impl StringHandle {
             return false;
         };
         let header = self.header();
-        if header.bin == BUFFER_BIN || header.rc.get() != 1 || (header.cap as usize) < total {
+        if header.bin == BUFFER_BIN || header.rc.get() != 1 || self.inline_capacity() < total {
             return false;
         }
         // SAFETY: `self` is uniquely owned (`rc == 1`), slab-backed with `cap >= total`,
@@ -550,16 +603,14 @@ impl StringHandle {
     #[inline]
     fn prepare_write(&mut self, min_cap: usize, exact: bool) {
         let h = self.header();
-        if !self.is_immortal()
-            && h.rc.get() == 1
-            && (h.bin == BUFFER_BIN || (h.cap as usize) >= min_cap)
-        {
+        let capacity = self.inline_capacity();
+        if !self.is_immortal() && h.rc.get() == 1 && (h.bin == BUFFER_BIN || capacity >= min_cap) {
             h.invalidate_content();
             self.flags = StringViewFlags::Plain;
             return;
         }
-        let grown = if !exact && min_cap > h.cap as usize {
-            min_cap.max((h.cap as usize).saturating_mul(2))
+        let grown = if !exact && min_cap > capacity {
+            min_cap.max(capacity.saturating_mul(2))
         } else {
             min_cap
         };
@@ -772,6 +823,41 @@ mod tests {
         assert_eq!(input.rc_count(), 1);
         assert_eq!(joined.rc_count(), 1);
         assert!(!StringHandle::ptr_eq(&input, &joined));
+    }
+
+    #[test]
+    fn inline_capacity_survives_growth_detachment_and_overwrite() {
+        let _request = crate::RequestGuard::begin();
+        let limit = MAX_SMALL_SIZE - HEADER_SIZE;
+        for n in [limit - 1, limit, limit + 1, 65535, 65536, 131073] {
+            let mut s = StringHandle::with_capacity(n);
+            let capacity = s.inline_capacity();
+            assert_eq!(s.header().bin == LARGE_BIN, n > limit);
+            assert!(capacity >= n);
+            let start = s.identity();
+            s.extend_exact(&vec![b'x'; capacity]);
+            assert_eq!(s.identity(), start);
+            assert!(s.try_overwrite_concat(b"a", b"b", true));
+            assert_eq!(s.inline_capacity(), capacity);
+            s.set_byte_padded(capacity - 1, b'z', 0);
+            assert_eq!(s.identity(), start);
+            let mut alias = s.clone();
+            alias.unique_bytes_mut()[0] = b'X';
+            assert_eq!(&alias.as_bytes()[..3], b"Xb\0");
+            assert_eq!(&s.as_bytes()[..3], b"ab\0");
+            s.extend_exact(b"!");
+            assert_eq!(&s.as_bytes()[capacity - 1..], b"z!");
+            assert_eq!(alias.byte_len(), capacity);
+        }
+        let mut byte = StringHandle::static_byte(b'k');
+        byte.extend_from_slice(b"ey");
+        assert_eq!(byte.as_bytes(), b"key");
+    }
+
+    #[test]
+    #[should_panic(expected = "string capacity exceeds u32::MAX")]
+    fn rounded_capacity_must_fit_the_length_field() {
+        let _ = StringHandle::with_capacity(u32::MAX as usize);
     }
 
     #[test]

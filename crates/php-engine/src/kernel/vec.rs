@@ -866,8 +866,8 @@ fn scalar_slot(slot: &Zval) -> bool {
     )
 }
 
-/// Skip whole groups of unused temporaries without revisiting the last
-/// partial group. The forward cleanup loop handles up to three extra tags.
+/// Skip whole groups of unused temporaries. At most three trailing
+/// undefined slots remain for the caller to trim or clear.
 #[inline(always)]
 fn skip_undef_groups(slots: &mut [Zval]) -> &mut [Zval] {
     let mut rest = &*slots;
@@ -898,11 +898,17 @@ macro_rules! take_slot_owner {
 /// final release. Let each drop test its own count exactly once.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    let live = if slots.len() <= 8 {
-        slots
-    } else {
-        skip_undef_groups(slots)
-    };
+    // Short frames also have temporary slots. Skip whole unused groups,
+    // then trim the last partial group so the owner loop never writes
+    // back an already undefined tail. Dense argument lists need only
+    // the last tag check.
+    let mut live = slots;
+    if let [prefix @ .., Zval::Undef] = live {
+        live = skip_undef_groups(prefix);
+        while let [prefix @ .., Zval::Undef] = live {
+            live = prefix;
+        }
+    }
     reset_slot_owners::<true>(live, |_, _| {});
 }
 
@@ -1046,10 +1052,14 @@ impl<T> Drop for KernelVec<T> {
             // SAFETY: STACK_BIN is exclusive to Zval buffers. An untouched
             // tail is already Undef, even if the live length was clamped.
             unsafe {
-                if len == cap || self.flags & FLAG_UNDEF_TAIL != 0 {
-                    release_stack_frame(self.ptr.cast(), len, cap);
-                } else {
+                if len != cap && self.flags & FLAG_UNDEF_TAIL == 0 {
                     release_partial_stack_frame(self.ptr.cast(), 0, len, cap);
+                } else if len == 0 {
+                    // Frameless returns can already have cleared the entire
+                    // reservation. No owner or unwind guard remains.
+                    free_frame_slots(self.ptr.cast(), cap);
+                } else {
+                    release_stack_frame(self.ptr.cast(), len, cap);
                 }
             }
         } else if self.len != 0 && std::mem::needs_drop::<T>() {
@@ -1796,10 +1806,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_stack_returns_preserve_moved_tail_cleanup() {
+        let _request = crate::RequestGuard::begin();
+        let text = crate::zval::ZStr::from_slice(b"moved");
+        for moved in [false, true] {
+            let mut slots = KernelVec::try_stack_capacity(8).unwrap();
+            let base = slots.as_ptr();
+            if moved {
+                slots.push(Zval::Str(text.clone()));
+                drop(slots.pop());
+            } else {
+                slots.resize_undef(8, true);
+                slots.clamp_frame_len(0);
+            }
+            drop(slots);
+            let reused = KernelVec::frame_slots_on_stack(8);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+            assert_eq!(text.rc_count(), 1);
+        }
+    }
+
+    #[test]
     fn stack_reset_finds_owners_next_to_undefined_suffixes() {
         let _request = crate::RequestGuard::begin();
         let owner = crate::zval::ZStr::from_slice(b"shared");
-        for count in [31, 32, 33, 63, 64, 65, 512] {
+        for count in [1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 63, 64, 65, 512] {
             for index in 0..count {
                 let mut slots = KernelVec::frame_slots_on_stack(count);
                 slots[index] = Zval::Str(owner.clone());

@@ -1168,19 +1168,19 @@ impl ZObj {
     // initializer can then build the object directly in its allocation
     // without passing the property table and the whole object by value.
     #[inline(never)]
-    fn register_handle(weak: &KernelWeak<ZObject>) -> u32 {
+    fn register_handle(weak: KernelWeak<ZObject>) -> u32 {
         STORE.with(|s| {
             let mut s = s.borrow_mut();
             let handle = match s.pop_free() {
                 Some(h) => {
-                    s.objects[h as usize] = Some(weak.clone());
+                    s.objects[h as usize] = Some(weak);
                     h
                 }
                 None => {
                     if s.objects.is_empty() {
                         s.objects.push_retained(None); // handle 0 is never used
                     }
-                    s.objects.push_retained(Some(weak.clone()));
+                    s.objects.push_retained(Some(weak));
                     (s.objects.len() - 1) as u32
                 }
             };
@@ -1195,7 +1195,7 @@ impl ZObj {
 
     #[inline]
     fn allocate(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
-        let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
+        let obj = KernelRc::new_cyclic(|weak| {
             let handle = Self::register_handle(weak);
             ZObject {
                 handle,

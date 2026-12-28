@@ -80,7 +80,7 @@ impl<T> KernelRc<T> {
     #[inline(always)]
     pub(crate) fn new_cyclic<F>(data_fn: F) -> Self
     where
-        F: FnOnce(&KernelWeak<T>) -> T,
+        F: FnOnce(KernelWeak<T>) -> T,
     {
         assert!(
             align_of::<RcInner<T>>() <= 8,
@@ -89,13 +89,19 @@ impl<T> KernelRc<T> {
         let bytes = size_of::<RcInner<T>>();
         let (raw, _bin, _cap) = unsafe { alloc_bytes(bytes) };
         let ptr = raw.cast::<RcInner<T>>();
+        // Initialize the store's weak count together with the implicit
+        // one. Neither handle can upgrade before the payload is published.
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(Cell::new(0));
-            ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(1));
+            ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(2));
         }
-        // Hold the implicit weak count in a KernelWeak so an unwind in `data_fn`
-        // decrements `weak` and frees the uninitialized allocation cleanly.
+        // The guard releases the implicit count if initialization unwinds,
+        // even if the initializer already stored the registration handle.
         let init_weak = KernelWeak {
+            ptr,
+            _marker: PhantomData,
+        };
+        let registration = KernelWeak {
             ptr,
             _marker: PhantomData,
         };
@@ -103,7 +109,7 @@ impl<T> KernelRc<T> {
         // test allocator observes their full physical weak-header lifetime.
         #[cfg(test)]
         crate::mem::SlabObservation::new(bytes, false).attach(init_weak.as_ptr() as usize);
-        let value = data_fn(&init_weak);
+        let value = data_fn(registration);
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).value).write(value);
             ptr.as_ref().strong.set(1);
@@ -423,7 +429,7 @@ mod tests {
                 panic!("owner dropped");
             }
         }
-        let value = KernelRc::new_cyclic(|weak| Owner(weak.clone()));
+        let value = KernelRc::new_cyclic(Owner);
         let weak = KernelRc::downgrade(&value);
         let copy = value.clone();
         drop(value);
@@ -433,6 +439,23 @@ mod tests {
         assert_eq!(error.downcast_ref::<&str>(), Some(&"owner dropped"));
         assert!(weak.upgrade().is_none());
         // SAFETY: this weak handle still owns the header. The value is gone.
+        assert_eq!(unsafe { (*weak.ptr.as_ptr()).weak.get() }, 1);
+    }
+
+    #[test]
+    fn failed_cyclic_init_leaves_published_weak_inert() {
+        let mut published = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            KernelRc::<u64>::new_cyclic(|weak| {
+                assert!(weak.upgrade().is_none());
+                published = Some(weak);
+                panic!("initializer failed");
+            });
+        }));
+        assert!(result.is_err());
+        let weak = published.unwrap();
+        assert!(weak.upgrade().is_none());
+        // SAFETY: only the published handle still retains the counts.
         assert_eq!(unsafe { (*weak.ptr.as_ptr()).weak.get() }, 1);
     }
 
