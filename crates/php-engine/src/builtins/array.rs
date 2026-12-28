@@ -247,11 +247,15 @@ fn merge_preserves_keys(a: &ZArray) -> bool {
 /// already implements array.c:4165's rule for lone and shared references.
 #[inline]
 pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
-    // Both callers reserve the combined size. A single numeric bucket
-    // can fill its final slot without entering the bulk unpack loop.
+    // Both callers reserve the combined size. Handle a singleton under
+    // one source borrow, including a string key that replaces an entry.
     if input.used() == 1
-        && input.query_entry_at(0, |key, value| {
-            key.is_int() && out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value))
+        && input.query_entry_at(0, |key, value| match key {
+            Key::Int(_) => out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value)),
+            Key::Str(_) => {
+                out.set(key.clone(), crate::kernel::vec::clone_separated_slot(value));
+                true
+            }
         }) == Some(true)
     {
         return;
@@ -368,26 +372,34 @@ pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
     replace_two(first, second, ArrayHandle::strong_count(first) == 1)
 }
 
+#[inline]
 fn replace_two(first: &ArrayHandle, second: &ZArray, private: bool) -> Zval {
     let len = second.len();
-    if private && !first.is_immutable() {
-        if len == 0 {
-            return Zval::Arr(first.clone());
-        }
-        // No external bucket locations or displaced destructors can
-        // observe a partially updated table.
-        if first.has_only_scalars()
-            && ArrayHandle::weak_count(first) == 0
-            && !std::ptr::eq(&**first, second)
-        {
-            replace_entries(first, second);
-            return Zval::Arr(first.clone());
-        }
-    }
+    let reuse = private && !first.is_immutable();
     // Even with an empty overlay, array_dup separates lone references
     // and can rewind an exhausted internal pointer.
     if len == 0 {
-        return Zval::arr((**first).clone());
+        return if reuse {
+            Zval::Arr(first.clone())
+        } else {
+            Zval::arr((**first).clone())
+        };
+    }
+    replace_nonempty(first, second, len, reuse)
+}
+
+// Keep the update probe and result builder off the empty-overlay path.
+#[inline(never)]
+fn replace_nonempty(first: &ArrayHandle, second: &ZArray, len: usize, reuse: bool) -> Zval {
+    // No external bucket locations or displaced destructors can
+    // observe a partially updated table.
+    if reuse
+        && first.has_only_scalars()
+        && ArrayHandle::weak_count(first) == 0
+        && !std::ptr::eq(&**first, second)
+    {
+        replace_entries(first, second);
+        return Zval::Arr(first.clone());
     }
     // Probe a single update while separating, so a new string key has
     // room in the copied buckets and does not detach the index again.
@@ -419,7 +431,9 @@ fn replace_two(first: &ArrayHandle, second: &ZArray, private: bool) -> Zval {
 
 fn replace_entries(out: &ZArray, source: &ZArray) {
     // hash_merge calls zval_add_ref, which unwraps a lone reference.
-    source.for_each_entry(|k, v| drop(out.native_replace(k.clone(), dup_value(v))));
+    source.for_each_entry(|k, v| {
+        drop(out.native_replace(k.clone(), crate::kernel::vec::clone_separated_slot(v)));
+    });
 }
 
 pub(crate) fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -529,7 +543,19 @@ fn array_combine(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn array_change_key_case(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = arr(args, 0);
     let upper = l(args, 1, 0) != 0;
-    let mut out = ZArray::new();
+    let len = a.len();
+    // Only a dense packed input can be copied without examining the keys.
+    // The copier also separates lone references like zval_add_ref.
+    if a.is_packed() && a.used() == len {
+        return reindex_values(&a, len);
+    }
+    // A leading string forces mixed storage. Reserve its buckets and
+    // index together when the initial four-bucket allocation would grow.
+    let mut out = if len > 4 && a.query_entry_at(0, |key, _| !key.is_int()) == Some(true) {
+        ZArray::from_unique_str_keys(len, [])
+    } else {
+        ZArray::for_literal(len)
+    };
     // ASCII case conversion cannot turn a string key into an integer.
     // Collisions overwrite the value at the first key's original position.
     a.for_each_entry(|k, v| {
@@ -538,7 +564,7 @@ fn array_change_key_case(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Key::Str(s) if upper => Key::Str(s.ascii_uppercase()),
             Key::Str(s) => Key::Str(s.to_ascii_lowercase()),
         };
-        out.set(key, v.clone());
+        out.set(key, crate::kernel::vec::clone_separated_slot(v));
     });
     Zval::arr(out)
 }
@@ -1180,64 +1206,172 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         && a.has_only_scalars()
         && let Some(callback) = vm.closure_callback(&cb, |_| false)
     {
+        let len = a.len();
+        if len == 0 {
+            return Zval::new_arr();
+        }
         let invoker = callback.invoker();
         // With just the frame and our local owning this scalar list, no
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
-            && a.is_list()
+            && a.used() == len
             && matches_list_argument(&vm.frame().args, 0, &a)
         {
-            return filter_list(vm, a, &invoker);
+            if len <= 2 {
+                let Some(rejected) = filter_short_list(vm, &a, &invoker, len) else {
+                    return Zval::Null;
+                };
+                return finish_filter_list(vm, a, len, rejected);
+            }
+            return filter_list(vm, a, &invoker, len);
         }
         return filter_packed(vm, &a, &invoker, 0, ZArray::new());
     }
     filter_general(vm, &a, &cb, mode, ZArray::new())
 }
 
-/// A private scalar list stays dense across callbacks. Read by integer
-/// offset and materialize only the accepted prefix on the first rejection.
 #[cfg(not(target_os = "wasi"))]
-fn filter_list(vm: &mut Vm, mut a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
-    let len = a.len();
+#[inline]
+fn filter_list_value(a: &ZArray, pos: usize) -> Zval {
+    a.query_entry_at(pos, |_, value| crate::kernel::vec::clone_slot(value))
+        .expect("dense temporary list")
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[inline]
+fn filter_test(vm: &mut Vm, invoker: &CallbackInvoker<'_, 1>, value: Zval) -> Option<bool> {
+    match invoker.invoke(vm, [value])? {
+        Zval::Bool(keep) => Some(keep),
+        result => filter_result(vm, &result),
+    }
+}
+
+/// At most one accepted string needs an extra owner across the next call.
+/// Bit zero always describes the final position.
+#[cfg(not(target_os = "wasi"))]
+#[inline]
+fn filter_short_list(
+    vm: &mut Vm,
+    a: &ZArray,
+    invoker: &CallbackInvoker<'_, 1>,
+    len: usize,
+) -> Option<u64> {
+    let first = filter_list_value(a, 0);
+    let counted = matches!(&first, Zval::Str(s) if s.counted().is_some());
+    let keep = filter_test(vm, invoker, first)?;
+    if len == 1 {
+        return Some(u64::from(!keep));
+    }
+    let _owner = (keep && counted).then(|| filter_list_value(a, 0));
+    let last = filter_test(vm, invoker, filter_list_value(a, 1))?;
+    Some((u64::from(!keep) << 1) | u64::from(!last))
+}
+
+/// The frame must still expose the complete list during every callback.
+/// Record rejections in the last word of positions, regardless of prefix
+/// length. An earlier rejection switches to the streaming path.
+#[cfg(not(target_os = "wasi"))]
+fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>, len: usize) -> Zval {
+    let mut rejected = 0u64;
+    let mut strings = smallvec::SmallVec::<[ZStr; 4]>::new();
     for pos in 0..len {
-        let value = a
-            .query_entry_at(pos, |_, value| crate::kernel::vec::clone_slot(value))
-            .expect("dense temporary list");
-        let Some(result) = invoker.invoke(vm, [value]) else {
+        let value = filter_list_value(&a, pos);
+        let counted = matches!(&value, Zval::Str(s) if s.counted().is_some());
+        let Some(keep) = filter_test(vm, invoker, value) else {
             return Zval::Null;
         };
-        let Some(keep) = filter_result(vm, &result) else {
-            return Zval::Null;
-        };
-        if !keep {
-            drop(result);
-            // Rejecting only the final row leaves a dense prefix. Reuse
-            // its storage and restore the append index of the fresh result.
-            if pos != 0
-                && pos + 1 == len
-                && ArrayHandle::strong_count(&a) == 2
-                && let Some(out) = take_list_argument(vm, 0, &mut a)
-            {
-                drop(out.remove_at(pos));
-                out.set_next_free(pos as i64);
-                out.set_ip(0);
-                return Zval::Arr(a);
+        if keep {
+            // A later callback can inspect the result's extra string owner
+            // through another bucket or a backtrace of the builtin frame.
+            if counted && pos + 1 < len {
+                // Stream a long string prefix instead of accumulating an
+                // unbounded second set of owners. After a rejection at
+                // most one word of positions remains.
+                if rejected == 0 && strings.len() == strings.inline_size() {
+                    drop(strings);
+                    return filter_list_suffix(vm, &a, invoker, pos + 1, pos + 1);
+                }
+                a.query_entry_at(pos, |_, value| {
+                    if let Zval::Str(s) = value {
+                        strings.push(s.clone());
+                    }
+                });
             }
-            let out = filter_list_prefix(&a, pos);
-            return if pos + 1 == len {
-                Zval::arr(out)
-            } else {
-                filter_packed(vm, &a, invoker, pos + 1, out)
-            };
+            continue;
         }
+        let bit = len - 1 - pos;
+        // A fresh sparse result can become a hash when its next key
+        // skips a packed growth boundary. Only reuse larger tables once
+        // the accepted prefix already needs their final capacity.
+        if bit >= u64::BITS as usize || (len > 8 && pos <= len.next_power_of_two() / 2) {
+            drop(strings);
+            return filter_list_suffix(vm, &a, invoker, pos, pos + 1);
+        }
+        rejected |= 1 << bit;
     }
-    // Only a whole-list return needs the original cursor and append
-    // index. A callback may also have retained the input in a backtrace.
-    if ArrayHandle::strong_count(&a) == 2 && a.ip() == 0 && a.next_index() == len as i64 {
-        Zval::Arr(a)
-    } else {
-        Zval::arr(filter_list_prefix(&a, len))
+    drop(strings);
+    finish_filter_list(vm, a, len, rejected)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn finish_filter_list(vm: &Vm, mut a: ArrayHandle, len: usize, mut rejected: u64) -> Zval {
+    if rejected == 0 {
+        return if ArrayHandle::strong_count(&a) == 2 && a.ip() == 0 && a.next_index() == len as i64
+        {
+            Zval::Arr(a)
+        } else {
+            reindex_values(&a, len)
+        };
     }
+    let next = len - rejected.trailing_ones() as usize;
+    if next == 0 {
+        return Zval::new_arr();
+    }
+    // A backtrace can retain the input even on the last call. Only edit
+    // after detaching the matching slot and obtaining exclusive access.
+    if ArrayHandle::strong_count(&a) == 2
+        && a.can_replay_literal()
+        && let Some(out) = take_list_argument(vm, 0, &mut a)
+    {
+        while rejected != 0 {
+            drop(out.remove_at(len - 1 - rejected.trailing_zeros() as usize));
+            rejected &= rejected - 1;
+        }
+        out.set_next_free(next as i64);
+        out.set_ip(0);
+        return Zval::Arr(a);
+    }
+    filter_list_copy(&a, len, next, rejected)
+}
+
+// Keep the result builder off the callback stack for reusable lists.
+#[cfg(not(target_os = "wasi"))]
+#[inline(never)]
+fn filter_list_suffix(
+    vm: &mut Vm,
+    a: &ZArray,
+    invoker: &CallbackInvoker<'_, 1>,
+    count: usize,
+    resume: usize,
+) -> Zval {
+    filter_packed(vm, a, invoker, resume, filter_list_prefix(a, count))
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[inline(never)]
+fn filter_list_copy(a: &ZArray, len: usize, next: usize, rejected: u64) -> Zval {
+    if rejected.count_ones() as usize == len - next {
+        return Zval::arr(filter_list_prefix(a, next));
+    }
+    let mut out = ZArray::new();
+    let mut remaining = len;
+    // The private packed source has unique keys and the mask is complete.
+    let missed = a.filter_prefix(&mut out, |_| {
+        remaining -= 1;
+        Some(remaining >= u64::BITS as usize || rejected & (1 << remaining) == 0)
+    });
+    debug_assert!(missed.is_none());
+    Zval::arr(out)
 }
 
 /// The predicate has finished with this prefix. Copy it under one source
@@ -1270,25 +1404,36 @@ fn filter_packed(
     mut out: ZArray,
 ) -> Zval {
     // Physical positions are the integer keys, even across holes.
-    // Preserve the original value owner while the callback runs.
-    while let Some((next, _, value)) = a.next_valid_entry(pos, false) {
+    // Pass strings directly so the callback sees only its argument owner.
+    // Read accepted strings from the bucket after returning from PHP.
+    while let Some((next, _, mut value)) = a.next_valid_entry(pos, false) {
         pos = next;
-        let Some(r) = invoker.invoke(vm, [value.clone()]) else {
+        let arg = if matches!(value, Zval::Str(_)) {
+            std::mem::take(&mut value)
+        } else {
+            crate::kernel::vec::clone_slot(&value)
+        };
+        let Some(r) = invoker.invoke(vm, [arg]) else {
             return Zval::Null;
         };
         let Some(keep) = filter_result(vm, &r) else {
             return Zval::Null;
         };
         if keep {
+            if value.is_undef() {
+                let Some(live) = a.query_entry_at(next - 1, |_, v| dup_value(v)) else {
+                    continue;
+                };
+                value = live;
+            }
             // Build the first kept bucket directly. Later dense results
             // can use spare packed capacity, but holes retain their keys.
             if next == 1 {
                 out = ZArray::from_exact_values(std::iter::once(value));
-            } else {
-                let mut value = value;
-                if next - 1 != out.len() || !out.push_reserved(|| std::mem::take(&mut value)) {
-                    out.set(Key::Int((next - 1) as i64), value);
-                }
+            } else if (next - 1) as i64 != out.next_index()
+                || !out.push_reserved(|| std::mem::take(&mut value))
+            {
+                out.set(Key::Int((next - 1) as i64), value);
             }
         }
     }
