@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use crate::array::FastIndexMap as IndexMap;
@@ -172,7 +172,9 @@ pub struct Magic {
     pub unserialize: Option<FuncRef>,
 }
 
-pub struct ClassEntryData {
+/// Linked entries use the tracked table. The linker and preload reader
+/// supply an ordinary cell until ownership transfers to the class.
+pub struct ClassEntryData<D = DefaultTable> {
     pub id: ClassId,
     pub name: ZStr,
     pub lcname: ZStr,
@@ -194,7 +196,7 @@ pub struct ClassEntryData {
     /// instance properties in slot order
     pub slots: Vec<PropInfoRef>,
     /// default values per slot (lazily evaluated from `PropInfo::default`)
-    pub defaults: RefCell<Vec<Zval>>,
+    pub defaults: D,
     pub defaults_ready: Cell<bool>,
     /// static property storage; inherited statics share the parent's cell
     pub statics: Vec<Rc<RefCell<Zval>>>,
@@ -218,14 +220,121 @@ pub struct ClassEntryData {
     pub backed_ok: Cell<bool>,
 }
 
-const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassEntryData>());
+type ClassDeclaration = ClassEntryData<RefCell<Vec<Zval>>>;
+
+// The copy strategy is engine metadata, outside the PHP class charge.
+const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassDeclaration>());
 const INTERFACE_BUCKETS: usize = 8;
 const INDEXED_INTERFACES: usize = u8::BITS as usize - 1;
 const CHECK_HIERARCHY: u8 = 1 << INDEXED_INTERFACES;
 
+/// A linked class publishes its defaults and their copy strategy together.
+/// Keep the declaration input unchanged for the linker and preload snapshots.
+pub struct DefaultsReady {
+    data: ClassEntryData,
+}
+
+pub struct DefaultTable {
+    values: RefCell<Vec<Zval>>,
+    plain_defaults: Cell<bool>,
+}
+
+impl DefaultTable {
+    #[inline]
+    pub fn borrow(&self) -> Ref<'_, Vec<Zval>> {
+        self.values.borrow()
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<Ref<'_, Vec<Zval>>, std::cell::BorrowError> {
+        self.values.try_borrow()
+    }
+
+    pub fn borrow_mut(&self) -> RefMut<'_, Vec<Zval>> {
+        let values = self.values.borrow_mut();
+        self.plain_defaults.set(false);
+        values
+    }
+
+    pub fn replace(&self, values: Vec<Zval>) -> Vec<Zval> {
+        std::mem::replace(&mut *self.borrow_mut(), values)
+    }
+
+    #[inline]
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain_defaults.get()
+    }
+}
+
+impl DefaultsReady {
+    fn new(data: ClassDeclaration) -> Self {
+        let ready = data.defaults_ready.get();
+        let state = Self {
+            data: ClassEntryData {
+                id: data.id,
+                name: data.name,
+                lcname: data.lcname,
+                flags: data.flags,
+                parent: data.parent,
+                pending_parent: data.pending_parent,
+                interfaces: data.interfaces,
+                extra_interface_names: data.extra_interface_names,
+                traits: data.traits,
+                trait_aliases: data.trait_aliases,
+                consts: data.consts,
+                props: data.props,
+                slots: data.slots,
+                defaults: DefaultTable {
+                    values: data.defaults,
+                    plain_defaults: Cell::new(false),
+                },
+                defaults_ready: data.defaults_ready,
+                statics: data.statics,
+                statics_ready: data.statics_ready,
+                methods: data.methods,
+                magic: data.magic,
+                enum_backing: data.enum_backing,
+                attrs: data.attrs,
+                doc: data.doc,
+                filename: data.filename,
+                line_start: data.line_start,
+                line_end: data.line_end,
+                builtin: data.builtin,
+                has_internal_handlers: data.has_internal_handlers,
+                enum_cases: data.enum_cases,
+                backed_ok: data.backed_ok,
+            },
+        };
+        state.set(ready);
+        state
+    }
+
+    #[inline]
+    pub fn get(&self) -> bool {
+        self.data.defaults_ready.get()
+    }
+
+    pub fn set(&self, ready: bool) {
+        // Only wider tables use slab storage. A mutable borrow invalidates
+        // this proof even if a caller edits an already published table.
+        let plain = ready && {
+            let values = self.data.defaults.borrow();
+            values.len() > 2 && values.iter().all(crate::object::inert_property)
+        };
+        self.data.defaults.plain_defaults.set(plain);
+        self.data.defaults_ready.set(ready);
+    }
+
+    pub fn replace(&self, ready: bool) -> bool {
+        let old = self.get();
+        self.set(ready);
+        old
+    }
+}
+
 /// The arena and all live handles keep one shared allocation per class entry.
 pub struct ClassEntry {
-    data: ClassEntryData,
+    pub defaults_ready: DefaultsReady,
     pub(crate) has_internal_property_handlers: bool,
     /// Existing undeclared names can use the object's dynamic table directly.
     pub(crate) plain_dynamic_properties: bool,
@@ -248,7 +357,7 @@ pub(crate) enum DefaultKind {
 
 impl DefaultKind {
     // Only uniform implicit defaults can bypass the evaluated table.
-    fn for_table(data: &ClassEntryData) -> Self {
+    fn for_table(data: &ClassDeclaration) -> Self {
         if data.slots.len() <= 2 || data.has_internal_handlers || data.flags & cflags::INTERNAL != 0
         {
             return Self::General;
@@ -277,7 +386,7 @@ impl std::ops::Deref for ClassEntry {
     type Target = ClassEntryData;
 
     fn deref(&self) -> &ClassEntryData {
-        &self.data
+        &self.defaults_ready.data
     }
 }
 
@@ -288,7 +397,7 @@ impl std::fmt::Debug for ClassEntry {
 }
 
 impl ClassEntry {
-    pub(crate) fn shared(mut data: ClassEntryData) -> Rc<Self> {
+    pub(crate) fn shared(mut data: ClassDeclaration) -> Rc<Self> {
         // PhpToken and its subclasses use ordinary declared properties.
         let uses_token_properties = match data.builtin {
             Some(builtin) => std::ptr::eq(builtin, &crate::builtins::tokenizer::PHP_TOKEN),
@@ -320,7 +429,7 @@ impl ClassEntry {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         let mut entry = Self {
-            data,
+            defaults_ready: DefaultsReady::new(data),
             has_internal_property_handlers,
             plain_dynamic_properties,
             plain_instantiation: false,
@@ -336,7 +445,7 @@ impl ClassEntry {
         Rc::new(entry)
     }
 
-    pub(crate) fn placeholder(id: ClassId, name: ZStr) -> ClassEntryData {
+    pub(crate) fn placeholder(id: ClassId, name: ZStr) -> ClassDeclaration {
         ClassEntryData {
             id,
             lcname: name.to_ascii_lowercase(),
@@ -411,7 +520,7 @@ impl ClassEntry {
         self.instance_of(&class_by_id(id))
     }
 
-    fn hierarchy_index(data: &ClassEntryData) -> [u8; INTERFACE_BUCKETS] {
+    fn hierarchy_index(data: &ClassDeclaration) -> [u8; INTERFACE_BUCKETS] {
         // Inherited interfaces already have positions in this class's table.
         // Only the fallback bits for ancestor names carry over unchanged.
         let mut buckets = data
