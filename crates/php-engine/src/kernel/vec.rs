@@ -878,45 +878,16 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Retire the prefix that needs neither destruction nor GC notification.
-/// Check each count at its turn: two arguments may be the last two owners
-/// of the same payload. Leave the first final owner and the entire suffix
-/// to the unwind guard. Moved tails belong to the reservation owner.
-#[inline(always)]
+/// Trim unused temporaries, then retire each live slot under one unwind
+/// guard. In particular, a string or array can release its count directly
+/// without first probing whether this is the last owner.
+#[inline]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = match slots {
         [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
         _ => slots,
     };
-    for (index, slot) in live.iter_mut().enumerate() {
-        match slot {
-            Zval::Str(text) if text.counted().is_none() || text.rc_count() > 1 => {
-                drop(take_slot_owner!(slot, text));
-            }
-            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                drop(take_slot_owner!(slot, array));
-            }
-            Zval::Obj(object) if object.is_buffered_and_shared() => {
-                take_slot_owner!(slot, object).drop_borrow();
-            }
-            Zval::Undef => {}
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                // SAFETY: scalar slots carry no owned resources.
-                unsafe { ptr::write(slot, Zval::Undef) };
-            }
-            _ => {
-                reset_stack_owners(&mut live[index..]);
-                return;
-            }
-        }
-    }
-}
-
-/// Start at the first owner and guard the entire remaining suffix. Aliases
-/// may become final owners as earlier slots are destroyed.
-#[inline(never)]
-fn reset_stack_owners(slots: &mut [Zval]) {
-    reset_slot_owners::<true>(slots, |_, _| {});
+    reset_slot_owners::<true>(live, |_, _| {});
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
@@ -974,7 +945,7 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
             continue;
         }
         if scalar_slot(slot) {
-            if ON_STACK {
+            if ON_STACK && !slot.is_undef() {
                 // SAFETY: scalar slots carry no owned resources.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }

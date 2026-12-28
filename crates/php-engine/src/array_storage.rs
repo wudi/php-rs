@@ -240,16 +240,22 @@ impl ArraySlot<crate::zval::Zval> {
         self
     }
 
-    /// Position scans need only the tag. Avoid projecting holes to a
-    /// borrowed sentinel and then inspecting that sentinel a second time.
+    /// Resolve the slot once for both the liveness check and the read.
+    /// A temporarily extracted value also reads as undefined.
+    #[inline(always)]
+    pub(crate) fn live_value(&self) -> Option<&crate::zval::Zval> {
+        let value = match &self.0 {
+            Repr::Inline(value) => value,
+            Repr::Read(value) => value.as_ref(),
+            Repr::Hole => return None,
+            Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
+        };
+        (!value.is_undef()).then_some(value)
+    }
+
     #[inline(always)]
     pub(crate) fn is_undef(&self) -> bool {
-        match &self.0 {
-            Repr::Inline(value) => value.is_undef(),
-            Repr::Read(value) => value.is_undef(),
-            Repr::Hole => true,
-            Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
-        }
+        self.live_value().is_none()
     }
 
     #[inline(always)]

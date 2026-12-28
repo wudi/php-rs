@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
-use crate::array_storage::SlotRead;
+use crate::array_storage::{ArraySlot, SlotRead};
 use crate::zval::{ZStr, Zval};
 
 impl ArrayBody {
@@ -23,36 +23,63 @@ impl ArrayBody {
         }
     }
 
-    /// Find and read a live bucket in one pass. The caller decides whether
-    /// to preserve a reference wrapper or copy its value under this borrow.
+    /// Resolve an iterator step against one concrete bucket slice. A
+    /// deletion may have left the cursor on a hole. In that case advancing
+    /// skips the first live entry as well as any intervening holes.
     #[inline(always)]
-    fn entry_from(&self, mut position: usize, need_key: bool) -> Option<(usize, Zval, &Zval)> {
+    fn cursor_value<'a, T>(
+        &self,
+        entries: &'a [T],
+        mut position: usize,
+        advance: bool,
+        value: impl Fn(&T) -> &ArraySlot<Zval>,
+    ) -> Option<(usize, &'a T, &'a Zval)> {
+        if advance {
+            if self.len() != entries.len() {
+                while value(entries.get(position)?).is_undef() {
+                    position += 1;
+                }
+            }
+            position = position.checked_add(1)?;
+        }
+        loop {
+            let entry = entries.get(position)?;
+            if let Some(live) = value(entry).live_value() {
+                return Some((position, entry, live));
+            }
+            position += 1;
+        }
+    }
+
+    /// Select the storage once for both cursor movement and the read.
+    /// Only the returned bucket needs a key owner.
+    #[inline(always)]
+    fn entry_from(
+        &self,
+        position: usize,
+        advance: bool,
+        need_key: bool,
+    ) -> Option<(usize, Zval, &Zval)> {
         match &self.data {
-            ArrayData::Packed(slots) => loop {
-                let value: &Zval = slots.get(position)?;
-                if !value.is_undef() {
-                    let key = if need_key {
-                        Zval::Long(position as i64)
-                    } else {
-                        Zval::Undef
-                    };
-                    return Some((position, key, value));
-                }
-                position += 1;
-            },
-            ArrayData::Hash(buckets, _) => loop {
-                let bucket = buckets.get(position)?;
-                let value: &Zval = &bucket.val;
-                if !value.is_undef() {
-                    let key = if need_key {
-                        bucket.key.to_zval()
-                    } else {
-                        Zval::Undef
-                    };
-                    return Some((position, key, value));
-                }
-                position += 1;
-            },
+            ArrayData::Packed(slots) => {
+                let (at, _, value) = self.cursor_value(slots, position, advance, |slot| slot)?;
+                let key = if need_key {
+                    Zval::Long(at as i64)
+                } else {
+                    Zval::Undef
+                };
+                Some((at, key, value))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let (at, bucket, value) =
+                    self.cursor_value(buckets, position, advance, |bucket| &bucket.val)?;
+                let key = if need_key {
+                    bucket.key.to_zval()
+                } else {
+                    Zval::Undef
+                };
+                Some((at, key, value))
+            }
         }
     }
 
@@ -546,25 +573,14 @@ impl ZArray {
     pub fn valid_pos(&self, position: usize) -> usize {
         self.body.borrow().valid_pos(position)
     }
-    /// Deleting the current entry can leave a cursor on a hole. Skip
-    /// the current live entry before searching for its successor.
-    #[inline]
-    fn after_current(body: &ArrayBody, position: usize) -> usize {
-        if body.len() == body.used() {
-            position.saturating_add(1)
-        } else {
-            body.valid_pos(position).saturating_add(1)
-        }
-    }
-
     pub(crate) fn next_live_bucket(&self, position: usize) -> usize {
         let body = self.body.borrow();
-        let start = Self::after_current(&body, position);
-        if start >= body.used() || body.len() == body.used() {
-            start.min(body.used())
-        } else {
-            body.valid_pos(start)
+        let used = body.used();
+        if body.len() == used {
+            return position.saturating_add(1).min(used);
         }
+        body.entry_from(position, true, false)
+            .map_or(used, |(at, _, _)| at)
     }
 
     /// Read the live entry and its physical position under one borrow.
@@ -577,12 +593,7 @@ impl ZArray {
         need_key: bool,
     ) -> (usize, Option<(Zval, Zval)>) {
         let body = self.body.borrow();
-        let start = if advance {
-            Self::after_current(&body, position)
-        } else {
-            position
-        };
-        match body.entry_from(start, need_key) {
+        match body.entry_from(position, advance, need_key) {
             Some((at, key, value)) => (at, Some((key, crate::kernel::vec::clone_slot(value)))),
             None if !advance && position > body.used() => (body.valid_pos(position), None),
             None => (body.used(), None),
@@ -1545,7 +1556,7 @@ impl ZArray {
         need_key: bool,
     ) -> Option<(usize, Zval, Zval)> {
         let body = self.body.borrow();
-        let (at, key, value) = body.entry_from(position, need_key)?;
+        let (at, key, value) = body.entry_from(position, false, need_key)?;
         Some((at + 1, key, value.deref()))
     }
 
@@ -2042,6 +2053,51 @@ impl ZArray {
 mod scalar_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn cursor_steps_skip_deleted_current_and_preserve_reference_owners() {
+        let _request = crate::RequestGuard::begin();
+        for mixed in [false, true] {
+            let mut table = ZArray::from_list((0..8).map(Zval::Long).collect());
+            if mixed {
+                table.make_hash();
+            }
+            let reference = ZRef::new(Zval::Long(7));
+            table.set(Key::Int(7), Zval::Ref(reference.clone()));
+            for pos in [1, 2, 4, 5, 6] {
+                table.remove(&Key::Int(pos));
+            }
+            let read = table.read_entry_at(7).unwrap();
+            for (position, expected) in [
+                (0, 3),
+                (1, 7),
+                (2, 7),
+                (3, 7),
+                (4, 8),
+                (7, 8),
+                (usize::MAX, 8),
+            ] {
+                assert_eq!(table.next_live_bucket(position), expected);
+                let (at, entry) = table.cursor_entry(position, true, true);
+                assert_eq!(at, expected);
+                match expected {
+                    3 => assert!(matches!(entry, Some((Zval::Long(3), Zval::Long(3))))),
+                    7 => assert!(matches!(entry, Some((Zval::Long(7), Zval::Ref(_))))),
+                    _ => assert!(entry.is_none()),
+                }
+            }
+            assert!(matches!(
+                table.cursor_entry(4, false, false),
+                (7, Some((Zval::Undef, Zval::Ref(_))))
+            ));
+            assert!(matches!(
+                table.next_valid_entry(4, false),
+                Some((8, Zval::Undef, Zval::Long(7)))
+            ));
+            drop(read);
+            assert_eq!(reference.refcount(), 2);
+        }
+    }
 
     #[cfg(all(
         not(target_os = "wasi"),
