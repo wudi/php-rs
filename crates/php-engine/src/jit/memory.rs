@@ -11,7 +11,7 @@ use std::rc::Rc;
 #[cfg(target_arch = "aarch64")]
 pub(super) use super::asm_arm64::Code;
 #[cfg(target_arch = "x86_64")]
-pub(super) type Code = Vec<u8>;
+pub(super) use super::asm_x86_64::Code;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per executable slab
 
@@ -86,10 +86,7 @@ impl CodeArena {
     }
 
     fn emit(&mut self, code: Code) -> Option<(*const u8, usize)> {
-        #[cfg(target_arch = "aarch64")]
         let max_len = code.max_len();
-        #[cfg(target_arch = "x86_64")]
-        let max_len = code.len();
         if max_len == 0 {
             return None;
         }
@@ -114,10 +111,7 @@ impl CodeArena {
         let dst = unsafe { slab.base.add(slab.used) };
         // Complete relocations in ordinary memory before enabling writes
         // to executable pages. Charge only the bytes actually published.
-        #[cfg(target_arch = "aarch64")]
         let bytes = code.link(dst.addr())?;
-        #[cfg(target_arch = "x86_64")]
-        let bytes = code;
         let byte_len = bytes.len();
         assert!(byte_len <= max_len);
         slab.used += byte_len.next_multiple_of(16);
@@ -168,7 +162,6 @@ fn acquire() -> CodeLease {
 /// let short-lived functions release their bytecode and request charges early.
 pub(crate) struct RequestCode {
     _lease: CodeLease,
-    #[cfg(target_arch = "aarch64")]
     pub(super) method_stubs: [std::cell::OnceCell<super::method_jit::MethodStubs>; 2],
     #[cfg(target_arch = "aarch64")]
     pub(super) leaf_context: std::cell::OnceCell<usize>,
@@ -179,7 +172,6 @@ impl RequestCode {
     pub(crate) fn new() -> Self {
         Self {
             _lease: acquire(),
-            #[cfg(target_arch = "aarch64")]
             method_stubs: Default::default(),
             #[cfg(target_arch = "aarch64")]
             leaf_context: Default::default(),

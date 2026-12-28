@@ -1,11 +1,11 @@
-//! Minimal, zero-dependency x86_64 (System V AMD64) macro-assembler for the
-//! `php-engine` Tier-1 JIT.
+//! System V AMD64 macro-assembler for the php-rs native JIT.
 //!
-//! Exposes the same portable macro-instruction surface as `asm_arm64` so
-//! `loop_jit.rs` and `func_jit.rs` compile identically for both AArch64 and
-//! x86_64 with full 16-byte stack alignment and IEEE-754 NaN-safe float ops.
+//! Resolve local branches in the byte buffer and link external targets
+//! once the executable arena has selected the final code address.
 
 #![allow(dead_code)]
+
+use super::arch::Target;
 
 /// x86_64 64-bit general-purpose registers (hardware encoding 0..=15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -132,12 +132,49 @@ struct Fixup {
     label: usize,
 }
 
+/// External calls and jumps keep their five-byte encoding at every placement.
+/// An out-of-range destination uses a shared RIP-relative indirect jump.
+pub(crate) struct Code {
+    bytes: Vec<u8>,
+    calls: Vec<(usize, usize)>,
+}
+
+impl Code {
+    pub(super) fn max_len(&self) -> usize {
+        self.bytes.len() + self.calls.len() * 14
+    }
+
+    pub(super) fn link(mut self, base: usize) -> Option<Vec<u8>> {
+        let mut veneers = std::collections::HashMap::new();
+        for (pos, target) in self.calls {
+            let next = base + pos + 4;
+            let displacement = match i32::try_from(target.wrapping_sub(next) as isize) {
+                Ok(direct) => direct,
+                Err(_) => {
+                    let offset = *veneers.entry(target).or_insert_with(|| {
+                        let offset = self.bytes.len();
+                        // JMP [RIP + 0] preserves the original return address.
+                        self.bytes.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+                        self.bytes.extend_from_slice(&target.to_le_bytes());
+                        offset
+                    });
+                    i32::try_from(offset - (pos + 4)).ok()?
+                }
+            };
+            self.bytes[pos..pos + 4].copy_from_slice(&displacement.to_le_bytes());
+        }
+        Some(self.bytes)
+    }
+}
+
 /// Single-pass x86_64 byte-buffer assembler with `rel32` branch patching.
 pub(crate) struct Assembler {
     #[cfg(feature = "jit-profile")]
     pub(super) profile: super::profile::Map,
     code: Vec<u8>,
-    labels: Vec<Option<usize>>,
+    labels: Vec<Target>,
+    calls: Vec<(usize, usize)>,
+    pub(super) truth_stubs: Option<[usize; 2]>,
     fixups: Vec<Fixup>,
     failed: bool,
 }
@@ -154,6 +191,8 @@ impl Assembler {
             profile: super::profile::Map::default(),
             code: Vec::with_capacity(512),
             labels: Vec::with_capacity(32),
+            calls: Vec::new(),
+            truth_stubs: None,
             fixups: Vec::with_capacity(32),
             failed: false,
         }
@@ -234,32 +273,42 @@ impl Assembler {
 
     pub(crate) fn label(&mut self) -> Label {
         let id = self.labels.len();
-        self.labels.push(None);
+        self.labels.push(Target::Unbound);
         Label(id)
     }
 
     pub(crate) fn bind(&mut self, label: Label) {
-        debug_assert!(self.labels[label.0].is_none());
-        self.labels[label.0] = Some(self.code.len());
+        debug_assert!(matches!(self.labels[label.0], Target::Unbound));
+        self.labels[label.0] = Target::Local(self.code.len());
     }
 
-    /// Resolve all `rel32` branch fixups and return the final machine code bytes.
-    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+    pub(super) fn call_label(&mut self, addr: usize) -> Label {
+        let id = self.labels.len();
+        self.labels.push(Target::Call(addr));
+        Label(id)
+    }
+
+    /// Resolve local branches before placing the code in the arena.
+    pub(crate) fn finish(self) -> Option<Code> {
         self.finish_with_labels(&[]).map(|(code, _)| code)
     }
 
     /// Resolve all `rel32` branch fixups and return the byte offset of each requested `Label`.
-    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Vec<u8>, Vec<u32>)> {
+    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Code, Vec<u32>)> {
         if self.failed {
             return None;
         }
         let mut offsets = Vec::with_capacity(labels.len());
         for l in labels {
-            let pos = self.labels[l.0]?;
+            let Target::Local(pos) = self.labels[l.0] else {
+                return None;
+            };
             offsets.push(pos as u32);
         }
         for fix in &self.fixups {
-            let target = self.labels[fix.label]?;
+            let Target::Local(target) = self.labels[fix.label] else {
+                return None;
+            };
             let next_rip = fix.pos + 4;
             let diff = target as isize - next_rip as isize;
             if diff < i32::MIN as isize || diff > i32::MAX as isize {
@@ -268,7 +317,13 @@ impl Assembler {
             let bytes = (diff as i32).to_le_bytes();
             self.code[fix.pos..fix.pos + 4].copy_from_slice(&bytes);
         }
-        Some((self.code, offsets))
+        Some((
+            Code {
+                bytes: self.code,
+                calls: self.calls,
+            },
+            offsets,
+        ))
     }
 
     fn push_rel32(&mut self, label: Label) {
@@ -308,6 +363,10 @@ impl Assembler {
     }
 
     pub(crate) fn bl(&mut self, label: Label) {
+        if let Target::Call(addr) = self.labels[label.0] {
+            self.call_abs(Reg::R11, addr);
+            return;
+        }
         self.b1(0xE8);
         self.push_rel32(label);
     }
@@ -389,8 +448,44 @@ impl Assembler {
     }
 
     pub(crate) fn call_abs(&mut self, tmp: Reg, addr: usize) {
-        self.mov_imm64(tmp, addr as u64);
-        self.blr(tmp);
+        if tmp == Reg::R11 {
+            self.b1(0xe8);
+            self.calls.push((self.code.len(), addr));
+            self.emit_u32(0);
+        } else {
+            self.mov_imm64(tmp, addr as u64);
+            self.blr(tmp);
+        }
+    }
+
+    pub(super) fn tail_call_abs(&mut self, addr: usize) {
+        self.b1(0xe9);
+        self.calls.push((self.code.len(), addr));
+        self.emit_u32(0);
+    }
+
+    /// CALL already saved RIP. Reserve another 24 bytes for the saved
+    /// register and scratch at SP+16, aligning SP for nested calls.
+    pub(super) fn enter_stub(&mut self, saved: Reg) {
+        self.sub_imm(Reg::Rsp, Reg::Rsp, 24);
+        self.str(saved, Reg::Rsp, 0);
+    }
+
+    pub(super) fn leave_stub(&mut self, saved: Reg) {
+        self.ldr(saved, Reg::Rsp, 0);
+        self.add_imm(Reg::Rsp, Reg::Rsp, 24);
+        self.ret();
+    }
+
+    pub(super) fn call_from_stub(&mut self, addr: usize, _link_slot: u32) {
+        self.sub_imm(Reg::Rsp, Reg::Rsp, 8);
+        self.call_abs(Reg::R11, addr);
+        self.add_imm(Reg::Rsp, Reg::Rsp, 8);
+    }
+
+    pub(super) fn store_operand(&mut self, tmp: Reg, word: u64) -> Reg {
+        self.mov_imm64(tmp, word);
+        tmp
     }
 
     // ---- Moves & Immediates ------------------------------------------------
@@ -568,17 +663,53 @@ impl Assembler {
     }
 
     pub(crate) fn cmp_w_imm(&mut self, rn: Reg, imm12: u16) {
+        self.cmp_u32(rn, imm12.into(), Reg::R11);
+    }
+
+    pub(super) fn cmp_u32(&mut self, rn: Reg, value: u32, _scratch: Reg) {
         self.rex(false, 0, 0, rn.ext(), false);
-        let imm = imm12 as i32;
-        if (-128..=127).contains(&imm) {
+        if i8::try_from(value as i32).is_ok() {
             self.b1(0x83);
             self.modrm(3, 7, rn.low());
-            self.b1(imm as i8 as u8);
+            self.b1(value as u8);
         } else {
             self.b1(0x81);
             self.modrm(3, 7, rn.low());
-            self.emit_u32(imm as u32);
+            self.emit_u32(value);
         }
+    }
+
+    pub(super) fn branch_tag_except(
+        &mut self,
+        tag: Reg,
+        limit: u16,
+        excluded: u32,
+        inside: bool,
+        target: Label,
+    ) {
+        self.cmp_w_imm(tag, excluded as u16);
+        if inside {
+            let skip = self.label();
+            self.b_cond(Cond::Eq, skip);
+            self.cmp_w_imm(tag, limit);
+            self.b_cond(Cond::Lo, target);
+            self.bind(skip);
+        } else {
+            self.b_cond(Cond::Eq, target);
+            self.cmp_w_imm(tag, limit);
+            self.b_cond(Cond::Hs, target);
+        }
+    }
+
+    /// Compare ARG4 bytes at ARG2 and ARG3. SysV requires DF clear.
+    /// REPE CMPSB preserves the initial Z flag for a zero-length span.
+    pub(super) fn cmp_bytes(&mut self) {
+        self.mov(Reg::Rsi, Reg::Rdx);
+        self.mov(Reg::Rdi, Reg::Rcx);
+        self.mov(Reg::Rcx, Reg::R8);
+        self.cmp_imm(Reg::Rcx, 0);
+        self.b1(0xf3);
+        self.b1(0xa6);
     }
 
     pub(crate) fn cmp_w(&mut self, rn: Reg, rm: Reg) {
@@ -606,6 +737,21 @@ impl Assembler {
     pub(crate) fn cset(&mut self, rd: Reg, cond: Cond) {
         self.setcc_byte(rd, cond as u8);
         self.uxtb(rd, rd);
+    }
+
+    pub(super) fn and_immediate(&mut self, rd: Reg, rn: Reg, mask: u64) -> bool {
+        if mask == u64::from(u32::MAX) {
+            // A 32-bit MOV zero-extends even when the registers alias.
+            self.rex(false, rn.ext(), 0, rd.ext(), false);
+            self.b1(0x89);
+            self.modrm(3, rn.low(), rd.low());
+        } else if let Ok(imm) = i32::try_from(mask as i64) {
+            self.mov(rd, rn);
+            self.emit_alu_imm(4, rd, imm);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn and(&mut self, rd: Reg, rn: Reg, rm: Reg) {
@@ -732,6 +878,13 @@ impl Assembler {
         self.emit_mem(rt.low(), rn, offset as i32);
     }
 
+    pub(super) fn ldrh(&mut self, rt: Reg, rn: Reg, offset: u32) {
+        self.rex(false, rt.ext(), 0, rn.ext(), false);
+        self.b1(0x0f);
+        self.b1(0xb7);
+        self.emit_mem(rt.low(), rn, offset as i32);
+    }
+
     pub(crate) fn ldrb(&mut self, rt: Reg, rn: Reg, offset: u32) {
         // `movzx r32, byte [rn + offset]` (zero-extends to 64 bits).
         self.rex(false, rt.ext(), 0, rn.ext(), false);
@@ -744,6 +897,18 @@ impl Assembler {
         self.rex(false, rt.ext(), 0, rn.ext(), rt.code() >= 4);
         self.b1(0x88);
         self.emit_mem(rt.low(), rn, offset as i32);
+    }
+
+    pub(super) fn ldp(&mut self, lo: Reg, hi: Reg, base: Reg, offset: i32) {
+        // Read the aliased destination last so the base survives both loads.
+        debug_assert_ne!(lo, hi);
+        if lo == base {
+            self.ldr(hi, base, (offset + 8) as u32);
+            self.ldr(lo, base, offset as u32);
+        } else {
+            self.ldr(lo, base, offset as u32);
+            self.ldr(hi, base, (offset + 8) as u32);
+        }
     }
 
     pub(crate) fn stp(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) {
@@ -901,9 +1066,7 @@ impl Assembler {
     pub(crate) fn ldp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
         #[cfg(feature = "jit-profile")]
         let start = self.byte_offset();
-        let off = slot_idx * 16;
-        self.ldr(lo, base, off);
-        self.ldr(hi, base, off + 8);
+        self.ldp(lo, hi, base, (slot_idx * 16) as i32);
         #[cfg(feature = "jit-profile")]
         self.span(start, "load");
     }
@@ -1017,14 +1180,27 @@ impl Assembler {
         self.cmp(lhs, tmp);
         self.b_cond(Cond::Eq, deopt);
         self.bind(ok);
+        self.divide_rax(rhs);
+        self.mov(dst, Reg::Rdx);
+    }
+
+    /// The caller has excluded zero and signed overflow.
+    pub(super) fn sdiv(&mut self, dst: Reg, lhs: Reg, rhs: Reg) {
+        debug_assert_eq!(lhs, Reg::Rax);
+        debug_assert_eq!(dst, Reg::Rdx);
+        self.divide_rax(rhs);
+        self.mov(dst, Reg::Rax);
+    }
+
+    fn divide_rax(&mut self, rhs: Reg) {
+        debug_assert!(!matches!(rhs, Reg::Rax | Reg::Rdx));
         // `cqo` (sign-extend RAX -> RDX:RAX)
         self.b1(0x48);
         self.b1(0x99);
-        // `idiv rcx` (quotient in RAX, remainder in RDX)
+        // `idiv rhs` (quotient in RAX, remainder in RDX)
         self.rex(true, 0, 0, rhs.ext(), false);
         self.b1(0xF7);
         self.modrm(3, 7, rhs.low());
-        self.mov(dst, Reg::Rdx);
     }
 
     /// Test whether `dn == ±0.0`: `movq tmp, dn; add tmp, tmp` clears the sign
@@ -1123,6 +1299,11 @@ impl Assembler {
         self.emit_sib_mem(rt.low(), base, idx, 2);
     }
 
+    /// The local target is within the short test-branch range.
+    pub(super) fn test_bit_zero_near(&mut self, mask: Reg, bit: Reg, target: Label) {
+        self.test_bit_zero(mask, bit, target);
+    }
+
     /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
     /// Uses native `BT r32, r32` (1 cycle, zero register swaps or clobbers!).
     pub(crate) fn test_bit_zero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
@@ -1147,5 +1328,42 @@ impl Assembler {
     /// Set flags so `Cond::Eq` is unconditionally true and `Cond::Ne` is false.
     pub(crate) fn cmp_always_true(&mut self) {
         self.cmp(Reg::Rax, Reg::Rax);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_and_tail_jumps_share_far_targets_without_moving_labels() {
+        let mut a = Assembler::new();
+        let base = 0x1_0000_0000;
+        let far = 0x2_0000_0000;
+        let shared = a.call_label(far);
+        let resume = a.label();
+        a.call_abs(Reg::R11, base - 4);
+        a.bind(resume);
+        a.bl(shared);
+        a.tail_call_abs(far);
+        let (code, offsets) = a.finish_with_labels(&[resume]).unwrap();
+        let linked = code.link(base).unwrap();
+        assert_eq!(offsets, [5]);
+        assert_eq!(&linked[..5], &[0xe8, 0xf7, 0xff, 0xff, 0xff]);
+        assert_eq!(&linked[5..10], &[0xe8, 5, 0, 0, 0]);
+        assert_eq!(&linked[10..15], &[0xe9, 0, 0, 0, 0]);
+        assert_eq!(&linked[15..21], &[0xff, 0x25, 0, 0, 0, 0]);
+        assert_eq!(&linked[21..], &far.to_le_bytes());
+    }
+
+    #[test]
+    fn external_targets_cannot_become_local_offsets_or_branches() {
+        let mut a = Assembler::new();
+        let external = a.call_label(1);
+        assert!(a.finish_with_labels(&[external]).is_none());
+        let mut a = Assembler::new();
+        let external = a.call_label(1);
+        a.b(external);
+        assert!(a.finish().is_none());
     }
 }

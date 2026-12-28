@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+use super::arch::Target;
+
 /// 64-bit / 32-bit general-purpose AArch64 register (`X0..X30`, `XZR`/`SP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -132,13 +134,6 @@ impl Cond {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Label(usize);
-
-#[derive(Clone, Copy)]
-enum Target {
-    Unbound,
-    Local(usize),
-    Call(usize),
-}
 
 #[derive(Clone, Copy)]
 enum FixupKind {
@@ -493,6 +488,30 @@ impl Assembler {
         self.emit(0);
     }
 
+    /// Save the link and one callee-saved register, leaving scratch at SP+16.
+    pub(super) fn enter_stub(&mut self, saved: Reg) {
+        self.stp_pre(saved, Reg::Lr, Reg::SpZr, -32);
+    }
+
+    pub(super) fn leave_stub(&mut self, saved: Reg) {
+        self.ldp_post(saved, Reg::Lr, Reg::SpZr, 32);
+        self.ret();
+    }
+
+    pub(super) fn call_from_stub(&mut self, addr: usize, link_slot: u32) {
+        self.str(Reg::Lr, Reg::SpZr, link_slot);
+        self.call_abs(Reg::X16, addr);
+        self.ldr(Reg::Lr, Reg::SpZr, link_slot);
+    }
+
+    pub(super) fn store_operand(&mut self, tmp: Reg, word: u64) -> Reg {
+        if word == 0 {
+            return Reg::SpZr;
+        }
+        self.mov_imm64(tmp, word);
+        tmp
+    }
+
     // ---- Moves & Immediates ------------------------------------------------
 
     pub(crate) fn mov(&mut self, rd: Reg, rm: Reg) {
@@ -610,12 +629,30 @@ impl Assembler {
         self.emit(0x7100_0000 | ((imm12 as u32) << 10) | (rn.code() << 5) | Reg::SpZr.code());
     }
 
+    pub(super) fn cmp_u32(&mut self, reg: Reg, value: u32, scratch: Reg) {
+        if value < 4096 {
+            self.cmp_w_imm(reg, value as u16);
+        } else {
+            debug_assert_ne!(reg, scratch);
+            self.mov_imm64(scratch, value.into());
+            self.cmp_w(reg, scratch);
+        }
+    }
+
     /// Set NE for a tag below the limit except for one excluded tag.
     /// CCMP Wn, #excluded, #4, LO sets Z on an out-of-range input.
-    pub(super) fn cmp_tag_except(&mut self, tag: Reg, limit: u16, excluded: u32) {
+    pub(super) fn branch_tag_except(
+        &mut self,
+        tag: Reg,
+        limit: u16,
+        excluded: u32,
+        inside: bool,
+        target: Label,
+    ) {
         debug_assert!(excluded < 32);
         self.cmp_w_imm(tag, limit);
         self.emit(0x7a40_0804 | (excluded << 16) | ((Cond::Lo as u32) << 12) | (tag.code() << 5));
+        self.b_cond(if inside { Cond::Ne } else { Cond::Eq }, target);
     }
 
     pub(crate) fn cmp_w(&mut self, rn: Reg, rm: Reg) {
@@ -827,7 +864,7 @@ impl Assembler {
     }
 
     /// `LDRH Wt, [Xn, #off]` (unsigned offset in halfwords).
-    fn ldrh(&mut self, rt: Reg, rn: Reg, offset: u32) {
+    pub(super) fn ldrh(&mut self, rt: Reg, rn: Reg, offset: u32) {
         debug_assert!(offset.is_multiple_of(2) && offset < 8192);
         self.emit(0x7940_0000 | ((offset / 2) << 10) | (rn.code() << 5) | rt.code());
     }
@@ -985,6 +1022,12 @@ impl Assembler {
         let b = ((exp_enc >> 2) ^ 1) & 1;
         let cd = exp_enc & 0x3;
         Some((sign << 7) | (b << 6) | (cd << 4) | frac)
+    }
+
+    /// The local target is within the short test-branch range.
+    pub(super) fn test_bit_zero_near(&mut self, mask: Reg, bit: Reg, target: Label) {
+        self.lsrv_w(mask, mask, bit);
+        self.tbz(mask, 0, target);
     }
 
     /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
@@ -1294,6 +1337,16 @@ mod tests {
             assert_eq!(extract(u64::MAX), mask);
             assert_eq!(extract(0x1234_5678_9abc_def0), mask & 0x1234_5678_9abc_def0);
         }
+    }
+
+    #[test]
+    fn excluded_tag_guard_is_two_compares_and_one_branch() {
+        let mut a = Assembler::new();
+        let hit = a.label();
+        a.branch_tag_except(Reg::X0, 24, 16, true, hit);
+        assert_eq!(a.pos(), 3);
+        a.bind(hit);
+        assert!(a.finish().is_some());
     }
 
     #[test]

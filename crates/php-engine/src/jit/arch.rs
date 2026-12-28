@@ -1,18 +1,36 @@
 //! Target architecture abstraction for the native JIT backend.
 //!
 //! Selects `asm_arm64` on AArch64 and `asm_x86_64` on x86_64, exposing unified
-//! ABI register constants and stack-frame layout helpers so `loop_jit.rs` and
-//! `func_jit.rs` share 100% of their analysis and code-generation logic.
+//! ABI registers, call targets and stack layouts for all native tiers.
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use super::asm_arm64::{Assembler, Cond, FReg, Label, Reg};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use super::asm_x86_64::{Assembler, Cond, FReg, Label, Reg};
 
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Unbound,
+    Local(usize),
+    Call(usize),
+}
+
+impl Assembler {
+    /// Extract a field, materializing the mask only if it cannot be encoded.
+    pub(super) fn and_mask(&mut self, dst: Reg, src: Reg, mask: u64, scratch: Reg) {
+        debug_assert_ne!(src, scratch);
+        if !self.and_immediate(dst, src, mask) {
+            self.mov_imm64(scratch, mask);
+            self.and(dst, src, scratch);
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod target {
     use super::{FReg, Reg};
 
+    pub(crate) const CALLER_SP_OFFSET: u32 = 0;
     pub(crate) const SP: Reg = Reg::SpZr;
     pub(crate) const ARG0: Reg = Reg::X0;
     pub(crate) const ARG1: Reg = Reg::X1;
@@ -115,6 +133,7 @@ mod target {
     pub(crate) const MJ_SCR3: Reg = Reg::X12;
     pub(crate) const MJ_SCR4: Reg = Reg::X13;
     pub(crate) const MJ_SCR5: Reg = Reg::X14;
+    pub(crate) const MJ_SEND_SLOTS: Reg = MJ_SCR0;
     pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
 
     #[inline]
@@ -127,6 +146,8 @@ mod target {
 mod target {
     use super::{FReg, Reg};
 
+    // CALL pushes the return address below the caller's scratch packet.
+    pub(crate) const CALLER_SP_OFFSET: u32 = 8;
     pub(crate) const SP: Reg = Reg::Rsp;
     pub(crate) const ARG0: Reg = Reg::Rdi;
     pub(crate) const ARG1: Reg = Reg::Rsi;
@@ -204,6 +225,9 @@ mod target {
     pub(crate) const MJ_SCR3: Reg = Reg::R10;
     pub(crate) const MJ_SCR4: Reg = Reg::R11;
     pub(crate) const MJ_SCR5: Reg = Reg::R8;
+    // Inline sends load the value into RAX:RDX. RSI is already the
+    // destination for the child slot base in the native call ABI.
+    pub(crate) const MJ_SEND_SLOTS: Reg = ARG1;
     pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
 
     /// After `call` (-8) + 6 pushes (`rbp, rbx, r12..r15` = -48), `rsp % 16 == 8`.
@@ -221,3 +245,84 @@ mod target {
 }
 
 pub(crate) use target::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::memory::emit_code;
+
+    #[test]
+    fn inline_sends_keep_the_slot_base_and_value_pair_live() {
+        let live = [MJ_SEND_SLOTS, RET0, RET1];
+        for (index, reg) in live.iter().enumerate() {
+            assert!(!live[..index].contains(reg));
+            assert!(![MJ_SCR3, MJ_SCR4, MJ_SCR5].contains(reg));
+        }
+    }
+
+    #[test]
+    fn stub_call_preserves_the_caller_packet_and_return_address() {
+        extern "C" fn increment(value: u64) -> u64 {
+            value + 1
+        }
+        let mut stub = Assembler::new();
+        stub.ldr(ARG0, SP, CALLER_SP_OFFSET + MJ_SAVE_BYTES);
+        stub.call_from_stub(increment as *const () as usize, MJ_SAVE_BYTES + 8);
+        stub.ret();
+        let (entry, _) = emit_code(stub.finish().unwrap()).unwrap();
+
+        let frame = align_frame_size(MJ_SAVE_BYTES + 16);
+        let mut a = Assembler::new();
+        a.emit_func_prologue(frame);
+        a.str(ARG0, SP, MJ_SAVE_BYTES);
+        a.mov_imm64(ARG0, 0);
+        let label = a.call_label(entry.addr());
+        a.bl(label);
+        a.ldr(MJ_SCR3, SP, MJ_SAVE_BYTES);
+        a.add(RET0, RET0, MJ_SCR3);
+        a.emit_func_epilogue(frame);
+        let (caller, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: Both entries use the target C ABI and the caller owns the packet.
+        let call: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(caller) };
+        assert_eq!(call(41), 83);
+    }
+
+    #[test]
+    fn stub_byte_comparison_handles_empty_and_partial_words() {
+        let mut a = Assembler::new();
+        a.enter_stub(MJ_SLOTS);
+        a.cmp_bytes();
+        a.cset(RET0, Cond::Eq);
+        a.leave_stub(MJ_SLOTS);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: ARG2 and ARG3 each point to at least ARG4 initialized bytes.
+        let compare: extern "C" fn(usize, usize, *const u8, *const u8, usize) -> usize =
+            unsafe { std::mem::transmute(entry) };
+        let left = [0xab; 64];
+        for len in 0..=left.len() {
+            let mut right = left;
+            let test = |right: &[u8]| compare(0, 0, left.as_ptr(), right.as_ptr(), len);
+            assert_eq!(test(&right), 1);
+            if len != 0 {
+                right[len - 1] = 0;
+                assert_eq!(test(&right), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn compare_immediates_preserves_all_class_id_bits() {
+        for value in [0, 127, 128, 4095, 4096, 0x8000_0001, u32::MAX] {
+            let mut a = Assembler::new();
+            a.cmp_u32(ARG0, value, MJ_SCR3);
+            a.cset(RET0, Cond::Eq);
+            a.ret();
+            let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+            // SAFETY: This leaf takes a single integer and returns 0 or 1.
+            let equal: extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(entry) };
+            assert_eq!(equal(value), 1);
+            assert_eq!(equal(value ^ (1 << 31)), 0);
+            assert_eq!(equal(value ^ 1), 0);
+        }
+    }
+}

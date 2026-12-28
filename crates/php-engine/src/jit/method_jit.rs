@@ -22,7 +22,13 @@
 
 mod array_predicate;
 mod guarded_read;
+mod identity;
 mod property_dim;
+mod stubs;
+
+use identity::{emit_strict_identity, emit_string_match, emit_string_prefix};
+pub(super) use stubs::MethodStubs;
+use stubs::method_stubs;
 
 use super::setter::Setter;
 
@@ -32,34 +38,31 @@ use std::rc::Rc;
 use super::abi::{
     ClosurePic, FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN,
     MethodExit, ObjDimPic, PendingReceiver, ZvalAbi, is_direct_jit_safe_builtin,
-    jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty,
-    jit_array_count, jit_array_key_exists, jit_array_pop_this_prop, jit_assign_dim,
-    jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop,
-    jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
-    jit_byte_table, jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope,
-    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim,
-    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
-    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
-    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
-    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
-    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
-    jit_func_num_args, jit_identical_longs, jit_init_array, jit_instanceof_ce,
+    jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_array_count,
+    jit_array_key_exists, jit_array_pop_this_prop, jit_assign_dim, jit_assign_obj_dim_pic,
+    jit_assign_obj_poly, jit_assign_static_prop, jit_binary_arith, jit_bind_lexical,
+    jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table, jit_call_builtin_direct,
+    jit_call_user_framed_direct, jit_called_scope, jit_case_dispatch, jit_cast_plain,
+    jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
+    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
+    jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
+    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
+    jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name, jit_fetch_constant,
+    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
+    jit_free_vm_stack_slots_slow, jit_func_num_args, jit_init_array, jit_instanceof_ce,
     jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
     jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
-    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
-    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
-    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
-    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
-    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
-    jit_zval_drop_raw_frameless,
+    jit_prepare_closure_call_pic, jit_reference_matches, jit_reset_frameless_slots,
+    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_send_positional_framed,
+    jit_static_return_matches, jit_step_ref_long, jit_str_starts_with, jit_strcspn_memchr,
+    jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare,
+    jit_type_check_slow, jit_unset_dim, jit_unset_obj_dim_pic,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
     MJ_OUT_RET, MJ_SAVE_BYTES, MJ_SAVED_SP, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
-    MJ_SLOTS, MJ_STACK_HDR, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, RET0, RET1, Reg, SP,
-    align_frame_size,
+    MJ_SEND_SLOTS, MJ_SLOTS, MJ_STACK_HDR, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, RET0, RET1,
+    Reg, SP, align_frame_size,
 };
 use super::memory::emit_code;
 use crate::class::{ClassEntry, ClassId, cflags};
@@ -559,6 +562,19 @@ enum UserCallReceiver {
     },
 }
 
+impl UserCallReceiver {
+    /// An implicit receiver survives every send in the caller's saved
+    /// register. A static or free call can reconstruct its null receiver.
+    /// Only a dynamic receiver needs the outgoing packet across calls.
+    fn load(self, a: &mut Assembler, dst: Reg) {
+        match self {
+            Self::This | Self::Forwarded { .. } => a.mov(dst, MJ_THIS),
+            Self::None | Self::InheritedStatic(_) => a.mov_imm64(dst, 0),
+            _ => a.ldr(dst, SP, OFF_CALLEE_THIS),
+        }
+    }
+}
+
 struct MethodMiss {
     name: crate::zval::ZStr,
     scope: Option<ClassId>,
@@ -915,16 +931,10 @@ fn emit_method_code(
     let op_labels: Vec<Label> = (0..oa.ops.len()).map(|_| a.label()).collect();
     let mut slow_sites: Vec<SlowSite> = Vec::new();
 
-    #[cfg(target_arch = "aarch64")]
-    let (lbl_stub_clone, lbl_stub_drop) = {
-        let stubs = method_stubs(vm, mode.is_frameless())?;
-        a.truth_stubs = Some(stubs.truth);
-        (a.call_label(stubs.retain), a.call_label(stubs.release))
-    };
-    #[cfg(target_arch = "x86_64")]
-    let (lbl_stub_clone, lbl_stub_drop) = (a.label(), a.label());
-    #[cfg(target_arch = "aarch64")]
-    let mut scalar_ref_store = None;
+    let stubs = method_stubs(vm, mode.is_frameless())?;
+    a.truth_stubs = Some(stubs.truth);
+    let lbl_stub_clone = a.call_label(stubs.retain);
+    let lbl_stub_drop = a.call_label(stubs.release);
     let lbl_dispatch_ip = a.label();
     let lbl_exit_interp = a.label();
     let lbl_exit_frame_done = a.label();
@@ -1121,10 +1131,10 @@ fn emit_method_code(
                 });
                 let lbl_ce_ok = a.label();
                 a.ldr_w(MJ_SCR2, MJ_SCR0, abi.ce_rc_id_off);
-                a.cmp_class(MJ_SCR2, sid, MJ_SCR1);
+                a.cmp_u32(MJ_SCR2, sid, MJ_SCR1);
                 a.b_cond(Cond::Eq, lbl_ce_ok);
                 if let Some(sub_id) = safe_subclass_ce {
-                    a.cmp_class(MJ_SCR2, sub_id, MJ_SCR1);
+                    a.cmp_u32(MJ_SCR2, sub_id, MJ_SCR1);
                     a.b_cond(Cond::Eq, lbl_ce_ok);
                 }
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
@@ -1140,7 +1150,7 @@ fn emit_method_code(
             }
         } else if let Some(ce_id) = expected_this_ce {
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.cmp_class(MJ_SCR0, ce_id, MJ_SCR1);
+            a.cmp_u32(MJ_SCR0, ce_id, MJ_SCR1);
             a.b_cond(Cond::Ne, lbl_no_this_props);
         }
         a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
@@ -2224,8 +2234,9 @@ fn emit_method_code(
                             slow
                         };
                         let lbl_assign_done = a.label();
-                        a.ldrb_slot(MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
-                        a.cmp_w_imm(MJ_SCR2, abi.tag_ref as u16);
+                        // SCR2 can alias RET1, which still holds the source payload.
+                        a.ldrb_slot(MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
+                        a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
                         a.b_cond(Cond::Eq, lbl_not_safe);
                         match op.op2 {
                             Operand::Cv(_) => emit_retain_plain(&mut a, abi, plain_tag_mask(abi)),
@@ -2272,13 +2283,7 @@ fn emit_method_code(
                             emit_operand_ptr(&mut a, op.op2, ARG2);
                             a.mov_imm64(ARG3, u64::from(matches!(op.op2, Operand::Tmp(_))));
                             a.mov_imm64(ARG4, u64::from(mode.is_frameless()));
-                            #[cfg(target_arch = "aarch64")]
-                            {
-                                let store = *scalar_ref_store.get_or_insert_with(|| a.label());
-                                a.bl(store);
-                            }
-                            #[cfg(target_arch = "x86_64")]
-                            a.call_abs(CALL_TMP, jit_assign_ref_slot as *const () as usize);
+                            a.call_abs(CALL_TMP, stubs.ref_store);
                             a.cbz(RET0, slow);
                             a.cmp_imm(RET0, 2);
                             a.b_cond(Cond::Eq, dtor_exit);
@@ -3235,7 +3240,7 @@ fn emit_method_code(
                     if backing_write {
                         a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
                         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                        a.cmp_class(MJ_SCR0, scope_id.unwrap(), MJ_SCR1);
+                        a.cmp_u32(MJ_SCR0, scope_id.unwrap(), MJ_SCR1);
                         a.b_cond(Cond::Ne, slow);
                     }
                     if let Operand::Tmp(dst) = op.result {
@@ -3433,7 +3438,7 @@ fn emit_method_code(
                 // different asymmetric visibility.
                 a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                a.cmp_class(MJ_SCR0, scope, MJ_SCR1);
+                a.cmp_u32(MJ_SCR0, scope, MJ_SCR1);
                 a.b_cond(Cond::Ne, slow);
                 emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, slot, slow);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
@@ -5219,7 +5224,7 @@ fn emit_method_code(
                         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
                         a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
                         a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                        a.cmp_class(MJ_SCR2, target_ce, MJ_SCR3);
+                        a.cmp_u32(MJ_SCR2, target_ce, MJ_SCR3);
                         a.b_cond(Cond::Eq, lbl_true);
                         emit_subtype_check(
                             &mut a,
@@ -5795,11 +5800,9 @@ fn emit_method_code(
     if mode.is_frameless() && has_native_calls {
         #[cfg(feature = "jit-profile")]
         a.region("slow", None);
-        // AArch64 keeps the child status in X0 until recovery.
-        #[cfg(target_arch = "aarch64")]
+        // The child status is still live on a direct edge. Deferred
+        // recovery reloads it after the intervening cleanup.
         a.mov(ARG1, RET0);
-        #[cfg(target_arch = "x86_64")]
-        a.ldr(ARG1, SP, OFF_ARGV + 8);
         a.mov(ARG0, MJ_VM);
         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
         a.add_imm(ARG3, SP, OFF_FL_LINK as u16);
@@ -5852,21 +5855,6 @@ fn emit_method_code(
         a.br(MJ_SCR1);
     }
 
-    #[cfg(target_arch = "aarch64")]
-    if let Some(store) = scalar_ref_store {
-        a.bind(store);
-        emit_scalar_ref_store(&mut a, abi, vm);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    emit_refcount_stubs(
-        &mut a,
-        abi,
-        mode.is_frameless(),
-        lbl_stub_clone,
-        lbl_stub_drop,
-    );
-
     // ---- Exit Epilogues ----------------------------------------------------
     a.bind(lbl_exit_return);
     #[cfg(feature = "jit-profile")]
@@ -5877,46 +5865,8 @@ fn emit_method_code(
         num_fe_iters,
     } = mode
     {
-        for k in 0..num_fe_iters {
-            let fe_off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
-            let lbl_fe_skip = a.label();
-            a.ldr(MJ_SCR0, SP, fe_off);
-            a.cbz(MJ_SCR0, lbl_fe_skip);
-            a.add_imm(ARG0, SP, fe_off as u16);
-            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
-            a.bind(lbl_fe_skip);
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // The last child has returned. Reuse its saved stack position
-            // for the metadata across any releases in the common epilogue.
-            let stubs = method_stubs(vm, true)?;
-            let returns = stubs.frameless_return.as_ref()?;
-            a.mov_imm64(Reg::X28, meta_ptr as u64);
-            if let Some(&entry) = returns.short.get(num_slots as usize) {
-                // Enter the last N steps. Bias the base so the first load
-                // addresses slot zero and the last always addresses N - 1.
-                if num_slots != 0 {
-                    a.sub_imm(MJ_THIS, MJ_SLOTS, (SHORT_SLOTS - num_slots as u16) * 16);
-                }
-                a.tail_call_abs(entry);
-            } else {
-                a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
-                a.tail_call_abs(returns.long);
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            emit_frameless_slot_cleanup(
-                &mut a,
-                abi,
-                Some(num_slots),
-                lbl_stub_drop,
-                lbl_exit_frame_done_no_cleanup,
-            );
-            a.mov_imm64(MJ_SCR3, meta_ptr as u64);
-            emit_return_score(&mut a, MJ_SCR3, lbl_exit_return_no_cleanup);
-        }
+        stubs::release_iterators(&mut a, num_fe_iters);
+        stubs.emit_return(&mut a, meta_ptr as u64, num_slots)?;
     }
     a.bind(lbl_exit_return_no_cleanup);
     #[cfg(feature = "jit-profile")]
@@ -5936,15 +5886,7 @@ fn emit_method_code(
         ..
     } = mode
     {
-        for k in 0..num_fe_iters {
-            let fe_off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
-            let lbl_fe_skip = a.label();
-            a.ldr(MJ_SCR0, SP, fe_off);
-            a.cbz(MJ_SCR0, lbl_fe_skip);
-            a.add_imm(ARG0, SP, fe_off as u16);
-            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
-            a.bind(lbl_fe_skip);
-        }
+        stubs::release_iterators(&mut a, num_fe_iters);
         a.mov(ARG0, MJ_VM);
         a.mov(ARG1, MJ_SLOTS);
         a.mov_imm64(ARG2, num_slots as u64);
@@ -5974,447 +5916,6 @@ fn emit_method_code(
         pinned_names,
         cold_sites,
     ))
-}
-
-/// The release bridge drains destructors only in framed code. Keep separate
-/// sets for the two modes, including truth tests that consume a temporary.
-#[cfg(target_arch = "aarch64")]
-pub(super) struct MethodStubs {
-    retain: usize,
-    release: usize,
-    truth: [usize; 2],
-    method_lookup: usize,
-    frameless_return: Option<ReturnStubs>,
-}
-
-// Keep one unrolled group per request, shared by all small methods.
-#[cfg(target_arch = "aarch64")]
-const SHORT_SLOTS: u16 = 8;
-
-#[cfg(target_arch = "aarch64")]
-struct ReturnStubs {
-    long: usize,
-    short: [usize; SHORT_SLOTS as usize + 1],
-}
-
-#[cfg(target_arch = "aarch64")]
-fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a MethodStubs> {
-    let cache = &vm.jit_code.method_stubs[usize::from(frameless)];
-    if let Some(stubs) = cache.get() {
-        return Some(stubs);
-    }
-    let abi = ZvalAbi::get();
-    let mut a = Assembler::new();
-    let retain = a.label();
-    let release = a.label();
-    emit_refcount_stubs(&mut a, abi, frameless, retain, release);
-    let borrowed = a.label();
-    let consumed = a.label();
-    for (entry, drop_tmp) in [(borrowed, None), (consumed, Some(release))] {
-        a.bind(entry);
-        #[cfg(feature = "jit-profile")]
-        a.region("guard", None);
-        // The caller passes the slot address in X0 and its tag in MJ_SCR0.
-        // Use slot zero of that view, preserving the real base and BL link
-        // across calls to the string, array and release bridges.
-        a.stp_pre(MJ_SLOTS, Reg::Lr, SP, -32);
-        a.mov(MJ_SLOTS, ARG0);
-        let yes = a.label();
-        let no = a.label();
-        let miss = a.label();
-        emit_non_bool_truth_branch(&mut a, abi, 0, drop_tmp, yes, no, miss);
-        for (label, result) in [(yes, 1), (no, 0), (miss, 2)] {
-            a.bind(label);
-            a.mov_imm64(RET0, result);
-            a.ldp_post(MJ_SLOTS, Reg::Lr, SP, 32);
-            a.ret();
-        }
-    }
-    let lookup = a.label();
-    a.bind(lookup);
-    #[cfg(feature = "jit-profile")]
-    a.region("dispatch", None);
-    // A leaf cache hit returns the published entry and layout in SCR1/2.
-    // The cold resolver needs one nested call. The outgoing entry slot
-    // is still unused until this lookup has returned.
-    let ready = a.label();
-    let miss = a.label();
-    let paused = (!frameless).then(|| a.label());
-    emit_method_lookup(&mut a, ready, miss, paused);
-    a.bind(ready);
-    a.ret();
-    if let Some(paused) = paused {
-        a.bind(paused);
-        a.mov_imm64(MJ_SCR2, 2);
-        a.mov_imm64(MJ_SCR1, 0);
-        a.ret();
-    }
-    a.bind(miss);
-    a.mov_imm64(MJ_SCR2, 0);
-    a.mov_imm64(MJ_SCR1, 0);
-    a.ret();
-    let mut entries = vec![retain, release, borrowed, consumed, lookup];
-    if frameless {
-        // Tail entry with the original method frame and saved FP/LR intact.
-        // The VM owns complex suffixes, including destructor exceptions.
-        let cleanup = a.label();
-        entries.push(cleanup);
-        a.bind(cleanup);
-        let failed = a.label();
-        let success = a.label();
-        let finish = a.label();
-        emit_frameless_slot_cleanup(&mut a, abi, None, release, failed);
-        let score = a.label();
-        a.b(score);
-        let short = emit_short_cleanup(&mut a, abi, release, failed, score);
-        entries.extend(short);
-        a.bind(score);
-        emit_return_score(&mut a, Reg::X28, success);
-        a.bind(success);
-        a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
-        a.b(finish);
-        a.bind(failed);
-        a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
-        a.bind(finish);
-        a.mov(RET1, MJ_TIMEOUT);
-        a.emit_func_epilogue(align_frame_size(FRAME_RAW_END));
-    }
-    #[cfg(feature = "jit-profile")]
-    let map = std::mem::take(&mut a.profile);
-    let (code, offsets) = a.finish_with_labels(&entries)?;
-    let (base, _size) = emit_code(code)?;
-    #[cfg(feature = "jit-profile")]
-    map.publish_stubs(
-        base,
-        _size,
-        if frameless {
-            "frameless-stubs"
-        } else {
-            "framed-stubs"
-        },
-    );
-    let addr = |i: usize| base.addr() + offsets[i] as usize;
-    Some(cache.get_or_init(|| MethodStubs {
-        retain: addr(0),
-        release: addr(1),
-        truth: [addr(2), addr(3)],
-        method_lookup: addr(4),
-        frameless_return: frameless.then(|| ReturnStubs {
-            long: addr(5),
-            short: std::array::from_fn(|i| addr(6 + i)),
-        }),
-    }))
-}
-
-fn emit_refcount_stubs(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    frameless: bool,
-    lbl_stub_clone: Label,
-    lbl_stub_drop: Label,
-) {
-    // Counted strings fall straight through to the update. Test only the
-    // tag byte, since other bits in the first word can be scalar padding.
-    for (entry, release) in [(lbl_stub_clone, false), (lbl_stub_drop, true)] {
-        a.bind(entry);
-        #[cfg(feature = "jit-profile")]
-        a.region(if release { "release" } else { "retain" }, None);
-        let (word, owner) = if release { (ARG0, ARG1) } else { (RET0, RET1) };
-        let other = a.label();
-        let update = a.label();
-        let done = a.label();
-        let bridge = a.label();
-        #[cfg(target_arch = "aarch64")]
-        {
-            debug_assert_eq!(abi.str_tag_limit, 16);
-            let encoded = a.and_immediate(MJ_SCR3, word, 0xf0);
-            debug_assert!(encoded);
-            a.cbnz_w(MJ_SCR3, other);
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            a.uxtb(MJ_SCR3, word);
-            a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-            a.b_cond(Cond::Hs, other);
-        }
-        a.tbnz(word, 2, done);
-        a.bind(update);
-        a.ldr(MJ_SCR4, owner, 0);
-        if release {
-            // Never publish a zero count. Final release still belongs to
-            // the VM, with the original words and reference count intact.
-            a.subs_imm(MJ_SCR4, MJ_SCR4, 1);
-            a.b_cond(Cond::Eq, bridge);
-        } else {
-            a.add_imm(MJ_SCR4, MJ_SCR4, 1);
-        }
-        a.str(MJ_SCR4, owner, 0);
-        a.bind(done);
-        if release {
-            a.mov_imm64(RET0, 0);
-        }
-        a.ret();
-
-        a.bind(other);
-        #[cfg(target_arch = "aarch64")]
-        a.uxtb(MJ_SCR3, word);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
-        a.b_cond(Cond::Eq, update);
-        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
-        if release {
-            a.b_cond(Cond::Ne, bridge);
-            a.ldr_w(MJ_SCR4, owner, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-            a.cbnz_w(MJ_SCR4, update);
-        } else {
-            a.b_cond(Cond::Eq, update);
-        }
-        a.bind(bridge);
-        let helper = if release {
-            a.mov(ARG2, MJ_VM);
-            if frameless {
-                jit_zval_drop_raw_frameless as *const ()
-            } else {
-                jit_zval_drop_raw_framed as *const ()
-            }
-        } else {
-            jit_zval_clone_raw as *const ()
-        };
-        #[cfg(target_arch = "aarch64")]
-        a.tail_call_abs(helper as usize);
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !release {
-                a.mov(ARG0, RET0);
-                a.mov(ARG1, RET1);
-            }
-            a.sub_imm(SP, SP, 8);
-            a.call_abs(CALL_TMP, helper as usize);
-            a.add_imm(SP, SP, 8);
-            a.ret();
-        }
-    }
-}
-
-/// Only a return that stayed native reduces the side-exit score.
-fn emit_return_score(a: &mut Assembler, meta: Reg, done: Label) {
-    #[cfg(feature = "jit-profile")]
-    a.region("return", None);
-    let offset = std::mem::offset_of!(FramelessMeta, exit_score) as u32;
-    a.ldr_w(MJ_SCR0, meta, offset);
-    a.cbz_w(MJ_SCR0, done);
-    a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
-    a.str_w(MJ_SCR0, meta, offset);
-}
-
-/// Each entry falls through the remaining slots in ascending order. On
-/// the first complex owner, recover its address and exact suffix length
-/// for the VM. An earlier alias may already have reduced its count to one.
-#[cfg(target_arch = "aarch64")]
-fn emit_short_cleanup(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    release: Label,
-    failed: Label,
-    score: Label,
-) -> [Label; SHORT_SLOTS as usize + 1] {
-    #[cfg(feature = "jit-profile")]
-    a.region("cleanup", None);
-    let mut steps = [score; SHORT_SLOTS as usize + 1];
-    let slow: [_; SHORT_SLOTS as usize + 1] = std::array::from_fn(|_| a.label());
-    let reset = a.label();
-    for (remaining, step) in steps.iter_mut().enumerate().skip(1) {
-        *step = a.label();
-        a.bind(slow[remaining]);
-        a.add_imm(ARG1, MJ_THIS, (SHORT_SLOTS - remaining as u16) * 16);
-        a.mov_imm64(ARG2, remaining as u64);
-        a.b(reset);
-    }
-    a.bind(reset);
-    a.mov(ARG0, MJ_VM);
-    a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
-    a.cbnz(RET0, failed);
-    a.b(score);
-
-    for remaining in (1..steps.len()).rev() {
-        a.bind(steps[remaining]);
-        let offset = (u32::from(SHORT_SLOTS) - remaining as u32) * 16;
-        emit_cleanup_slot(
-            a,
-            abi,
-            offset,
-            release,
-            steps[remaining - 1],
-            slow[remaining],
-        );
-    }
-    steps
-}
-
-fn emit_cleanup_slot(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    offset: u32,
-    lbl_stub_drop: Label,
-    lbl_next: Label,
-    lbl_c_cleanup: Label,
-) {
-    let lbl_write_undef = a.label();
-    #[cfg(feature = "jit-profile")]
-    let tag = a.byte_offset();
-    a.ldrb(MJ_SCR0, MJ_THIS, offset);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, lbl_next);
-    // Shared strings and arrays need the same decrement. An object
-    // can join them only if the collector already knows about it.
-    let counted = a.label();
-    let not_string = a.label();
-    let final_owner = a.label();
-    // When the probed scalar range starts at Undef, reuse its flags
-    // to distinguish strings from the remaining non-string tags.
-    let scalar_start = abi.scalar_tag_mask.trailing_zeros();
-    let scalar_end = 32 - abi.scalar_tag_mask.leading_zeros();
-    if scalar_start == u32::from(abi.str_tag_limit)
-        && scalar_start == u32::from(abi.tag_undef)
-        && scalar_end - scalar_start == abi.scalar_tag_mask.count_ones()
-    {
-        let string = a.label();
-        a.b_cond(Cond::Lo, string);
-        a.cmp_w_imm(MJ_SCR0, scalar_end as u16);
-        a.b_cond(Cond::Lo, lbl_write_undef);
-        a.b(not_string);
-        a.bind(string);
-    } else {
-        a.branch_tag(
-            MJ_SCR0,
-            abi.scalar_tag_mask,
-            MJ_SCR1,
-            InMask(lbl_write_undef),
-        );
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        a.b_cond(Cond::Hs, not_string);
-    }
-    a.tbnz(MJ_SCR0, 2, lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(tag, "guard");
-    a.bind(counted);
-    #[cfg(feature = "jit-profile")]
-    let release = a.byte_offset();
-    a.ldr(MJ_SCR1, MJ_THIS, offset + 8);
-    a.ldr(MJ_SCR2, MJ_SCR1, 0);
-    a.subs_imm(MJ_SCR2, MJ_SCR2, 1);
-    a.b_cond(Cond::Eq, final_owner);
-    a.str(MJ_SCR2, MJ_SCR1, 0);
-    #[cfg(feature = "jit-profile")]
-    a.span(release, "release");
-    a.b(lbl_write_undef);
-
-    a.bind(not_string);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Eq, counted);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, lbl_c_cleanup);
-    a.ldr(MJ_SCR1, MJ_THIS, offset + 8);
-    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-    a.cbnz_w(MJ_SCR2, counted);
-    a.b(lbl_c_cleanup);
-
-    a.bind(final_owner);
-    // Only strings can be freed independently of the remaining slots.
-    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_c_cleanup);
-    a.ldp_slot(ARG0, ARG1, MJ_THIS, offset / 16, MJ_SCR3);
-    a.bl(lbl_stub_drop);
-
-    a.bind(lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    let store = a.byte_offset();
-    a.store_constant_pair(MJ_THIS, offset, abi.raw_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(store, "store");
-}
-
-/// Reset frameless slots in order. Leave any suffix requiring GC or
-/// destructors intact for the VM, including the first unhandled owner.
-fn emit_frameless_slot_cleanup(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    num_slots: Option<u32>,
-    lbl_stub_drop: Label,
-    lbl_dtor_exc: Label,
-) {
-    if num_slots == Some(0) {
-        return;
-    }
-    #[cfg(feature = "jit-profile")]
-    a.region("cleanup", None);
-    a.mov(MJ_THIS, MJ_SLOTS);
-
-    let lbl_loop = a.label();
-    let lbl_next = a.label();
-    let lbl_done = a.label();
-    let lbl_c_cleanup = a.label();
-
-    // Early returns can leave most of the frame untouched. Trim complete
-    // groups of Undef from the end, reading only the initialized tag bytes.
-    // Keep the entire first mixed group in the forward pass so owners and
-    // the destructor fallback still see slots in their original order.
-    const GROUP: u32 = 8;
-    if let Some(count) = num_slots {
-        a.mov_imm64(MJ_THIS_PROPS, count as u64);
-    } else {
-        // The shared tail receives the live length in MJ_THIS_PROPS.
-        a.cbz(MJ_THIS_PROPS, lbl_done);
-        a.cmp_imm(MJ_THIS_PROPS, GROUP as u16);
-        a.b_cond(Cond::Lo, lbl_loop);
-    }
-    if num_slots.is_none_or(|n| n >= GROUP) {
-        let trim = a.label();
-        if let Some(count) = num_slots {
-            a.slot_addr(MJ_SCR1, MJ_SLOTS, count);
-        } else {
-            a.add_lsl(MJ_SCR1, MJ_SLOTS, MJ_THIS_PROPS, 4);
-        }
-        a.bind(trim);
-        a.sub_imm(MJ_SCR1, MJ_SCR1, (GROUP * 16) as u16);
-        #[cfg(feature = "jit-profile")]
-        let start = a.byte_offset();
-        for i in (0..GROUP).rev() {
-            a.ldrb(MJ_SCR0, MJ_SCR1, i * 16);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-            a.b_cond(Cond::Ne, lbl_loop);
-        }
-        #[cfg(feature = "jit-profile")]
-        a.span(start, "guard");
-        a.sub_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, GROUP as u16);
-        if num_slots.is_none_or(|n| n >= 2 * GROUP) {
-            a.cmp_imm(MJ_THIS_PROPS, GROUP as u16);
-            a.b_cond(Cond::Hs, trim);
-        }
-        if num_slots.is_none() {
-            a.cbz(MJ_THIS_PROPS, lbl_done);
-        } else if num_slots.is_some_and(|n| n.is_multiple_of(GROUP)) {
-            a.b(lbl_done);
-        }
-    }
-
-    a.bind(lbl_loop);
-    emit_cleanup_slot(a, abi, 0, lbl_stub_drop, lbl_next, lbl_c_cleanup);
-    a.bind(lbl_next);
-    a.add_imm(MJ_THIS, MJ_THIS, 16);
-    a.subs_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, 1);
-    a.b_cond(Cond::Ne, lbl_loop);
-    a.b(lbl_done);
-
-    // Remaining `rc == 1` Obj/Arr or `Ref` slots: hand off to `jit_reset_frameless_slots`
-    // which drops them cleanly and drains `safepoint::DTORS`!
-    a.bind(lbl_c_cleanup);
-    a.mov(ARG0, MJ_VM);
-    a.mov(ARG1, MJ_THIS);
-    a.mov(ARG2, MJ_THIS_PROPS);
-    a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
-    a.cbnz(RET0, lbl_dtor_exc);
-
-    a.bind(lbl_done);
 }
 
 // ============================================================================
@@ -8071,9 +7572,15 @@ fn leaf_context_stub(vm: &Vm<'_>) -> Option<usize> {
     Some(*cache.get_or_init(|| entry.addr()))
 }
 
+// The fast probe requires the ABI's signal guard and verified frame offsets.
+#[cfg(target_arch = "x86_64")]
+fn leaf_context_stub(_vm: &Vm<'_>) -> Option<usize> {
+    None
+}
+
 fn emit_leaf_guard(
     a: &mut Assembler,
-    _vm: &Vm<'_>,
+    vm: &Vm<'_>,
     slots: u32,
     miss: Label,
     checked: Option<Label>,
@@ -8089,11 +7596,7 @@ fn emit_leaf_guard(
         a.cbz(RET0, miss);
     } else {
         let ready = checked.unwrap_or_else(|| a.label());
-        #[cfg(target_arch = "aarch64")]
-        let stub = leaf_context_stub(_vm);
-        #[cfg(target_arch = "x86_64")]
-        let stub = None;
-        if let Some(entry) = stub {
+        if let Some(entry) = leaf_context_stub(vm) {
             a.call_abs(CALL_TMP, entry);
         } else {
             a.mov(ARG0, MJ_VM);
@@ -8155,7 +7658,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             slow_init
         };
         if let Some(ce_id) = arm.ce_id {
-            a.cmp_class(MJ_SCR0, ce_id, MJ_SCR3);
+            a.cmp_u32(MJ_SCR0, ce_id, MJ_SCR3);
             a.b_cond(Cond::Ne, lbl_next);
         }
         match &arm.body {
@@ -8210,7 +7713,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                     a.b_cond(Cond::Ne, slow_init);
                     a.ldr(MJ_SCR4, RET1, abi.zobj_rc_delta + abi.zobj_ce_off);
                     a.ldr_w(MJ_SCR4, MJ_SCR4, abi.ce_rc_id_off);
-                    a.cmp_class(MJ_SCR4, *class, MJ_SCR5);
+                    a.cmp_u32(MJ_SCR4, *class, MJ_SCR5);
                     a.b_cond(Cond::Eq, valid);
                     // A subtype or interface match needs the inheritance table.
                     a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
@@ -10563,10 +10066,41 @@ fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
     }
 }
 
+fn emit_builtin_inputs(a: &mut Assembler, args: &[VirtualArg]) {
+    for (&arg, reg) in args.iter().zip([ARG3, ARG4, ARG5]) {
+        emit_varg_ptr(a, arg, reg);
+    }
+}
+
+// Only RequestTimer publishes an invalidation flag. The borrowed bridge
+// needs its inputs on every miss, including a change of timer or sandbox.
+#[cfg(target_arch = "aarch64")]
+fn emit_scalar_inputs(a: &mut Assembler, vm: &Vm<'_>, args: &[VirtualArg], fallback: Label) {
+    emit_builtin_inputs(a, args);
+    a.mov_imm64(MJ_SCR0, std::ptr::from_ref(&vm.sandbox) as u64);
+    a.ldr(MJ_SCR3, MJ_SCR0, 0);
+    a.cbnz(MJ_SCR3, fallback);
+    a.mov_imm64(MJ_SCR0, vm.timer.needs_check.as_ptr() as u64);
+    a.ldrb(MJ_SCR3, MJ_SCR0, 0);
+    a.cbnz_w(MJ_SCR3, fallback);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn emit_scalar_inputs(a: &mut Assembler, _vm: &Vm<'_>, args: &[VirtualArg], fallback: Label) {
+    extern "C" fn available(vm: &Vm<'_>) -> usize {
+        usize::from(vm.sandbox.is_none() && !vm.timer.armed())
+    }
+
+    a.mov(ARG0, MJ_VM);
+    a.call_abs(CALL_TMP, available as *const () as usize);
+    // Argument addresses use ARG3..5 and SCR3, leaving the result in RAX.
+    emit_builtin_inputs(a, args);
+    a.cbz(RET0, fallback);
+}
+
 /// Integer division, single-byte ordinals and unchanged trims need no
 /// allocation or conversion. Keep the argument registers intact until
 /// every guard succeeds so the borrowed builtin can handle other inputs.
-#[cfg(target_arch = "aarch64")]
 fn emit_scalar_builtin(
     a: &mut Assembler,
     vm: &Vm<'_>,
@@ -10598,25 +10132,20 @@ fn emit_scalar_builtin(
     let abi = ZvalAbi::get();
     let fallback = a.label();
     let done = a.label();
-    a.mov_imm64(MJ_SCR0, std::ptr::from_ref(&vm.sandbox) as u64);
-    a.ldr(MJ_SCR1, MJ_SCR0, 0);
-    a.cbnz(MJ_SCR1, fallback);
-    a.mov_imm64(MJ_SCR0, vm.timer.needs_check.as_ptr() as u64);
-    a.ldrb(MJ_SCR1, MJ_SCR0, 0);
-    a.cbnz_w(MJ_SCR1, fallback);
+    emit_scalar_inputs(a, vm, args, fallback);
     if builtin != FastBuiltin::Intdiv {
         a.ldrb(MJ_SCR0, ARG3, 0);
         a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
         a.b_cond(Cond::Hs, fallback);
-        a.ldr(MJ_SCR1, ARG3, 8);
+        a.ldr(MJ_SCR3, ARG3, 8);
         a.ldr_w(
             MJ_SCR2,
-            MJ_SCR1,
+            MJ_SCR3,
             std::mem::offset_of!(PhpStringHeader, len) as u32,
         );
         a.ldrb(
             MJ_SCR0,
-            MJ_SCR1,
+            MJ_SCR3,
             std::mem::offset_of!(PhpStringHeader, bin) as u32,
         );
         a.cmp_w_imm(MJ_SCR0, BUFFER_BIN.into());
@@ -10627,13 +10156,13 @@ fn emit_scalar_builtin(
             // original allocation. Only clone after the last guard.
             a.cbz_w(MJ_SCR2, fallback);
             if builtin != FastBuiltin::Rtrim {
-                a.ldrb(MJ_SCR0, MJ_SCR1, HEADER_SIZE as u32);
+                a.ldrb(MJ_SCR0, MJ_SCR3, HEADER_SIZE as u32);
                 a.cmp_w_imm(MJ_SCR0, byte.into());
                 a.b_cond(Cond::Eq, fallback);
             }
             if builtin != FastBuiltin::Ltrim {
-                a.add(MJ_SCR1, MJ_SCR1, MJ_SCR2);
-                a.ldrb(MJ_SCR0, MJ_SCR1, HEADER_SIZE as u32 - 1);
+                a.add(MJ_SCR3, MJ_SCR3, MJ_SCR2);
+                a.ldrb(MJ_SCR0, MJ_SCR3, HEADER_SIZE as u32 - 1);
                 a.cmp_w_imm(MJ_SCR0, byte.into());
                 a.b_cond(Cond::Eq, fallback);
             }
@@ -10649,7 +10178,7 @@ fn emit_scalar_builtin(
         }
         a.cmp_w_imm(MJ_SCR2, 1);
         a.b_cond(Cond::Ne, fallback);
-        a.ldrb(MJ_SCR2, MJ_SCR1, HEADER_SIZE as u32);
+        a.ldrb(MJ_SCR2, MJ_SCR3, HEADER_SIZE as u32);
     } else {
         for arg in [ARG3, ARG4] {
             a.ldrb(MJ_SCR0, arg, 0);
@@ -10657,12 +10186,12 @@ fn emit_scalar_builtin(
             a.b_cond(Cond::Ne, fallback);
         }
         a.ldr(MJ_SCR0, ARG3, 8);
-        a.ldr(MJ_SCR1, ARG4, 8);
-        a.cbz(MJ_SCR1, fallback);
+        a.ldr(MJ_SCR3, ARG4, 8);
+        a.cbz(MJ_SCR3, fallback);
         // Delegate -1 as well, since MIN / -1 raises ArithmeticError.
-        a.add_imm(MJ_SCR2, MJ_SCR1, 1);
+        a.add_imm(MJ_SCR2, MJ_SCR3, 1);
         a.cbz(MJ_SCR2, fallback);
-        a.sdiv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+        a.sdiv(MJ_SCR2, MJ_SCR0, MJ_SCR3);
     }
     a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
     a.stp(MJ_SCR0, MJ_SCR2, SP, OFF_SCRATCH_ZVAL as i32);
@@ -10675,9 +10204,9 @@ fn emit_scalar_builtin(
 /// Callers guard property access and keep all inputs live through the call.
 fn emit_fast_builtin(
     a: &mut Assembler,
-    _vm: &Vm<'_>,
-    _literals: &[Zval],
-    _clone: Label,
+    vm: &Vm<'_>,
+    literals: &[Zval],
+    clone: Label,
     builtin: FastBuiltin,
     args: &[VirtualArg],
     abort: Label,
@@ -10694,17 +10223,15 @@ fn emit_fast_builtin(
             3 => super::abi::jit_builtin_three as *const (),
             _ => unreachable!(),
         };
-        for (&arg, reg) in args.iter().zip([ARG3, ARG4, ARG5]) {
-            emit_varg_ptr(a, arg, reg);
+        let done = emit_scalar_builtin(a, vm, builtin, args, literals, clone);
+        if done.is_none() {
+            emit_builtin_inputs(a, args);
         }
-        #[cfg(target_arch = "aarch64")]
-        let done = emit_scalar_builtin(a, _vm, builtin, args, _literals, _clone);
         a.mov(ARG0, MJ_VM);
         a.mov_imm64(ARG1, (builtin as u8) as u64);
         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, abort);
-        #[cfg(target_arch = "aarch64")]
         if let Some(done) = done {
             a.bind(done);
         }
@@ -11186,13 +10713,7 @@ fn emit_retain_plain(a: &mut Assembler, abi: &ZvalAbi, tags: u32) {
         a.tbnz(RET0, 2, done);
     } else if counted != tags {
         a.mov_imm64(MJ_SCR4, u64::from(counted));
-        #[cfg(target_arch = "aarch64")]
-        {
-            a.lsrv_w(MJ_SCR4, MJ_SCR4, RET0);
-            a.tbz(MJ_SCR4, 0, done);
-        }
-        #[cfg(target_arch = "x86_64")]
-        a.test_bit_zero(MJ_SCR4, RET0, done);
+        a.test_bit_zero_near(MJ_SCR4, RET0, done);
     }
     a.ldr(MJ_SCR4, RET1, 0);
     a.add_imm(MJ_SCR4, MJ_SCR4, 1);
@@ -11909,12 +11430,10 @@ fn emit_virtual_builtin_call(
             } else if builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
                 emit_varg_ptr(a, vcall.args[0], ARG0);
                 emit_varg_ptr(a, vcall.args[1], ARG1);
-                #[cfg(target_arch = "aarch64")]
                 let done = emit_string_prefix(a, abi, lbl_abort);
                 a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
                 a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
                 a.cbz(RET0, lbl_abort);
-                #[cfg(target_arch = "aarch64")]
                 a.bind(done);
             } else if builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
                 emit_varg_ptr(a, vcall.args[0], ARG0);
@@ -12036,16 +11555,12 @@ fn emit_nested_entry(
     a.cbz(RET0, miss);
     a.str(RET0, SP, OFF_CALLEE_ENTRY);
     match call.receiver {
-        UserCallReceiver::This => a.str(MJ_THIS, SP, OFF_CALLEE_THIS),
+        UserCallReceiver::This | UserCallReceiver::None => {}
         UserCallReceiver::NewObject { dst_tmp, .. } | UserCallReceiver::Cv(dst_tmp) => {
             // The inner call used our outgoing packet. Recover the receiver
             // from its owner after a native return.
             a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
             a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
-            a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
-        }
-        UserCallReceiver::None => {
-            a.mov_imm64(MJ_SCR0, 0);
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
         }
         _ => unreachable!(),
@@ -12160,7 +11675,7 @@ fn emit_framed_packet(
         a.slot_addr(MJ_SCR0, MJ_SLOTS, slot);
         flags_bits |= super::abi::FRAMED_CALL_MOVE_THIS as u64;
     } else {
-        a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
+        ucall.receiver.load(a, MJ_SCR0);
         if matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) {
             flags_bits |= super::abi::FRAMED_CALL_IS_CTOR as u64;
         } else if matches!(ucall.receiver, UserCallReceiver::This) {
@@ -12185,83 +11700,6 @@ fn emit_framed_packet(
     a.add_imm(ARG2, SP, OFF_FE_ITERS as u16);
     a.call_abs(CALL_TMP, jit_call_user_framed_direct as *const () as usize);
     move_mask
-}
-
-/// Probe a secondary method cache. ARG0 points at the pinned site and
-/// SCR0 holds the live receiver class. No arguments have moved yet.
-/// On a native hit SCR1/2 carry the entry and layout. A paused framed
-/// target instead supplies the two pointers in the outgoing call packet.
-fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Option<Label>) {
-    use super::abi::{METHOD_LINKS, MethodLink, MethodSite};
-    use std::mem::offset_of;
-    const {
-        assert!(METHOD_LINKS.is_power_of_two());
-        assert!(size_of::<MethodLink>() == 32);
-        assert!(size_of::<Option<Box<super::abi::FramedLinks>>>() == 8);
-    }
-    let resolve = a.label();
-    a.cmp_imm(MJ_TIMEOUT, crate::timer::POLL_INTERVAL as u16);
-    a.b_cond(Cond::Ls, resolve);
-    a.and_mask(MJ_SCR1, MJ_SCR0, (METHOD_LINKS - 1) as u64, MJ_SCR3);
-    a.add_lsl(MJ_SCR3, ARG0, MJ_SCR1, 5);
-    const ROW: u32 = offset_of!(MethodSite, entries) as u32;
-    a.ldr(MJ_SCR2, MJ_SCR3, ROW + offset_of!(MethodLink, class) as u32);
-    a.cmp(MJ_SCR0, MJ_SCR2);
-    a.b_cond(Cond::Ne, resolve);
-    // Reload the publication cell even for a cached framed target. A
-    // republished method must take effect on the next invocation.
-    a.ldr(
-        MJ_SCR2,
-        MJ_SCR3,
-        ROW + offset_of!(MethodLink, entry_slot) as u32,
-    );
-    a.cbz(MJ_SCR2, resolve);
-    let paused = framed.map(|_| a.label());
-    a.ldr(MJ_SCR2, MJ_SCR2, 0);
-    a.cbz(MJ_SCR2, paused.unwrap_or(resolve));
-    a.mov(MJ_SCR1, MJ_SCR2);
-    a.ldr(
-        MJ_SCR2,
-        MJ_SCR3,
-        ROW + offset_of!(MethodLink, layout) as u32,
-    );
-    a.b(ready);
-    if let (Some(paused), Some(framed)) = (paused, framed) {
-        a.bind(paused);
-        // Only framed sites have this Box. Its allocation is stable for
-        // the whole lifetime of the pinned site. SCR1 still holds the row.
-        a.ldr(MJ_SCR2, ARG0, offset_of!(MethodSite, framed) as u32);
-        a.cbz(MJ_SCR2, resolve);
-        a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 4);
-        a.ldr(MJ_SCR0, MJ_SCR3, 0);
-        a.cbz(MJ_SCR0, resolve);
-        a.ldr(MJ_SCR1, MJ_SCR3, 8);
-        a.stp(MJ_SCR0, MJ_SCR1, SP, OFF_FE_ITERS as i32);
-        a.b(framed);
-    }
-    a.bind(resolve);
-    a.mov(ARG2, ARG0);
-    a.mov(ARG0, MJ_VM);
-    a.ldr(ARG1, SP, OFF_CALLEE_THIS);
-    a.add_imm(ARG3, SP, OFF_CALL_TARGET as u16);
-    #[cfg(target_arch = "aarch64")]
-    a.str(Reg::Lr, SP, OFF_CALLEE_ENTRY);
-    a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
-    #[cfg(target_arch = "aarch64")]
-    a.ldr(Reg::Lr, SP, OFF_CALLEE_ENTRY);
-    a.cbz(RET0, miss);
-    if let Some(framed) = framed {
-        let native = a.label();
-        a.cmp_imm(RET0, 2);
-        a.b_cond(Cond::Ne, native);
-        a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET);
-        a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET + 8);
-        a.stp(MJ_SCR0, MJ_SCR1, SP, OFF_FE_ITERS as i32);
-        a.b(framed);
-        a.bind(native);
-    }
-    a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
-    a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
 }
 
 /// Emit a direct user call, including framed and interpreter fallbacks.
@@ -12291,7 +11729,7 @@ fn emit_virtual_user_call(
         // Check before producing any argument temporaries. A miss resumes
         // at INIT with the original caller and all operands intact.
         emit_called_class(a, abi, mode, Some(scope), slow_init);
-        a.cmp_class(MJ_SCR3, called, MJ_SCR1);
+        a.cmp_u32(MJ_SCR3, called, MJ_SCR1);
         a.b_cond(Cond::Ne, slow_init);
     }
     let do_op = &ops[ucall.do_ip];
@@ -12384,12 +11822,14 @@ fn emit_virtual_user_call(
         && ucall.arms.len() == 1
         && ucall.arms[0].short_call.is_some();
 
-    // On AArch64 a plain send sequence makes no calls between target
-    // selection and BLR. Keep the publication load in X16 and the slot
+    // Plain sends can keep a target live if the call and argument
+    // registers do not alias send scratch. Keep the entry in CALL_TMP and the slot
     // count in SCR2 through the argument guards. Still save the count for
     // post-call stack holes and parent materialization. A resolver runs
     // before this live range, and rejoins with the same register contract.
-    let register_call = cfg!(target_arch = "aarch64")
+    let register_call = CALL_TMP != MJ_SCR4
+        && MJ_SCR0 != RET0
+        && ARG2 != MJ_SCR2
         && !may_have_extra
         && !is_dynamic_closure
         && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. })
@@ -12454,7 +11894,7 @@ fn emit_virtual_user_call(
         && ucall.inter_ops.is_empty()
         && matches!(
             ucall.receiver,
-            UserCallReceiver::This | UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_)
+            UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_)
         )
         && (mode.is_frameless()
             || ucall
@@ -12473,7 +11913,10 @@ fn emit_virtual_user_call(
                 return;
             };
             a.bind(lbl_mega_or_slow);
-            if live_receiver {
+            if ucall.receiver == UserCallReceiver::This {
+                // Only a secondary resolver needs the implicit receiver in memory.
+                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+            } else if live_receiver {
                 a.str(ARG2, SP, OFF_CALLEE_THIS);
             }
             let framed: Option<Box<super::abi::FramedLinks>> =
@@ -12493,27 +11936,17 @@ fn emit_virtual_user_call(
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
             }
             a.mov_imm64(ARG0, site as u64);
-            #[cfg(target_arch = "aarch64")]
-            {
-                // Both modes use the caller's existing scratch packet. A null
-                // entry distinguishes a framed fallback or an unresolved miss.
-                let stubs = method_stubs(vm, mode.is_frameless()).expect("published method stubs");
-                a.call_abs(CALL_TMP, stubs.method_lookup);
-                if let Some(framed) = lbl_framed_direct {
-                    let native = a.label();
-                    a.cbnz(MJ_SCR1, native);
-                    a.cbnz(MJ_SCR2, framed);
-                    a.b(slow_init);
-                    a.bind(native);
-                } else {
-                    a.cbz(MJ_SCR1, slow_init);
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                let ready = a.label();
-                emit_method_lookup(a, ready, slow_init, lbl_framed_direct);
-                a.bind(ready);
+            // A null entry distinguishes a framed fallback or an unresolved miss.
+            let stubs = method_stubs(vm, mode.is_frameless()).expect("published method stubs");
+            a.call_abs(CALL_TMP, stubs.method_lookup);
+            if let Some(framed) = lbl_framed_direct {
+                let native = a.label();
+                a.cbnz(MJ_SCR1, native);
+                a.cbnz(MJ_SCR2, framed);
+                a.b(slow_init);
+                a.bind(native);
+            } else {
+                a.cbz(MJ_SCR1, slow_init);
             }
             if live_receiver {
                 a.ldr(ARG2, SP, OFF_CALLEE_THIS);
@@ -12564,7 +11997,7 @@ fn emit_virtual_user_call(
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
             let lbl_this_ok = a.label();
             for arm in &ucall.arms {
-                a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
+                a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                 a.b_cond(Cond::Eq, lbl_this_ok);
             }
             a.b(slow_init);
@@ -12642,8 +12075,6 @@ fn emit_virtual_user_call(
         match ucall.receiver {
             UserCallReceiver::None => {
                 let arm = ucall.arms[0];
-                a.mov_imm64(MJ_SCR0, 0);
-                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
                 a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS);
                 a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
@@ -12662,7 +12093,6 @@ fn emit_virtual_user_call(
                 a.b(lbl_fd);
             }
             UserCallReceiver::This => {
-                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
                 a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
                 for (idx, arm) in ucall.arms.iter().enumerate() {
@@ -12672,7 +12102,7 @@ fn emit_virtual_user_call(
                         None
                     };
                     if let Some(next) = lbl_next {
-                        a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
+                        a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                         a.b_cond(Cond::Ne, next);
                     }
                     a.mov_imm64(MJ_SCR1, arm.func_ptr as u64);
@@ -12703,7 +12133,7 @@ fn emit_virtual_user_call(
                 let compatible = a.label();
                 a.ldr(MJ_SCR2, MJ_THIS, abi.zobj_ce_off);
                 a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-                a.cmp_class(MJ_SCR2, scope, MJ_SCR3);
+                a.cmp_u32(MJ_SCR2, scope, MJ_SCR3);
                 a.b_cond(Cond::Eq, compatible);
                 a.sub_imm(MJ_SCR1, MJ_THIS, abi.zobj_rc_delta as u16);
                 emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, scope, pinned_tables);
@@ -12724,10 +12154,6 @@ fn emit_virtual_user_call(
                 } else {
                     a.cbz_w(MJ_SCR1, slow_init);
                 }
-                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
-            } else {
-                a.mov_imm64(MJ_SCR0, 0);
-                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             }
             select_arm(a, arm);
         }
@@ -12743,12 +12169,9 @@ fn emit_virtual_user_call(
                     obj
                 } else {
                     a.cbz(MJ_THIS, slow_init);
-                    if live_receiver {
-                        a.mov(ARG2, MJ_THIS);
-                    }
                     MJ_THIS
                 };
-            if !live_receiver {
+            if !live_receiver && receiver != MJ_THIS {
                 a.str(receiver, SP, OFF_CALLEE_THIS);
             }
             let miss = ucall.megamorphic_method.as_ref().map(|_| a.label());
@@ -12759,7 +12182,7 @@ fn emit_virtual_user_call(
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
                 for (idx, arm) in ucall.arms.iter().enumerate() {
                     let next = (idx + 1 < ucall.arms.len()).then(|| a.label());
-                    a.cmp_class(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
+                    a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                     a.b_cond(Cond::Ne, next.or(miss).unwrap_or(slow_init));
                     select_arm(a, *arm);
                     if let Some(next) = next {
@@ -13054,9 +12477,12 @@ fn emit_virtual_user_call(
         a.sub_imm(MJ_SCR3, MJ_SCR3, (ucall.args.len() * 16) as u16);
         a.str(MJ_SCR3, SP, EXTRA_BASE);
     }
-    // On AArch64 SCR0 holds the reservation across inline sends. On
-    // x86-64 it aliases RET0. A general literal clone can call the VM.
-    let mut slots_live = cfg!(target_arch = "aarch64") && !may_have_extra;
+    // Inline sends preserve the slot base. A general clone may clobber it.
+    let slots = MJ_SEND_SLOTS;
+    let mut slots_live = !may_have_extra;
+    if slots_live && slots != MJ_SCR0 {
+        a.mov(slots, MJ_SCR0);
+    }
     for (idx, &arg) in ucall.args.iter().enumerate() {
         match arg {
             VirtualArg::Op(Operand::Cv(slot)) => {
@@ -13080,7 +12506,7 @@ fn emit_virtual_user_call(
             | VirtualArg::ThisDim { .. } => unreachable!(),
         }
         if slots_live {
-            a.stp_slot(RET0, RET1, MJ_SCR0, idx as u32, MJ_SCR4);
+            a.stp_slot(RET0, RET1, slots, idx as u32, MJ_SCR4);
             continue;
         }
         a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
@@ -13096,10 +12522,9 @@ fn emit_virtual_user_call(
         a.stp_slot(RET0, RET1, MJ_SCR3, idx as u32, MJ_SCR4);
     }
 
-    if live_receiver {
-        // SCR0 still holds the reservation after inline sends. Save it
-        // before the return-slot initializer reuses the scratch registers.
-        a.mov(ARG1, MJ_SCR0);
+    if slots_live && slots != ARG1 {
+        // The return-slot initializer reuses the scratch registers.
+        a.mov(ARG1, slots);
     }
 
     // Decrement timeout poll budget once per call (guarantees bounded execution even in recursion!)
@@ -13134,17 +12559,11 @@ fn emit_virtual_user_call(
     // Pass the caller continuation so materialization can publish its call site.
     a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
     a.mov(ARG0, MJ_VM);
-    #[cfg(target_arch = "aarch64")]
-    {
-        const { assert!(OFF_CALLEE_SLOTS + 8 == OFF_CALLEE_THIS) };
-        if !live_receiver {
-            a.ldp(ARG1, ARG2, SP, OFF_CALLEE_SLOTS as i32);
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
+    if !slots_live {
         a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
-        a.ldr(ARG2, SP, OFF_CALLEE_THIS);
+    }
+    if !live_receiver {
+        ucall.receiver.load(a, ARG2);
     }
     a.mov(ARG3, MJ_TIMEOUT);
     let mut info = super::abi::pack_frameless_call(
@@ -13165,14 +12584,14 @@ fn emit_virtual_user_call(
     }
     a.blr(CALL_TMP);
 
-    // The AArch64 unlink and stack pop use only scratch registers. Keep
-    // X0 live if there is no intervening receiver or argument cleanup.
+    // Keep the status across unlink and pop only when scratch is disjoint
+    // and no receiver or argument cleanup can call out.
     let cleanup_tmps = ucall
         .produced_tmps
         .iter()
         .copied()
         .filter(|&t| !ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))));
-    let live_status = cfg!(target_arch = "aarch64")
+    let live_status = MJ_SCR0 != RET0
         && !may_have_extra
         && (mode.is_frameless() || receiver_tmp.is_none())
         && cleanup_tmps.clone().next().is_none();
@@ -13255,7 +12674,7 @@ fn emit_virtual_user_call(
     }
 
     if deferred_resume.is_some() {
-        if cfg!(target_arch = "aarch64") && !live_status {
+        if !live_status {
             a.ldr(RET0, SP, OFF_ARGV + 8);
         }
         a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
@@ -13831,7 +13250,7 @@ fn emit_guard_prop_write_type(
         a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, idx, MJ_SCR3);
         a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
         a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
-        a.cmp_class(MJ_SCR2, ce_id, MJ_SCR3);
+        a.cmp_u32(MJ_SCR2, ce_id, MJ_SCR3);
         a.b_cond(Cond::Eq, lbl_ok);
         emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, ce_id, pinned_tables);
         a.cbnz(RET0, lbl_ok);
@@ -14560,48 +13979,8 @@ fn raw_zval_words(val: &Zval) -> [u64; 2] {
 }
 
 impl Assembler {
-    /// Most request-local class IDs fit the immediate compare shared by
-    /// both backends. Keep the full 32-bit comparison for larger tables.
-    fn cmp_class(&mut self, actual: Reg, expected: ClassId, scratch: Reg) {
-        if expected < 4096 {
-            self.cmp_w_imm(actual, expected as u16);
-        } else {
-            self.mov_imm64(scratch, u64::from(expected));
-            self.cmp_w(actual, scratch);
-        }
-    }
-
-    /// Extract a contiguous field in place. The scratch register may be
-    /// the destination when the mask must be materialized separately.
-    fn and_mask(&mut self, dst: Reg, src: Reg, mask: u64, scratch: Reg) {
-        debug_assert_ne!(src, scratch);
-        #[cfg(target_arch = "aarch64")]
-        if self.and_immediate(dst, src, mask) {
-            return;
-        }
-        self.mov_imm64(scratch, mask);
-        self.and(dst, src, scratch);
-    }
-
     fn load_scratch(&mut self, lo: Reg, hi: Reg) {
-        #[cfg(target_arch = "aarch64")]
         self.ldp(lo, hi, SP, OFF_SCRATCH_ZVAL as i32);
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.ldr(lo, SP, OFF_SCRATCH_ZVAL);
-            self.ldr(hi, SP, OFF_SCRATCH_ZVAL + 8);
-        }
-    }
-
-    /// In a store source operand AArch64 register 31 denotes the zero
-    /// register. Keep the full payload initialized even for tag-only values.
-    fn store_operand(&mut self, tmp: Reg, word: u64) -> Reg {
-        #[cfg(target_arch = "aarch64")]
-        if word == 0 {
-            return Reg::SpZr;
-        }
-        self.mov_imm64(tmp, word);
-        tmp
     }
 
     fn store_constant_pair(&mut self, base: Reg, offset: u32, words: [u64; 2]) {
@@ -14858,7 +14237,7 @@ impl PackedList {
             a.cbz(MJ_THIS_PROPS, miss);
             a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            a.cmp_class(MJ_SCR0, owner, MJ_SCR1);
+            a.cmp_u32(MJ_SCR0, owner, MJ_SCR1);
             a.b_cond(Cond::Ne, miss);
         }
         // Check every destination before taking the packed view. An alias,
@@ -15294,7 +14673,7 @@ fn emit_resolve_cv_obj_props(
     a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
     a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
     a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
-    a.cmp_class(MJ_SCR1, cached_ce, MJ_SCR2);
+    a.cmp_u32(MJ_SCR1, cached_ce, MJ_SCR2);
     a.b_cond(Cond::Ne, slow);
     a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
     a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
@@ -15456,14 +14835,8 @@ fn emit_subtype_check(
     let table = pinned_tables.pin(cache);
     let done = a.label();
     a.and_mask(MJ_SCR3, class, mask as u64, MJ_SCR5);
-    a.mov_imm64(MJ_SCR5, table as u64);
-    #[cfg(target_arch = "aarch64")]
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 5);
-    #[cfg(target_arch = "x86_64")]
-    {
-        a.add(MJ_SCR3, MJ_SCR3, MJ_SCR3);
-        a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
-    }
+    a.mov_imm64(RET0, table as u64);
+    a.add_lsl(MJ_SCR5, RET0, MJ_SCR3, 5);
     for way in 0..2 {
         a.ldp_slot(MJ_SCR3, RET0, MJ_SCR5, way, MJ_SCR0);
         a.cmp(MJ_SCR3, class);
@@ -15511,12 +14884,12 @@ fn emit_guard_loaded_type(
             a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
             a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
             if cached_ce != 0 {
-                a.cmp_class(MJ_SCR2, cached_ce, MJ_SCR3);
+                a.cmp_u32(MJ_SCR2, cached_ce, MJ_SCR3);
                 a.b_cond(Cond::Eq, lbl_ok);
             }
             if let Some(dce) = decl_ce {
                 if cached_ce == 0 || dce != cached_ce {
-                    a.cmp_class(MJ_SCR2, dce, MJ_SCR3);
+                    a.cmp_u32(MJ_SCR2, dce, MJ_SCR3);
                     a.b_cond(Cond::Eq, lbl_ok);
                 }
                 emit_subtype_check(a, abi, MJ_SCR1, MJ_SCR2, dce, pinned_tables);
@@ -15726,13 +15099,18 @@ impl Assembler {
         let width = mask.count_ones();
         // Plain values commonly fill a prefix of the tag space except for
         // Undef. Compare both bounds without loading and shifting a bitmap.
-        #[cfg(target_arch = "aarch64")]
         if width > 1 && first == 0 && width + 1 == 32 - mask.leading_zeros() {
-            self.cmp_tag_except(tag, (width + 1) as u16, mask.trailing_ones());
-            match branch {
-                InMask(target) => self.b_cond(Cond::Ne, target),
-                OutsideMask(target) => self.b_cond(Cond::Eq, target),
-            }
+            let (inside, target) = match branch {
+                InMask(target) => (true, target),
+                OutsideMask(target) => (false, target),
+            };
+            self.branch_tag_except(
+                tag,
+                (width + 1) as u16,
+                mask.trailing_ones(),
+                inside,
+                target,
+            );
             return;
         }
         let cond = if width == 1 {
@@ -15775,49 +15153,6 @@ fn emit_guard_return_tag(a: &mut Assembler, abi: &ZvalAbi, required: Option<u32>
         a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
         a.b_cond(Cond::Eq, slow);
     }
-}
-
-/// Same arguments and status as jit_assign_ref_slot. A scalar replacement
-/// cannot allocate or queue a destructor. Keep the original arguments live
-/// until every guard passes so the bridge can handle all other writes.
-#[cfg(target_arch = "aarch64")]
-fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>) {
-    let fallback = a.label();
-    if abi.zref_fast_layout
-        && let Some((borrow, len)) = abi.zref_sources
-    {
-        a.ldr(MJ_SCR0, ARG1, 8);
-        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_rc_delta as u16);
-        for offset in [abi.zref_borrow_off, borrow, len] {
-            a.ldr(MJ_SCR1, MJ_SCR0, offset);
-            a.cbnz(MJ_SCR1, fallback);
-        }
-        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_val_off as u16);
-        a.ldrb(MJ_SCR1, MJ_SCR0, 0);
-        a.branch_tag(MJ_SCR1, abi.scalar_tag_mask, MJ_SCR2, OutsideMask(fallback));
-        a.ldp(MJ_SCR1, MJ_SCR2, ARG2, 0);
-        a.uxtb(MJ_SCR3, MJ_SCR1);
-        a.branch_tag(
-            MJ_SCR3,
-            abi.scalar_tag_mask & !(1 << abi.tag_undef),
-            MJ_SCR4,
-            OutsideMask(fallback),
-        );
-        // The request keeps this thread's safepoint word alive. Pending
-        // work still needs the bridge's post-assignment handling.
-        a.mov_imm64(MJ_SCR3, vm.safepoint.as_ptr() as u64);
-        a.ldrb(MJ_SCR3, MJ_SCR3, 0);
-        a.cbnz_w(MJ_SCR3, fallback);
-        a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR0, 0);
-        let done = a.label();
-        a.cbz(ARG3, done);
-        a.store_constant_pair(ARG2, 0, abi.raw_undef);
-        a.bind(done);
-        a.mov_imm64(RET0, 1);
-        a.ret();
-    }
-    a.bind(fallback);
-    a.tail_call_abs(jit_assign_ref_slot as *const () as usize);
 }
 
 /// An identity cast owns a copy of a local, but can consume a temporary
@@ -16251,531 +15586,13 @@ fn emit_slot_truth_branch(
     a.b(lbl_false);
 
     a.bind(lbl_not_bool);
-    #[cfg(target_arch = "aarch64")]
-    {
-        let stubs = a.truth_stubs.expect("method truth stubs");
-        a.slot_addr(ARG0, MJ_SLOTS, slot_idx);
-        a.call_abs(CALL_TMP, stubs[usize::from(drop_tmp.is_some())]);
-        a.cmp_imm(RET0, 1);
-        a.b_cond(Cond::Hi, slow);
-        a.b_cond(Cond::Eq, lbl_true);
-        a.b(lbl_false);
-    }
-    #[cfg(target_arch = "x86_64")]
-    emit_non_bool_truth_branch(a, abi, slot_idx, drop_tmp, lbl_true, lbl_false, slow);
-}
-
-fn emit_non_bool_truth_branch(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    slot_idx: u32,
-    drop_tmp: Option<Label>,
-    lbl_true: Label,
-    lbl_false: Label,
-    slow: Label,
-) {
-    // The shared stub reserves its own scratch word above the saved pair.
-    #[cfg(target_arch = "aarch64")]
-    const SCRATCH: u32 = 16;
-    #[cfg(target_arch = "x86_64")]
-    const SCRATCH: u32 = OFF_SCRATCH_ZVAL;
-    let lbl_not_null = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
-    a.b_cond(Cond::Ne, lbl_not_null);
-    if drop_tmp.is_some() {
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
+    let stubs = a.truth_stubs.expect("method truth stubs");
+    a.slot_addr(ARG0, MJ_SLOTS, slot_idx);
+    a.call_abs(CALL_TMP, stubs[usize::from(drop_tmp.is_some())]);
+    a.cmp_imm(RET0, 1);
+    a.b_cond(Cond::Hi, slow);
+    a.b_cond(Cond::Eq, lbl_true);
     a.b(lbl_false);
-
-    a.bind(lbl_not_null);
-    let lbl_not_long = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
-    a.b_cond(Cond::Ne, lbl_not_long);
-    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
-    if drop_tmp.is_some() {
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
-    a.cbnz(MJ_SCR1, lbl_true);
-    a.b(lbl_false);
-
-    a.bind(lbl_not_long);
-    let lbl_not_str = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_not_str);
-    a.ldp_slot(MJ_SCR1, MJ_SCR2, MJ_SLOTS, slot_idx, MJ_SCR3);
-    a.ldr_w(MJ_SCR0, MJ_SCR2, 16);
-    let lbl_str_nonzero = a.label();
-    a.cbnz_w(MJ_SCR0, lbl_str_nonzero);
-    if let Some(lbl_stub_drop) = drop_tmp {
-        a.mov(ARG0, MJ_SCR1);
-        a.mov(ARG1, MJ_SCR2);
-        a.bl(lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
-    a.b(lbl_false);
-
-    a.bind(lbl_str_nonzero);
-    let lbl_str_len1 = a.label();
-    a.cmp_w_imm(MJ_SCR0, 1);
-    a.b_cond(Cond::Eq, lbl_str_len1);
-    if let Some(lbl_stub_drop) = drop_tmp {
-        a.mov(ARG0, MJ_SCR1);
-        a.mov(ARG1, MJ_SCR2);
-        a.bl(lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
-    a.b(lbl_true);
-
-    a.bind(lbl_str_len1);
-    a.mov(ARG0, MJ_SCR1);
-    a.mov(ARG1, MJ_SCR2);
-    a.call_abs(CALL_TMP, jit_str_len1_truthy as *const () as usize);
-    if let Some(lbl_stub_drop) = drop_tmp {
-        a.str(RET0, SP, SCRATCH);
-        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
-        a.bl(lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-        a.ldr(RET0, SP, SCRATCH);
-    }
-    a.cbnz(RET0, lbl_true);
-    a.b(lbl_false);
-
-    a.bind(lbl_not_str);
-    let lbl_not_arr = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Ne, lbl_not_arr);
-    a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
-    if drop_tmp.is_some() {
-        // Only the last owner can release elements and run destructors.
-        a.ldr(MJ_SCR1, ARG0, 0);
-        a.cmp_imm(MJ_SCR1, 1);
-        a.b_cond(Cond::Eq, slow);
-    }
-    a.call_abs(CALL_TMP, jit_arr_is_nonempty as *const () as usize);
-    if let Some(lbl_stub_drop) = drop_tmp {
-        a.str(RET0, SP, SCRATCH);
-        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
-        a.bl(lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-        a.ldr(RET0, SP, SCRATCH);
-    }
-    a.cbnz(RET0, lbl_true);
-    a.b(lbl_false);
-
-    a.bind(lbl_not_arr);
-    let lbl_not_double = a.label();
-    a.cmp_w_imm(MJ_SCR0, abi.tag_double as u16);
-    a.b_cond(Cond::Ne, lbl_not_double);
-    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
-    // Shift away the sign bit to handle both signed zeros. Keep nonfinite
-    // values on the VM path so NaN emits its conversion warning.
-    a.add(MJ_SCR1, MJ_SCR1, MJ_SCR1);
-    a.mov_imm64(MJ_SCR2, f64::INFINITY.to_bits() << 1);
-    a.cmp(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Hs, slow);
-    if drop_tmp.is_some() {
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
-    a.cbnz(MJ_SCR1, lbl_true);
-    a.b(lbl_false);
-
-    a.bind(lbl_not_double);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, slow);
-    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
-    if drop_tmp.is_some() {
-        // Only the last owner can run __destruct on drop; bail if rc == 1.
-        a.ldr(MJ_SCR2, MJ_SCR1, 0);
-        a.cmp_imm(MJ_SCR2, 1);
-        a.b_cond(Cond::Eq, slow);
-    }
-    // User classes never have custom `(bool)` cast handlers and are always truthy.
-    a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_flags_off);
-    a.mov_imm64(MJ_SCR3, cflags::INTERNAL as u64);
-    a.tst_w(MJ_SCR2, MJ_SCR3);
-    a.b_cond(Cond::Ne, slow);
-    if let Some(lbl_stub_drop) = drop_tmp {
-        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
-        a.bl(lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
-    }
-    a.b(lbl_true);
-}
-
-/// Both headers (SCR1, SCR3) have at least SCR4 bytes. Leave the original
-/// operands intact on fallthrough for transferred buffers and long inputs.
-#[cfg(target_arch = "aarch64")]
-fn emit_inline_bytes(a: &mut Assembler, equal: Label, different: Label) {
-    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
-    let fallback = a.label();
-    a.cmp_w_imm(MJ_SCR4, 64);
-    a.b_cond(Cond::Hi, fallback);
-    for header in [MJ_SCR1, MJ_SCR3] {
-        a.ldrb(
-            MJ_SCR5,
-            header,
-            std::mem::offset_of!(PhpStringHeader, bin) as u32,
-        );
-        a.cmp_w_imm(MJ_SCR5, BUFFER_BIN as u16);
-        a.b_cond(Cond::Eq, fallback);
-    }
-    a.add_imm(ARG2, MJ_SCR1, HEADER_SIZE as u16);
-    a.add_imm(ARG3, MJ_SCR3, HEADER_SIZE as u16);
-    a.mov(ARG4, MJ_SCR4);
-    a.cmp_bytes();
-    a.b_cond(Cond::Eq, equal);
-    a.b(different);
-    a.bind(fallback);
-}
-
-/// Borrow both operands until the surrounding builtin span consumes its
-/// temporaries. Non-string arguments still require PHP argument handling.
-#[cfg(target_arch = "aarch64")]
-fn emit_string_prefix(a: &mut Assembler, abi: &ZvalAbi, abort: Label) -> Label {
-    let yes = a.label();
-    let no = a.label();
-    let done = a.label();
-    let fallback = a.label();
-    for (arg, header) in [(ARG0, MJ_SCR1), (ARG1, MJ_SCR3)] {
-        a.ldrb(MJ_SCR0, arg, 0);
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        a.b_cond(Cond::Hs, abort);
-        a.ldr(header, arg, 8);
-    }
-    a.ldr_w(MJ_SCR4, MJ_SCR3, 16);
-    a.ldr_w(MJ_SCR5, MJ_SCR1, 16);
-    a.cmp_w(MJ_SCR4, MJ_SCR5);
-    a.b_cond(Cond::Hi, no);
-    emit_inline_bytes(a, yes, no);
-    a.b(fallback);
-    a.bind(yes);
-    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
-    a.b(done);
-    a.bind(no);
-    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_false);
-    a.b(done);
-    a.bind(fallback);
-    done
-}
-
-/// Compare an already length-checked string in SCR0/SCR1 with a literal.
-/// The op array owns the string for the lifetime of the compiled code.
-fn emit_string_literal_eq(a: &mut Assembler, literal: &Zval, equal: Label) {
-    let [tag, ptr] = raw_zval_words(literal);
-    a.mov_imm64(MJ_SCR3, ptr);
-    a.cmp(MJ_SCR1, MJ_SCR3);
-    a.b_cond(Cond::Eq, equal);
-    #[cfg(target_arch = "aarch64")]
-    let different = {
-        let different = a.label();
-        let Zval::Str(text) = literal else {
-            unreachable!()
-        };
-        if let [byte] = text.as_bytes() {
-            use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
-            let fallback = a.label();
-            a.ldrb(
-                MJ_SCR4,
-                MJ_SCR1,
-                std::mem::offset_of!(PhpStringHeader, bin) as u32,
-            );
-            a.cmp_w_imm(MJ_SCR4, BUFFER_BIN as u16);
-            a.b_cond(Cond::Eq, fallback);
-            a.ldrb(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32);
-            a.cmp_w_imm(MJ_SCR4, u16::from(*byte));
-            a.b_cond(Cond::Eq, equal);
-            a.b(different);
-            a.bind(fallback);
-        } else if text.len() <= 64 {
-            a.mov_imm64(MJ_SCR4, text.len() as u64);
-            emit_inline_bytes(a, equal, different);
-        }
-        different
-    };
-    a.mov(ARG0, MJ_SCR0);
-    a.mov(ARG1, MJ_SCR1);
-    a.mov_imm64(ARG2, tag);
-    a.mov(ARG3, MJ_SCR3);
-    a.call_abs(CALL_TMP, jit_str_eq_raw as *const () as usize);
-    a.cbnz(RET0, equal);
-    #[cfg(target_arch = "aarch64")]
-    a.bind(different);
-}
-
-/// A literal fixes the only tag that can match. Keep the dynamic operand
-/// borrowed; its caller still owns any temporary cleanup on both edges.
-fn emit_literal_identity(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    slot: u32,
-    literal: &Zval,
-    equal: Label,
-    different: Label,
-    slow: Label,
-) -> bool {
-    if !matches!(
-        literal,
-        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Str(_)
-    ) {
-        return false;
-    }
-    a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
-    a.uxtb(MJ_SCR3, MJ_SCR0);
-    emit_guard_return_tag(a, abi, None, slow);
-    match literal {
-        Zval::Null => a.cmp_w_imm(MJ_SCR3, abi.tag_null as u16),
-        Zval::Bool(value) => {
-            a.cmp_w_imm(MJ_SCR3, abi.tag_bool as u16);
-            a.b_cond(Cond::Ne, different);
-            a.slot_addr(MJ_SCR4, MJ_SLOTS, slot);
-            a.ldrb(MJ_SCR3, MJ_SCR4, abi.bool_byte_offset);
-            a.cmp_w_imm(MJ_SCR3, u16::from(*value));
-        }
-        Zval::Long(value) => {
-            a.cmp_w_imm(MJ_SCR3, abi.tag_long as u16);
-            a.b_cond(Cond::Ne, different);
-            a.mov_imm64(MJ_SCR4, *value as u64);
-            a.cmp(MJ_SCR1, MJ_SCR4);
-        }
-        Zval::Str(text) => {
-            a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-            a.b_cond(Cond::Hs, different);
-            a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
-            a.mov_imm64(MJ_SCR5, text.len() as u64);
-            a.cmp_w(MJ_SCR4, MJ_SCR5);
-            if !text.is_empty() {
-                a.b_cond(Cond::Ne, different);
-                emit_string_literal_eq(a, literal, equal);
-                a.b(different);
-                return true;
-            }
-        }
-        _ => unreachable!(),
-    }
-    a.b_cond(Cond::Eq, equal);
-    a.b(different);
-    true
-}
-
-/// For a small, validated strict string dispatch site, test the subject
-/// once and share length checks. Equal-length arms stay in source order.
-/// Frameless methods can jump directly to each arm without an IP table.
-fn emit_string_match(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    oa: &OpArray,
-    ip: usize,
-    targets: &[bool],
-    labels: &[Label],
-    slow_sites: &mut Vec<SlowSite>,
-) -> Option<usize> {
-    let subject = oa.ops[ip].op1;
-    let (Operand::Cv(slot) | Operand::Tmp(slot)) = subject else {
-        return None;
-    };
-    let mut end = ip;
-    let mut arms = Vec::new();
-    while let Some(case) = oa.ops.get(end)
-        && case.code == Opcode::CaseStrict
-    {
-        // CaseDispatch already proved the common subject, JmpNz pairs and
-        // forward targets. Bound the size of the emitted comparison chain.
-        if arms.len() == 16 || case.result == subject {
-            return None;
-        }
-        let Operand::Const(index) = case.op2 else {
-            return None;
-        };
-        let literal @ Zval::Str(text) = oa.literals.get(index as usize)? else {
-            return None;
-        };
-        arms.push((text.len(), literal, labels[oa.ops[end + 1].jmp as usize]));
-        end += 2;
-    }
-    let &miss = labels.get(end)?;
-    if targets[ip + 1..end].contains(&true) {
-        return None;
-    }
-    arms.sort_by_key(|&(len, _, _)| len);
-    let slow = make_slow(a, slow_sites, ip, ip + 1);
-    a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
-    a.uxtb(MJ_SCR3, MJ_SCR0);
-    emit_guard_return_tag(a, abi, None, slow);
-    a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, miss);
-    a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
-    for group in arms.chunk_by(|x, y| x.0 == y.0) {
-        let next = a.label();
-        a.mov_imm64(MJ_SCR5, group[0].0 as u64);
-        a.cmp_w(MJ_SCR4, MJ_SCR5);
-        a.b_cond(Cond::Ne, next);
-        for (i, &(_, literal, hit)) in group.iter().enumerate() {
-            if i != 0 {
-                // The previous byte comparison may have clobbered the pair.
-                a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
-            }
-            emit_string_literal_eq(a, literal, hit);
-        }
-        a.b(miss);
-        a.bind(next);
-    }
-    Some(end)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_strict_identity(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    literals: &[Zval],
-    op1: Operand,
-    op2: Operand,
-    lbl_eq: Label,
-    lbl_ne: Label,
-    slow: Label,
-) {
-    if let (Operand::Cv(slot) | Operand::Tmp(slot), Operand::Const(index))
-    | (Operand::Const(index), Operand::Cv(slot) | Operand::Tmp(slot)) = (op1, op2)
-        && emit_literal_identity(
-            a,
-            abi,
-            slot,
-            &literals[index as usize],
-            lbl_eq,
-            lbl_ne,
-            slow,
-        )
-    {
-        return;
-    }
-    match op1 {
-        Operand::Cv(i) | Operand::Tmp(i) => a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, i, MJ_SCR4),
-        Operand::Const(i) => {
-            let [w0, w1] = raw_zval_words(&literals[i as usize]);
-            a.mov_imm64(MJ_SCR0, w0);
-            a.mov_imm64(MJ_SCR1, w1);
-        }
-        _ => {
-            a.b(slow);
-            return;
-        }
-    }
-    match op2 {
-        Operand::Cv(i) | Operand::Tmp(i) => a.ldp_slot(MJ_SCR2, MJ_SCR3, MJ_SLOTS, i, MJ_SCR4),
-        Operand::Const(i) => {
-            let [w0, w1] = raw_zval_words(&literals[i as usize]);
-            a.mov_imm64(MJ_SCR2, w0);
-            a.mov_imm64(MJ_SCR3, w1);
-        }
-        _ => {
-            a.b(slow);
-            return;
-        }
-    }
-
-    a.uxtb(MJ_SCR5, MJ_SCR2);
-    a.uxtb(MJ_SCR4, MJ_SCR0);
-
-    let ref_pair = matches!((op1, op2), (Operand::Cv(_), Operand::Cv(_))).then(|| a.label());
-    for tag in [MJ_SCR4, MJ_SCR5] {
-        a.cmp_w_imm(tag, abi.tag_undef as u16);
-        a.b_cond(Cond::Eq, slow);
-        a.cmp_w_imm(tag, abi.tag_ref as u16);
-        a.b_cond(Cond::Eq, ref_pair.unwrap_or(slow));
-    }
-
-    let lbl_op1_not_str = a.label();
-    a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_op1_not_str);
-    a.cmp_w_imm(MJ_SCR5, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_ne);
-    a.cmp(MJ_SCR1, MJ_SCR3);
-    a.b_cond(Cond::Eq, lbl_eq);
-    a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
-    a.ldr_w(MJ_SCR5, MJ_SCR3, 16);
-    a.cmp_w(MJ_SCR4, MJ_SCR5);
-    a.b_cond(Cond::Ne, lbl_ne);
-    #[cfg(target_arch = "aarch64")]
-    emit_inline_bytes(a, lbl_eq, lbl_ne);
-    a.mov(ARG0, MJ_SCR0);
-    a.mov(ARG1, MJ_SCR1);
-    a.mov(ARG2, MJ_SCR2);
-    a.mov(ARG3, MJ_SCR3);
-    a.call_abs(CALL_TMP, jit_str_eq_raw as *const () as usize);
-    a.cbnz(RET0, lbl_eq);
-    a.b(lbl_ne);
-
-    a.bind(lbl_op1_not_str);
-    a.cmp_w_imm(MJ_SCR5, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Lo, lbl_ne);
-    a.cmp_w(MJ_SCR4, MJ_SCR5);
-    a.b_cond(Cond::Ne, lbl_ne);
-
-    a.cmp_w_imm(MJ_SCR4, abi.tag_null as u16);
-    a.b_cond(Cond::Eq, lbl_eq);
-    let lbl_not_long = a.label();
-    a.cmp_w_imm(MJ_SCR4, abi.tag_long as u16);
-    a.b_cond(Cond::Ne, lbl_not_long);
-    a.cmp(MJ_SCR1, MJ_SCR3);
-    a.b_cond(Cond::Eq, lbl_eq);
-    a.b(lbl_ne);
-
-    a.bind(lbl_not_long);
-    let lbl_not_bool = a.label();
-    a.cmp_w_imm(MJ_SCR4, abi.tag_bool as u16);
-    a.b_cond(Cond::Ne, lbl_not_bool);
-    let shift = ((abi.bool_byte_offset % 8) * 8) as u8;
-    let (r_a, r_b) = if abi.bool_byte_offset < 8 {
-        (MJ_SCR0, MJ_SCR2)
-    } else {
-        (MJ_SCR1, MJ_SCR3)
-    };
-    if shift > 0 {
-        a.lsr_imm(MJ_SCR4, r_a, shift);
-        a.lsr_imm(MJ_SCR5, r_b, shift);
-    } else {
-        a.mov(MJ_SCR4, r_a);
-        a.mov(MJ_SCR5, r_b);
-    }
-    a.mov_imm64(MJ_SCR0, 1);
-    a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
-    a.and(MJ_SCR5, MJ_SCR5, MJ_SCR0);
-    a.cmp_w(MJ_SCR4, MJ_SCR5);
-    a.b_cond(Cond::Eq, lbl_eq);
-    a.b(lbl_ne);
-
-    a.bind(lbl_not_bool);
-    a.cmp_w_imm(MJ_SCR4, abi.tag_obj as u16);
-    let not_object = a.label();
-    a.b_cond(Cond::Ne, not_object);
-    a.cmp(MJ_SCR1, MJ_SCR3);
-    a.b_cond(Cond::Eq, lbl_eq);
-    a.b(lbl_ne);
-
-    a.bind(not_object);
-    a.cmp_w_imm(MJ_SCR4, abi.tag_arr as u16);
-    a.b_cond(Cond::Ne, slow);
-    emit_operand_ptr(a, op1, ARG0);
-    emit_operand_ptr(a, op2, ARG1);
-    a.call_abs(
-        CALL_TMP,
-        super::abi::jit_array_identity as *const () as usize,
-    );
-    a.cmp_imm(RET0, 2);
-    a.b_cond(Cond::Eq, slow);
-    a.cbnz(RET0, lbl_eq);
-    a.b(lbl_ne);
-
-    if let Some(label) = ref_pair {
-        a.bind(label);
-        emit_operand_ptr(a, op1, ARG0);
-        emit_operand_ptr(a, op2, ARG1);
-        a.call_abs(CALL_TMP, jit_identical_longs as *const () as usize);
-        a.cmp_imm(RET0, 2);
-        a.b_cond(Cond::Eq, slow);
-        a.cbnz(RET0, lbl_eq);
-        a.b(lbl_ne);
-    }
 }
 
 fn typecheck_fast_tag_mask(abi: &ZvalAbi, ext: u32) -> Option<u32> {
@@ -16879,7 +15696,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn native_tag_guards_exclude_one_tag_and_the_upper_tail() {
         let _request = crate::RequestGuard::begin();
@@ -16899,14 +15715,13 @@ mod tests {
                     OutsideMask(taken)
                 };
                 a.branch_tag(ARG0, mask, MJ_SCR0, branch);
-                assert_eq!(a.pos(), 3);
                 a.mov_imm64(RET0, 0);
                 a.ret();
                 a.bind(taken);
                 a.mov_imm64(RET0, 1);
                 a.ret();
                 let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
-                // SAFETY: this leaf accepts one integer in X0 and returns a boolean word.
+                // SAFETY: this leaf accepts one integer in ARG0 and returns a boolean word.
                 let run: extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(entry) };
                 for tag in 0..=255 {
                     let member = tag < 32 && mask & (1 << tag) != 0;

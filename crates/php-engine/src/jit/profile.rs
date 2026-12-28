@@ -39,7 +39,6 @@ impl Map {
         self.publish_block(code, size, tier, Some((func, oa)));
     }
 
-    #[cfg(target_arch = "aarch64")]
     pub(super) fn publish_stubs(self, code: *const u8, size: usize, tier: &str) {
         self.publish_block(code, size, tier, None);
     }
