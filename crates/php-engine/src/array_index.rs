@@ -28,8 +28,11 @@ pub(super) struct HashIndex {
 
 /// Valid only until the next mutation of this index.
 pub(super) struct Vacancy {
-    slot: usize,
-    hash: u64,
+    // Both the probe capacity and the stored hash tag fit in 32 bits.
+    // Carry the occupancy change through COW along with the position.
+    slot: u32,
+    tag: u32,
+    empty: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -164,7 +167,11 @@ impl HashIndex {
                 {
                     return Ok(found);
                 }
-                return Err(Vacancy { slot, hash });
+                return Err(Vacancy {
+                    slot: slot as u32,
+                    tag: hash as u32,
+                    empty: pos == EMPTY,
+                });
             }
             if (entry >> 32) as u32 == hash as u32 && equal(pos) {
                 return Ok(pos);
@@ -177,15 +184,17 @@ impl HashIndex {
     pub(super) fn insert_vacant(&mut self, vacant: Vacancy, value: u32) {
         // Growth replaces the slots. Apply the usual threshold even when
         // the vacancy itself was a tombstone.
+        let hash = u64::from(vacant.tag);
         if self.needs_rehash() {
-            self.insert_unique(vacant.hash, value);
+            self.insert_unique(hash, value);
             return;
         }
-        let entry = &mut self.slots.as_mut_slice()[vacant.slot];
+        let entry = &mut self.slots.as_mut_slice()[vacant.slot as usize];
         debug_assert!(*entry as u32 >= TOMBSTONE);
-        self.used += u32::from(*entry as u32 == EMPTY);
+        debug_assert_eq!(*entry == EMPTY_ENTRY, vacant.empty);
+        self.used += u32::from(vacant.empty);
         self.live += 1;
-        *entry = pack(vacant.hash, value);
+        *entry = pack(hash, value);
     }
 
     #[inline]
@@ -353,7 +362,7 @@ impl HashIndex {
     #[inline(never)]
     fn rehash(&mut self, new_cap: usize) {
         let cap_u32 = u32::try_from(new_cap).expect("array hash index capacity overflow");
-        let mut new_slots = KernelU64Buf::new_filled(cap_u32, EMPTY_ENTRY);
+        let mut new_slots = KernelU64Buf::filled_from(cap_u32, EMPTY_ENTRY, Some(&self.slots));
         let dst = new_slots.as_mut_slice();
         let mut live = 0u32;
         for &e in self.slots.as_slice() {
@@ -407,6 +416,28 @@ mod tests {
             right.clear();
             assert_eq!(ptr, right.slots.as_slice().as_ptr());
             assert_eq!(right.first_candidate(7), None);
+        }
+    }
+
+    #[test]
+    fn vacancy_survives_separation_and_rehash_with_high_hash_bits() {
+        let _request = crate::RequestGuard::begin();
+        let hash = 0xfabc_def0_ffff_ffff;
+        let mut source = HashIndex::with_capacity(4);
+        for pos in 0..6 {
+            source.insert_unique(hash, pos);
+        }
+        source.remove_entry(0, 1);
+        for tag in [hash, hash - 1] {
+            let vacant = source.find_or_vacant(tag, |_| false).unwrap_err();
+            assert_eq!(vacant.empty, tag != hash);
+            let mut copy = source.duplicate(true);
+            copy.insert_vacant(vacant, 6);
+            assert_eq!(copy.slot_count(), 16);
+            assert_eq!(copy.find(tag, |&pos| pos == 6), Some(6));
+            assert_eq!(source.find(tag, |&pos| pos == 6), None);
+            assert_eq!((source.live, source.used), (5, 6));
+            assert_eq!((copy.live, copy.used), (6, 6));
         }
     }
 

@@ -1072,15 +1072,6 @@ impl Drop for StackFreeGuard {
     }
 }
 
-/// SAFETY: the reservation is exclusive, with a live prefix and an
-/// initialized Undef suffix. Keep moved ranges off the ordinary return path.
-#[inline]
-unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize) {
-    let _guard = StackFreeGuard { ptr, cap };
-    // SAFETY: the initialized live prefix contains exactly len slots.
-    reset_stack_values(unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) });
-}
-
 /// SAFETY: only start..end is live. An iterator can move either end,
 /// and a shortened frame can leave an uninitialized suffix.
 #[inline(never)]
@@ -1097,28 +1088,29 @@ unsafe fn release_partial_stack_frame(ptr: NonNull<Zval>, start: usize, end: usi
     reset_stack_values(live);
 }
 
+/// Share the complete stack return path across vector drop sites. A retiring
+/// vector need not publish an empty descriptor before handing off ownership.
+/// SAFETY: ptr owns cap stack slots with a live prefix of len values.
+#[inline(never)]
+unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags: u8) {
+    if len != cap && flags & FLAG_UNDEF_TAIL == 0 {
+        // SAFETY: only the prefix is initialized after a move.
+        unsafe { release_partial_stack_frame(ptr, 0, len, cap) };
+        return;
+    }
+    let _guard = StackFreeGuard { ptr, cap };
+    if len != 0 {
+        // SAFETY: an untouched tail is already Undef, even after clamping.
+        reset_stack_values(unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) });
+    }
+}
+
 impl<T> Drop for KernelVec<T> {
     #[inline(always)]
     fn drop(&mut self) {
         if self.bin == STACK_BIN {
-            let len = self.len;
-            let cap = self.cap;
-            self.len = 0;
-            self.cap = 0;
-            self.bin = UNALLOCATED_BIN;
-            // SAFETY: STACK_BIN is exclusive to Zval buffers. An untouched
-            // tail is already Undef, even if the live length was clamped.
-            unsafe {
-                if len != cap && self.flags & FLAG_UNDEF_TAIL == 0 {
-                    release_partial_stack_frame(self.ptr.cast(), 0, len, cap);
-                } else if len == 0 {
-                    // Frameless returns can already have cleared the entire
-                    // reservation. No owner or unwind guard remains.
-                    free_frame_slots(self.ptr.cast(), cap);
-                } else {
-                    release_stack_frame(self.ptr.cast(), len, cap);
-                }
-            }
+            // SAFETY: only Zval reservations can carry STACK_BIN.
+            unsafe { release_stack_frame(self.ptr.cast(), self.len, self.cap, self.flags) };
         } else if self.len != 0 && std::mem::needs_drop::<T>() {
             self.drop_heap();
         } else if self.cap != 0 {
@@ -1334,8 +1326,14 @@ impl KernelU64Buf {
 
     #[inline]
     pub(crate) fn new_filled(len: u32, fill: u64) -> Self {
+        Self::filled_from(len, fill, None)
+    }
+
+    /// Rehash while the old probe words still identify the worker's slab.
+    #[inline]
+    pub(crate) fn filled_from(len: u32, fill: u64, source: Option<&Self>) -> Self {
         let count = NonZeroU32::new(len).expect("hash index requires probe slots");
-        let (ptr, bin) = Self::allocate_words(count, None);
+        let (ptr, bin) = Self::allocate_words(count, source);
         // SAFETY: the allocation reserves exactly this many probe words.
         for i in 0..len as usize {
             unsafe { ptr.as_ptr().add(i).write(fill) };

@@ -16,7 +16,8 @@ use std::rc::Rc;
 use std::slice;
 
 use super::heap::{
-    LARGE_BIN, MAX_SMALL_SIZE, alloc_bytes, alloc_storage_from, free_bytes, slab_accounting,
+    LARGE_BIN, MAX_SMALL_SIZE, NUM_BINS, alloc_bytes, alloc_storage_from, free_bytes,
+    slab_accounting,
 };
 use crate::byte_buffer::ByteBuffer;
 use crate::heap_allocation::{FixedHeader, STRING_HEADER_REQUEST};
@@ -455,7 +456,14 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, Some(left))
+        // A permanent prefix has no slab. The other operand can still
+        // supply the worker's allocator without a thread-local lookup.
+        let source = if (left.header().bin as usize) < NUM_BINS {
+            left
+        } else {
+            right
+        };
+        Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, Some(source))
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -604,23 +612,30 @@ impl StringHandle {
         }
     }
 
-    /// Detach shared bytes before mutation. A unique transferred buffer
-    /// handles its own growth and retains its original request ownership.
+    /// Return the required replacement capacity if this write must detach.
+    /// A unique transferred buffer handles its own growth.
     #[inline]
-    fn prepare_write(&mut self, min_cap: usize, exact: bool) {
+    fn prepare_in_place(&mut self, min_cap: usize, exact: bool) -> Result<(), usize> {
         let h = self.header();
         let capacity = self.inline_capacity();
         if !self.is_immortal() && h.rc.get() == 1 && (h.bin == BUFFER_BIN || capacity >= min_cap) {
             h.invalidate_content();
             self.flags = StringViewFlags::Plain;
-            return;
+            return Ok(());
         }
         let grown = if !exact && min_cap > capacity {
             min_cap.max(capacity.saturating_mul(2))
         } else {
             min_cap
         };
-        *self = Self::alloc_with_spans(self.as_bytes(), &[], grown, Some(self));
+        Err(grown)
+    }
+
+    #[inline]
+    fn prepare_write(&mut self, min_cap: usize) {
+        if let Err(capacity) = self.prepare_in_place(min_cap, false) {
+            *self = Self::alloc_with_spans(self.as_bytes(), &[], capacity, Some(self));
+        }
     }
 
     #[inline]
@@ -654,7 +669,12 @@ impl StringHandle {
             .checked_add(suffix.len())
             .expect("string length overflow");
         let len = u32::try_from(new_len).expect("string length exceeds u32::MAX");
-        self.prepare_write(new_len, exact);
+        if let Err(capacity) = self.prepare_in_place(new_len, exact) {
+            // Initialize both spans before releasing the old owner. The
+            // suffix may borrow another view of the same string.
+            *self = Self::alloc_with_spans(self.as_bytes(), suffix, capacity, Some(self));
+            return;
+        }
         if let Some(owner) = self.exclusive_buffer() {
             if exact {
                 owner.bytes.reserve_exact(suffix.len());
@@ -663,7 +683,7 @@ impl StringHandle {
             owner.header.len = len;
             return;
         }
-        // SAFETY: prepare_write made this inline allocation unique and
+        // SAFETY: prepare_in_place verified this inline allocation is unique and
         // reserved space for the suffix. Publish the length after the copy.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
@@ -678,7 +698,7 @@ impl StringHandle {
         let old_len = self.header().len as usize;
         let new_len = old_len.max(index.checked_add(1).expect("string length overflow"));
         let len = u32::try_from(new_len).expect("string length exceeds u32::MAX");
-        self.prepare_write(new_len, false);
+        self.prepare_write(new_len);
         if let Some(owner) = self.exclusive_buffer() {
             if new_len > old_len {
                 owner.bytes.resize(new_len, pad);
@@ -701,7 +721,7 @@ impl StringHandle {
     #[inline]
     pub(crate) fn unique_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.header().len as usize;
-        self.prepare_write(len, false);
+        self.prepare_write(len);
         let ptr = self.ptr;
         if let Some(owner) = self.exclusive_buffer() {
             return &mut owner.bytes;
@@ -845,6 +865,31 @@ mod tests {
             joined.set_byte_padded(0, b'!', 0);
             assert_eq!(saved.as_bytes(), input.as_bytes().repeat(2));
             assert_eq!(joined.as_bytes()[0], b'!');
+        }
+    }
+
+    #[test]
+    fn detached_append_keeps_aliased_bytes_and_invalidates_content_metadata() {
+        let _request = crate::RequestGuard::begin();
+        for original in [
+            StringHandle::static_byte(0xff),
+            StringHandle::new(b"buffer\0".to_vec()),
+            StringHandle::from_slice(b"slab\0"),
+            StringHandle::from_slice(&vec![b'x'; MAX_SMALL_SIZE]),
+        ] {
+            for exact in [false, true] {
+                let mut result = original.clone();
+                let suffix = original.as_bytes();
+                let expected = suffix.repeat(2);
+                let hash = original.cached_hash();
+                result.append(suffix, exact);
+                assert_eq!(result.as_bytes(), expected);
+                assert_eq!(original.as_bytes(), &expected[..suffix.len()]);
+                assert_eq!(original.cached_hash(), hash);
+                assert_eq!(result.cached_hash(), 0);
+                assert_eq!(result.metadata(), 0);
+                assert_eq!(result.rc_count(), 1);
+            }
         }
     }
 
