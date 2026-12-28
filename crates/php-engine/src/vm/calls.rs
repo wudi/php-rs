@@ -3079,8 +3079,32 @@ impl Vm<'_> {
         self.dispatch_pending_call::<false>(fi, op.result, unused);
     }
 
+    /// The builtin arity cache is independent of user reference plans.
+    /// Include variadic reference positions in the mask for this call only.
+    fn adjacent_reference_args(
+        frame: &mut Frame,
+        func: &FuncRef,
+        sends: &[Op],
+        count: usize,
+    ) -> Option<ArgumentValues> {
+        const { assert!(crate::opcode::MAX_ADJACENT_ARGS <= u8::BITS) };
+        let mut mask = 0;
+        for i in 0..sends.len() {
+            mask |= u8::from(func.arg_by_ref(i)) << i;
+        }
+        if !frame.can_bind_sends(sends, mask) {
+            return None;
+        }
+        // Reserve before binding. From the first alias onward DO_FCALL
+        // must run, including on arity, type and handler errors.
+        let mut values = ArgumentValues::try_stack_capacity(count)?;
+        values.resize_undef(sends.len());
+        frame.bind_sends(sends, mask, &mut values);
+        Some(values)
+    }
+
     /// Adjacent sends have no observable work between INIT and DO_FCALL
-    /// when all locals are defined values and the stack reservation fits.
+    /// when SEND needs no diagnostics and the stack reservation fits.
     /// Use the cached function owner directly and never publish a pending Call.
     #[inline(never)]
     pub(super) fn try_adjacent_positional_builtin(
@@ -3102,29 +3126,20 @@ impl Vm<'_> {
             || self.const_expr_loc.is_some()
             || !self.can_omit_prefix_frame()
             || !self.bundled_function_semantics(&func)
-            || !func.accepts_positional_values(sends.len())
         {
             return false;
         }
-        let frame = &self.frames[fi];
+        let by_value = func.accepts_positional_values(sends.len());
+        let frame = &mut self.frames[fi];
         let literals = &frame.oa.as_ref().unwrap().literals;
-        for send in sends {
-            if let Operand::Cv(i) = send.op1
-                && matches!(
-                    frame.slots[i as usize],
-                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
-                )
-            {
-                return false;
-            }
-        }
         let read = |send: &Op| match send.op1 {
             Operand::Cv(i) => &frame.slots[i as usize],
             Operand::Const(i) => &literals[i as usize],
             _ => unreachable!(),
         };
         let handler = func.builtin_handler().unwrap();
-        if let [first, second] = sends
+        if by_value
+            && let [first, second] = sends
             && std::ptr::fn_addr_eq(handler, crate::builtins::array::array_replace as BuiltinFn)
             && let (Zval::Arr(first), Zval::Arr(second)) = (read(first), read(second))
         {
@@ -3139,17 +3154,31 @@ impl Vm<'_> {
         // the internal frame, just as for an empty pending call.
         let values = if sends.is_empty() {
             ArgumentValues::new()
-        } else if let Some(mut values) = ArgumentValues::try_stack_capacity(count) {
-            // The reservation starts as Undef. Expose the supplied prefix
-            // once and fill each slot without another capacity check.
+        } else if !by_value {
+            let Some(values) = Self::adjacent_reference_args(frame, &func, sends, count) else {
+                return false;
+            };
+            values
+        } else {
+            for send in sends {
+                if let Operand::Cv(i) = send.op1
+                    && matches!(
+                        frame.slots[i as usize],
+                        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+                    )
+                {
+                    return false;
+                }
+            }
+            let Some(mut values) = ArgumentValues::try_stack_capacity(count) else {
+                return false;
+            };
             values.resize_undef(sends.len());
             for (slot, send) in values.iter_mut().zip(sends) {
                 debug_assert!(slot.is_undef());
                 std::mem::forget(std::mem::replace(slot, read(send).clone()));
             }
             values
-        } else {
-            return false;
         };
         let call = PositionalBuiltin {
             func,
@@ -4663,11 +4692,12 @@ impl Vm<'_> {
             }
             if exact {
                 let i = checked;
-                exact = !value.is_ref()
-                    && func.params[i]
-                        .ty
-                        .as_ref()
-                        .is_none_or(|ty| ty.accepts_scalar(value.ty()))
+                // ty() reads the live target of a reference. An exact
+                // match needs no coercion or write through that alias.
+                exact = func.params[i]
+                    .ty
+                    .as_ref()
+                    .is_none_or(|ty| ty.accepts_scalar(value.ty()))
                     && !crate::builtins::zpp_path_arg(func, i + 1)
                     && crate::builtins::zpp_arg_override(func, i + 1, n).is_none();
                 if exact {

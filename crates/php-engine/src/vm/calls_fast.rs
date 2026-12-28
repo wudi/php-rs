@@ -199,25 +199,21 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
 
     match needle {
         Zval::Str(text) => {
-            // Test the string tag first. A string table needs neither a
-            // separate flags probe nor a reference test for each string.
-            let len = text.len();
+            // Resolve the needle's byte storage once. Reject different lengths
+            // from the candidate header before following its byte storage.
+            let bytes = text.as_bytes();
             let equal = move |s: &ZStr| {
-                if s.len() != len {
+                if s.len() != bytes.len() {
                     return false;
                 }
-                if ZStr::ptr_eq(s, text) {
-                    return true;
-                }
-                // Reject unrelated equal-length strings before a full byte
-                // comparison. Empty strings and embedded NULs are ordinary data.
-                let bytes = text.as_bytes();
                 let candidate = s.as_bytes();
-                candidate.first() == bytes.first() && candidate == bytes
+                candidate.as_ptr() == bytes.as_ptr()
+                    || (candidate.first() == bytes.first()
+                        && (bytes.len() <= 1 || candidate == bytes))
             };
             Some(search(array, builtin, move |value| match value {
                 Zval::Str(s) => equal(s),
-                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if s == text)),
+                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if equal(s))),
                 _ => false,
             }))
         }
@@ -404,27 +400,77 @@ pub(super) fn positional_slots(
     sends: &[Op],
     count: usize,
 ) -> crate::value_buffer::ValueBuffer {
-    positional_slots_with(
+    let mut slots = crate::value_buffer::ValueBuffer::undef(count);
+    if sends.is_empty() {
+        return slots;
+    }
+    fill_positional_slots(
+        &mut slots,
         &caller.oa.as_ref().unwrap().literals,
         sends,
-        count,
         |_, cv| caller.slots[cv].clone(),
-    )
+    );
+    slots
+}
+
+impl Frame {
+    /// Check the complete SEND sequence before publishing any aliases.
+    /// A later diagnostic must still see the original caller on fallback.
+    pub(super) fn can_bind_sends(&self, sends: &[Op], mask: u8) -> bool {
+        let mut bind = false;
+        for (i, send) in sends.iter().enumerate() {
+            let by_ref = mask & (1 << i) != 0;
+            match send.op1 {
+                Operand::Const(_) if !by_ref => {}
+                Operand::Cv(cv) => match &self.slots[cv as usize] {
+                    Zval::Ref(r) if send.code == Opcode::SendVarEx && send.ext == i as u32 + 1 => {
+                        if !by_ref && r.borrow().is_undef() {
+                            return false;
+                        }
+                    }
+                    Zval::Ref(_) | Zval::Indirect(_) => return false,
+                    _ if by_ref && send.code == Opcode::SendVarEx && send.ext == i as u32 + 1 => {
+                        bind = true;
+                    }
+                    Zval::Undef => return false,
+                    _ if !by_ref => {}
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+
+        !bind || crate::mem::has_reference_headroom()
+    }
+
+    /// Bind in source order. A later value read of the same CV must take
+    /// a snapshot even if an earlier SEND just made it a reference.
+    pub(super) fn bind_sends(&mut self, sends: &[Op], mask: u8, slots: &mut [Zval]) {
+        fill_positional_slots(
+            slots,
+            &self.oa.as_ref().unwrap().literals,
+            sends,
+            |arg, cv| {
+                let slot = &mut self.slots[cv];
+                if mask & (1 << arg) != 0 {
+                    Zval::Ref(super::make_ref(slot))
+                } else {
+                    slot.deref()
+                }
+            },
+        );
+    }
 }
 
 /// A frame is fresh and each destination is visited exactly once. Discard
 /// only the initial Undef, never a previously installed PHP value.
 #[inline(always)]
-fn positional_slots_with(
+fn fill_positional_slots(
+    slots: &mut [Zval],
     literals: &[Zval],
     sends: &[Op],
-    count: usize,
     mut read_cv: impl FnMut(usize, usize) -> Zval,
-) -> crate::value_buffer::ValueBuffer {
-    let mut slots = crate::value_buffer::ValueBuffer::undef(count);
-    if sends.is_empty() {
-        return slots;
-    }
+) {
     for (arg, (dst, send)) in slots[..sends.len()].iter_mut().zip(sends).enumerate() {
         let value = match send.op1 {
             Operand::Cv(i) => read_cv(arg, i as usize),
@@ -434,7 +480,6 @@ fn positional_slots_with(
         debug_assert!(dst.is_undef());
         std::mem::forget(std::mem::replace(dst, value));
     }
-    slots
 }
 
 #[inline]
@@ -3635,31 +3680,8 @@ impl Vm<'_> {
         {
             return false;
         }
-        let mut bind = false;
         let caller = &mut self.frames[fi];
-        for (i, send) in sends.iter().enumerate() {
-            let by_ref = plan.mask & (1 << i) != 0;
-            match send.op1 {
-                Operand::Const(_) if !by_ref => {}
-                Operand::Cv(cv) => match &caller.slots[cv as usize] {
-                    Zval::Ref(r) if send.code == Opcode::SendVarEx && send.ext == i as u32 + 1 => {
-                        if !by_ref && r.borrow().is_undef() {
-                            return false;
-                        }
-                    }
-                    Zval::Ref(_) | Zval::Indirect(_) => return false,
-                    _ if by_ref && send.code == Opcode::SendVarEx && send.ext == i as u32 + 1 => {
-                        bind = true;
-                    }
-                    Zval::Undef => return false,
-                    _ if !by_ref => {}
-                    _ => return false,
-                },
-                _ => return false,
-            }
-        }
-
-        if bind && !crate::mem::has_reference_headroom() {
+        if !caller.can_bind_sends(sends, plan.mask) {
             return false;
         }
         // INIT captures the receiver before a SEND can turn its CV into a reference.
@@ -3684,20 +3706,8 @@ impl Vm<'_> {
             None
         };
         // Bind and snapshot in source order, including repeated uses of a CV.
-        let slots = positional_slots_with(
-            &caller.oa.as_ref().unwrap().literals,
-            sends,
-            oa.num_slots as usize,
-            |arg, cv| {
-                let by_ref = plan.mask & (1 << arg) != 0;
-                match &mut caller.slots[cv] {
-                    Zval::Ref(r) if by_ref => Zval::Ref(r.clone()),
-                    Zval::Ref(r) => r.get(),
-                    slot if by_ref => Zval::Ref(super::make_ref(slot)),
-                    value => value.clone(),
-                }
-            },
-        );
+        let mut slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
+        caller.bind_sends(sends, plan.mask, &mut slots);
         let scope = func
             .scope
             .map(|id| self.resolve_scope_ce(fi, id, called_scope.as_ref()));
