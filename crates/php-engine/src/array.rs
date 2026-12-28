@@ -579,11 +579,18 @@ impl ArrayBody {
                 // replacing holes at the tail. Keep PHP's capacity intact.
                 let used = buckets.len();
                 let holes = used - self.n_live as usize;
-                let capacity = if holes == 0 && !inserting {
-                    used
+                let capacity = if holes == 0 {
+                    if inserting && used == self.bucket_capacity() {
+                        // A full dense table cannot compact. Reserve the
+                        // capacity push would grow to, avoiding a second
+                        // allocation and copy of every newly retained bucket.
+                        used * 2
+                    } else {
+                        used + usize::from(inserting)
+                    }
                 } else {
                     used + holes
-                        .clamp(usize::from(inserting), 8)
+                        .min(8)
                         .min(self.bucket_capacity().saturating_sub(used))
                 };
                 let copy = if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
@@ -716,6 +723,11 @@ impl Drop for ArrayBody {
             return;
         }
         if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            // Iterative descent takes the child's data before retiring
+            // its descriptor. No cursor is needed for the empty shell.
+            if self.data.len() == 0 {
+                return;
+            }
             self.drop_children();
             return;
         }
@@ -725,6 +737,12 @@ impl Drop for ArrayBody {
         }
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
+            ArrayData::Hash(buckets, _) if plain => {
+                for Bucket { key, val } in std::mem::take(buckets) {
+                    key.release_inline_key();
+                    val.release_plain();
+                }
+            }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
                 for slot in &mut *slots {
@@ -760,7 +778,6 @@ impl ArrayBody {
         // final release actually needs iterative descent.
         let promoted = self.has_flag(Self::HAS_PROMOTED_SLOT);
         match &mut self.data {
-            ArrayData::Packed(slots) if slots.is_empty() => {}
             ArrayData::Packed(slots) => {
                 let mut rest = std::mem::take(slots).into_iter();
                 if let Some(child) = DropIter::next_packed(&mut rest) {
@@ -3645,6 +3662,30 @@ mod escaping_bucket_tests {
         assert!(owner.try_remove_zstr_releasable(&key, |_| true));
         assert_eq!(owner.used(), 20);
         assert_eq!(snapshot.len(), 14);
+    }
+
+    #[test]
+    fn full_dense_copy_reserves_the_next_insert_without_moving_buckets() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::new();
+        for i in 0..8 {
+            table.set(Key::from(format!("key{i}").as_str()), Zval::Long(i));
+        }
+        let source = table.body.borrow();
+        let mut copy = source.copy(std::ptr::from_ref(&table), true);
+        let ArrayData::Hash(buckets, _) = &copy.data else {
+            unreachable!()
+        };
+        let base = buckets.as_ptr();
+        assert_eq!(copy.bucket_capacity(), 8);
+        assert_eq!(buckets.capacity(), 16);
+        copy.set(Key::from("extra"), Zval::Null);
+        let ArrayData::Hash(buckets, _) = &copy.data else {
+            unreachable!()
+        };
+        assert_eq!(base, buckets.as_ptr());
+        assert_eq!(copy.bucket_capacity(), 16);
+        assert_eq!(source.len(), 8);
     }
 
     #[test]

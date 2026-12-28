@@ -307,6 +307,13 @@ impl EntryRead<'_> {
 }
 
 impl super::ArrayHandle {
+    /// An empty table has no bucket allocator to look up. Build its
+    /// descriptor under the same heap lookup as the header reservation.
+    #[inline]
+    pub(crate) fn new_empty() -> Self {
+        Self::new_with(ZArray::new)
+    }
+
     /// Export the backing table of a native container that bypasses COW.
     pub(crate) fn native_alias(&self) -> Self {
         self.body.borrow().set_flag(ArrayBody::NATIVE_ALIAS);
@@ -617,29 +624,42 @@ impl ZArray {
         need_key: bool,
     ) -> (usize, Option<(Zval, Zval)>) {
         let body = self.body.borrow();
-        // A dense object map can resolve the complete step from the two
-        // inline tags. A hole at the current position would change the
-        // meaning of advance, so leave sparse tables to the scanner.
-        if let ArrayData::Hash(buckets, _) = &body.data
-            && body.len() == buckets.len()
-        {
-            let at = position.saturating_add(usize::from(advance));
-            let Some(bucket) = buckets.get(at) else {
-                // A non-advancing read preserves an out-of-range hash cursor.
-                return (if advance { buckets.len() } else { position }, None);
-            };
-            if let Some(object) = bucket.val.inline_object() {
-                let key = if !need_key {
-                    Zval::Undef
-                } else if let Some(name) = bucket.key.inline_string_key() {
-                    Zval::Str(name.clone())
-                } else {
-                    bucket.key.to_zval()
+        // A hole at the current position changes the meaning of advance.
+        // Dense tables need only one indexed read, including packed lists.
+        let at = position.saturating_add(usize::from(advance));
+        let (slot, key) = match &body.data {
+            ArrayData::Hash(buckets, _) if body.len() == buckets.len() => {
+                let Some(bucket) = buckets.get(at) else {
+                    // A non-advancing read preserves an out-of-range hash cursor.
+                    return (if advance { buckets.len() } else { position }, None);
                 };
-                return (at, Some((key, Zval::Obj(object.clone()))));
+                (&bucket.val, Some(&bucket.key))
             }
-        }
-        body.scan_cursor_entry(position, advance, need_key)
+            ArrayData::Packed(slots) if body.len() == slots.len() => {
+                let Some(slot) = slots.get(at) else {
+                    return (slots.len(), None);
+                };
+                (slot, None)
+            }
+            _ => return body.scan_cursor_entry(position, advance, need_key),
+        };
+        let value = if let Some(object) = slot.inline_object() {
+            Zval::Obj(object.clone())
+        } else if let Some(value) = slot.live_value() {
+            value.clone()
+        } else {
+            // A live bucket can temporarily hold Undef during an update.
+            return body.scan_cursor_entry(position, advance, need_key);
+        };
+        let key = match key {
+            _ if !need_key => Zval::Undef,
+            None => Zval::Long(at as i64),
+            Some(key) => match key.inline_string_key() {
+                Some(name) => Zval::Str(name.clone()),
+                None => key.to_zval(),
+            },
+        };
+        (at, Some((key, value)))
     }
 
     pub fn prev_pos(&self, position: usize) -> Option<usize> {
@@ -1047,14 +1067,15 @@ impl ZArray {
                 shared = cell.borrow_mut();
                 &mut *shared
             } else {
-                let body = self.body.inline.get_mut();
-                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
-                body
+                self.body.inline.get_mut()
             };
             let pos = match body.probe_string_write(key) {
                 Ok(pos) => pos,
                 Err(vacant) => {
                     let v = val();
+                    if v.is_ref() {
+                        body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+                    }
                     body.insert_probed(Key::Str(key.clone()), v, vacant);
                     return true;
                 }
@@ -1071,6 +1092,11 @@ impl ZArray {
             let value = val();
             let flags = ArrayBody::value_flags(&value);
             let old = slot.displace(value);
+            // No mutable slot escapes this write. A non-reference cannot
+            // invalidate an earlier negative scan, even on replacement.
+            if flags & ArrayBody::MAY_HAVE_DIRECT_REFS != 0 {
+                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+            }
             body.set_flag(flags);
             old
         };
@@ -2114,6 +2140,59 @@ mod scalar_tests {
     use crate::zval::ZRef;
 
     #[test]
+    fn dense_cursor_reads_skip_extracted_values_and_keep_promoted_references() {
+        let _request = crate::RequestGuard::begin();
+        for mixed in [false, true] {
+            let reference = ZRef::new(Zval::Long(42));
+            let mut table = ZArray::from_list(vec![
+                Zval::Long(1),
+                Zval::Null,
+                Zval::Ref(reference.clone()),
+            ]);
+            if mixed {
+                table.make_hash();
+            }
+            table.update_at(1, std::mem::take);
+            let last = table.used() - 1;
+            let read = table.read_entry_at(last).unwrap();
+            let (at, entry) = table.cursor_entry(0, true, true);
+            assert_eq!(at, last);
+            assert!(
+                matches!(entry, Some((Zval::Long(2), Zval::Ref(ref r))) if ZRef::ptr_eq(r, &reference))
+            );
+            drop(entry);
+            drop(read);
+            assert_eq!(reference.refcount(), 2);
+            let (at, entry) = table.cursor_entry(usize::MAX, false, false);
+            assert_eq!(at, if mixed { usize::MAX } else { table.used() });
+            assert!(entry.is_none());
+        }
+    }
+
+    #[test]
+    fn dense_cursor_clones_promoted_string_keys_only_when_requested() {
+        let _request = crate::RequestGuard::begin();
+        let name = ZStr::from_slice(b"key\0name");
+        let table = ZArray::from_unique_str_keys(1, [(name.clone(), Zval::Str(name.clone()))]);
+        let read = table.read_entry_at(0).unwrap();
+        let before = name.rc_count();
+        for need_key in [false, true] {
+            let (0, Some((key, Zval::Str(value)))) = table.cursor_entry(0, false, need_key) else {
+                panic!("missing dense entry");
+            };
+            assert!(ZStr::ptr_eq(&value, &name));
+            assert_eq!(name.rc_count(), before + 1 + usize::from(need_key));
+            if need_key {
+                assert!(matches!(key, Zval::Str(k) if ZStr::ptr_eq(&k, &name)));
+            } else {
+                assert!(key.is_undef());
+            }
+        }
+        drop(read);
+        assert_eq!(name.rc_count(), before);
+    }
+
+    #[test]
     fn dense_hash_cursor_preserves_a_read_past_the_end_and_clamps_an_advance() {
         let mut table = ZArray::new();
         table.set(Key::from("field"), Zval::Long(1));
@@ -2168,6 +2247,31 @@ mod scalar_tests {
             ));
             drop(read);
             assert_eq!(reference.refcount(), 2);
+        }
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_string_writes_invalidate_negative_scans_only_for_references() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"key");
+        for replace in [false, true] {
+            let mut table = ZArray::new();
+            table.for_each_direct_ref(|_| unreachable!());
+            if replace {
+                assert!(table.try_set_zstr_releasable(&key, || Zval::Long(1), |_| true));
+                assert!(!table.try_set_zstr_releasable(&key, || panic!(), |_| false));
+                assert!(table.try_set_zstr_releasable(&key, || Zval::Null, |_| true));
+                assert!(table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+            }
+            let r = ZRef::new(Zval::Long(2));
+            assert!(table.try_set_zstr_releasable(&key, || Zval::Ref(r.clone()), |_| true));
+            let mut seen = false;
+            table.for_each_direct_ref(|found| seen = ZRef::ptr_eq(&r, found));
+            assert!(seen);
         }
     }
 
