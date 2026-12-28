@@ -60,6 +60,7 @@ pub(crate) struct GcScratch {
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
     fast_rel_stack: Vec<u64>,
+    fast_newly_found: Vec<KernelRc<ZObject>>,
 }
 
 enum PlainPass {
@@ -207,7 +208,8 @@ impl RootBuffer {
 
     #[inline]
     fn at_threshold(&self, flags: u8) -> bool {
-        flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED
+        self.first_unused == 0
+            && flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED
             && self.threshold > 0
             && self.slots.len() >= self.threshold - 1
     }
@@ -220,15 +222,12 @@ impl RootBuffer {
         if self.flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
             return false;
         }
-        let index = if self.first_unused != 0 {
-            self.reuse(Root::Obj(WeakZObj::from_rc(object)))
-        } else {
-            if self.at_threshold(self.flags) {
-                return true;
-            }
-            self.append(Root::Obj(WeakZObj::from_rc(object)))
-        };
-        object.gc_idx.set(index);
+        if self.at_threshold(self.flags) {
+            return true;
+        }
+        object
+            .gc_idx
+            .set(self.push(Root::Obj(WeakZObj::from_rc(object))));
         false
     }
 
@@ -237,28 +236,18 @@ impl RootBuffer {
         if matches!(root, Root::Ref(_)) {
             self.references += 1;
         }
-        if self.first_unused != 0 {
-            self.reuse(root)
-        } else {
-            self.append(root)
-        }
-    }
-
-    #[inline(always)]
-    fn reuse(&mut self, root: Root) -> u32 {
         let head = self.first_unused;
-        let slot = &mut self.slots[head - 1];
-        // A vacant slot carries no weak handle to release.
-        let Root::Unused(next) = std::mem::replace(slot, root) else {
-            unreachable!("free list must point to an unused root")
-        };
-        self.first_unused = next;
-        self.unused -= 1;
-        head as u32
-    }
-
-    #[inline(always)]
-    fn append(&mut self, root: Root) -> u32 {
+        if head != 0 {
+            let slot = &mut self.slots[head - 1];
+            // Consume the link as we publish the owner. A vacant slot
+            // carries no weak handle to release.
+            let Root::Unused(next) = std::mem::replace(slot, root) else {
+                unreachable!("free list must point to an unused root")
+            };
+            self.first_unused = next;
+            self.unused -= 1;
+            return head as u32;
+        }
         if self.slots.len() == self.slots.capacity() {
             self.grow();
         }
@@ -324,7 +313,7 @@ fn buffer_possible_root(
 ) {
     let full = try_with_roots(|roots| {
         let mut roots = roots.borrow_mut();
-        if roots.first_unused == 0 && roots.at_threshold(flags) {
+        if roots.at_threshold(flags) {
             return true;
         }
         index.set(roots.push(weak()));
@@ -388,19 +377,8 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
     if o.gc_idx.get() != 0 {
         return;
     }
-    buffer_unregistered_object(o);
-}
-
-// Keep the TLS lookup behind the caller's gc_idx check, including in
-// loops that retire many already-buffered objects.
-#[inline(never)]
-pub(crate) fn buffer_unregistered_object(o: &KernelRc<ZObject>) {
-    let _ = try_with_roots(|roots| buffer_object_root(roots, o));
-}
-
-#[inline(always)]
-pub(crate) fn buffer_object_root(roots: &RefCell<RootBuffer>, o: &KernelRc<ZObject>) {
-    if roots.borrow_mut().buffer_object(o) {
+    let full = try_with_roots(|roots| roots.borrow_mut().buffer_object(o));
+    if matches!(full, Ok(true)) {
         defer_object_root(o);
     }
 }
@@ -2515,6 +2493,7 @@ impl Vm<'_> {
         let garbage = &mut scratch.fast_garbage;
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
+        let newly_found = &mut scratch.fast_newly_found;
 
         objs.clear();
         nodes.clear();
@@ -2524,6 +2503,7 @@ impl Vm<'_> {
         garbage.clear();
         release_order.clear();
         rel_stack.clear();
+        newly_found.clear();
 
         objs.reserve(live);
         nodes.reserve(live);
@@ -2547,7 +2527,7 @@ impl Vm<'_> {
                 let heap_rc = KernelRc::strong_count(&rc) as isize - 1;
                 nodes.push(FastGcNode {
                     rc: heap_rc,
-                    color: Color::White,
+                    color: Color::Black,
                     edge_start: 0,
                     edge_len: 0,
                 });
@@ -2567,86 +2547,115 @@ impl Vm<'_> {
             return PlainPass::Collected(0, 0);
         }
 
-        // Every node has one dense index. Walk the growing vector as a
-        // work queue: repeated edges affect the trial count but never
-        // enqueue another visit. Only the root prefix and the order of
-        // each object's edges determine subsequent white/release order.
+        // Phase 1: mark_grey over plain objects, bailing out cleanly if any
+        // non-plain object or Array/Ref edge is discovered. Also track whether
+        // any visited object has weak/lazy flags or a destructor so we avoid
+        // extra passes later.
+        let mut ok = true;
         let mut any_dtor = false;
         let mut any_weak_or_lazy = false;
-        let mut k = 0;
-        while k < objs.len() {
-            // Move the hold out while appending children can grow objs.
-            // Restore it even on fallback so transfer_object_roots can
-            // retire every speculative mark and hold.
-            let obj = objs[k].take().unwrap();
-            if !plain_properties(&obj) {
-                objs[k] = Some(obj);
-                return PlainPass::Mixed(root_count);
-            }
-            let flags = obj.flags.get();
-            any_weak_or_lazy |= flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0;
-            any_dtor |= needs_dtor(&obj);
-            let edge_start = edges.len();
-            let mut mixed = false;
-            for value in obj.props.borrow().iter() {
-                match value {
-                    Zval::Obj(child) => {
-                        let mut ck = child.gc_mark.get();
-                        if ck == u32::MAX {
-                            ck = objs.len() as u32;
-                            child.gc_mark.set(ck);
-                            // Discount this first edge before taking the trial hold.
-                            nodes.push(FastGcNode {
-                                rc: KernelRc::strong_count(child.rc()) as isize - 1,
-                                color: Color::White,
-                                edge_start: 0,
-                                edge_len: 0,
-                            });
-                            objs.push(Some(child.rc().clone()));
-                        } else {
-                            nodes[ck as usize].rc -= 1;
-                        }
-                        edges.push(ck);
-                    }
-                    // Immutable arrays are excluded by value_key as well.
-                    Zval::Arr(array) if array.is_immutable() => {}
-                    Zval::Arr(_) | Zval::Ref(_) => {
-                        mixed = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            objs[k] = Some(obj);
-            if mixed {
-                return PlainPass::Mixed(root_count);
-            }
-            let node = &mut nodes[k];
-            node.edge_start = edge_start as u32;
-            node.edge_len = (edges.len() - edge_start) as u32;
-            k += 1;
-        }
-
-        // Trial nodes start white. Blacken each external owner and its
-        // descendants immediately, skipping already reached owners.
-        for key in 0..nodes.len() {
-            let node = &mut nodes[key];
-            if node.color == Color::Black || node.rc <= 0 {
+        'grey: for root in 0..root_count {
+            if nodes[root].color == Color::Grey {
                 continue;
             }
-            node.color = Color::Black;
-            let mut next = Some(key as u32);
-            while let Some(live) = next {
-                let node = nodes[live as usize];
-                let start = node.edge_start as usize;
-                for &child in &edges[start..start + node.edge_len as usize] {
-                    let child_node = &mut nodes[child as usize];
-                    if child_node.color != Color::Black {
-                        child_node.color = Color::Black;
-                        stack.push(child);
+            stack.push(root as u32);
+            while let Some(ku) = stack.pop() {
+                let k = ku as usize;
+                if nodes[k].color == Color::Grey {
+                    continue;
+                }
+                nodes[k].color = Color::Grey;
+                let edge_start = edges.len() as u32;
+                newly_found.clear();
+                {
+                    let obj = objs[k].as_ref().unwrap();
+                    let flags = obj.flags.get();
+                    if !plain_properties(obj) {
+                        ok = false;
+                        break 'grey;
+                    }
+                    if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0 {
+                        any_weak_or_lazy = true;
+                    }
+                    // Plain objects (extra == Extra::None) only need a dtor when ce.magic.dtor is Some or NATIVE_DTOR is set.
+                    if obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0 {
+                        any_dtor = true;
+                    }
+                    let props = obj.props.borrow();
+                    for v in props.iter() {
+                        match v {
+                            Zval::Obj(child) => {
+                                let mut ck = child.gc_mark.get();
+                                if ck == u32::MAX {
+                                    ck = (objs.len() + newly_found.len()) as u32;
+                                    child.gc_mark.set(ck);
+                                    let heap_rc = KernelRc::strong_count(child.rc()) as isize;
+                                    nodes.push(FastGcNode {
+                                        rc: heap_rc - 1,
+                                        color: Color::Black,
+                                        edge_start: 0,
+                                        edge_len: 0,
+                                    });
+                                    newly_found.push(child.rc().clone());
+                                    stack.push(ck);
+                                } else {
+                                    let cku = ck as usize;
+                                    nodes[cku].rc -= 1;
+                                    if nodes[cku].color != Color::Grey {
+                                        stack.push(ck);
+                                    }
+                                }
+                                edges.push(ck);
+                            }
+                            // Immutable arrays are excluded by value_key in
+                            // the general collector as well.
+                            Zval::Arr(array) if array.is_immutable() => {}
+                            Zval::Arr(_) | Zval::Ref(_) => {
+                                ok = false;
+                                break;
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                next = stack.pop();
+                if !newly_found.is_empty() {
+                    for child_rc in newly_found.drain(..) {
+                        objs.push(Some(child_rc));
+                    }
+                }
+                if !ok {
+                    break 'grey;
+                }
+                let edge_end = edges.len();
+                nodes[k].edge_start = edge_start;
+                nodes[k].edge_len = (edge_end - edge_start as usize) as u32;
+            }
+        }
+
+        if !ok {
+            return PlainPass::Mixed(root_count);
+        }
+
+        // As in scan_snapshot, the only live nodes are external owners
+        // and their descendants. Release ordering reads fresh counts, so
+        // there is no need to restore the trial counts or walk dead edges.
+        for (key, node) in nodes.iter_mut().enumerate() {
+            if node.rc > 0 {
+                node.color = Color::Black;
+                stack.push(key as u32);
+            } else {
+                node.color = Color::White;
+            }
+        }
+        while let Some(key) = stack.pop() {
+            let node = nodes[key as usize];
+            let start = node.edge_start as usize;
+            for &child in &edges[start..start + node.edge_len as usize] {
+                let child_node = &mut nodes[child as usize];
+                if child_node.color == Color::White {
+                    child_node.color = Color::Black;
+                    stack.push(child);
+                }
             }
         }
 

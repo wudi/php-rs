@@ -5478,8 +5478,8 @@ impl Vm<'_> {
 
         // Match the JIT's private MAX_MATERIALIZATION_DEPTH. The native
         // recursion limit in finish_jit_dispatch bounds a different stack.
-        debug_assert_eq!(self.frames.len(), fi + 1);
-        if self.jit_materialization_depth >= 12
+        if self.frames.len() != fi + 1
+            || self.jit_materialization_depth >= 12
             || !self.nested_ret.is_null()
             || self.const_expr_loc.is_some()
             || !self.can_omit_direct_call()
@@ -5576,46 +5576,32 @@ impl Vm<'_> {
     ) -> (usize, usize) {
         let depth = fi + 1;
         loop {
-            let mut len = self.frames.len();
-            let child = len > depth;
+            let child = self.frames.len() > depth;
             if child {
                 // Avoid deep C-stack recursion through Vm::execute.
                 if self.depth >= 24 {
                     return (0, 2);
                 }
-                if len == depth + 1 {
-                    self.run_jit_child(depth);
-                    len = self.frames.len();
-                }
+                self.run_jit_child(depth);
                 // A side exit can leave the child or a deeper call live.
                 // Resume only those frames, at their published IPs.
-                if len > depth {
+                if self.frames.len() > depth {
                     self.execute(depth);
-                    len = self.frames.len();
+                }
+                if self.frames.len() == depth && self.safepoint.get() & crate::safepoint::DTORS != 0
+                {
+                    self.run_dtors_safe();
                 }
             }
-            if len != depth {
+            if self.frames.len() != depth {
                 return (0, 2);
-            }
-            if child && self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                self.run_dtors_safe();
-                if self.frames.len() != depth {
-                    return (0, 2);
-                }
-            }
-
-            // A completed child has handled its own opcode boundary. With
-            // no enclosing call, its published IP is the final continuation.
-            let frame = &self.frames[fi];
-            let next_ip = frame.ip as usize;
-            let has_call = !frame.calls.is_empty();
-            if child && !has_call {
-                return (next_ip, usize::from(self.jit_has_pending_events()));
             }
 
             // A slow argument expression or a nested call can finish just
             // before a SEND. Only look ahead for a pending call on fallthrough.
-            if has_call
+            let frame = &self.frames[fi];
+            let next_ip = frame.ip as usize;
+            if !frame.calls.is_empty()
                 && cursor.timeout_countdown > 1
                 && next_ip == cursor.ip + 1
                 && let Some(next) = cursor.ops.get(next_ip)

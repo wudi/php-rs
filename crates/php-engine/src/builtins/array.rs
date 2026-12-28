@@ -621,9 +621,6 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // Dense packed offsets are physical positions. Project only the
     // requested range, without promoting skipped buckets to read versions.
     if (!preserve || off == 0) && a.is_packed() && a.used() == n as usize {
-        if off == 0 && end == n {
-            return reindex_values(&a, n as usize);
-        }
         let range = off as usize..end as usize;
         return Zval::arr(ZArray::from_exact_values(
             range.map(|pos| a.query_entry_at(pos, |_, v| slice_elem(v)).unwrap()),
@@ -845,6 +842,14 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
             && a.is_packed()
             && a.used() == n
     }) {
+        // Direct closures have by-value parameters. A single bucket at
+        // key zero needs neither a result builder nor a general Call.
+        if n == 1
+            && a.is_packed()
+            && let Some(value) = indexed_argument(&a, 0)
+        {
+            return map_one(vm, &callback, a, value);
+        }
         return map_bound(vm, a, &callback, n);
     }
     map_call(vm, &cb, a)
@@ -860,6 +865,13 @@ fn map_call(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     map_bound(vm, a, &vm.fixed_callback(&call), n)
 }
 
+/// The dimension reader copies strings and integers directly and dereferences
+/// aliases under the same borrow. Only use this when the integer key is known.
+#[inline(always)]
+fn indexed_argument(a: &ZArray, index: usize) -> Option<Zval> {
+    a.read_dimension(&Zval::Long(index as i64)).flatten()
+}
+
 // Copy only the argument at this physical position. End the bucket
 // borrow before invoking PHP, which can change the next input.
 #[inline]
@@ -867,7 +879,9 @@ fn packed_argument(a: &ZArray, position: usize) -> Option<Zval> {
     a.query_entry_at(position, |_, value| value.deref())
 }
 
-#[inline]
+// Keep the general result builder and builtin evaluator off the stack
+// when a directly bound closure maps a single value.
+#[inline(never)]
 fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>, n: usize) -> Zval {
     if n == 0 {
         // PHP returns the input, including its next free integer key.
@@ -875,52 +889,28 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>, n: us
     }
     // array.c:6915 passes the bucket itself. A by-reference parameter must
     // see an existing alias, while an ordinary value still warns on SEND.
-    let call = callback.resolved_call();
-    let by_ref = call.is_some_and(|call| call.magic_name.is_none() && call.func.arg_by_ref(0));
-    let packed = a.is_packed();
-    let used = a.used();
-    if by_ref || !packed || used != n {
-        // Mixed inputs stay mixed even when their surviving keys are 0..n.
-        return map_keyed(vm, &a, callback, by_ref, used, (!packed).then_some(n));
+    let by_ref = callback
+        .resolved_call()
+        .is_some_and(|call| call.magic_name.is_none() && call.func.arg_by_ref(0));
+    if by_ref || !a.is_packed() || a.used() != n {
+        return map_keyed(vm, &a, callback, by_ref, n);
     }
-    // Keep bulk transforms for resolved calls. Direct closures need
-    // neither a scalar evaluator nor a result builder for one or two rows.
-    if n > 2 || (n == 2 && call.is_some()) {
+    if n != 1 {
         return map_packed(vm, &a, callback, n);
     }
-    let first = if let Some(builtin) = call.and_then(|call| vm.unary_callback_builtin(call)) {
-        // On a coercion or interrupt, copy the argument under the same
-        // borrow and invoke PHP only after releasing it.
-        match a.query_entry_at(0, |_, value| {
-            vm.eval_unary_scalar(builtin, value)
-                .ok_or_else(|| value.deref())
-        }) {
-            Some(Ok(result)) => return Zval::arr(ZArray::from_exact_values([result].into_iter())),
-            Some(Err(value)) => value,
-            None => return Zval::new_arr(),
-        }
-    } else {
-        let Some(value) = packed_argument(&a, 0) else {
-            return Zval::new_arr();
-        };
-        value
-    };
-    let invoker = callback.invoker();
-    let Some(first) = invoker.invoke(vm, [first]) else {
-        return Zval::Null;
-    };
-    if n == 1 {
-        return finish_map_list(vm, a, [first]);
+    // The same scalar evaluator as the bulk path can consume a borrowed
+    // bucket. Coercions and interrupts still need ordinary callback dispatch.
+    if let Some(call) = callback.resolved_call()
+        && let Some(builtin) = vm.unary_callback_builtin(call)
+        && let Some(Some(result)) =
+            a.query_entry_at(0, |_, value| vm.eval_unary_scalar(builtin, value))
+    {
+        return Zval::arr(ZArray::from_exact_values(std::iter::once(result)));
     }
-    // The first call can change a referenced value or suspend. Acquire
-    // the second argument only now, even when it is a plain string.
-    let Some(second) = packed_argument(&a, 1) else {
-        return Zval::arr(ZArray::from_exact_values([first].into_iter()));
+    let Some(value) = packed_argument(&a, 0) else {
+        return Zval::arr(ZArray::with_capacity(1));
     };
-    let Some(second) = invoker.invoke(vm, [second]) else {
-        return Zval::Null;
-    };
-    finish_map_list(vm, a, [first, second])
+    map_one(vm, callback, a, value)
 }
 
 /// After the last callback, an unobserved scalar temporary can supply the
@@ -951,24 +941,23 @@ fn matches_list_argument(args: &CallArgs, index: usize, a: &ArrayHandle) -> bool
 }
 
 #[inline]
-fn finish_map_list<const N: usize>(vm: &Vm, mut a: ArrayHandle, results: [Zval; N]) -> Zval {
-    // A callback may have retained the input or changed its layout.
-    // A larger retained capacity after a pop would make a later sparse
-    // write stay packed where a fresh result would switch to mixed.
+fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, mut a: ArrayHandle, value: Zval) -> Zval {
+    let Some(result) = callback.invoker().invoke(vm, [value]) else {
+        return Zval::Null;
+    };
+    // Recheck the layout after reentry. A singleton hash or a removed
+    // tail need not have the cursor and append index of a fresh list.
     if ArrayHandle::strong_count(&a) == 2
         && a.is_packed()
-        && a.used() == N
-        && a.len() == N
-        && a.next_index() == N as i64
+        && a.used() == 1
+        && a.next_index() == 1
         && a.can_replay_literal()
         && let Some(out) = take_list_argument(vm, 1, &mut a)
     {
-        for (pos, value) in results.into_iter().enumerate() {
-            drop(out.replace_at(pos, value));
-        }
+        drop(out.replace_at(0, result));
         return Zval::Arr(a);
     }
-    Zval::arr(ZArray::from_exact_values(results.into_iter()))
+    Zval::arr(ZArray::from_exact_values(std::iter::once(result)))
 }
 
 fn map_keyed(
@@ -976,15 +965,16 @@ fn map_keyed(
     a: &ZArray,
     callback: &FixedCallback<'_, 1>,
     by_ref: bool,
-    used: usize,
-    mixed_len: Option<usize>,
+    n: usize,
 ) -> Zval {
-    let mut out = match mixed_len {
-        Some(n) => ZArray::from_unique_str_keys(n, []),
-        None => ZArray::with_capacity(used),
+    // Mixed inputs stay mixed even when their surviving keys are 0..n.
+    let mut out = if !a.is_packed() {
+        ZArray::from_unique_str_keys(n, [])
+    } else {
+        ZArray::with_capacity(n)
     };
     let invoker = callback.invoker();
-    for position in 0..used {
+    for position in 0..a.used() {
         let input = if by_ref {
             a.entry_at(position)
                 .map(|(key, value)| (key, (*value).clone()))
@@ -1278,23 +1268,8 @@ fn filter_short_list(
     if len == 1 {
         return Some(u64::from(!keep));
     }
-    // PHP adds the result's owner only after the predicate returns. An
-    // earlier clone would be visible to debug_zval_dump in the first call.
-    // Collect that owner and the next argument under one short borrow.
-    let mut owner = None;
-    let last = if keep && counted {
-        let mut last = Zval::Undef;
-        a.for_each_entry(|key, value| match (key, value) {
-            (Key::Int(0), Zval::Str(s)) => owner = Some(s.clone()),
-            (Key::Int(1), value) => last = crate::kernel::vec::clone_slot(value),
-            _ => unreachable!("dense pair with a counted first string"),
-        });
-        last
-    } else {
-        filter_list_value(a, 1)
-    };
-    let last = filter_test(vm, invoker, last)?;
-    drop(owner);
+    let _owner = (keep && counted).then(|| filter_list_value(a, 0));
+    let last = filter_test(vm, invoker, filter_list_value(a, 1))?;
     Some((u64::from(!keep) << 1) | u64::from(!last))
 }
 
@@ -1304,25 +1279,17 @@ fn filter_short_list(
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>, len: usize) -> Zval {
     let mut rejected = 0u64;
-    // A fresh sparse result can switch to mixed storage at a packed
-    // growth boundary. Reuse only when the accepted prefix already needs
-    // the final capacity and all remaining positions fit the mask.
-    let min_prefix = if len <= 8 {
-        0
-    } else {
-        (len.next_power_of_two() / 2 + 1).max(len.saturating_sub(u64::BITS as usize))
-    };
     let mut strings = smallvec::SmallVec::<[ZStr; 4]>::new();
     for pos in 0..len {
         let value = filter_list_value(&a, pos);
-        let counted = pos + 1 < len && matches!(&value, Zval::Str(s) if s.counted().is_some());
+        let counted = matches!(&value, Zval::Str(s) if s.counted().is_some());
         let Some(keep) = filter_test(vm, invoker, value) else {
             return Zval::Null;
         };
         if keep {
             // A later callback can inspect the result's extra string owner
             // through another bucket or a backtrace of the builtin frame.
-            if counted {
+            if counted && pos + 1 < len {
                 // Stream a long string prefix instead of accumulating an
                 // unbounded second set of owners. After a rejection at
                 // most one word of positions remains.
@@ -1338,11 +1305,15 @@ fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>, le
             }
             continue;
         }
-        if pos < min_prefix {
+        let bit = len - 1 - pos;
+        // A fresh sparse result can become a hash when its next key
+        // skips a packed growth boundary. Only reuse larger tables once
+        // the accepted prefix already needs their final capacity.
+        if bit >= u64::BITS as usize || (len > 8 && pos <= len.next_power_of_two() / 2) {
             drop(strings);
             return filter_list_suffix(vm, &a, invoker, pos, pos + 1);
         }
-        rejected |= 1 << (len - 1 - pos);
+        rejected |= 1 << bit;
     }
     drop(strings);
     finish_filter_list(vm, a, len, rejected)
@@ -1371,14 +1342,11 @@ fn finish_filter_list(vm: &Vm, mut a: ArrayHandle, len: usize, mut rejected: u64
         && let Some(out) = take_list_argument(vm, 0, &mut a)
     {
         while rejected != 0 {
-            let pos = len - 1 - rejected.trailing_zeros() as usize;
-            drop(out.remove_at(pos));
-            if pos == 0 {
-                out.set_ip(0);
-            }
+            drop(out.remove_at(len - 1 - rejected.trailing_zeros() as usize));
             rejected &= rejected - 1;
         }
         out.set_next_free(next as i64);
+        out.set_ip(0);
         return Zval::Arr(a);
     }
     filter_list_copy(&a, len, next, rejected)
@@ -1422,7 +1390,7 @@ fn filter_list_prefix(a: &ZArray, count: usize) -> ZArray {
         return ZArray::new();
     }
     if count == 1 {
-        let value = filter_list_value(a, 0);
+        let value = indexed_argument(a, 0).expect("dense temporary list");
         return ZArray::from_exact_values(std::iter::once(value));
     }
     let mut out = ZArray::with_capacity(count);

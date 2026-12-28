@@ -489,12 +489,9 @@ impl<T> Drop for KernelWeak<T> {
             // The payload may be uninitialized or already destroyed.
             let weak = &(*self.ptr.as_ptr()).weak;
             let w = weak.get() - 1;
+            weak.set(w);
             if w == 0 {
-                // No weak observer remains. The slab may cache this slot
-                // without ever reading the old header again.
                 free_rc_inner(self.ptr);
-            } else {
-                weak.set(w);
             }
         }
     }
