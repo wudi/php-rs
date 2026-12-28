@@ -1023,17 +1023,24 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        let mut props = std::mem::take(self.props.get_mut());
+        let props = std::mem::take(self.props.get_mut());
+        self.release_declared_properties(props, first);
+        let extra = self.extra.get_mut();
+        if !matches!(*extra, Extra::None) {
+            drop(std::mem::replace(extra, Extra::None));
+        }
+    }
+
+    /// The table must be detached before checking which other objects
+    /// still own a typed source. This also applies to cycle collection,
+    /// where the object itself is still alive under a collector hold.
+    pub(crate) fn release_declared_properties(&self, mut props: ObjectProps, first: usize) {
         crate::kernel::vec::reset_slot_owners::<false>(&mut props[first..], |offset, reference| {
             if let Some(info) = self.ce.slots.get(first + offset) {
                 release_property_source(reference, info);
             }
         });
         props.discard_cleared();
-        let extra = self.extra.get_mut();
-        if !matches!(*extra, Extra::None) {
-            drop(std::mem::replace(extra, Extra::None));
-        }
     }
 }
 

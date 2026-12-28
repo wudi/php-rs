@@ -600,6 +600,9 @@ type Key = usize;
 
 #[derive(Default)]
 struct Registry {
+    // Until the first destructor, the active collection has exclusive use
+    // of gc_mark. Afterwards only held garbage has a stable address.
+    after_callbacks: bool,
     indices: FastHashMap<Identity, Key>,
     entries: Vec<(Identity, Option<WeakNode>)>,
 }
@@ -612,7 +615,6 @@ struct Graph {
 impl Graph {
     fn reserve(&self, additional: usize) {
         let mut registry = self.registry.borrow_mut();
-        registry.indices.reserve(additional);
         registry.entries.reserve(additional);
     }
 
@@ -623,7 +625,9 @@ impl Graph {
     #[inline]
     fn remember(&self, id: Identity, handle: impl FnOnce() -> WeakNode) -> Key {
         // Both the index and the weak handles are collector bookkeeping.
-        let Registry { indices, entries } = &mut *self.registry.borrow_mut();
+        let Registry {
+            indices, entries, ..
+        } = &mut *self.registry.borrow_mut();
         let key = *indices.entry(id).or_insert_with(|| {
             entries.push((id, None));
             entries.len() - 1
@@ -635,10 +639,24 @@ impl Graph {
         key
     }
 
+    #[inline]
     fn object(&self, value: &KernelRc<ZObject>) -> Key {
-        self.remember(Identity::Obj(KernelRc::as_ptr(value)), || {
-            WeakNode::Obj(WeakZObj::from_rc(value))
-        })
+        let mark = value.gc_mark.get();
+        if mark != u32::MAX {
+            return mark as Key;
+        }
+        let id = Identity::Obj(KernelRc::as_ptr(value));
+        let mut registry = self.registry.borrow_mut();
+        let key = registry.entries.len();
+        if registry.after_callbacks || key >= u32::MAX as usize {
+            drop(registry);
+            return self.remember(id, || WeakNode::Obj(WeakZObj::from_rc(value)));
+        }
+        registry
+            .entries
+            .push((id, Some(WeakNode::Obj(WeakZObj::from_rc(value)))));
+        value.gc_mark.set(key as u32);
+        key
     }
 
     fn array(&self, value: &ArrayHandle) -> Key {
@@ -655,10 +673,6 @@ impl Graph {
 
     fn identity(&self, key: Key) -> Identity {
         self.registry.borrow().entries[key].0
-    }
-
-    fn object_key(&self, p: *const ZObject) -> Key {
-        self.registry.borrow().indices[&Identity::Obj(p)]
     }
 
     #[inline]
@@ -684,17 +698,47 @@ impl Graph {
     fn before_destructors(&self, nodes: &[Option<Node>]) {
         // Only the remaining garbage is guaranteed to stay alive under a
         // typed hold. A callback can reuse any other allocation's address.
-        self.registry.borrow_mut().indices.retain(
-            |_, key| matches!(nodes.get(*key), Some(Some(node)) if node.color == Color::Dead),
-        );
+        let mut registry = self.registry.borrow_mut();
+        let Registry {
+            indices, entries, ..
+        } = &mut *registry;
+        indices.clear();
+        for (key, node) in nodes.iter().enumerate() {
+            if matches!(node, Some(node) if node.color == Color::Dead) {
+                indices.insert(entries[key].0, key);
+            }
+        }
+        drop(registry);
         self.clear();
     }
 
     fn clear(&self) {
         // Weak arrays affect Rc::make_mut. Drop all weak handles before
         // callbacks and before freeing garbage, retaining only slot identities.
-        for (_, handle) in &mut self.registry.borrow_mut().entries {
+        self.registry.borrow_mut().clear_handles();
+    }
+}
+
+impl Registry {
+    fn clear_handles(&mut self) {
+        for (_, handle) in &mut self.entries {
+            if !self.after_callbacks
+                && let Some(WeakNode::Obj(weak)) = handle
+                && let Some(object) = weak.upgrade()
+            {
+                object.gc_mark.set(u32::MAX);
+            }
             *handle = None;
+        }
+        self.after_callbacks = true;
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // Also retire intrusive indices if a native tracer unwinds.
+        if !self.after_callbacks {
+            self.clear_handles();
         }
     }
 }
@@ -705,12 +749,20 @@ fn arr_key(graph: &Graph, a: &ArrayHandle, out: &mut Vec<Key>) {
     }
 }
 
-fn zval_key(graph: &Graph, v: &Zval, out: &mut Vec<Key>) {
+#[inline]
+fn value_key(graph: &Graph, v: &Zval) -> Option<Key> {
     match v {
-        Zval::Obj(o) => out.push(graph.object(o.rc())),
-        Zval::Arr(a) => arr_key(graph, a, out),
-        Zval::Ref(r) => out.push(graph.reference(&r.0)),
-        _ => {}
+        Zval::Obj(o) => Some(graph.object(o.rc())),
+        Zval::Arr(a) if !a.is_immutable() => Some(graph.array(a)),
+        Zval::Ref(r) => Some(graph.reference(&r.0)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn zval_key(graph: &Graph, v: &Zval, out: &mut Vec<Key>) {
+    if let Some(key) = value_key(graph, v) {
+        out.push(key);
     }
 }
 
@@ -925,56 +977,81 @@ struct WmMark {
 struct Collector {
     graph: Graph,
     nodes: Vec<Option<Node>>,
-    /// `(map ptr, key ptr)` → how this entry was marked
-    wm: FastHashMap<(usize, usize), WmMark>,
+    /// Dense (map, key) indices identify an entry throughout trial deletion.
+    wm: FastHashMap<(Key, Key), WmMark>,
     /// Grey maps/keys discovered while painting the other side black.
     /// `gc_scan_roots` scans these after the original roots.
     extra: Vec<Key>,
 }
 
-fn is_weakmap_ptr(graph: &Graph, p: *const ZObject) -> bool {
-    matches!(graph.upgrade(graph.object_key(p)), Some(StrongNode::Obj(o)) if o.ce.lcname.as_bytes() == b"weakmap")
+/// A map can itself be a key. Inspect both roles independently, releasing
+/// the temporary owner before trial deletion reads any strong count.
+struct WeakLinks {
+    ptr: *const ZObject,
+    key: bool,
+    map: bool,
 }
 
-/// `(map, value)` for every WeakMap that uses `p` as a key.
-fn key_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
-    let mut out = Vec::new();
-    crate::builtins::classobj::for_each_key_entry(p, |map, v| {
-        let mut ks = Vec::new();
-        zval_key(graph, v, &mut ks);
-        if let Some(val) = ks.into_iter().next() {
-            graph.object(map);
-            out.push((KernelRc::as_ptr(map), val));
+impl Graph {
+    fn weak_links(&self, k: Key) -> Option<WeakLinks> {
+        if !crate::builtins::classobj::has_registered_maps() {
+            return None;
         }
-    });
-    out
+        let registry = self.registry.borrow();
+        let Some(WeakNode::Obj(weak)) = &registry.entries[k].1 else {
+            return None;
+        };
+        let object = weak.upgrade()?;
+        // Inserting a key sets HAS_WEAK permanently. A WeakReference also
+        // sets it, so a positive test still needs the actual map lookup.
+        let key = object.flags.get() & oflags::HAS_WEAK != 0;
+        let map = match object.extra.try_borrow() {
+            Ok(extra) => matches!(&*extra, Extra::Native(data)
+                if data.is::<crate::builtins::classobj::WeakMapData>()),
+            // An active native borrow cannot rule out a registered map.
+            Err(_) => true,
+        };
+        (key || map).then_some(WeakLinks {
+            ptr: weak.as_ptr(),
+            key,
+            map,
+        })
+    }
 }
 
-/// `(key, value)` for every entry of this WeakMap.
-fn map_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
-    let mut out = Vec::new();
-    crate::builtins::classobj::for_each_map_entry(p, |key, v| {
-        let mut ks = Vec::new();
-        zval_key(graph, v, &mut ks);
-        if let Some(val) = ks.into_iter().next() {
-            graph.object(key);
-            out.push((KernelRc::as_ptr(key), val));
+impl WeakLinks {
+    fn key_edges(&self, graph: &Graph) -> Vec<(Key, Key)> {
+        let mut out = Vec::new();
+        if self.key {
+            crate::builtins::classobj::for_each_key_entry(self.ptr, |map, v| {
+                if let Some(val) = value_key(graph, v) {
+                    out.push((graph.object(map), val));
+                }
+            });
         }
-    });
-    out
+        out
+    }
+
+    fn map_edges(&self, graph: &Graph) -> Vec<(Key, Key)> {
+        let mut out = Vec::new();
+        if self.map {
+            crate::builtins::classobj::for_each_map_entry(self.ptr, |key, v| {
+                if let Some(val) = value_key(graph, v) {
+                    out.push((graph.object(key), val));
+                }
+            });
+        }
+        out
+    }
 }
 
 /// Append strong children followed by the values a white WeakMap key
 /// or WeakMap must still visit.
 fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) {
     children(graph, k, out);
-    if crate::builtins::classobj::has_registered_maps()
-        && let Identity::Obj(p) = graph.identity(k)
-    {
-        out.extend(key_edges(graph, p).into_iter().map(|(_, v)| v));
-        if is_weakmap_ptr(graph, p) {
-            out.extend(map_edges(graph, p).into_iter().map(|(_, v)| v));
-        }
+    if let Some(links) = graph.weak_links(k) {
+        out.extend(links.key_edges(graph).into_iter().map(|(_, v)| v));
+        out.extend(links.map_edges(graph).into_iter().map(|(_, v)| v));
     }
 }
 
@@ -1034,15 +1111,8 @@ impl Collector {
 
     /// Decrement the entry's refcount once (`GC_DELREF` only when the other
     /// side has not already cancelled the map's contribution).
-    fn note_edge(
-        &mut self,
-        map: *const ZObject,
-        key: *const ZObject,
-        val: Key,
-        from_key: bool,
-        stack: &mut Vec<Key>,
-    ) {
-        let id = (map as usize, key as usize);
+    fn note_edge(&mut self, map: Key, key: Key, val: Key, from_key: bool, stack: &mut Vec<Key>) {
+        let id = (map, key);
         let first = {
             let mark = self.wm.entry(id).or_default();
             if from_key {
@@ -1075,16 +1145,12 @@ impl Collector {
                 continue;
             }
             n.color = Color::Grey;
-            if crate::builtins::classobj::has_registered_maps()
-                && let Identity::Obj(p) = self.graph.identity(k)
-            {
-                for (map, val) in key_edges(&self.graph, p) {
-                    self.note_edge(map, p, val, true, stack);
+            if let Some(links) = self.graph.weak_links(k) {
+                for (map, val) in links.key_edges(&self.graph) {
+                    self.note_edge(map, k, val, true, stack);
                 }
-                if is_weakmap_ptr(&self.graph, p) {
-                    for (key, val) in map_edges(&self.graph, p) {
-                        self.note_edge(p, key, val, false, stack);
-                    }
+                for (key, val) in links.map_edges(&self.graph) {
+                    self.note_edge(k, key, val, false, stack);
                 }
             }
             let stable = children(&self.graph, k, &mut work.edges);
@@ -1114,14 +1180,8 @@ impl Collector {
     }
 
     /// Undo the entry's trial deletion when both the map and the key are live.
-    fn restore_entry(
-        &mut self,
-        map: *const ZObject,
-        key: *const ZObject,
-        val: Key,
-        stack: &mut Vec<Key>,
-    ) {
-        let id = (map as usize, key as usize);
+    fn restore_entry(&mut self, map: Key, key: Key, val: Key, stack: &mut Vec<Key>) {
+        let id = (map, key);
         let Some(mark) = self.wm.get_mut(&id) else {
             return;
         };
@@ -1138,44 +1198,37 @@ impl Collector {
     }
 
     /// `gc_scan_black` for `IS_OBJ_WEAKLY_REFERENCED` and for a WeakMap.
-    fn scan_black_weak(&mut self, p: *const ZObject, stack: &mut Vec<Key>) {
-        for (map, val) in key_edges(&self.graph, p) {
-            let id = (map as usize, p as usize);
+    fn scan_black_weak(&mut self, k: Key, links: WeakLinks, stack: &mut Vec<Key>) {
+        for (map, val) in links.key_edges(&self.graph) {
+            let id = (map, k);
             let (from_map, map_grey) = {
                 if let Some(mark) = self.wm.get_mut(&id) {
                     mark.from_key = false;
                 }
                 let from_map = self.wm.get(&id).is_some_and(|m| m.from_map);
-                let map_grey = self
-                    .get(self.graph.object_key(map))
-                    .is_some_and(|n| n.color == Color::Grey);
+                let map_grey = self.get(map).is_some_and(|n| n.color == Color::Grey);
                 (from_map, map_grey)
             };
             if map_grey {
-                self.note_extra(self.graph.object_key(map));
+                self.note_extra(map);
             } else if !from_map {
-                self.restore_entry(map, p, val, stack);
+                self.restore_entry(map, k, val, stack);
             }
         }
-        if !is_weakmap_ptr(&self.graph, p) {
-            return;
-        }
-        for (key, val) in map_edges(&self.graph, p) {
-            let id = (p as usize, key as usize);
+        for (key, val) in links.map_edges(&self.graph) {
+            let id = (k, key);
             let (from_key, key_grey) = {
                 if let Some(mark) = self.wm.get_mut(&id) {
                     mark.from_map = false;
                 }
                 let from_key = self.wm.get(&id).is_some_and(|m| m.from_key);
-                let key_grey = self
-                    .get(self.graph.object_key(key))
-                    .is_some_and(|n| n.color == Color::Grey);
+                let key_grey = self.get(key).is_some_and(|n| n.color == Color::Grey);
                 (from_key, key_grey)
             };
             if key_grey {
-                self.note_extra(self.graph.object_key(key));
+                self.note_extra(key);
             } else if !from_key {
-                self.restore_entry(p, key, val, stack);
+                self.restore_entry(k, key, val, stack);
             }
         }
     }
@@ -1185,10 +1238,8 @@ impl Collector {
         stack.push(root);
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
-            if crate::builtins::classobj::has_registered_maps()
-                && let Identity::Obj(p) = self.graph.identity(k)
-            {
-                self.scan_black_weak(p, stack);
+            if let Some(links) = self.graph.weak_links(k) {
+                self.scan_black_weak(k, links, stack);
             }
             let edges = if let Some(snapshot) = &work.strong {
                 snapshot.get(k)
@@ -1654,8 +1705,9 @@ impl Vm<'_> {
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots.drain(..) {
             let o = ZObj::from_rc(rc);
-            if crate::builtins::classobj::has_registered_maps()
-                && c.get(c.graph.object_key(o.as_ptr())).unwrap().color != Color::Dead
+            if o.flags() & oflags::HAS_WEAK != 0
+                && crate::builtins::classobj::has_registered_maps()
+                && c.get(c.graph.object(o.rc())).unwrap().color != Color::Dead
                 && crate::builtins::classobj::has_weak_entry(&o)
             {
                 weak_alive.push(o);
@@ -1668,10 +1720,10 @@ impl Vm<'_> {
             work.strong = None;
             // objects with destructors (and what they reference) survive this
             // run; they are possible roots of the rerun
-            let dtor_objs: Vec<WeakZObj> = held_objs
+            let dtor_objs: Vec<_> = held_objs
                 .iter()
                 .filter(|o| needs_dtor(o.inner()))
-                .map(|o| o.downgrade())
+                .map(|o| (c.graph.object(o.rc()), o.downgrade()))
                 .collect();
             for o in &held_objs {
                 if !needs_dtor(o.inner()) {
@@ -1679,9 +1731,9 @@ impl Vm<'_> {
                 }
             }
             let mut removed = FastHashSet::default();
-            for w in &dtor_objs {
+            for &(key, _) in &dtor_objs {
                 let stack = &mut work.stack;
-                stack.push(c.graph.object_key(w.as_ptr()));
+                stack.push(key);
                 while let Some(k) = stack.pop() {
                     if !removed.insert(k) {
                         continue;
@@ -1722,7 +1774,7 @@ impl Vm<'_> {
             let on_fiber = !self.ext.fiber_chain.is_empty();
             let mut dtor_list: Vec<ZObj> = Vec::new();
             let dtor_start = hrtime();
-            for w in dtor_objs {
+            for (_, w) in dtor_objs {
                 let Some(o) = w.upgrade().map(ZObj::from_rc) else {
                     continue;
                 };
@@ -1809,7 +1861,7 @@ impl Vm<'_> {
                     o.flags
                         .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
                     let props = std::mem::take(&mut *o.props.borrow_mut());
-                    drop(props);
+                    o.release_declared_properties(props, 0);
                     let dynamic = o.dyn_props.borrow_mut().take();
                     if let Some(d) = dynamic {
                         drop(Zval::arr(BoxArray::into_inner(d)));
@@ -2299,6 +2351,40 @@ impl Vm<'_> {
 #[cfg(test)]
 mod request_reset_tests {
     use super::*;
+
+    #[test]
+    fn object_marks_retire_before_callbacks_and_on_graph_drop() {
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let held = ZObj::new(ce.clone(), vec![], Extra::None);
+        let live = ZObj::new(ce, vec![], Extra::None);
+        {
+            let graph = Graph::default();
+            graph.object(live.rc());
+            let key = graph.object(held.rc());
+            assert_eq!(graph.object(held.rc()), key);
+            assert_eq!(graph.strong_count(key), 1);
+            assert!(graph.registry.borrow().indices.is_empty());
+        }
+        assert_eq!(held.gc_mark.get(), u32::MAX);
+        assert_eq!(live.gc_mark.get(), u32::MAX);
+
+        let graph = Graph::default();
+        let key = graph.object(held.rc());
+        let other = graph.object(live.rc());
+        let dead = Node {
+            color: Color::Dead,
+            rc: 0,
+            hold: 0,
+            extra_root: false,
+        };
+        graph.before_destructors(&[Some(dead), None]);
+        assert_eq!(held.gc_mark.get(), u32::MAX);
+        assert_eq!(live.gc_mark.get(), u32::MAX);
+        assert_eq!(graph.object(held.rc()), key);
+        assert_ne!(graph.object(live.rc()), other);
+        assert!(graph.upgrade(other).is_none());
+    }
 
     #[test]
     fn graph_handles_count_without_owning_and_expire_safely() {
