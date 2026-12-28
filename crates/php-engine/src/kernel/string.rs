@@ -15,7 +15,9 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::slice;
 
-use super::heap::{LARGE_BIN, MAX_SMALL_SIZE, alloc_bytes, free_bytes};
+use super::heap::{
+    LARGE_BIN, MAX_SMALL_SIZE, alloc_bytes, alloc_storage_from, free_bytes, slab_accounting,
+};
 use crate::byte_buffer::ByteBuffer;
 use crate::heap_allocation::{FixedHeader, STRING_HEADER_REQUEST};
 
@@ -368,22 +370,24 @@ impl StringHandle {
     /// Copy the initial bytes into a new inline string.
     #[inline]
     fn alloc_with_bytes(src: &[u8], min_cap: usize) -> Self {
-        Self::alloc_with_spans(src, &[], min_cap)
+        Self::alloc_with_spans(src, &[], min_cap, None)
     }
 
     /// Both spans may borrow the same input. Initialize the final header
     /// once, and copy directly into the disjoint result before publishing it.
     #[inline(always)]
-    fn alloc_with_spans(left: &[u8], right: &[u8], min_cap: usize) -> Self {
+    fn alloc_with_spans(left: &[u8], right: &[u8], min_cap: usize, source: Option<&Self>) -> Self {
         let len = left
             .len()
             .checked_add(right.len())
             .expect("string length overflow");
         let need_cap = min_cap.max(len);
         let (header_ptr, bin, cap) = if need_cap <= MAX_SMALL_SIZE - HEADER_SIZE {
-            // SAFETY: the bounded sum fits a slab, whose full payload
-            // capacity fits the short field even in the largest bin.
-            let (raw, bin, actual) = unsafe { alloc_bytes(HEADER_SIZE + need_cap) };
+            // SAFETY: the borrowed handle keeps the tagged allocation live.
+            // Static, buffered and large strings all have non-slab tags.
+            let origin = source.and_then(|s| unsafe { slab_accounting(&s.ptr, s.header().bin) });
+            let (raw, bin, actual) =
+                unsafe { alloc_storage_from::<true>(HEADER_SIZE + need_cap, origin) };
             (
                 raw.cast::<PhpStringHeader>(),
                 bin,
@@ -446,7 +450,12 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat(left: &[u8], right: &[u8]) -> Self {
-        Self::alloc_with_spans(left, right, 0)
+        Self::alloc_with_spans(left, right, 0, None)
+    }
+
+    #[inline]
+    pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
+        Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, Some(left))
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -611,7 +620,7 @@ impl StringHandle {
         } else {
             min_cap
         };
-        *self = Self::alloc_with_bytes(self.as_bytes(), grown);
+        *self = Self::alloc_with_spans(self.as_bytes(), &[], grown, Some(self));
     }
 
     #[inline]
@@ -820,6 +829,23 @@ mod tests {
         assert_eq!(input.rc_count(), 1);
         assert_eq!(joined.rc_count(), 1);
         assert!(!StringHandle::ptr_eq(&input, &joined));
+    }
+
+    #[test]
+    fn concat_handles_accepts_all_storage_kinds_and_aliased_inputs() {
+        for input in [
+            StringHandle::static_byte(0xff),
+            StringHandle::new(b"buffer\0".to_vec()),
+            StringHandle::from_slice(b"inline\0"),
+            StringHandle::from_slice(&vec![b'x'; MAX_SMALL_SIZE]),
+        ] {
+            let mut joined = StringHandle::concat_handles(&input, &input);
+            assert_eq!(joined.as_bytes(), input.as_bytes().repeat(2));
+            let saved = joined.clone();
+            joined.set_byte_padded(0, b'!', 0);
+            assert_eq!(saved.as_bytes(), input.as_bytes().repeat(2));
+            assert_eq!(joined.as_bytes()[0], b'!');
+        }
     }
 
     #[test]

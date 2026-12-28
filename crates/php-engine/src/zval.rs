@@ -225,7 +225,11 @@ impl ZStr {
         if right.is_empty() {
             return left.clone();
         }
-        Self::concat_bytes(left, right, left.is_valid_utf8() && right.is_valid_utf8())
+        Self::from_template(
+            StringHandle::concat_handles(&left.0, &right.0),
+            left.is_valid_utf8() && right.is_valid_utf8(),
+            false,
+        )
     }
 
     #[inline]

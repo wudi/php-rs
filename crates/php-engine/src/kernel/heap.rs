@@ -288,20 +288,47 @@ pub(crate) unsafe fn alloc_bytes_and_charge_slab(
     packed: bool,
     raw: bool,
 ) -> (NonNull<u8>, u8, usize, u64) {
+    crate::mem::with_heap(|local| unsafe { alloc_charged_on(local, size, packed, raw) })
+}
+
+/// Use the current accounting state even if the source was created in a
+/// compiler pause or an earlier request.
+#[inline(always)]
+pub(super) unsafe fn alloc_charged_on(
+    local: &crate::mem::HeapAccounting,
+    size: usize,
+    packed: bool,
+    raw: bool,
+) -> (NonNull<u8>, u8, usize, u64) {
+    let (ptr, bin, cap) = unsafe { alloc_storage_from::<false>(size, Some(local)) };
     let charged_size = if packed && size != 0 { size + 8 } else { size };
-    let is_raw = packed || raw;
-    if let Some(bin) = size_to_bin(size) {
-        let b = bin as usize;
-        return crate::mem::with_heap(|local| {
-            let ptr = local.slabs.alloc_bin::<false>(b);
-            let ep =
-                local.epoch_and_note_buffer_alloc_on(ptr.as_ptr() as usize, charged_size, is_raw);
-            (ptr, bin, BIN_SIZES[b], ep)
-        });
-    }
-    let (ptr, bin, cap) = unsafe { alloc_large(size, false) };
-    let ep = crate::mem::epoch_and_note_buffer_alloc(ptr.as_ptr() as usize, charged_size, is_raw);
+    let ep =
+        local.epoch_and_note_buffer_alloc_on(ptr.as_ptr() as usize, charged_size, packed || raw);
     (ptr, bin, cap, ep)
+}
+
+/// SAFETY: the pointer must lie within a live slab slot on this thread.
+#[inline(always)]
+unsafe fn chunk_header(ptr: NonNull<u8>) -> ChunkHeader {
+    let base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
+    // SAFETY: each aligned chunk starts with an initialized header.
+    unsafe { *base.cast::<ChunkHeader>() }
+}
+
+/// SAFETY: when the tag identifies a slab, the pointer must refer to
+/// a live slot on this thread. Other storage has no chunk header.
+#[inline(always)]
+pub(super) unsafe fn slab_accounting<T>(
+    ptr: &NonNull<T>,
+    tag: u8,
+) -> Option<&crate::mem::HeapAccounting> {
+    if (tag as usize) < NUM_BINS {
+        // SAFETY: the source retains the chunk. The accounting key has
+        // no destructor and outlives even the retired heap's allocations.
+        Some(unsafe { &*chunk_header(ptr.cast()).accounting })
+    } else {
+        None
+    }
 }
 
 /// A slab's chunk header locates the free list and accounting independently.
@@ -314,10 +341,8 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
 ) {
     if bin != LARGE_BIN {
         let b = bin as usize;
-        let chunk_base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
-        // SAFETY: copy both pointers while the slab is live. The final
-        // retired free may deallocate the chunk containing the header.
-        let header = unsafe { *chunk_base.cast::<ChunkHeader>() };
+        // Copy both pointers before a final retired free can release the chunk.
+        let header = unsafe { chunk_header(ptr) };
         if header.heap.is_null() {
             free_retired_slot();
         } else {
@@ -347,9 +372,22 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
 /// ticket passes false, including when moving to a larger size class.
 #[inline(always)]
 pub(super) unsafe fn alloc_storage<const CHARGE: bool>(size: usize) -> (NonNull<u8>, u8, usize) {
+    unsafe { alloc_storage_from::<CHARGE>(size, None) }
+}
+
+/// A copy or growth can locate the current worker's slab cache through
+/// its source chunk. Only the allocator is reused, never the source epoch.
+#[inline(always)]
+pub(super) unsafe fn alloc_storage_from<const CHARGE: bool>(
+    size: usize,
+    source: Option<&crate::mem::HeapAccounting>,
+) -> (NonNull<u8>, u8, usize) {
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
-        let ptr = crate::mem::with_heap(|local| local.slabs.alloc_bin::<CHARGE>(b));
+        let ptr = match source {
+            Some(local) => local.slabs.alloc_bin::<CHARGE>(b),
+            None => crate::mem::with_heap(|local| local.slabs.alloc_bin::<CHARGE>(b)),
+        };
         return (ptr, bin, BIN_SIZES[b]);
     }
     unsafe { alloc_large(size, CHARGE) }
@@ -393,8 +431,7 @@ pub(crate) unsafe fn free_bytes(ptr: NonNull<u8>, bin: u8, cap: usize) {
 pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
     if bin != LARGE_BIN {
         let b = bin as usize;
-        let chunk_base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
-        let heap = unsafe { (*(chunk_base as *const ChunkHeader)).heap };
+        let heap = unsafe { chunk_header(ptr).heap };
         if !heap.is_null() {
             unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
         } else {

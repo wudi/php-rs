@@ -700,6 +700,11 @@ impl Drop for ArrayBody {
                         slot.release_plain();
                     }
                 }
+                ArrayData::Hash(buckets, _) if buckets.len() == 1 => {
+                    let Bucket { key, val } = buckets.pop().unwrap();
+                    drop(key);
+                    val.release_plain();
+                }
                 ArrayData::Hash(buckets, _) => {
                     for Bucket { key, val } in std::mem::take(buckets) {
                         drop(key);
@@ -712,9 +717,16 @@ impl Drop for ArrayBody {
         // Without array children, slice drop already releases each bucket
         // in place, key before value, and keeps the hash index alive until
         // the last bucket. Promoted slots release their shared version once.
-        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
-            return;
+        if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            self.drop_children();
         }
+    }
+}
+
+impl ArrayBody {
+    // Keep suspended cursors and their unwind guards out of leaf destruction.
+    #[inline(never)]
+    fn drop_children(&mut self) {
         // Most child arrays are shared or leaves. Keep the concrete cursor
         // through that walk and only materialize a suspended parent if a
         // final release actually needs iterative descent.
@@ -979,8 +991,23 @@ impl ArrayBody {
         Self::from_values(vals.into_iter())
     }
 
+    /// Dense lists can write straight from the producer, including a
+    /// single value, without driving a second iterator for possible holes.
+    #[inline]
     fn from_values(vals: impl ExactSizeIterator<Item = Zval>) -> ArrayBody {
-        Self::from_packed_values(0, vals)
+        let count = vals.len();
+        let shift = Self::capacity_shift(count);
+        let capacity = if count == 0 { 0 } else { 1 << shift };
+        let mut flags = 0;
+        let slots = OwnedVec::from_packed_iter(
+            capacity,
+            vals.map(|value| {
+                flags |= Self::value_flags(&value);
+                ArraySlot::new(value)
+            }),
+        );
+        assert_eq!(slots.len(), count, "packed value count");
+        Self::packed_body(slots, count, shift, flags)
     }
 
     fn from_packed_filled(start: usize, count: usize, value: Zval) -> ArrayBody {
@@ -1001,50 +1028,41 @@ impl ArrayBody {
                 Zval::Null => {
                     OwnedVec::from_packed_fill_with(capacity, used, || ArraySlot::new(Zval::Null))
                 }
-                other => return Self::from_packed_values(0, std::iter::repeat_n(other, count)),
+                other => return Self::from_values(std::iter::repeat_n(other, count)),
             };
-            return ArrayBody {
-                data: ArrayData::Packed(data),
-                n_live: count as u32,
-                next_free: used as i64,
-                next_free_present: count > 0,
-                has_duplicate_keys: false,
-                flags: Cell::new(0),
-                ip: 0,
-                generation: 0,
-                iter_id: Cell::new(0),
-                shrink_gen: 0,
-                shrink_to: 0,
-                cursors: CursorMap::default(),
-                copy_src: None,
-                bucket_storage: None,
-                storage_flags: Cell::new((capacity_shift << 1) | if count > 0 { 0x80 } else { 0 }),
-            };
+            return Self::packed_body(data, count, capacity_shift, 0);
         }
-        Self::from_packed_values(start, std::iter::repeat_n(value, count))
-    }
 
-    fn from_packed_values(
-        start: usize,
-        mut vals: impl ExactSizeIterator<Item = Zval>,
-    ) -> ArrayBody {
-        let n = vals.len();
-        let used = start + n;
-        let capacity_shift = Self::capacity_shift(used);
-        let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
-        let mut init_flags = 0u8;
+        // Only offset fills need an initial run of holes.
+        let used = start + count;
+        let shift = Self::capacity_shift(used);
+        let flags = if count == 0 {
+            0
+        } else {
+            Self::value_flags(&value)
+        };
+        let mut values = std::iter::repeat_n(value, count);
         let data = OwnedVec::from_packed_iter(
-            capacity,
+            1 << shift,
             (0..used).map(|i| {
                 if i < start {
                     ArraySlot::hole()
                 } else {
-                    let v = vals.next().expect("packed value");
-                    init_flags |= Self::value_flags(&v);
-                    ArraySlot::new(v)
+                    ArraySlot::new(values.next().expect("packed value"))
                 }
             }),
         );
+        Self::packed_body(data, count, shift, flags)
+    }
+
+    #[inline]
+    fn packed_body(
+        data: OwnedVec<ArraySlot<Zval>>,
+        n: usize,
+        capacity_shift: u8,
+        init_flags: u8,
+    ) -> ArrayBody {
+        let used = data.len();
         ArrayBody {
             data: ArrayData::Packed(data),
             n_live: n as u32,

@@ -17,8 +17,8 @@ use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
 use super::heap::{
-    LARGE_BIN, alloc_bytes, alloc_bytes_and_charge_slab, alloc_storage, free_bytes,
-    free_storage_and_unaccount_slab,
+    LARGE_BIN, alloc_bytes_and_charge_slab, alloc_charged_on, alloc_storage_from, free_bytes,
+    free_storage_and_unaccount_slab, slab_accounting,
 };
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
@@ -45,10 +45,19 @@ const STACK_BIN: u8 = 0xFD;
 /// Share the first allocation across element types. A fresh buffer has no
 /// prefix to move, previous charge to resize or stack reservation to release.
 #[inline(never)]
-fn first_buffer(bytes: usize, packed: bool) -> (NonNull<u8>, u8, SlabAllocation) {
+fn first_buffer(
+    bytes: usize,
+    packed: bool,
+    source: Option<&crate::mem::HeapAccounting>,
+) -> (NonNull<u8>, u8, SlabAllocation) {
     let raw_flag = crate::mem::take_slab_raw();
     // SAFETY: callers check the byte count and require at most 8-byte alignment.
-    let (raw, bin, _, epoch) = unsafe { alloc_bytes_and_charge_slab(bytes, packed, raw_flag) };
+    let (raw, bin, _, epoch) = unsafe {
+        match source {
+            Some(local) => alloc_charged_on(local, bytes, packed, raw_flag),
+            None => alloc_bytes_and_charge_slab(bytes, packed, raw_flag),
+        }
+    };
     let ticket =
         SlabAllocation::from_charged_epoch(epoch, packed, raw_flag, raw.as_ptr() as usize, bytes);
     (raw, bin, ticket)
@@ -163,6 +172,11 @@ impl<T> KernelVec<T> {
 
     #[inline(always)]
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.reserve_exact_from(additional, None);
+    }
+
+    #[inline(always)]
+    fn reserve_exact_from(&mut self, additional: usize, source: Option<&Self>) {
         if additional > self.capacity().saturating_sub(self.len) {
             if size_of::<T>() != 0 && self.bin == UNALLOCATED_BIN && align_of::<T>() <= 8 {
                 debug_assert_eq!((self.len, self.cap), (0, 0));
@@ -170,7 +184,9 @@ impl<T> KernelVec<T> {
                     .checked_mul(size_of::<T>())
                     .expect("allocation overflow");
                 assert!(bytes <= isize::MAX as usize, "allocation overflow");
-                let (ptr, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
+                // SAFETY: a borrowed vector retains its tagged allocation.
+                let local = source.and_then(|v| unsafe { slab_accounting(&v.ptr, v.bin) });
+                let (ptr, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0, local);
                 self.ptr = ptr.cast();
                 self.bin = bin;
                 self.cap = additional;
@@ -218,10 +234,12 @@ impl<T> KernelVec<T> {
         }
         let initial_slab_alloc = (self.cap == 0 || self.bin == STACK_BIN) && align_of::<T>() <= 8;
         let (new_ptr, new_bin, initial_alloc_ticket) = if initial_slab_alloc {
-            let (raw, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
+            let (raw, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0, None);
             (raw.cast::<T>(), bin, Some(ticket))
         } else if align_of::<T>() <= 8 {
-            let (raw, bin, _) = unsafe { alloc_storage::<false>(bytes) };
+            // SAFETY: the original heap buffer stays live through the copy.
+            let source = unsafe { slab_accounting(&self.ptr, self.bin) };
+            let (raw, bin, _) = unsafe { alloc_storage_from::<false>(bytes, source) };
             (raw.cast::<T>(), bin, None)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
@@ -624,7 +642,7 @@ impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         debug_assert!(capacity >= self.len);
         let mut out = Self::new();
         out.set_packed_flag(true);
-        out.reserve_exact(capacity);
+        out.reserve_exact_from(capacity, Some(self));
         let len = self.len;
         if len > 0 {
             unsafe {
@@ -643,7 +661,7 @@ impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         debug_assert!(capacity >= self.len);
         let mut out = Self::new();
         out.set_packed_flag(true);
-        out.reserve_exact(capacity);
+        out.reserve_exact_from(capacity, Some(self));
         out.extend_exact(self.iter().map(|slot| slot.copy_inline()));
         out
     }
@@ -698,7 +716,8 @@ impl KernelVec<crate::array::Bucket> {
     /// requiring separation. Only a scalar table may omit value retains.
     #[inline(always)]
     fn clone_inline_buckets<const SCALARS: bool>(&self, capacity: usize) -> Self {
-        let mut out = Self::with_capacity(capacity.max(self.len));
+        let mut out = Self::new();
+        out.reserve_exact_from(capacity.max(self.len), Some(self));
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
             // SAFETY: the reservation covers all source buckets. The copied
@@ -1254,15 +1273,17 @@ impl KernelU64Buf {
     // Return raw storage. Construct the slice owner only after initializing
     // every word, either by filling the table or copying an existing one.
     #[inline]
-    fn allocate_words(len: NonZeroU32) -> (NonNull<u64>, u8) {
+    fn allocate_words(len: NonZeroU32, source: Option<&Self>) -> (NonNull<u64>, u8) {
         let bytes = (len.get() as usize)
             .checked_mul(size_of::<u64>())
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .expect("array hash index capacity overflow");
         let shared = len.get() as usize <= Self::MAX_SHARED_LEN;
         let size = if shared { bytes + Self::PREFIX } else { bytes };
-        // SAFETY: the slab and large allocators both provide u64 alignment.
-        let (raw, bin, _) = unsafe { alloc_bytes(size) };
+        // SAFETY: the source retains the probe words, including their
+        // optional prefix. Both allocation paths provide u64 alignment.
+        let origin = source.and_then(|s| unsafe { slab_accounting(&s.ptr, s.bin) });
+        let (raw, bin, _) = unsafe { alloc_storage_from::<true>(size, origin) };
         let mut ptr = raw.cast::<u64>();
         if shared {
             // SAFETY: the prefix is disjoint from the following len words.
@@ -1287,7 +1308,7 @@ impl KernelU64Buf {
     #[inline]
     pub(crate) fn new_filled(len: u32, fill: u64) -> Self {
         let count = NonZeroU32::new(len).expect("hash index requires probe slots");
-        let (ptr, bin) = Self::allocate_words(count);
+        let (ptr, bin) = Self::allocate_words(count, None);
         // SAFETY: the allocation reserves exactly this many probe words.
         for i in 0..len as usize {
             unsafe { ptr.as_ptr().add(i).write(fill) };
@@ -1320,7 +1341,7 @@ impl KernelU64Buf {
 
     #[inline]
     pub(crate) fn copy_buf(&self) -> Self {
-        let (ptr, bin) = Self::allocate_words(self.len);
+        let (ptr, bin) = Self::allocate_words(self.len, Some(self));
         // SAFETY: the new allocation is disjoint and has the same length.
         unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len()) };
         Self {
@@ -1489,6 +1510,34 @@ mod tests {
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(reference.refcount(), 1);
         assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn copied_buckets_charge_the_current_request_independently_of_the_source() {
+        use crate::array_storage::ArraySlot;
+        use crate::mem;
+
+        mem::reset_request();
+        let mut source = KernelVec::new();
+        source.set_packed_flag(true);
+        source.reserve_exact(8);
+        source.push(ArraySlot::new(Zval::Long(7)));
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let excluded = {
+            let _pause = mem::pause();
+            source.clone_packed_scalars_memcpy(8)
+        };
+        assert_eq!(mem::usage_now(), base);
+        let copy = excluded.clone_packed_scalars_memcpy(8);
+        let live = mem::usage_now();
+        assert!(live > base);
+        drop((source, excluded));
+        assert_eq!(mem::usage_now(), live);
+        assert!(matches!(*copy[0], Zval::Long(7)));
+        drop(copy);
+        assert_eq!(mem::usage_now(), base);
     }
 
     #[test]
