@@ -2963,27 +2963,34 @@ fn first_translation(bytes: &[u8], changed: impl Fn(u8) -> bool) -> Option<usize
 
 // Only plain string replacements can be evaluated without callbacks or
 // conversion diagnostics. Index rules by their live order, ignoring holes.
-fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
+fn translate_small_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
     let n = map.len();
     if !(2..STRTR_LARGE_MAP).contains(&n) {
         return None;
     }
     let mut keys = [0u8; STRTR_LARGE_MAP];
     let mut count = 0;
+    let mut single_bytes = true;
     map.try_for_each_entry(|k, v| {
         let (Key::Str(key), Zval::Str(_)) = (k, v) else {
             return Err(());
         };
-        let [byte] = key.as_bytes() else {
-            return Err(());
-        };
-        keys[count] = *byte;
-        count += 1;
+        single_bytes &= key.len() == 1;
+        if key.len() <= input.len() {
+            keys[count] = *key.first().ok_or(())?;
+            count += 1;
+        }
         Ok(())
     })
     .ok()?;
     let src = input.as_bytes();
+    if count == 0 {
+        return Some(Zval::Str(input.clone()));
+    }
     let keys = &keys[..count];
+    if !single_bytes {
+        return translate_prefixes(input, map, keys);
+    }
     // Small maps need only their keys on a miss. Validate the live rules
     // under one table borrow and fetch replacements only for actual hits.
     // A deleted bucket never contributes to a rule's ordinal.
@@ -3035,6 +3042,75 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
     )
 }
 
+// Most prefix maps have very few distinct leading bytes. Search the
+// original input before retaining any rules, even for long subjects.
+fn translate_prefixes(input: &ZStr, map: &ZArray, initials: &[u8]) -> Option<Zval> {
+    let mut distinct = [0; 3];
+    let mut count = 0;
+    for &byte in initials {
+        if distinct[..count].contains(&byte) {
+            continue;
+        }
+        if count == distinct.len() {
+            // The general translator already indexes dense maps by byte.
+            let index = byte_rule_index(initials);
+            return first_translation(input, |b| index[usize::from(b)] != 0)
+                .is_none()
+                .then(|| Zval::Str(input.clone()));
+        }
+        distinct[count] = byte;
+        count += 1;
+    }
+    let find = |bytes: &[u8]| match &distinct[..count] {
+        [a] => memchr::memchr(*a, bytes),
+        [a, b] => memchr::memchr2(*a, *b, bytes),
+        [a, b, c] => memchr::memchr3(*a, *b, *c, bytes),
+        _ => unreachable!(),
+    };
+    let Some(first) = find(input) else {
+        return Some(Zval::Str(input.clone()));
+    };
+    translate_prefix_hits(input, map, first, find)
+}
+
+#[inline(never)]
+fn translate_prefix_hits(
+    input: &ZStr,
+    map: &ZArray,
+    first: usize,
+    find: impl Fn(&[u8]) -> Option<usize> + Clone,
+) -> Option<Zval> {
+    let mut rules = smallvec::SmallVec::<[(ZStr, ZStr); 8]>::new();
+    map.for_each_entry(|key, value| {
+        let (Key::Str(key), Zval::Str(value)) = (key, value) else {
+            unreachable!()
+        };
+        if key.len() <= input.len() - first {
+            rules.push((key.clone(), value.clone()));
+        }
+    });
+    rules.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+    let rules = &rules;
+    let mut pos = first;
+    let mut hits = std::iter::from_fn(move || {
+        while pos < input.len() {
+            let start = pos;
+            let rest = &input[start..];
+            let hit = rules.iter().find(|(key, _)| rest.starts_with(key));
+            pos += hit.map_or(1, |(key, _)| key.len());
+            pos += find(&input[pos..]).unwrap_or(input.len() - pos);
+            if let Some((key, value)) = hit {
+                return Some((start, key.len(), value));
+            }
+        }
+        None
+    });
+    let Some(hit) = hits.next() else {
+        return Some(Zval::Str(input.clone()));
+    };
+    translate_hits(input, std::iter::once(hit).chain(hits))
+}
+
 fn byte_rule_index(keys: &[u8]) -> [u8; 256] {
     let mut table = [0u8; 256];
     for (i, &key) in keys.iter().enumerate() {
@@ -3073,17 +3149,17 @@ fn translate_multiple<const N: usize>(
     });
     let hits = std::iter::once(first)
         .chain(second..src.len())
-        .filter_map(|pos| values[index(src[pos])].as_ref().map(|v| (pos, v)));
+        .filter_map(|pos| values[index(src[pos])].as_ref().map(|v| (pos, 1, v)));
     translate_hits(src, hits)
 }
 
 fn translate_hits<'a>(
     src: &[u8],
-    hits: impl Iterator<Item = (usize, &'a ZStr)> + Clone,
+    hits: impl Iterator<Item = (usize, usize, &'a ZStr)> + Clone,
 ) -> Option<Zval> {
-    let len = hits
-        .clone()
-        .try_fold(src.len(), |len, (_, v)| (len - 1).checked_add(v.len()))?;
+    let len = hits.clone().try_fold(src.len(), |len, (_, width, v)| {
+        (len - width).checked_add(v.len())
+    })?;
     if !crate::mem::has_string_result_headroom(len) {
         return None;
     }
@@ -3092,27 +3168,23 @@ fn translate_hits<'a>(
     }
     let mut out = ZStr::with_capacity(len);
     let mut copied = 0;
-    for (pos, replacement) in hits {
+    for (pos, width, replacement) in hits {
         out.extend_from_slice(&src[copied..pos]);
         out.extend_from_slice(replacement);
-        copied = pos + 1;
+        copied = pos + width;
     }
     out.extend_from_slice(&src[copied..]);
     Some(Zval::Str(out))
 }
 
-/// A short, unchanged string can skip the builtin frame and rule snapshots.
+/// Plain string rules need no builtin frame or conversion callbacks.
 /// Bound the speculative scan even when the table contains deleted buckets.
 /// Leave empty inputs and the single-rule conversion to their dedicated paths.
 pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
     if input.is_empty() || map.len() < 2 || map.used() >= STRTR_LARGE_MAP {
         return None;
     }
-    if let Some(result) = translate_byte_keys(input, map) {
-        return Some(result);
-    }
-    visit_strtr_candidates(input, map, |_| Err(())).ok()?;
-    Some(Zval::Str(input.clone()))
+    translate_small_map(input, map)
 }
 
 fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
@@ -3136,7 +3208,7 @@ fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
 // string.c: php_strtr_array_ex. Match longest keys against the original
 // input. Convert only the selected replacement, once per occurrence.
 fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
-    if let Some(result) = translate_byte_keys(&input, map) {
+    if let Some(result) = translate_small_map(&input, map) {
         return result;
     }
     // Keep slot versions until a match needs conversion. Index by the
@@ -3282,34 +3354,36 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
         return Zval::Str(st.clone());
     }
     if n == 1 {
-        let mut matches = memchr::memchr_iter(from[0], st);
-        let Some(first) = matches.next() else {
-            return Zval::Str(st.clone());
-        };
-        let mut out = ZStr::from_slice(st);
-        let bytes = out.unique_bytes_mut();
-        bytes[first] = to[0];
-        for index in matches {
-            bytes[index] = to[0];
-        }
-        return Zval::Str(out);
+        return translate_single_byte(st, from[0], to[0]);
     }
-    // A repeated pair of alphabets can reuse its complete byte map. Cache
-    // only the paired prefix, since PHP ignores any excess on either side.
+    // Cache only the paired prefix. PHP ignores excess bytes on either side.
     if (16..=CACHED_ALPHABET).contains(&n) {
-        return LAST_TRANSLATION.with_borrow_mut(|entry| {
+        return Zval::Str(LAST_TRANSLATION.with_borrow_mut(|entry| {
             let from = &from[..n];
             let to = &to[..n];
-            if entry.len != n
-                || !cached_bytes_equal(&entry.from[..n], from)
-                || !cached_bytes_equal(&entry.to[..n], to)
-            {
+            if !entry.matches(from, to) {
                 entry.reset(from, to);
             }
             entry.translate(st)
-        });
+        }));
     }
     translate_uncached(st, from, to)
+}
+
+// Keep the search iterator out of the cached alphabet path. Even an
+// identity pair produces a fresh string when its source byte occurs.
+#[inline(never)]
+fn translate_single_byte(st: &ZStr, from: u8, to: u8) -> Zval {
+    let Some(first) = memchr::memchr(from, st) else {
+        return Zval::Str(st.clone());
+    };
+    let mut out = ZStr::from_slice(st);
+    let bytes = out.unique_bytes_mut();
+    bytes[first] = to;
+    for index in memchr::memchr_iter(from, &st[first + 1..]) {
+        bytes[first + 1 + index] = to;
+    }
+    Zval::Str(out)
 }
 
 // Keep the full table off the stack on a cache hit.
@@ -3367,6 +3441,24 @@ struct ShortTranslation {
 }
 
 impl Translation {
+    #[inline]
+    fn matches(&self, from: &[u8], to: &[u8]) -> bool {
+        let n = from.len();
+        if self.len != n {
+            return false;
+        }
+        // Both alphabets have the same paired length. Check their four
+        // ends together, with no dependent branch between comparisons.
+        if n <= 32 {
+            let equal = |saved: &[u8], bytes: &[u8]| {
+                (saved.first_chunk::<16>() == bytes.first_chunk::<16>())
+                    & (saved[n - 16..n] == bytes[n - 16..])
+            };
+            return equal(&self.from, from) & equal(&self.to, to);
+        }
+        cached_bytes_equal(&self.from[..n], from) && cached_bytes_equal(&self.to[..n], to)
+    }
+
     #[inline(never)]
     fn reset(&mut self, from: &[u8], to: &[u8]) {
         self.len = from.len();
@@ -3377,11 +3469,11 @@ impl Translation {
     }
 
     #[inline]
-    fn translate(&mut self, input: &ZStr) -> Zval {
+    fn translate(&mut self, input: &ZStr) -> ZStr {
         let bytes = input.as_bytes();
         let len = bytes.len();
         if !(4..=16).contains(&len) {
-            return translate_bytes(input, &self.map);
+            return translate_mapped(input, &self.map);
         }
         // Both ways have the same width. Load the overlapping ends once
         // and compare the resulting exact key against either candidate.
@@ -3401,11 +3493,11 @@ impl Translation {
             Some(hit) => hit,
             None => Self::remember(entries, bytes, key, &self.map),
         };
-        Zval::Str(if entry.changed {
+        if entry.changed {
             ZStr::from_slice(&entry.output[..len])
         } else {
             input.clone()
-        })
+        }
     }
 
     #[inline(never)]
@@ -3453,7 +3545,7 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 /// harmless because both groups read the original input. Only copy the
 /// non-overlapping suffix, and keep the original owner on an identity map.
 #[inline]
-fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> Zval {
+fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     let first = bytes.first_chunk::<N>().unwrap();
     let last = bytes.last_chunk::<N>().unwrap();
@@ -3461,16 +3553,16 @@ fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> Zval {
     let left = first.map(translate);
     let right = last.map(translate);
     if (left == *first) & (right == *last) {
-        return Zval::Str(input.clone());
+        return input.clone();
     }
-    Zval::Str(ZStr::concat_bytes(
-        &left,
-        &right[2 * N - bytes.len()..],
-        false,
-    ))
+    ZStr::concat_bytes(&left, &right[2 * N - bytes.len()..], false)
 }
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
+    Zval::Str(translate_mapped(input, map))
+}
+
+fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     match bytes.len() {
         4..=8 => return translate_short::<4>(input, map),
@@ -3487,9 +3579,9 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     {
         Some(i) => i * 4,
         None if tail.iter().any(|&b| translate(b) != b) => blocks.len() * 4,
-        None => return Zval::Str(input.clone()),
+        None => return input.clone(),
     };
-    Zval::Str(ZStr::from_mapped_bytes(bytes, prefix, map))
+    ZStr::from_mapped_bytes(bytes, prefix, map)
 }
 
 fn replace_substring(sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>) -> Zval {

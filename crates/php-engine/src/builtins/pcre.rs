@@ -399,21 +399,12 @@ fn subject_word(subject: &[u8]) -> u64 {
         }
         _ => {
             let [first, last] = subject_ends(subject);
-            let ends = first ^ last.rotate_left(29);
-            if subject.len() <= 16 {
-                return ends;
-            }
+            // Sample both ends and the middle without length-specific
+            // branches. These words cover every byte through length 24.
+            // A hit still verifies the complete saved subject.
             let middle = (subject.len() - 8) / 2;
             let word = u64::from_le_bytes(*subject[middle..].first_chunk().unwrap());
-            let key = ends ^ word.rotate_left(43);
-            // Three words leave gaps for subjects longer than 24 bytes.
-            // Sample both inner edges as well, covering every byte up to
-            // 40 bytes without walking longer inputs.
-            if subject.len() <= 24 {
-                return key;
-            }
-            let [left, right] = subject_ends(&subject[8..subject.len() - 8]);
-            key ^ left.rotate_left(13) ^ right.rotate_left(53)
+            first ^ last.rotate_left(29) ^ word.rotate_left(43)
         }
     }
 }
