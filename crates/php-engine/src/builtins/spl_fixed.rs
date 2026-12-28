@@ -463,7 +463,7 @@ fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     let it = vm.instantiate_raw(&ce);
     super::spl_array::with_data(&it, |d| {
-        d.storage = ArrayHandle::new(ZArray::from_owned_list(elems.into_values()))
+        d.init_array(ZArray::from_owned_list(elems.into_values()));
     });
     Zval::Obj(it)
 }

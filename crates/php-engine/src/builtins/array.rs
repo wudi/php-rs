@@ -999,7 +999,6 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
     let Zval::Arr(a) = input else {
         return Zval::new_arr();
     };
-    let out = ZArray::new();
     #[cfg(not(target_os = "wasi"))]
     if mode != 1
         && mode != 2
@@ -1009,9 +1008,56 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         && a.has_only_scalars()
         && let Some(callback) = vm.closure_callback(&cb, |_| false)
     {
-        return filter_packed(vm, &a, &callback.invoker(), 0, out);
+        let invoker = callback.invoker();
+        // With just the frame and our local owning this scalar list, no
+        // native container or reference can change its buckets in place.
+        if ArrayHandle::strong_count(&a) == 2
+            && a.is_list()
+            && a.ip() == 0
+            && a.next_index() == a.len() as i64
+            && let Some(Zval::Arr(input)) = vm.frame().args.copy_value(0)
+            && ArrayHandle::ptr_eq(&input, &a)
+        {
+            drop(input);
+            return filter_list(vm, a, &invoker);
+        }
+        return filter_packed(vm, &a, &invoker, 0, ZArray::new());
     }
-    filter_general(vm, &a, &cb, mode, out)
+    filter_general(vm, &a, &cb, mode, ZArray::new())
+}
+
+/// Defer copying a dense prefix until the first rejected element. An
+/// all-accepted list already has the result's cursor and append index.
+#[cfg(not(target_os = "wasi"))]
+fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
+    let len = a.len();
+    let read = |i| {
+        a.query_entry_at(i, |_, v| crate::kernel::vec::clone_slot(v))
+            .expect("dense temporary list")
+    };
+    for pos in 0..len {
+        let Some(result) = invoker.invoke(vm, [read(pos)]) else {
+            return Zval::Null;
+        };
+        let Some(keep) = filter_result(vm, &result) else {
+            return Zval::Null;
+        };
+        if !keep {
+            drop(result);
+            let out = ZArray::from_exact_values((0..pos).map(read));
+            return if pos + 1 == len {
+                Zval::arr(out)
+            } else {
+                filter_packed(vm, &a, invoker, pos + 1, out)
+            };
+        }
+    }
+    // A callback may have retained the frame arguments in a backtrace.
+    if ArrayHandle::strong_count(&a) == 2 {
+        Zval::Arr(a)
+    } else {
+        Zval::arr(ZArray::from_exact_values((0..len).map(read)))
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -2556,19 +2602,28 @@ fn sort_integer_keys(a: &mut ZArray, reverse: bool) -> bool {
         a.make_hash();
         a.compact();
     } else {
-        let mut entries = a.map_entries_owned(|key, value| (key.clone(), value.clone()));
+        // Capture the original mixed buffer identity before taking its
+        // entries. Integer comparisons cannot reenter PHP, so we can move
+        // the values through the sort without retaining a second owner.
+        let mut out = ZArray::from_unique_str_keys(a.len(), []);
+        let next = a.next_index();
+        out.inherit_rebuilt_identity(a, true);
+        // take_entries reserves by physical size. Avoid a temporary
+        // allocation for every deleted bucket in a sparse table.
+        let mut entries = if a.len() == a.used() {
+            a.take_entries()
+        } else {
+            a.map_entries_owned(|key, value| (key.clone(), value.clone()))
+        };
         entries.sort_by_key(|(key, _)| {
             let Key::Int(i) = key else { unreachable!() };
             if reverse { !*i } else { *i }
         });
-        let mut out = ZArray::from_unique_str_keys(entries.len(), []);
         for (key, value) in entries {
             out.set(key, value);
         }
-        // A key-preserving sort retains the append index even if the
-        // highest integer key was deleted before the sort.
-        out.set_next_free(a.next_index());
-        out.inherit_rebuilt_identity(a, true);
+        // A deleted high key may still determine the append index.
+        out.set_next_free(next);
         *a = out;
     }
     a.set_ip(0);

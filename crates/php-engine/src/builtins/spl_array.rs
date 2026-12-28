@@ -22,12 +22,17 @@ const SPL_ARRAY_CLONE_MASK: i64 = 0x0100_FFFF;
 
 const DEFAULT_ITERATOR: &str = "ArrayIterator";
 
+/// `intern->array` owns exactly one backing value. A fresh object can
+/// defer allocating its empty table until a caller needs its identity.
+#[derive(Clone)]
+enum Backing {
+    Empty,
+    Array(ArrayHandle),
+    Object(ZObj),
+}
+
 pub struct SplArrayData {
-    pub(crate) storage: ArrayHandle,
-    /// `intern->array` when it holds an object: with `SPL_ARRAY_USE_OTHER` the
-    /// store is that ArrayObject's, otherwise the object's property table is
-    /// the store (`SPL_ARRAY_IS_SELF` means this object itself).
-    back: Option<ZObj>,
+    backing: Backing,
     flags: i64,
     iterator_class: Option<Rc<str>>,
     cursor: Cursor,
@@ -36,17 +41,37 @@ pub struct SplArrayData {
 }
 
 impl SplArrayData {
-    /// Direct array access under the native data borrow cannot run PHP.
-    /// Object and shared backing stores must be resolved after releasing it.
+    pub(super) fn init_array(&mut self, array: ZArray) {
+        self.backing = Backing::Array(ArrayHandle::new(array));
+    }
+
+    fn materialize(&mut self) -> &Backing {
+        if matches!(self.backing, Backing::Empty) && self.flags & SPL_ARRAY_IS_SELF == 0 {
+            self.init_array(ZArray::new());
+        }
+        &self.backing
+    }
+
     fn direct_array(&self) -> Option<&ZArray> {
-        (self.back.is_none() && self.flags & SPL_ARRAY_IS_SELF == 0).then_some(&self.storage)
+        match &self.backing {
+            Backing::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn backing_object(&self) -> Option<&ZObj> {
+        match &self.backing {
+            Backing::Object(o) => Some(o),
+            _ => None,
+        }
     }
 
     /// `spl_array_get_gc`: the backing store is the only collectable value.
     pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
-        match &self.back {
-            Some(o) => f(&Zval::Obj(o.clone())),
-            None => f(&Zval::Arr(self.storage.clone())),
+        match &self.backing {
+            Backing::Empty => {}
+            Backing::Array(a) => f(&Zval::Arr(a.clone())),
+            Backing::Object(o) => f(&Zval::Obj(o.clone())),
         }
     }
 
@@ -57,8 +82,7 @@ impl SplArrayData {
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(SplArrayData {
-        storage: ArrayHandle::new(ZArray::new()),
-        back: None,
+        backing: Backing::Empty,
         flags: 0,
         iterator_class: None,
         cursor: Cursor::default(),
@@ -95,29 +119,35 @@ fn sorting_error(vm: &mut Vm) {
 
 /// Where `spl_array_get_hash_table` points.
 enum Store {
-    /// an array owned by that object's `storage` field
+    /// an array owned by that object
     Arr(ZObj, ArrayHandle),
     /// the object's property table
     Obj(ZObj),
 }
 
 fn store(o: &ZObj) -> Store {
-    let Some((storage, back, flags)) =
-        with_data(o, |d| (d.storage.clone(), d.back.clone(), d.flags))
-    else {
-        return Store::Arr(o.clone(), ArrayHandle::new(ZArray::new()));
-    };
-    if flags & SPL_ARRAY_IS_SELF != 0 {
-        return Store::Obj(o.clone());
-    }
-    match back {
-        None => Store::Arr(o.clone(), storage),
-        Some(b) if flags & SPL_ARRAY_USE_OTHER != 0 => store(&b),
-        // `spl_array_get_hash_table_ptr` initializes a lazy object store and
-        // then reads *that* object's properties; for an initialized proxy that
-        // is its real instance. `init_store()` did the Vm-requiring part, so
-        // the unwrap here is enough.
-        Some(b) => Store::Obj(super::lazy::unwrap_instance(b)),
+    // A chain of cloned iterators can be arbitrarily deep. Release each
+    // native borrow before following the next owner's live backing store.
+    let mut current;
+    let mut owner = o;
+    loop {
+        let Some((backing, flags)) = with_data(owner, |d| (d.materialize().clone(), d.flags))
+        else {
+            return Store::Arr(owner.clone(), ArrayHandle::new(ZArray::new()));
+        };
+        if flags & SPL_ARRAY_IS_SELF != 0 {
+            return Store::Obj(owner.clone());
+        }
+        match backing {
+            Backing::Empty => unreachable!("a direct table was materialized"),
+            Backing::Array(a) => return Store::Arr(owner.clone(), a),
+            Backing::Object(b) if flags & SPL_ARRAY_USE_OTHER != 0 => {
+                current = b;
+                owner = &current;
+            }
+            // init_store already initialized a lazy property table.
+            Backing::Object(b) => return Store::Obj(super::lazy::unwrap_instance(b)),
+        }
     }
 }
 
@@ -125,7 +155,7 @@ fn store(o: &ZObj) -> Store {
 /// properties are read, so an uninitialized lazy proxy is initialized here
 /// (the only part of the store lookup that needs the `Vm`).
 pub(crate) fn init_store(vm: &mut Vm, o: &ZObj) {
-    let Some(back) = with_data(o, |d| d.back.clone()).flatten() else {
+    let Some(back) = with_data(o, |d| d.backing_object().cloned()).flatten() else {
         return;
     };
     if super::lazy::must_init(&back) {
@@ -236,9 +266,10 @@ pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
 
 /// `intern->array` as a zval, unresolved (used by `__debugInfo`/`__serialize`).
 fn back_zval(o: &ZObj) -> Zval {
-    with_data(o, |d| match &d.back {
-        Some(b) => Zval::Obj(b.clone()),
-        None => Zval::Arr(d.storage.native_alias()),
+    with_data(o, |d| match d.materialize() {
+        Backing::Empty => Zval::Null,
+        Backing::Object(b) => Zval::Obj(b.clone()),
+        Backing::Array(a) => Zval::Arr(a.native_alias()),
     })
     .unwrap_or(Zval::Null)
 }
@@ -481,8 +512,7 @@ pub(crate) fn store_push(o: &ZObj, v: Zval) {
     }
 }
 
-/// The entries a sort reorders: the resolved store (which is the backing
-/// object's property table when one is used), not `storage` alone.
+/// Sort the resolved store, including a backing object's property table.
 fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
     match store(o) {
         Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
@@ -500,11 +530,8 @@ fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
             if sorted.len() > 1 {
                 sorted.make_hash();
             }
-            let mut pending = Some(ArrayHandle::new(sorted));
-            let old = with_data(&owner, |d| {
-                std::mem::replace(&mut d.storage, pending.take().unwrap())
-            });
-            drop(old);
+            let mut pending = Backing::Array(ArrayHandle::new(sorted));
+            with_data(&owner, |d| std::mem::swap(&mut d.backing, &mut pending));
         }
         Store::Obj(obj) => write_back(&obj, &entries),
     }
@@ -631,7 +658,7 @@ fn fetch_view(
     advance: bool,
     need_key: bool,
 ) -> Option<(usize, Option<(Zval, Zval)>)> {
-    let owner = view.back.as_ref()?;
+    let owner = view.backing_object()?;
     if view.flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
         || owner.gc_idx.get() == 0
         || ZObj::ptr_eq(o, owner)
@@ -959,31 +986,22 @@ pub(crate) fn overrides(o: &ZObj, name: &[u8]) -> bool {
 /// `spl_array_object_clone`: flags and the iterator class carry over. An
 /// ArrayObject duplicates its store; an ArrayIterator shares the original's.
 pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
-    let (storage, back, flags, iter) = with_data(o, |d| {
-        (
-            d.storage.clone(),
-            d.back.clone(),
-            d.flags,
-            d.iterator_class.clone(),
-        )
+    let (mut flags, iter) = with_data(o, |d| {
+        (d.flags & SPL_ARRAY_CLONE_MASK, d.iterator_class.clone())
     })?;
-    let flags = flags & SPL_ARRAY_CLONE_MASK;
-    let (storage, back) = if flags & SPL_ARRAY_IS_SELF != 0 {
-        (ArrayHandle::new(ZArray::new()), None)
+    let backing = if flags & SPL_ARRAY_IS_SELF != 0 {
+        Backing::Empty
     } else if o.ce().is_subclass_of_name(b"arrayobject") {
-        (ArrayHandle::new((*store_array(o)).clone()), None)
+        Backing::Array(ArrayHandle::new(store_copy(o)))
     } else {
-        (storage, Some(back.unwrap_or_else(|| o.clone())))
+        // spl_array_object_new_ex keeps the original iterator itself.
+        // Reconstructing it must redirect the clone and release the old table.
+        flags |= SPL_ARRAY_USE_OTHER;
+        Backing::Object(o.clone())
     };
-    let use_other = back.is_some();
     Some(Extra::Native(Box::new(SplArrayData {
-        storage,
-        back,
-        flags: if use_other {
-            flags | SPL_ARRAY_USE_OTHER
-        } else {
-            flags
-        },
+        backing,
+        flags,
         iterator_class: iter,
         cursor: Cursor::default(),
         sorting: 0,
@@ -1200,7 +1218,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
         return;
     }
     let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
-    let (storage, back) = match array {
+    let mut backing = match array {
         Zval::Arr(a) => {
             // The dereferenced argument is our temporary owner. PHP reuses
             // only an otherwise unique argument table; shared input is duped.
@@ -1215,7 +1233,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
                 }
                 ArrayHandle::new(copy)
             };
-            (storage, None)
+            Backing::Array(storage)
         }
         Zval::Obj(src) => {
             let (file, line) = vm.current_location();
@@ -1234,17 +1252,16 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
             if vm.exception.is_some() || vm.bailout || vm.is_exiting() {
                 return;
             }
-            let empty = ArrayHandle::new(ZArray::new());
             if is_spl_array(&src) {
                 if just_array {
                     ar_flags = with_data(&src, |d| d.flags).unwrap_or(0) & !SPL_ARRAY_INT_MASK;
                 }
                 if ZObj::ptr_eq(o, &src) {
                     ar_flags |= SPL_ARRAY_IS_SELF;
-                    (empty, None)
+                    Backing::Empty
                 } else {
                     ar_flags |= SPL_ARRAY_USE_OTHER;
-                    (empty, Some(src))
+                    Backing::Object(src)
                 }
             } else if overloaded_props(&src) {
                 vm.throw_error(
@@ -1263,23 +1280,17 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: Zval, flags: i64, just_array: bool) {
                 );
                 return;
             } else {
-                (empty, Some(src))
+                Backing::Object(src)
             }
         }
         _ => return,
     };
-    let mut pending = Some((storage, back));
-    let old = with_data(o, |d| {
-        let (storage, back) = pending.take().unwrap();
-        let old = (
-            std::mem::replace(&mut d.storage, storage),
-            std::mem::replace(&mut d.back, back),
-        );
+    // Release the displaced owner after the native data borrow ends.
+    with_data(o, |d| {
+        std::mem::swap(&mut d.backing, &mut backing);
         d.cursor.reset_store();
         d.flags = (d.flags & !(SPL_ARRAY_IS_SELF | SPL_ARRAY_USE_OTHER)) | ar_flags;
-        old
     });
-    drop(old);
 }
 
 fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1669,8 +1680,7 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if flags & SPL_ARRAY_IS_SELF != 0 {
             with_data(&o, |d| {
                 d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
-                d.storage = ArrayHandle::new(ZArray::new());
-                d.back = None;
+                d.backing = Backing::Empty;
                 d.cursor.reset_store();
             });
         } else {
@@ -1774,8 +1784,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     });
     if flags & SPL_ARRAY_IS_SELF != 0 {
         with_data(&o, |d| {
-            d.storage = ArrayHandle::new(ZArray::new());
-            d.back = None;
+            d.backing = Backing::Empty;
             d.cursor.reset_store();
         });
     } else {
@@ -1833,7 +1842,7 @@ fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // spl_array_object_new_ex(ce, this, 0): the iterator shares this store
     // and keeps the clone-mask flags
     with_data(&iter, |d| {
-        d.back = Some(o.clone());
+        d.backing = Backing::Object(o.clone());
         d.flags |= SPL_ARRAY_USE_OTHER | flags & SPL_ARRAY_CLONE_MASK;
     });
     Zval::Obj(iter)
