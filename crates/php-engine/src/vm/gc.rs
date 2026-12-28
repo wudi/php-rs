@@ -71,7 +71,7 @@ enum PlainPass {
 
 impl GcScratch {
     /// The plain walk discovered a mixed graph or a white destructor.
-    /// Keep the original slots (including holes) and root marks. Only
+    /// Keep the compacted root order and root marks. Only
     /// children discovered speculatively must lose their marks and holds.
     /// Their indices are disjoint from the root prefix, so they cannot
     /// change a root's count. Seed each trial node while its owner is hot.
@@ -1680,49 +1680,22 @@ impl Collector {
     }
 }
 
-/// Two-finger compaction (`gc_compact`) of the roots that scanned white.
-/// `keys` is the buffer in slot order, including the unused holes removal
-/// left behind; black roots are holes too. The result is the buffer PHP walks
-/// when it calls destructors.
-fn compact_white_roots(buf: &mut Vec<Option<Key>>, c: &Collector) -> Vec<Key> {
-    // Keep the unused index zero from the original root buffer.
-    let mut whites = 0;
-    for slot in &mut *buf {
-        if slot.is_some_and(|k| c.get(k).is_some_and(|n| n.color == Color::White)) {
-            whites += 1;
+/// `gc_compact` fills each hole with the last remaining occupied slot.
+/// Consume from both ends so neither pass needs a rewritten slot table.
+/// Object-only buffers close holes before marking, then remove black roots
+/// from that dense order to determine destructor and handle order.
+fn compact_roots<T>(
+    mut slots: impl DoubleEndedIterator<Item = T>,
+    keep: impl Fn(&T) -> bool,
+) -> impl Iterator<Item = T> {
+    std::iter::from_fn(move || {
+        let slot = slots.next()?;
+        if keep(&slot) {
+            Some(slot)
         } else {
-            *slot = None;
+            slots.rfind(&keep)
         }
-    }
-    let first_unused = buf.len();
-    if whites > 0 && whites + 1 != first_unused {
-        // `end = GC_IDX2PTR(num_roots)`: stop once `scan` enters the
-        // compacted prefix
-        let end = whites as isize;
-        let mut free = 1isize;
-        let mut scan = first_unused as isize - 1;
-        while free < scan {
-            while (free as usize) < buf.len() && buf[free as usize].is_some() {
-                free += 1;
-            }
-            while scan > 0 && buf[scan as usize].is_none() {
-                scan -= 1;
-            }
-            if scan > free {
-                buf[free as usize] = buf[scan as usize].take();
-                free += 1;
-                scan -= 1;
-                if scan <= end {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    let out = buf.iter().flatten().copied().collect();
-    buf.clear();
-    out
+    })
 }
 
 fn needs_dtor(o: &ZObject) -> bool {
@@ -1819,9 +1792,8 @@ impl GcScratch {
         roots.clear();
         let refs = &mut self.refs;
         refs.clear();
-        // slot order, holes included: `gc_compact` needs them to decide
-        // which end of the buffer a white root moves to. Index zero
-        // is reserved for the sentinel used by gc_compact.
+        // Carry, reference and WeakMap roots use the ordered scan. Keep
+        // their original positions until conditional edges have been resolved.
         let slots = &mut self.slots;
         slots.clear();
         let mut root_count = 0;
@@ -1850,8 +1822,7 @@ impl GcScratch {
             return 0;
         }
         graph.reserve(live);
-        slots.reserve(buffered.len() + 1);
-        slots.insert(0, None);
+        slots.reserve(buffered.len());
         roots.reserve(live);
         for r in buffered.drain(..) {
             match r {
@@ -1918,7 +1889,6 @@ impl Vm<'_> {
         };
         let roots = &mut scratch.roots;
         let refs = &mut scratch.refs;
-        let slots = &mut scratch.slots;
         drop(carry);
         // Root discovery precedes all edge discovery, so the roots
         // occupy a contiguous prefix even when slots contain holes.
@@ -1926,7 +1896,7 @@ impl Vm<'_> {
         if root_count == 0 {
             roots.clear();
             refs.clear();
-            slots.clear();
+            scratch.slots.clear();
             return (0, root_count, None);
         }
         set_flag(GC_FLAG_COLLECTING, true);
@@ -1976,7 +1946,16 @@ impl Vm<'_> {
         // `gc_collect_roots`: black roots come out of the buffer and
         // `gc_compact` slides the white ones into the holes from the end, so
         // destructor order is not insertion order.
-        let mut starts = compact_white_roots(slots, &c);
+        let white = |k| c.get(k).is_some_and(|node| node.color == Color::White);
+        let mut starts: Vec<Key> = if scratch.slots.is_empty() {
+            // The plain walk already closed the holes before transferring
+            // the dense root prefix. No additional slot table is needed.
+            compact_roots(0..root_count, |&k| white(k)).collect()
+        } else {
+            compact_roots(scratch.slots.drain(..), |slot| slot.is_some_and(white))
+                .flatten()
+                .collect()
+        };
         for k in &c.extra {
             if *k >= root_count && c.get(*k).is_some_and(|n| n.color == Color::White) {
                 starts.push(*k);
@@ -2305,7 +2284,6 @@ impl Vm<'_> {
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
         let newly_found = &mut scratch.fast_newly_found;
-        let slots = &mut scratch.slots;
 
         objs.clear();
         nodes.clear();
@@ -2317,22 +2295,18 @@ impl Vm<'_> {
         release_order.clear();
         rel_stack.clear();
         newly_found.clear();
-        slots.clear();
 
         objs.reserve(live);
         nodes.reserve(live);
-        slots.reserve(buffered.len() + 1);
-        slots.push(None); // index 0 sentinel for gc_compact
 
-        // Roots occupy a dense prefix in original buffer order.
+        // Roots occupy a dense prefix in compacted buffer order.
+        debug_assert!(scratch.slots.is_empty());
         let mut root_count = 0usize;
-        for entry in buffered.drain(..) {
+        for entry in compact_roots(buffered.drain(..), |r| matches!(r, Root::Obj(_))) {
             let Root::Obj(weak) = entry else {
-                slots.push(None);
                 continue;
             };
             let Some(rc) = weak.upgrade() else {
-                slots.push(None);
                 continue;
             };
             let existing = rc.gc_mark.get();
@@ -2349,9 +2323,6 @@ impl Vm<'_> {
                     edge_len: 0,
                 });
                 objs.push(Some(rc));
-                slots.push(Some(k));
-            } else {
-                slots.push(Some(existing as usize));
             }
         }
         // Return the backing allocation of `buffered` to the root buffer.
@@ -2364,7 +2335,6 @@ impl Vm<'_> {
             });
         }
         if root_count == 0 {
-            slots.clear();
             return PlainPass::Collected(0, 0);
         }
 
@@ -2505,8 +2475,7 @@ impl Vm<'_> {
             }
         }
 
-        // Check if any white object needs a destructor BEFORE mutating `slots`
-        // for compaction, so fallback preserves the exact root-buffer holes.
+        // The mixed pass runs destructors in compacted white-root order.
         let has_dtor = any_dtor
             && nodes.iter().enumerate().any(|(k, node)| {
                 node.color == Color::White && needs_dtor(objs[k].as_ref().unwrap())
@@ -2515,45 +2484,10 @@ impl Vm<'_> {
             return PlainPass::Mixed(root_count);
         }
 
-        // Phase 3: two-finger compaction of white roots.
-        let mut whites = 0usize;
-        for slot in &mut *slots {
-            if let Some(k) = *slot
-                && nodes[k].color == Color::White
-            {
-                whites += 1;
-            } else {
-                *slot = None;
-            }
-        }
-        let first_unused = slots.len();
-        if whites > 0 && whites + 1 != first_unused {
-            let end = whites as isize;
-            let mut free = 1isize;
-            let mut scan = first_unused as isize - 1;
-            while free < scan {
-                while (free as usize) < slots.len() && slots[free as usize].is_some() {
-                    free += 1;
-                }
-                while scan > 0 && slots[scan as usize].is_none() {
-                    scan -= 1;
-                }
-                if scan > free {
-                    slots[free as usize] = slots[scan as usize].take();
-                    free += 1;
-                    scan -= 1;
-                    if scan <= end {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        for slot in slots.iter().flatten() {
-            starts.push(*slot as u32);
-        }
-        slots.clear();
+        // Phase 3: use the same compaction order as the mixed pass.
+        starts.extend(
+            compact_roots(0..root_count, |&k| nodes[k].color == Color::White).map(|k| k as u32),
+        );
 
         // Phase 4: collect_white.
         for &start in starts.iter() {
@@ -2952,16 +2886,26 @@ mod request_reset_tests {
     }
 
     #[test]
-    fn mixed_pass_transfers_only_roots_and_preserves_compaction_holes() {
+    fn compact_holes_before_removing_live_roots() {
+        // Root 0 is live. The last white root fills the hole first,
+        // then root 2 replaces root 0 in the second compaction.
+        let slots = [Some(0), None, Some(2), Some(3)];
+        let marked: Vec<_> = compact_roots(slots.into_iter(), Option::is_some)
+            .flatten()
+            .collect();
+        assert_eq!(marked, [0, 3, 2]);
+        let white: Vec<_> = compact_roots(marked.into_iter(), |&k| k != 0).collect();
+        assert_eq!(white, [2, 3]);
+    }
+
+    #[test]
+    fn mixed_pass_transfers_only_roots_in_compacted_order() {
         let _request = crate::RequestGuard::begin();
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
         let a = ZObj::new(ce.clone(), vec![], Extra::None);
         let b = ZObj::new(ce.clone(), vec![], Extra::None);
         let child = ZObj::new(ce, vec![], Extra::None);
         let mut scratch = GcScratch::default();
-        scratch
-            .slots
-            .extend([None, None, Some(0), None, Some(1), None]);
         a.gc_idx.set(2);
         b.gc_idx.set(4);
         for (key, object) in [&a, &b, &child].into_iter().enumerate() {
@@ -2977,7 +2921,6 @@ mod request_reset_tests {
                 .flatten()
                 .all(|node| node.rc == 1 && node.kind == NodeKind::Obj)
         );
-        assert_eq!(scratch.slots, [None, None, Some(0), None, Some(1), None]);
         assert!(scratch.fast_objs.is_empty());
         assert_eq!(scratch.roots.len(), 2);
         assert!(KernelRc::ptr_eq(scratch.roots[0].as_ref().unwrap(), a.rc()));

@@ -279,6 +279,26 @@ impl Default for ObjectProps {
     }
 }
 
+/// Keep the ordinary slot copy in the filling loop. Only a reference can
+/// require a different value or bookkeeping for a shared type source.
+#[inline(always)]
+fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
+    if SEPARATE
+        && let Zval::Ref(reference) = value
+        && reference.refcount() == 1
+    {
+        return copy_sole_reference(reference);
+    }
+    ZObj::mark_shared_source(value);
+    clone_slot(value)
+}
+
+#[cold]
+#[inline(never)]
+fn copy_sole_reference(reference: &ZRef) -> Zval {
+    clone_default_slot(&reference.borrow())
+}
+
 impl ObjectProps {
     #[inline(always)]
     pub(crate) fn empty() -> Self {
@@ -297,27 +317,24 @@ impl ObjectProps {
 
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
-        Self::map_slice(slice, clone_default_slot)
+        Self::map_slice(slice, copy_property::<false>)
     }
 
     #[inline]
     pub(crate) fn from_defaults(ce: &ClassEntry) -> Self {
-        let defaults = ce.defaults.borrow();
-        if !ce.defaults_ready.get() {
-            return Self::from_slice(&defaults);
+        // Uniform tables have one implicit default per declaration. Once
+        // initialized, neither the values nor the length require a borrow.
+        let kind = ce.default_kind.get();
+        if kind != DefaultKind::General && ce.defaults_ready.get() {
+            let slots = 0..ce.slots.len();
+            return if kind == DefaultKind::Undef {
+                Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Undef)))
+            } else {
+                Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Null)))
+            };
         }
-        let len = defaults.len();
-        match ce.default_kind.get() {
-            DefaultKind::Undef => {
-                Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Undef)))
-            }
-            DefaultKind::Null => {
-                Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)))
-            }
-            // A cached class can evaluate different defaults in a later
-            // request. Retain each current owner in the same pass as the copy.
-            DefaultKind::General => Self::from_slice(&defaults),
-        }
+        // Cached classes can evaluate different defaults in a later request.
+        Self::from_slice(&ce.defaults.borrow())
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -1249,19 +1266,7 @@ impl ZObj {
     /// Other slots can acquire their owners directly, including objects.
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(|value| {
-            if let Zval::Ref(reference) = value
-                && reference.refcount() == 1
-            {
-                return clone_default_slot(&reference.borrow());
-            }
-            // Keep object retains inline. The default copier handles strings
-            // and arrays directly and marks any retained reference source.
-            if let Zval::Obj(object) = value {
-                return Zval::Obj(object.clone());
-            }
-            clone_default_slot(value)
-        });
+        let props = self.props.borrow().map_values(copy_property::<true>);
         Self::allocate(self.ce.clone(), props, extra)
     }
 
