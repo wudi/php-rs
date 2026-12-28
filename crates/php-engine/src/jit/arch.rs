@@ -16,6 +16,17 @@ pub(super) enum Target {
 }
 
 impl Assembler {
+    /// Finish a call-free send sequence before setting up ARG0 and ARG5.
+    /// AArch64 already holds the target and receiver in their final registers.
+    pub(super) fn finish_sends(&mut self, live_receiver: bool) {
+        if MJ_SEND_ENTRY != CALL_TMP {
+            self.mov(CALL_TMP, MJ_SEND_ENTRY);
+        }
+        if live_receiver && MJ_SEND_THIS != ARG2 {
+            self.mov(ARG2, MJ_SEND_THIS);
+        }
+    }
+
     /// Extract a field, materializing the mask only if it cannot be encoded.
     pub(super) fn and_mask(&mut self, dst: Reg, src: Reg, mask: u64, scratch: Reg) {
         debug_assert_ne!(src, scratch);
@@ -134,6 +145,8 @@ mod target {
     pub(crate) const MJ_SCR4: Reg = Reg::X13;
     pub(crate) const MJ_SCR5: Reg = Reg::X14;
     pub(crate) const MJ_SEND_SLOTS: Reg = MJ_SCR0;
+    pub(crate) const MJ_SEND_ENTRY: Reg = CALL_TMP;
+    pub(crate) const MJ_SEND_THIS: Reg = ARG2;
     pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
 
     #[inline]
@@ -228,6 +241,10 @@ mod target {
     // Inline sends load the value into RAX:RDX. RSI is already the
     // destination for the child slot base in the native call ABI.
     pub(crate) const MJ_SEND_SLOTS: Reg = ARG1;
+    // R11 and RDX are scratch during a send. Borrow two argument registers
+    // until the last value is in place, then install the final ABI arguments.
+    pub(crate) const MJ_SEND_ENTRY: Reg = ARG5;
+    pub(crate) const MJ_SEND_THIS: Reg = ARG0;
     pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
 
     /// After `call` (-8) + 6 pushes (`rbp, rbx, r12..r15` = -48), `rsp % 16 == 8`.
@@ -258,6 +275,66 @@ mod tests {
             assert!(!live[..index].contains(reg));
             assert!(![MJ_SCR3, MJ_SCR4, MJ_SCR5].contains(reg));
         }
+    }
+
+    #[test]
+    fn direct_call_registers_survive_inline_sends() {
+        for reg in [MJ_SEND_ENTRY, MJ_SEND_THIS] {
+            assert!(
+                ![
+                    MJ_SEND_SLOTS,
+                    RET0,
+                    RET1,
+                    MJ_SCR0,
+                    MJ_SCR1,
+                    MJ_SCR2,
+                    MJ_SCR3,
+                    MJ_SCR4,
+                    MJ_SCR5
+                ]
+                .contains(&reg)
+            );
+        }
+        assert_ne!(MJ_SEND_ENTRY, MJ_SEND_THIS);
+        assert_ne!(MJ_SEND_THIS, CALL_TMP);
+        assert!(![MJ_SCR1, MJ_SCR2, MJ_SCR3].contains(&RET0));
+    }
+
+    #[test]
+    fn send_handoff_preserves_target_and_receiver_until_the_call() {
+        extern "C" fn callee(
+            vm: u64,
+            slots: u64,
+            this: u64,
+            timeout: u64,
+            info: u64,
+            out: u64,
+        ) -> u64 {
+            vm + 10 * slots + 100 * this + 1000 * timeout + 10000 * info + 100000 * out
+        }
+        let frame = align_frame_size(MJ_SAVE_BYTES + 16);
+        let mut a = Assembler::new();
+        a.emit_func_prologue(frame);
+        a.mov_imm64(MJ_SEND_ENTRY, callee as *const () as usize as u64);
+        a.mov_imm64(MJ_SEND_THIS, 3);
+        for reg in [
+            RET0, RET1, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
+        ] {
+            a.mov_imm64(reg, 0);
+        }
+        a.mov_imm64(MJ_SEND_SLOTS, 2);
+        a.mov(ARG1, MJ_SEND_SLOTS);
+        a.finish_sends(true);
+        a.mov_imm64(ARG0, 1);
+        a.mov_imm64(ARG3, 4);
+        a.mov_imm64(ARG4, 5);
+        a.mov_imm64(ARG5, 6);
+        a.blr(CALL_TMP);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: The generated wrapper has no inputs and calls the six-word C ABI.
+        let call: extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(call(), 654321);
     }
 
     #[test]
