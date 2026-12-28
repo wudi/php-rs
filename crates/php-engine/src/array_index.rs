@@ -79,6 +79,11 @@ impl HashIndex {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn slab_heap(&self) -> Option<crate::kernel::vec::IndexHeap> {
+        self.slots.slab_heap()
+    }
+
     pub(super) fn slot_count(&self) -> usize {
         self.slots.len()
     }

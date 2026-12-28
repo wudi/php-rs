@@ -3,7 +3,8 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::ops::Deref;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
 use super::heap::{
@@ -288,33 +289,98 @@ impl<T> Deref for KernelRc<T> {
 impl<T> Drop for KernelRc<T> {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.rc_drops);
-        let inner = self.inner();
-        let s = inner.strong.get() - 1;
-        inner.strong.set(s);
-        if s == 0 {
-            // Transfer the implicit weak count to the destruction guard.
-            // Pass it by value so a slot release need not spill the strong
-            // handle just to pass its address to the final-release path.
-            let guard = KernelWeak {
-                ptr: self.ptr,
-                _marker: PhantomData,
-            };
-            // SAFETY: this owner just reduced the strong count to zero.
+        // SAFETY: this is the sole release of this strong owner.
+        if let Some(guard) = unsafe { self.release_strong() } {
+            // SAFETY: the implicit weak count protects the final payload.
             unsafe { Self::drop_last(guard) };
         }
     }
 }
 
-impl<T> KernelRc<T> {
-    /// The guard must own the implicit weak count of a live payload
-    /// immediately after its last strong owner has decremented the count.
+/// A payload with a movable accounting ticket. On final release the ticket
+/// can use the heap of the still-live Rc slot, even during TLS teardown.
+pub(crate) trait SlabCharged {
+    fn take_charge<'a>(&mut self, heap: &'a HeapAccounting) -> impl Drop + 'a;
+}
+
+/// Select the slab-aware finalizer without adding a field to the Rc slot
+/// or changing the lifetime of weak handles.
+#[repr(transparent)]
+#[derive(Clone)]
+pub(crate) struct ChargedRc<T: SlabCharged>(ManuallyDrop<KernelRc<T>>);
+
+impl<T: SlabCharged> ChargedRc<T> {
+    #[inline]
+    pub(crate) fn new(owner: KernelRc<T>) -> Self {
+        Self(ManuallyDrop::new(owner))
+    }
+
+    #[inline]
+    pub(crate) fn into_owner(self) -> KernelRc<T> {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: the wrapper cannot run its finalizer after this transfer.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+}
+
+impl<T: SlabCharged> Deref for ChargedRc<T> {
+    type Target = KernelRc<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: SlabCharged> DerefMut for ChargedRc<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T: SlabCharged> Drop for ChargedRc<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: ManuallyDrop suppresses the ordinary release.
+        if let Some(guard) = unsafe { self.0.release_strong() } {
+            // SAFETY: the implicit weak count protects the final payload.
+            unsafe { Self::drop_last(guard) };
+        }
+    }
+}
+
+impl<T: SlabCharged> ChargedRc<T> {
     #[inline(never)]
     unsafe fn drop_last(guard: KernelWeak<T>) {
-        // SAFETY: only the last strong owner reaches this point. The strong
-        // count is already zero, so weak handles cannot revive the value.
-        // The guard keeps the header alive even when payload drop unwinds.
+        // SAFETY: no strong handles remain and the weak guard retains
+        // the slot until the payload and its detached charge both retire.
+        let value = unsafe { ptr::addr_of_mut!((*guard.ptr.as_ptr()).value) };
+        let heap = unsafe { slab_accounting(&guard.ptr, rc_bin::<T>()) };
+        let _charge = heap.map(|heap| unsafe { &mut *value }.take_charge(heap));
+        unsafe { ptr::drop_in_place(value) };
+    }
+}
+
+impl<T> KernelRc<T> {
+    /// SAFETY: consumes one strong count. The caller must never access
+    /// this handle again, including through ordinary drop glue.
+    #[inline(always)]
+    unsafe fn release_strong(&mut self) -> Option<KernelWeak<T>> {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.rc_drops);
+        let inner = self.inner();
+        let s = inner.strong.get() - 1;
+        inner.strong.set(s);
+        // Pass the implicit weak count by value, without spilling the
+        // strong handle just to pass its address to the finalizer.
+        (s == 0).then(|| KernelWeak {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        })
+    }
+
+    #[inline(never)]
+    unsafe fn drop_last(guard: KernelWeak<T>) {
+        // SAFETY: the strong count is zero, so weak handles cannot revive
+        // the value. Keep the implicit weak count through unwind.
         unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*guard.ptr.as_ptr()).value)) };
     }
 }
@@ -458,6 +524,52 @@ mod tests {
         assert!(weak.upgrade().is_none());
         // SAFETY: this weak handle still owns the header. The value is gone.
         assert_eq!(unsafe { (*weak.ptr.as_ptr()).weak.get() }, 1);
+    }
+
+    #[test]
+    fn slab_charge_retires_after_panicking_payload_and_before_last_weak() {
+        struct Charge(Rc<Cell<u8>>);
+        impl Drop for Charge {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        struct Payload {
+            charge: Option<Charge>,
+            retired: Rc<Cell<u8>>,
+            weak: KernelWeak<Self>,
+        }
+        impl SlabCharged for Payload {
+            fn take_charge<'a>(&mut self, heap: &'a HeapAccounting) -> impl Drop + 'a {
+                crate::mem::with_heap(|current| assert!(ptr::eq(current, heap)));
+                self.charge.take().unwrap()
+            }
+        }
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                assert!(self.charge.is_none());
+                assert_eq!(self.retired.get(), 0);
+                assert!(self.weak.upgrade().is_none());
+                panic!("payload dropped");
+            }
+        }
+
+        let retired = Rc::new(Cell::new(0));
+        let owner = ChargedRc::new(KernelRc::new_cyclic(|weak| Payload {
+            charge: Some(Charge(retired.clone())),
+            retired: retired.clone(),
+            weak,
+        }));
+        let weak = KernelRc::downgrade(&owner);
+        drop(owner.clone());
+        assert_eq!(retired.get(), 0);
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
+            .expect_err("payload should unwind");
+        assert_eq!(error.downcast_ref::<&str>(), Some(&"payload dropped"));
+        assert_eq!(retired.get(), 1);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+        assert_eq!(retired.get(), 1);
     }
 
     #[test]

@@ -737,55 +737,32 @@ impl KernelVec<crate::array::Bucket> {
         self.clone_inline_buckets::<false>(capacity)
     }
 
-    /// Copy whole buckets in cache-local groups. Copying the representation
-    /// preserves integer keys, holes and live Undef slots without rebuilding
-    /// each discriminant. The caller excludes promoted slots and references
-    /// requiring separation. Only a scalar table may omit value retains.
+    /// Copy the whole representation once, including holes and live Undef
+    /// slots. Publish each bucket only after acquiring both of its owners.
     #[inline(always)]
     fn clone_inline_buckets<const SCALARS: bool>(&self, capacity: usize) -> Self {
         let mut out = Self::new();
         out.reserve_exact_from(capacity.max(self.len), Some(self));
-        let (groups, tail) = self.as_slice().as_chunks::<4>();
-        for group in groups {
-            // SAFETY: the reservation covers all source buckets. The copied
-            // bytes stay outside the live prefix until both owners are held.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    group.as_ptr(),
-                    out.ptr.as_ptr().add(out.len),
-                    group.len(),
-                );
-            }
-            for bucket in group {
-                if SCALARS {
-                    if let Some(key) = bucket.key.counted_string_key() {
-                        key.retain();
-                    } else {
-                        assert!(
-                            bucket.key.is_inline_key(),
-                            "expected an unpromoted array key"
-                        );
-                    }
+        // SAFETY: the reservation covers the slice. The copied bytes stay
+        // outside the live prefix until the corresponding retains succeed.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
+        for bucket in self.as_slice() {
+            if SCALARS {
+                if let Some(key) = bucket.key.counted_string_key() {
+                    key.retain();
                 } else {
-                    // Keep the key guard until the value check succeeds. A
-                    // panic drops that key and the completed prefix exactly once.
-                    let key = bucket.key.inline_key().clone();
-                    std::mem::forget(bucket.val.copy_inline());
-                    std::mem::forget(key);
+                    assert!(
+                        bucket.key.is_inline_key(),
+                        "expected an unpromoted array key"
+                    );
                 }
-                out.len += 1;
-            }
-        }
-        for bucket in tail {
-            let key = bucket.key.inline_key().clone();
-            if !SCALARS {
+            } else {
+                // Keep the key guard through the value check so a panic
+                // drops this key and the completed prefix exactly once.
+                let key = bucket.key.inline_key().clone();
                 std::mem::forget(bucket.val.copy_inline());
+                std::mem::forget(key);
             }
-            // SAFETY: as above, with all owners of this bucket retained.
-            unsafe {
-                ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1);
-            }
-            std::mem::forget(key);
             out.len += 1;
         }
         out
@@ -1280,6 +1257,19 @@ pub(crate) struct KernelU64Buf {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KernelU64Buf>() == 16);
 
+/// A thread-local allocator recovered before moving an index into a new
+/// array. It carries no request epoch and cannot travel between workers.
+pub(crate) struct IndexHeap(NonNull<crate::mem::HeapAccounting>);
+
+impl IndexHeap {
+    #[inline(always)]
+    pub(crate) fn accounting(&self) -> &crate::mem::HeapAccounting {
+        // SAFETY: only a slab header can supply this pointer. Its accounting
+        // key has no destructor and outlives every index on this thread.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 impl KernelU64Buf {
     // Probe slots contain only hashes and bucket positions. A separating
     // array write can keep sharing them until it changes the key set or
@@ -1288,6 +1278,12 @@ impl KernelU64Buf {
     // remain independent, including the largest exact-fit slab.
     const PREFIX: usize = size_of::<u64>();
     const MAX_SHARED_LEN: usize = (super::heap::MAX_SMALL_SIZE - Self::PREFIX) / size_of::<u64>();
+
+    #[inline(always)]
+    pub(crate) fn slab_heap(&self) -> Option<IndexHeap> {
+        // SAFETY: the index owns these tagged probe words for the read.
+        unsafe { slab_accounting(&self.ptr, self.bin) }.map(|heap| IndexHeap(NonNull::from(heap)))
+    }
 
     // Return raw storage. Construct the slice owner only after initializing
     // every word, either by filling the table or copying an existing one.

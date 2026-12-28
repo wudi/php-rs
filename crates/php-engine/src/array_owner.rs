@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 use super::ZArray;
 use crate::kernel::boxed::KernelBox;
-use crate::kernel::rc::{KernelRc, KernelWeak};
+use crate::kernel::rc::{ChargedRc, KernelRc, KernelWeak, SlabCharged};
 use crate::mem::{self, HeapAccounting};
 
 // Preserve the PHP heap model's header charges independently of the
@@ -49,6 +49,21 @@ struct ArrayData<const REQUEST: usize> {
     allocation: ArrayHeader<REQUEST>,
 }
 
+impl SlabCharged for ArrayData<SHARED_REQUEST> {
+    #[inline(always)]
+    fn take_charge<'a>(&mut self, heap: &'a HeapAccounting) -> impl Drop + 'a {
+        struct Release<'a>(&'a HeapAccounting, u64);
+        impl Drop for Release<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.0
+                    .note_buffer_free_on(self.1 >> 1, 0, SHARED_REQUEST, self.1 & 1 != 0);
+            }
+        }
+        Release(heap, std::mem::take(&mut self.allocation.0))
+    }
+}
+
 impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
     fn clone(&self) -> Self {
         // The COW/Box owner prepares and installs a ticket around allocation.
@@ -61,7 +76,7 @@ impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
 }
 
 #[derive(Clone)]
-pub struct ArrayHandle(KernelRc<ArrayData<SHARED_REQUEST>>);
+pub struct ArrayHandle(ChargedRc<ArrayData<SHARED_REQUEST>>);
 
 #[derive(Clone)]
 pub struct WeakArray(KernelWeak<ArrayData<SHARED_REQUEST>>);
@@ -70,8 +85,13 @@ pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 
 impl ArrayHandle {
     #[inline]
-    pub fn new(table: ZArray) -> Self {
-        Self::new_with(|| table)
+    pub fn new(mut table: ZArray) -> Self {
+        // Mixed tables already have a probe buffer on this worker. Use
+        // its heap for both the header charge and the physical Rc slot.
+        match table.body.index_heap() {
+            Some(heap) => Self::new_on(heap.accounting(), || table),
+            None => Self::new_with(|| table),
+        }
     }
 
     #[inline]
@@ -97,7 +117,7 @@ impl ArrayHandle {
         let owner = KernelRc::new_on(ArrayData { table, allocation }, Some(heap));
         #[cfg(test)]
         observation.attach(KernelRc::as_ptr(&owner) as usize);
-        Self(owner)
+        Self(ChargedRc::new(owner))
     }
     #[inline]
     pub fn make_mut(owner: &mut Self) -> &mut ZArray {
@@ -144,12 +164,12 @@ impl ArrayHandle {
     }
     #[inline]
     pub fn try_unwrap(owner: Self) -> Result<ZArray, Self> {
-        match KernelRc::try_unwrap(owner.0) {
+        match KernelRc::try_unwrap(owner.0.into_owner()) {
             Ok(ArrayData { table, allocation }) => {
                 drop(allocation);
                 Ok(table)
             }
-            Err(owner) => Err(Self(owner)),
+            Err(owner) => Err(Self(ChargedRc::new(owner))),
         }
     }
 }
@@ -166,7 +186,7 @@ impl WeakArray {
     }
     #[inline]
     pub fn upgrade(&self) -> Option<ArrayHandle> {
-        self.0.upgrade().map(ArrayHandle)
+        self.0.upgrade().map(ChargedRc::new).map(ArrayHandle)
     }
 }
 
@@ -351,6 +371,36 @@ mod tests {
             assert!(!mem::next_is_raw());
             assert_eq!(mem::usage_now(), expected);
             drop(array);
+            assert_eq!(mem::usage_now(), base);
+        }
+    }
+
+    #[test]
+    fn mixed_header_uses_current_charge_even_with_an_old_probe_buffer() {
+        use crate::array::Key;
+        for raw in [false, true] {
+            mem::reset_request();
+            let mut table = ZArray::new();
+            table.set(Key::from("field"), Zval::Long(1));
+            assert!(table.body.index_heap().is_some());
+            mem::reset_request();
+            mem::calibrate();
+            let base = mem::usage_now();
+            if raw {
+                mem::raw_next();
+            }
+            let owner = ArrayHandle::new(table);
+            assert!(!mem::next_is_raw());
+            let live = mem::usage_now();
+            assert!(live > base);
+            let weak = ArrayHandle::downgrade(&owner);
+            let other = weak.upgrade().unwrap();
+            drop(owner);
+            assert_eq!(mem::usage_now(), live);
+            drop(other);
+            assert_eq!(mem::usage_now(), base);
+            assert!(weak.upgrade().is_none());
+            drop(weak);
             assert_eq!(mem::usage_now(), base);
         }
     }

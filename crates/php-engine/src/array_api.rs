@@ -108,6 +108,16 @@ impl ArrayStorage {
         }
     }
 
+    /// A shared body leaves an empty inline placeholder. Never borrow
+    /// externally writable storage just to find the allocator.
+    #[inline(always)]
+    pub(super) fn index_heap(&mut self) -> Option<crate::kernel::vec::IndexHeap> {
+        match &self.inline.get_mut().data {
+            ArrayData::Hash(_, index) => index.slab_heap(),
+            ArrayData::Packed(_) => None,
+        }
+    }
+
     pub(super) fn borrow(&self) -> Ref<'_, ArrayBody> {
         match self.shared.get() {
             Some(body) => body.borrow(),

@@ -159,6 +159,17 @@ impl ArraySlot<crate::array::Key> {
         matches!(self.0, Repr::Inline(_))
     }
 
+    /// Unpromoted buckets have no shared key version to retire.
+    #[inline(always)]
+    pub(crate) fn release_inline_key(self) {
+        debug_assert!(self.is_inline_key());
+        if let Repr::Inline(crate::array::Key::Str(text)) = self.0 {
+            drop(text);
+        } else {
+            std::mem::forget(self);
+        }
+    }
+
     /// Keep the tag check separate from accessing the string header.
     #[inline(always)]
     pub(crate) fn counted_string_key(&self) -> Option<crate::kernel::string::CountedString<'_>> {
@@ -193,13 +204,18 @@ impl ArraySlot<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn release_plain(self) {
         use crate::zval::Zval;
-        match self.0 {
-            Repr::Inline(Zval::Str(text)) => drop(text),
-            Repr::Inline(
-                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
-            )
-            | Repr::Hole => {}
-            _ => unreachable!("expected an inline scalar or string"),
+        if let Repr::Inline(Zval::Str(text)) = self.0 {
+            drop(text);
+        } else {
+            debug_assert!(matches!(
+                self.0,
+                Repr::Inline(
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                ) | Repr::Hole
+            ));
+            // The table flags exclude all other owners. Avoid dispatching
+            // general value drop glue for the non-string tags.
+            std::mem::forget(self);
         }
     }
 

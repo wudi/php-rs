@@ -702,12 +702,12 @@ impl Drop for ArrayBody {
                 }
                 ArrayData::Hash(buckets, _) if buckets.len() == 1 => {
                     let Bucket { key, val } = buckets.pop().unwrap();
-                    drop(key);
+                    key.release_inline_key();
                     val.release_plain();
                 }
                 ArrayData::Hash(buckets, _) => {
                     for Bucket { key, val } in std::mem::take(buckets) {
-                        drop(key);
+                        key.release_inline_key();
                         val.release_plain();
                     }
                 }
