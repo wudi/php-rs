@@ -147,7 +147,7 @@ pub(super) fn analyze_virtual_builtin_calls(
             continue;
         };
 
-        // A local array offset passed by value needs no pending call or
+        // A local offset passed by value needs no pending call or
         // writable path. Keep temporary operands and named sends unfused.
         if let BuiltinDispatch::Fast(builtin) = dispatch
             && let [begin, dim, send, call, ..] = &ops[i + 1..]
@@ -165,7 +165,9 @@ pub(super) fn analyze_virtual_builtin_calls(
             && matches!(call.result, Operand::Tmp(_) | Operand::Unused)
             && !jump_targets[i + 1..=i + 4].contains(&true)
             && func.accepts_positional_values(1)
-            && crate::vm::calls_fast::unary_scalar_bound(builtin, 0).is_some()
+            && (crate::vm::calls_fast::unary_scalar_bound(builtin, 0).is_some()
+                || (builtin == FastBuiltin::Ord
+                    && super::integer_offset_candidate(literals, dim.op2)))
         {
             out.insert(
                 i,

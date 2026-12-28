@@ -150,6 +150,10 @@ pub(super) fn emit_virtual_builtin_call(
 
     let mut lbl_post_err: Option<Label> = None;
     match &vcall.dispatch {
+        BuiltinDispatch::Dimension(FastBuiltin::Ord, Operand::Cv(src), key) => {
+            super::request::emit_scalar_inputs(a, vm, &[], lbl_abort);
+            super::array_dim::emit_ordinal(a, abi, literals, *src, *key, lbl_abort);
+        }
         BuiltinDispatch::Dimension(builtin, container, key) => {
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, *builtin as u64);

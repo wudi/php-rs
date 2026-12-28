@@ -3,11 +3,94 @@
 
 use super::{
     ARG0, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
-    MJ_SLOTS, Op, Opcode, Operand, OutsideMask, RET0, RET1, Zval, ZvalAbi, emit_retain_plain,
-    emit_store_bool_const, emit_store_undef, emit_string_offset, integer_offset_candidate,
-    plain_tag_mask,
+    MJ_SLOTS, Op, Opcode, Operand, OutsideMask, RET0, RET1, Zval, ZvalAbi, emit_load_long_or_slow,
+    emit_retain_plain, emit_store_bool_const, emit_store_undef, plain_tag_mask,
 };
 use crate::jit::abi::jit_packed_read_view;
+
+pub(super) fn integer_offset_candidate(literals: &[Zval], key: Operand) -> bool {
+    match key {
+        Operand::Const(i) => matches!(literals[i as usize], Zval::Long(_)),
+        Operand::Cv(_) | Operand::Tmp(_) => true,
+        _ => false,
+    }
+}
+
+/// Read an inline byte from the live header in SCR2. Normalize negative
+/// offsets before the unsigned comparison, so even i64::MIN misses safely.
+/// A transferred buffer uses the ordinary read with its separate byte pointer.
+fn emit_byte(a: &mut Assembler, abi: &ZvalAbi, literals: &[Zval], key: Operand, fallback: Label) {
+    use crate::kernel::string::{BUFFER_BIN, PhpStringHeader};
+    emit_load_long_or_slow(a, abi, literals, key, MJ_SCR1, MJ_SCR0, fallback);
+    a.ldr_w(
+        MJ_SCR0,
+        MJ_SCR2,
+        std::mem::offset_of!(PhpStringHeader, len) as u32,
+    );
+    match key {
+        Operand::Const(i) => {
+            if matches!(literals[i as usize], Zval::Long(n) if n < 0) {
+                a.add(MJ_SCR1, MJ_SCR1, MJ_SCR0);
+            }
+        }
+        _ => {
+            let positive = a.label();
+            a.tbz(MJ_SCR1, 63, positive);
+            a.add(MJ_SCR1, MJ_SCR1, MJ_SCR0);
+            a.bind(positive);
+        }
+    }
+    a.cmp(MJ_SCR1, MJ_SCR0);
+    a.b_cond(Cond::Hs, fallback);
+    a.ldrb(
+        MJ_SCR0,
+        MJ_SCR2,
+        std::mem::offset_of!(PhpStringHeader, bin) as u32,
+    );
+    a.cmp_w_imm(MJ_SCR0, BUFFER_BIN as u16);
+    a.b_cond(Cond::Eq, fallback);
+    a.add(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+    a.ldrb(MJ_SCR1, MJ_SCR2, size_of::<PhpStringHeader>() as u32);
+}
+
+/// A successful offset already supplies exactly one byte. Keep the path
+/// intact on a miss so PHP handles conversions, objects and diagnostics.
+pub(super) fn emit_ordinal(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    src: u32,
+    key: Operand,
+    fallback: Label,
+) {
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
+    a.b_cond(Cond::Hs, fallback);
+    a.ldr_slot_payload(MJ_SCR2, MJ_SLOTS, src, MJ_SCR3);
+    emit_byte(a, abi, literals, key, fallback);
+    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+    a.stp(MJ_SCR0, MJ_SCR1, super::SP, super::OFF_SCRATCH_ZVAL as i32);
+}
+
+pub(super) fn emit_string_offset(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    key: Operand,
+    dst: u32,
+    fallback: Label,
+) {
+    emit_byte(a, abi, literals, key, fallback);
+    a.mov_imm64(MJ_SCR3, crate::jit::abi::BYTE_STRINGS.as_ptr() as u64);
+    a.add_lsl(MJ_SCR3, MJ_SCR3, MJ_SCR1, 4);
+    a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
+    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+    if let Operand::Tmp(t) = key
+        && t != dst
+    {
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+    }
+}
 
 pub(super) struct IntegerOffset {
     src: u32,
@@ -150,6 +233,57 @@ mod tests {
         // SAFETY: the wrapper takes the three live slots as its sole C
         // argument and returns one word. The request owns the emitted code.
         unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn ordinal_reads_unsigned_bytes_from_either_end_without_consuming_the_key() {
+        use super::super::OFF_SCRATCH_ZVAL;
+        use crate::zval::ZStr;
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let mut a = Assembler::new();
+        let miss = a.label();
+        let frame = align_frame_size(OFF_SCRATCH_ZVAL + 16);
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        emit_ordinal(&mut a, ZvalAbi::get(), &[], 0, Operand::Cv(1), miss);
+        a.load_scratch(RET0, RET1);
+        a.stp_slot(RET0, RET1, MJ_SLOTS, 2, MJ_SCR3);
+        a.mov_imm64(RET0, 1);
+        a.emit_func_epilogue(frame);
+        a.bind(miss);
+        a.mov_imm64(RET0, 0);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the generated C entry takes three live slots. The third
+        // is an unowned scalar and receives a Long only on a successful read.
+        let run: extern "C" fn(&mut [Zval; 3]) -> usize = unsafe { std::mem::transmute(entry) };
+        let mut slots = [
+            Zval::Str(ZStr::from_slice(&[0, 128, 255])),
+            Zval::Undef,
+            Zval::Null,
+        ];
+        for (key, byte) in [(0, 0), (1, 128), (2, 255), (-1, 255), (-2, 128), (-3, 0)] {
+            slots[1] = Zval::Long(key);
+            assert_eq!(run(&mut slots), 1);
+            assert!(matches!(slots[1], Zval::Long(n) if n == key));
+            assert!(matches!(slots[2], Zval::Long(n) if n == byte));
+        }
+        for key in [
+            Zval::Long(i64::MIN),
+            Zval::Long(-4),
+            Zval::Long(3),
+            Zval::Long(i64::MAX),
+            Zval::str("0"),
+        ] {
+            slots[1] = key;
+            slots[2] = Zval::Null;
+            assert_eq!(run(&mut slots), 0);
+            assert!(matches!(slots[2], Zval::Null));
+        }
+        slots[0] = Zval::new_arr();
+        slots[1] = Zval::Long(0);
+        assert_eq!(run(&mut slots), 0);
     }
 
     #[test]
