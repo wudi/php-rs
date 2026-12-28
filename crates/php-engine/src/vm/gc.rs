@@ -45,7 +45,9 @@ struct FastGcNode {
 
 #[derive(Default)]
 pub(crate) struct GcScratch {
-    roots: Vec<KernelRc<ZObject>>,
+    // Indexed by dense root key. References leave a hole and use refs.
+    // A dead object's trial hold moves directly into the destruction batch.
+    roots: Vec<Option<KernelRc<ZObject>>>,
     refs: Vec<KernelRc<Reference>>,
     slots: Vec<Option<Key>>,
     fast_objs: Vec<Option<KernelRc<ZObject>>>,
@@ -78,25 +80,22 @@ impl GcScratch {
         debug_assert!(entries.is_empty());
         debug_assert!(self.roots.is_empty() && self.refs.is_empty());
         entries.reserve(count);
-        self.roots.reserve(count);
+        for child in self.fast_objs.drain(count..).flatten() {
+            // The unchanged parent edge still owns the child.
+            debug_assert!(KernelRc::strong_count(&child) > 1);
+            child.gc_mark.set(u32::MAX);
+        }
+        std::mem::swap(&mut self.fast_objs, &mut self.roots);
         let mut nodes = Vec::with_capacity(count);
-        for (index, owner) in self.fast_objs.drain(..).enumerate() {
-            let owner = owner.expect("plain walk retains every discovered object");
+        for (index, owner) in self.roots.iter().enumerate() {
+            let owner = owner.as_ref().expect("plain walk retains every root");
             debug_assert_eq!(owner.gc_mark.get() as usize, index);
-            if index >= count {
-                // This is a KernelRc held in addition to the unchanged
-                // parent edge. Its drop cannot notify GC or free the child.
-                debug_assert!(KernelRc::strong_count(&owner) > 1);
-                owner.gc_mark.set(u32::MAX);
-                continue;
-            }
             owner.gc_idx.set(0);
             nodes.push(Some(Node::new(
                 NodeKind::Obj,
-                KernelRc::strong_count(&owner) as isize - 1,
+                KernelRc::strong_count(owner) as isize - 1,
             )));
-            entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(&owner))));
-            self.roots.push(owner);
+            entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(owner))));
         }
         nodes
     }
@@ -943,7 +942,13 @@ enum Trace {
 
 /// `get_gc`: the collectable values an object holds strong references to.
 fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
-    let Some(owner) = graph.upgrade(k) else {
+    trace_owner(graph, graph.upgrade(k), out)
+}
+
+// The mixed walks inspect WeakMap roles before tracing strong edges. Use
+// the same temporary owner for both and release it before counting children.
+fn trace_owner(graph: &Graph, owner: Option<StrongNode>, out: &mut Vec<Key>) -> Trace {
+    let Some(owner) = owner else {
         return Trace::Unstable;
     };
     {
@@ -1125,16 +1130,11 @@ struct WeakLinks {
     map: bool,
 }
 
-impl Graph {
-    fn weak_links(&self, k: Key) -> Option<WeakLinks> {
-        if !crate::builtins::classobj::has_registered_maps() {
-            return None;
-        }
-        let registry = self.registry.borrow();
-        let Some(WeakNode::Obj(weak)) = &registry.entries[k] else {
+impl WeakLinks {
+    fn for_owner(owner: Option<&StrongNode>) -> Option<Self> {
+        let Some(StrongNode::Obj(object)) = owner else {
             return None;
         };
-        let object = weak.upgrade()?;
         // Inserting a key sets HAS_WEAK permanently. A WeakReference also
         // sets it, so a positive test still needs the actual map lookup.
         let key = object.flags.get() & oflags::HAS_WEAK != 0;
@@ -1144,15 +1144,13 @@ impl Graph {
             // An active native borrow cannot rule out a registered map.
             Err(_) => true,
         };
-        (key || map).then_some(WeakLinks {
-            ptr: weak.as_ptr(),
+        ((key || map) && crate::builtins::classobj::has_registered_maps()).then_some(Self {
+            ptr: KernelRc::as_ptr(object),
             key,
             map,
         })
     }
-}
 
-impl WeakLinks {
     fn key_edges(&self, graph: &Graph) -> Vec<(Key, Key)> {
         let mut out = Vec::new();
         if self.key {
@@ -1185,7 +1183,7 @@ fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
     if trace == Trace::Stable {
         return trace;
     }
-    if let Some(links) = graph.weak_links(k) {
+    if let Some(links) = WeakLinks::for_owner(graph.upgrade(k).as_ref()) {
         out.extend(links.key_edges(graph).into_iter().map(|(_, v)| v));
         out.extend(links.map_edges(graph).into_iter().map(|(_, v)| v));
     }
@@ -1349,8 +1347,9 @@ impl Collector {
             n.color = Color::Grey;
             // A full snapshot starts with no registered maps. Any native
             // tracer that could change that state invalidates it immediately.
+            let owner = self.graph.upgrade(k);
             if work.strong.is_none()
-                && let Some(links) = self.graph.weak_links(k)
+                && let Some(links) = WeakLinks::for_owner(owner.as_ref())
             {
                 for (map, val) in links.key_edges(&self.graph) {
                     self.note_edge(map, k, val, true, stack);
@@ -1361,10 +1360,12 @@ impl Collector {
             }
             let (edges, keep) = if let Some(snapshot) = work.strong.as_mut().or(work.white.as_mut())
             {
-                snapshot.trace(&self.graph, k, children)
+                snapshot.trace(&self.graph, k, |graph, _, out| {
+                    trace_owner(graph, owner, out)
+                })
             } else {
                 work.edges.clear();
-                children(&self.graph, k, &mut work.edges);
+                trace_owner(&self.graph, owner, &mut work.edges);
                 (work.edges.as_slice(), false)
             };
             for &c in edges {
@@ -1491,11 +1492,12 @@ impl Collector {
                 // could register another map invalidates earlier ranges.
                 edges
             } else {
-                if let Some(links) = self.graph.weak_links(k) {
+                let owner = self.graph.upgrade(k);
+                if let Some(links) = WeakLinks::for_owner(owner.as_ref()) {
                     self.scan_black_weak(k, links, stack);
                 }
                 work.edges.clear();
-                if children(&self.graph, k, &mut work.edges) == Trace::Unstable
+                if trace_owner(&self.graph, owner, &mut work.edges) == Trace::Unstable
                     && let Some(white) = &mut work.white
                 {
                     white.invalidate();
@@ -1806,7 +1808,7 @@ impl GcScratch {
             if key == root_count {
                 root_count += 1;
                 slots.push(Some(key));
-                roots.push(o.rc().clone());
+                roots.push(Some(o.rc().clone()));
             }
         }
         // Upgrade weak entries to the same temporary strong holds counted by
@@ -1841,7 +1843,7 @@ impl GcScratch {
                     slots.push(Some(k));
                     if k == root_count {
                         root_count += 1;
-                        roots.push(rc);
+                        roots.push(Some(rc));
                     }
                 }
                 Root::Ref(weak) => {
@@ -1854,6 +1856,7 @@ impl GcScratch {
                     slots.push(Some(k));
                     if k == root_count {
                         root_count += 1;
+                        roots.push(None);
                         refs.push(rc);
                     }
                 }
@@ -1973,9 +1976,11 @@ impl Vm<'_> {
         {
             work.strong = Some(white);
         }
+        debug_assert_eq!(roots.len(), root_count);
+        let object_roots = roots.len() - refs.len();
         refs.clear();
         // keep everything alive while we work
-        let mut held_objs: Vec<ZObj> = Vec::with_capacity(roots.len().min(garbage.len()));
+        let mut held_objs: Vec<ZObj> = Vec::with_capacity(object_roots.min(garbage.len()));
         // Arrays and references have no handles, but dismantling an object's
         // properties releases the array that is still later in `garbage`; hold
         // them too so the destroy loop never touches freed storage (gc_006).
@@ -1983,7 +1988,14 @@ impl Vm<'_> {
         let mut held_refs: Vec<KernelRc<Reference>> = Vec::new();
         for k in &garbage {
             let node = c.nodes[*k].as_mut().unwrap();
-            match c.graph.upgrade(*k).expect("live white GC node") {
+            // Dead roots cannot survive as WeakMap keys. Transfer their
+            // existing hold, avoiding a second upgrade and a matching drop.
+            let owner = roots
+                .get_mut(*k)
+                .and_then(Option::take)
+                .map(StrongNode::Obj)
+                .or_else(|| c.graph.upgrade(*k));
+            match owner.expect("live white GC node") {
                 StrongNode::Obj(value) => {
                     node.hold = held_objs.len();
                     held_objs.push(ZObj::from_rc(value));
@@ -2004,7 +2016,7 @@ impl Vm<'_> {
         // here also matches PHP: their handles are gone before the
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
-        for rc in roots.drain(..) {
+        for rc in roots.drain(..).flatten() {
             if KernelRc::strong_count(&rc) == 1 {
                 work.strong = None;
             }
@@ -2190,9 +2202,9 @@ impl Vm<'_> {
                     if let Some(d) = dynamic {
                         drop(Zval::arr(BoxArray::into_inner(d)));
                     }
-                    let ex = std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None);
-                    if !matches!(ex, Extra::None) {
-                        trash_extra.push(ex);
+                    let mut extra = o.extra.borrow_mut();
+                    if !matches!(*extra, Extra::None) {
+                        trash_extra.push(std::mem::replace(&mut *extra, Extra::None));
                     }
                 }
                 NodeKind::Arr => {
@@ -2933,6 +2945,9 @@ mod request_reset_tests {
         );
         assert_eq!(scratch.slots, [None, None, Some(0), None, Some(1), None]);
         assert!(scratch.fast_objs.is_empty());
+        assert_eq!(scratch.roots.len(), 2);
+        assert!(KernelRc::ptr_eq(scratch.roots[0].as_ref().unwrap(), a.rc()));
+        assert!(KernelRc::ptr_eq(scratch.roots[1].as_ref().unwrap(), b.rc()));
         assert_eq!((a.gc_idx.get(), b.gc_idx.get()), (0, 0));
         assert_eq!(graph.len(), 2);
         assert_eq!((graph.object(a.rc()), graph.object(b.rc())), (0, 1));

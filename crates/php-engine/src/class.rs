@@ -234,22 +234,25 @@ pub struct ClassEntry {
     /// One-based canonical interface position by name length, or a
     /// collision marker. This fits in the class header's trailing padding.
     interface_slots: [u8; INTERFACE_BUCKETS],
-    pub(crate) implicit_defaults: Option<ImplicitDefault>,
+    pub(crate) default_kind: Cell<DefaultKind>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImplicitDefault {
+pub(crate) enum DefaultKind {
     Null,
     Undef,
+    Unclassified,
+    Inert,
+    General,
 }
 
-impl ImplicitDefault {
+impl DefaultKind {
     // Only declarations without an initializer are independent of default
     // evaluation, including when a cached class starts a new request.
-    fn for_table(data: &ClassEntryData) -> Option<Self> {
+    fn for_table(data: &ClassEntryData) -> Self {
         if data.slots.len() <= 2 || data.has_internal_handlers || data.flags & cflags::INTERNAL != 0
         {
-            return None;
+            return Self::General;
         }
         let classify = |p: &PropInfoRef| {
             if p.ty.is_none() && !p.is_virtual() {
@@ -259,10 +262,15 @@ impl ImplicitDefault {
             }
         };
         let kind = classify(&data.slots[0]);
-        data.slots
+        if data
+            .slots
             .iter()
             .all(|p| !p.has_default && classify(p) == kind)
-            .then_some(kind)
+        {
+            kind
+        } else {
+            Self::Unclassified
+        }
     }
 }
 
@@ -317,7 +325,7 @@ impl ClassEntry {
                 u8::MAX
             };
         }
-        let implicit_defaults = ImplicitDefault::for_table(&data);
+        let default_kind = Cell::new(DefaultKind::for_table(&data));
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         let mut entry = Self {
@@ -328,7 +336,7 @@ impl ClassEntry {
             object_handlers,
             _allocation: allocation,
             interface_slots,
-            implicit_defaults,
+            default_kind,
         };
         entry.plain_instantiation = entry.builtin.is_none()
             && entry.flags & cflags::NOT_INSTANTIABLE == 0

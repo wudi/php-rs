@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
-use crate::class::{ClassEntry, ImplicitDefault, PropInfoRef};
+use crate::class::{ClassEntry, DefaultKind, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
@@ -87,6 +87,8 @@ pub mod oflags {
     /// Sticky bit: at least one declared property slot >= 8 has a non-zero
     /// `SLOT_*` flag stored in `ObjectCold::slot_flags_overflow`.
     pub const HAS_OVERFLOW_SLOT_FLAGS: u32 = 1 << 18;
+    /// The store's serial for this handle belongs to this allocation.
+    pub(super) const HAS_IDENTITY: u32 = 1 << 19;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -300,22 +302,56 @@ impl ObjectProps {
     #[inline]
     pub(crate) fn from_defaults(ce: &ClassEntry) -> Self {
         let defaults = ce.defaults.borrow();
-        if let Some(kind) = ce.implicit_defaults
-            && ce.defaults_ready.get()
-        {
-            // A uniform implicit table has no owners. Fill the destination
-            // directly without loading or dispatching on each source tag.
-            let len = defaults.len();
-            debug_assert!(defaults.iter().all(|v| matches!(
-                (kind, v),
-                (ImplicitDefault::Undef, Zval::Undef) | (ImplicitDefault::Null, Zval::Null)
-            )));
-            return Self::Heap(match kind {
-                ImplicitDefault::Undef => OwnedVec::from_exact_iter((0..len).map(|_| Zval::Undef)),
-                ImplicitDefault::Null => OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)),
-            });
+        if !ce.defaults_ready.get() {
+            return Self::from_slice(&defaults);
         }
-        Self::from_slice(&defaults)
+        let len = defaults.len();
+        match ce.default_kind.get() {
+            DefaultKind::Undef => {
+                Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Undef)))
+            }
+            DefaultKind::Null => {
+                Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)))
+            }
+            DefaultKind::General => Self::from_slice(&defaults),
+            DefaultKind::Inert => Self::map_heap(&defaults, Self::copy_inert_default),
+            DefaultKind::Unclassified => Self::classify_defaults(ce, &defaults),
+        }
+    }
+
+    #[inline(never)]
+    fn classify_defaults(ce: &ClassEntry, defaults: &[Zval]) -> Self {
+        ce.default_kind
+            .set(if defaults.iter().all(Self::inert_default) {
+                DefaultKind::Inert
+            } else {
+                DefaultKind::General
+            });
+        Self::from_slice(defaults)
+    }
+
+    #[inline(always)]
+    fn inert_default(value: &Zval) -> bool {
+        matches!(
+            value,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) || matches!(value, Zval::Str(text) if text.counted().is_none())
+    }
+
+    // A worker can re-evaluate constant expressions in a later request.
+    // Keep the ownership check local so a stale hint only costs a slow copy.
+    #[inline(always)]
+    fn copy_inert_default(value: &Zval) -> Zval {
+        if Self::inert_default(value) {
+            clone_slot(value)
+        } else {
+            Self::copy_owned_default(value)
+        }
+    }
+
+    #[inline(never)]
+    fn copy_owned_default(value: &Zval) -> Zval {
+        clone_default_slot(value)
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -661,24 +697,22 @@ impl ObjectIdentity {
             if !std::ptr::eq(weak.as_ptr(), &**object) {
                 return None;
             }
-            if let Some(&serial) = store.serials.get(handle as usize)
-                && serial != 0
-            {
-                return Some(Self { handle, serial });
-            }
-            let _metadata = crate::mem::pause();
-            if store.serials.len() <= handle as usize {
-                store.serials.resize(handle as usize + 1, 0);
-            }
-            let serial = &mut store.serials[handle as usize];
-            if *serial == 0 {
-                *serial = NEXT_OBJECT_SERIAL
+            // A reused slot can still hold its previous serial. Only capture
+            // publishes a serial for the current object, so ordinary allocation
+            // and retirement never have to touch this auxiliary table.
+            if object.flags() & oflags::HAS_IDENTITY == 0 {
+                let _metadata = crate::mem::pause();
+                if store.serials.len() <= handle as usize {
+                    store.serials.resize(handle as usize + 1, 0);
+                }
+                store.serials[handle as usize] = NEXT_OBJECT_SERIAL
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .expect("object identity exhausted");
+                object.set_flag(oflags::HAS_IDENTITY);
             }
             Some(Self {
                 handle,
-                serial: *serial,
+                serial: store.serials[handle as usize],
             })
         })
     }
@@ -694,6 +728,7 @@ impl ObjectIdentity {
                 .get(self.handle as usize)?
                 .as_ref()?
                 .upgrade()
+                .filter(|object| object.flags.get() & oflags::HAS_IDENTITY != 0)
                 .map(ZObj::from_rc)
                 .map(ZObj::into_read_pin)
         })
@@ -738,14 +773,17 @@ impl Store {
     /// previous request must never retire a newer occupant of its handle.
     #[inline]
     fn release_handle(&mut self, object: &ZObject, defer_dtor: bool) {
-        if self.owns_handle(object) {
-            self.recycle_handle(object.handle, defer_dtor);
+        let h = object.handle;
+        let Some(slot) = self.objects.get_mut(h as usize) else {
+            return;
+        };
+        if !slot
+            .as_ref()
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), object))
+        {
+            return;
         }
-    }
-
-    #[inline]
-    fn recycle_handle(&mut self, h: u32, defer_dtor: bool) {
-        self.objects[h as usize] = None;
+        *slot = None;
         if defer_dtor || self.gc_pending {
             let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
         } else if !self.no_reuse {
@@ -1109,16 +1147,18 @@ impl ZObject {
             return false;
         }
         let slots = &mut props[..];
-        let first = crate::kernel::vec::reset_property_prefix(slots);
-        let mut queued = false;
-        if first < slots.len() {
-            let mut release = || Self::release_slot_owners(&self.ce, &mut slots[first..], first);
-            if let Some(state) = monitor {
-                queued = state.queued_during(release);
-            } else {
-                release();
-            }
-        }
+        let queued = if let Some(state) = monitor {
+            let first = crate::kernel::vec::reset_property_prefix(slots);
+            first < slots.len()
+                && state.queued_during(|| {
+                    Self::release_slot_owners(&self.ce, &mut slots[first..], first)
+                })
+        } else {
+            // The caller is already monitoring the entire teardown. No
+            // prefix scan is needed to locate a potentially reentrant owner.
+            Self::release_slot_owners(&self.ce, slots, 0);
+            false
+        };
         std::mem::take(props).discard_cleared();
         queued
     }
@@ -1255,9 +1295,6 @@ impl ZObj {
                 return s.append_handle(Some(weak));
             };
             s.objects[handle as usize] = Some(weak);
-            if let Some(serial) = s.serials.get_mut(handle as usize) {
-                *serial = 0;
-            }
             handle
         })
     }
@@ -1687,6 +1724,42 @@ mod tests {
     }
 
     #[test]
+    fn inert_default_hint_survives_reevaluation_with_owners() {
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
+        ce.default_kind.set(DefaultKind::Unclassified);
+        ce.defaults.replace(vec![
+            Zval::Undef,
+            Zval::Null,
+            Zval::Bool(false),
+            Zval::Long(42),
+            Zval::Double(1.5),
+            Zval::empty_str(),
+        ]);
+        drop(ObjectProps::from_defaults(&ce));
+        assert!(ce.default_kind.get() == DefaultKind::Inert);
+        let copy = ObjectProps::from_defaults(&ce);
+        assert!(
+            matches!(&copy[..], [Zval::Undef, Zval::Null, Zval::Bool(false),
+            Zval::Long(42), Zval::Double(1.5), Zval::Str(s)] if s.is_empty())
+        );
+        let text = ZStr::from_slice(b"re-evaluated");
+        let reference = ZRef::new(Zval::Long(1));
+        ce.defaults.replace(vec![
+            Zval::Str(text.clone()),
+            Zval::new_arr(),
+            Zval::Ref(reference.clone()),
+        ]);
+        let live = ObjectProps::from_defaults(&ce);
+        assert_eq!(text.rc_count(), 3);
+        assert_eq!(reference.refcount(), 3);
+        assert!(reference.0.allocation.may_share_source());
+        drop(live);
+        assert_eq!(text.rc_count(), 2);
+        assert_eq!(reference.refcount(), 2);
+    }
+
+    #[test]
     fn prepared_tables_mark_references_in_inline_and_heap_slots() {
         let _request = crate::RequestGuard::begin();
         for count in [1, 2, 3, 9] {
@@ -2082,7 +2155,14 @@ mod tests {
         let new = bare_object();
         assert_eq!(new.handle(), handle);
         assert!(identity.resolve().is_none());
-        assert!(ObjectIdentity::capture(&new).unwrap().resolve().is_some());
+        let replacement = ObjectIdentity::capture(&new).unwrap();
+        assert!(replacement.resolve().is_some());
+        assert!(identity.resolve().is_none());
+        let copy = new.clone_with_extra(Extra::None);
+        let copied = ObjectIdentity::capture(&copy).unwrap();
+        assert_ne!(copied.serial, replacement.serial);
+        assert!(ZObj::ptr_eq(&copied.resolve().unwrap(), &copy));
+        drop(copy);
         drop(new);
         drop(request);
     }
