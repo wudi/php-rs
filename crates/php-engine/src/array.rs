@@ -516,9 +516,21 @@ impl ArrayBody {
 
     #[inline(always)]
     fn note_val(&self, v: &Zval) {
-        let flags = Self::value_flags(v);
+        self.note_value_flags(Self::value_flags(v));
+    }
+
+    /// A checked write never exposes a mutable slot. Preserve a cached
+    /// negative scan until the first direct reference is actually stored.
+    #[inline(always)]
+    fn note_value_flags(&self, flags: u8) {
         if flags != 0 {
-            self.set_flag(flags);
+            let old = self.flags.get();
+            let keep = if flags & Self::MAY_HAVE_DIRECT_REFS != 0 {
+                old & !Self::NO_DIRECT_REFS
+            } else {
+                old
+            };
+            self.flags.set(keep | flags);
         }
     }
 
@@ -561,15 +573,11 @@ impl ArrayBody {
                 } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
                     ArrayData::Packed(slots.clone_packed_no_refs_memcpy(self.bucket_capacity()))
                 } else {
-                    ArrayData::Packed(OwnedVec::from_packed_iter(
+                    ArrayData::Packed(Self::copy_shared_slots(
+                        slots,
                         self.bucket_capacity(),
-                        slots.iter().map(|slot| {
-                            if slot.is_hole() {
-                                ArraySlot::hole()
-                            } else {
-                                ArraySlot::new(dup_bucket_val(source, slot))
-                            }
-                        }),
+                        source,
+                        no_refs,
                     ))
                 }
             }
@@ -598,6 +606,29 @@ impl ArrayBody {
             }
         };
         self.copy_with_data(source, data)
+    }
+
+    // Isolate the partial-copy guard for promoted slots and references
+    // from the common bulk copies. A hole must stay distinct from Undef.
+    #[inline(never)]
+    fn copy_shared_slots(
+        slots: &[ArraySlot<Zval>],
+        capacity: usize,
+        source: *const ZArray,
+        no_refs: bool,
+    ) -> OwnedVec<ArraySlot<Zval>> {
+        OwnedVec::from_packed_iter(
+            capacity,
+            slots.iter().map(|slot| {
+                if slot.is_hole() {
+                    ArraySlot::hole()
+                } else if no_refs {
+                    ArraySlot::new((**slot).clone())
+                } else {
+                    ArraySlot::new(dup_bucket_val(source, slot))
+                }
+            }),
+        )
     }
 
     /// Keep read-version resolution and reference separation outside the
@@ -731,12 +762,13 @@ impl Drop for ArrayBody {
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
             ArrayData::Hash(buckets, _) if plain => {
-                // Walk in bucket order, retaining the remaining owners on
-                // unwind. No object, resource or read version can occur here.
-                for Bucket { key, val } in std::mem::take(buckets) {
-                    val.release_plain();
-                    key.release_inline_key();
+                // No PHP finalizer or shared read can observe these releases.
+                // Leave each retired value inert, then detach the prefix and
+                // release the remaining key owners in place.
+                for bucket in &mut *buckets {
+                    bucket.val.clear_plain_string();
                 }
+                buckets.clear_keys_only_no_val_drop();
             }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
@@ -1529,7 +1561,8 @@ impl ArrayBody {
             return Self::last_string_position(buckets, k);
         }
         let hash = hash_bytes(k);
-        ix.find(hash, |&p| {
+        let (slot, pos) = ix.first_candidate(hash)?;
+        let matches = |p: u32| {
             let Some(stored) = buckets[p as usize].key.string_key() else {
                 return false;
             };
@@ -1540,8 +1573,12 @@ impl ArrayBody {
             } else {
                 equal_key_bytes(stored, k)
             }
-        })
-        .map(|p| p as usize)
+        };
+        if matches(pos) {
+            return Some(pos as usize);
+        }
+        ix.find_from(hash, slot + 1, matches)
+            .map(|(_, p)| p as usize)
     }
 
     #[inline]
@@ -1691,8 +1728,22 @@ impl ArrayBody {
         key: &ZStr,
     ) -> Result<u32, index::Vacancy> {
         let hash = key.array_hash();
-        // Keep the first vacancy even when a later tag collides. Only
-        // matching tags require a key comparison.
+        let pos = index.find_or_vacant(hash, |_| true)?;
+        if Self::matches_string_key(&buckets[pos as usize], key, hash) {
+            Ok(pos)
+        } else {
+            Self::probe_tag_collision(buckets, index, key, hash)
+        }
+    }
+
+    // Restart at home to recover a vacancy preceding the false tag hit.
+    #[cold]
+    fn probe_tag_collision(
+        buckets: &[Bucket],
+        index: &HashIndex,
+        key: &ZStr,
+        hash: u64,
+    ) -> Result<u32, index::Vacancy> {
         index.find_or_vacant(hash, |p| {
             Self::matches_string_key(&buckets[p as usize], key, hash)
         })
@@ -2530,6 +2581,34 @@ mod entry_read_tests {
             table.query_zstr(&key, Zval::clone),
             Some(Zval::Long(6))
         ));
+    }
+
+    #[test]
+    fn string_write_recovers_the_tombstone_before_a_false_tag_hit() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"target");
+        let hash = key.array_hash();
+        let mut table = ZArray::new();
+        table.set(Key::Int(-1), Zval::Null);
+        table.set(Key::from("other"), Zval::Null);
+        table.set(Key::Str(key.clone()), Zval::Long(1));
+        let mut body = table.body.borrow_mut();
+        let ArrayData::Hash(buckets, index) = &mut body.data else {
+            unreachable!()
+        };
+        index.clear();
+        for pos in 0..3 {
+            index.insert_unique(hash, pos);
+        }
+        index.remove(hash, |&pos| pos == 0);
+        assert_eq!(
+            ArrayBody::probe_indexed_string(buckets, index, &key).ok(),
+            Some(2)
+        );
+        index.remove(hash, |&pos| pos == 2);
+        let vacant = ArrayBody::probe_indexed_string(buckets, index, &key).unwrap_err();
+        index.insert_probed(vacant, 2, false);
+        assert_eq!(index.first_candidate(hash).unwrap().1, 2);
     }
 
     #[test]

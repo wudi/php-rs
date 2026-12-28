@@ -177,30 +177,27 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
     // SAFETY: each width is at most len, and the last copy ends at len.
     // The two destinations may overlap each other, never the source.
     unsafe {
-        match len {
-            65.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
-            0 => {}
-            1 => *dst = src[0],
-            2..=3 => {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 2);
-                ptr::copy_nonoverlapping(src.as_ptr().add(len - 2), dst.add(len - 2), 2);
-            }
-            4..=7 => {
+        if len < 8 {
+            if len >= 4 {
                 ptr::copy_nonoverlapping(src.as_ptr(), dst, 4);
                 ptr::copy_nonoverlapping(src.as_ptr().add(len - 4), dst.add(len - 4), 4);
+            } else if len >= 2 {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 2);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 2), dst.add(len - 2), 2);
+            } else if len == 1 {
+                *dst = src[0];
             }
-            8..=15 => {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 8);
-                ptr::copy_nonoverlapping(src.as_ptr().add(len - 8), dst.add(len - 8), 8);
-            }
-            16..=32 => {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 16);
-                ptr::copy_nonoverlapping(src.as_ptr().add(len - 16), dst.add(len - 16), 16);
-            }
-            33..=64 => {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 32);
-                ptr::copy_nonoverlapping(src.as_ptr().add(len - 32), dst.add(len - 32), 32);
-            }
+        } else if len < 16 {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, 8);
+            ptr::copy_nonoverlapping(src.as_ptr().add(len - 8), dst.add(len - 8), 8);
+        } else if len <= 32 {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, 16);
+            ptr::copy_nonoverlapping(src.as_ptr().add(len - 16), dst.add(len - 16), 16);
+        } else if len <= 64 {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, 32);
+            ptr::copy_nonoverlapping(src.as_ptr().add(len - 32), dst.add(len - 32), 32);
+        } else {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
         }
     }
 }
@@ -236,8 +233,9 @@ impl CountedString<'_> {
     /// its drop glue again. The last release invalidates the header.
     #[inline(always)]
     pub(super) unsafe fn release(self) {
-        // Keep the shared-owner decrement small enough to inline at drop sites.
-        #[inline(never)]
+        // Allow the slab return to fold into the last-owner branch. Keep
+        // buffer destruction and large allocation accounting out of line.
+        #[inline]
         unsafe fn free_last(ptr: NonNull<PhpStringHeader>) {
             // SAFETY: the last non-static owner still holds the allocation.
             let bin = unsafe { ptr.as_ref().bin };
@@ -387,24 +385,26 @@ impl StringHandle {
     /// Copy the initial bytes into a new inline string.
     #[inline]
     fn alloc_with_bytes(src: &[u8], min_cap: usize) -> Self {
-        Self::alloc_with_spans(src, &[], min_cap, None)
+        Self::alloc_with_spans(src, &[], min_cap, || None)
     }
 
     /// Both spans may borrow the same input. Initialize the final header
     /// once, and copy directly into the disjoint result before publishing it.
     #[inline(always)]
-    fn alloc_with_spans(left: &[u8], right: &[u8], min_cap: usize, source: Option<&Self>) -> Self {
+    fn alloc_with_spans<'a>(
+        left: &[u8],
+        right: &[u8],
+        min_cap: usize,
+        source: impl FnOnce() -> Option<&'a crate::mem::HeapAccounting>,
+    ) -> Self {
         let len = left
             .len()
             .checked_add(right.len())
             .expect("string length overflow");
         let need_cap = min_cap.max(len);
         let (header_ptr, bin, cap) = if need_cap <= MAX_SMALL_SIZE - HEADER_SIZE {
-            // SAFETY: the borrowed handle keeps the tagged allocation live.
-            // Static, buffered and large strings all have non-slab tags.
-            let origin = source.and_then(|s| unsafe { slab_accounting(&s.ptr, s.header().bin) });
             let (raw, bin, actual) =
-                unsafe { alloc_storage_from::<true>(HEADER_SIZE + need_cap, origin) };
+                unsafe { alloc_storage_from::<true>(HEADER_SIZE + need_cap, source()) };
             (
                 raw.cast::<PhpStringHeader>(),
                 bin,
@@ -467,28 +467,39 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat(left: &[u8], right: &[u8]) -> Self {
-        Self::alloc_with_spans(left, right, 0, None)
+        Self::alloc_with_spans(left, right, 0, || None)
     }
 
-    // A static or transferred prefix has no slab. On a detach the suffix
-    // can still supply the allocator, just as for a fresh concatenation.
     #[inline(always)]
-    fn concat_source<'a>(&'a self, suffix: Option<&'a Self>) -> Option<&'a Self> {
-        if (self.header().bin as usize) < NUM_BINS {
-            Some(self)
-        } else {
-            suffix
-        }
+    fn slab_heap(&self) -> Option<&crate::mem::HeapAccounting> {
+        // SAFETY: this handle keeps the slot live. Static, buffered and
+        // large strings have tags that exclude a chunk header lookup.
+        unsafe { slab_accounting(&self.ptr, self.header().bin) }
+    }
+
+    // Only slab results consult the inputs. Resolve the allocator directly
+    // so the selected handle needs no second storage tag check.
+    #[inline(always)]
+    fn concat_source<'a>(
+        &'a self,
+        suffix: Option<&'a Self>,
+    ) -> Option<&'a crate::mem::HeapAccounting> {
+        self.slab_heap()
+            .or_else(|| suffix.and_then(Self::slab_heap))
     }
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        Self::alloc_with_spans(
-            left.as_bytes(),
-            right.as_bytes(),
-            0,
-            left.concat_source(Some(right)),
-        )
+        let empty_left = left.byte_len() == 0;
+        if empty_left | (right.byte_len() == 0) {
+            return if empty_left { right } else { left }.clone();
+        }
+        let mut result = Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, || {
+            left.concat_source(Some(right))
+        });
+        // A fresh owner inherits only the common UTF-8 view bit.
+        result.flags = StringViewFlags::from_bits(left.flags.bits() & right.flags.bits() & 1);
+        result
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -665,7 +676,7 @@ impl StringHandle {
     #[inline]
     fn prepare_write(&mut self, min_cap: usize) {
         if let Err(capacity) = self.prepare_in_place(min_cap, false) {
-            *self = Self::alloc_with_spans(self.as_bytes(), &[], capacity, Some(self));
+            *self = Self::alloc_with_spans(self.as_bytes(), &[], capacity, || self.slab_heap());
         }
     }
 
@@ -708,12 +719,9 @@ impl StringHandle {
         if let Err(capacity) = self.prepare_in_place(new_len, exact) {
             // Initialize both spans before releasing the old owner. The
             // suffix may borrow another view of the same string.
-            *self = Self::alloc_with_spans(
-                self.as_bytes(),
-                suffix,
-                capacity,
-                self.concat_source(owner),
-            );
+            *self = Self::alloc_with_spans(self.as_bytes(), suffix, capacity, || {
+                self.concat_source(owner)
+            });
             return;
         }
         if let Some(owner) = self.exclusive_buffer() {
@@ -919,7 +927,8 @@ mod tests {
             let count = prefix.rc_count();
             let mut result = prefix.clone();
             let source = result.concat_source(Some(&suffix)).unwrap();
-            assert!(StringHandle::ptr_eq(source, &suffix));
+            assert!(prefix.slab_heap().is_none());
+            assert!(std::ptr::eq(source, suffix.slab_heap().unwrap()));
             let expected = [prefix.as_bytes(), suffix.as_bytes()].concat();
             result.append_handle(&suffix);
             assert_eq!(result.as_bytes(), expected);

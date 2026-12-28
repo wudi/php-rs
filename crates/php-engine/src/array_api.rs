@@ -192,11 +192,10 @@ impl ArrayStorage {
         }
     }
 
-    /// Only for overwrite_scalar, which checks both the old and new value
-    /// before writing. Neither a miss nor a scalar replacement can introduce
-    /// a reference. Shared storage remains ineligible for negative scans.
+    /// For writes that exclude references or record the incoming value
+    /// with note_val. No mutable slot may escape this borrow.
     #[inline]
-    fn borrow_for_scalar_overwrite(&self) -> RefMut<'_, ArrayBody> {
+    fn borrow_for_known_write(&self) -> RefMut<'_, ArrayBody> {
         match self.shared.get() {
             Some(body) => body.borrow_mut(),
             None => self.inline.borrow_mut(),
@@ -823,7 +822,7 @@ impl ZArray {
 
     #[inline]
     pub(crate) fn overwrite_packed_scalar(&self, idx: usize, value: Zval) -> bool {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         if body.storage_flags.get() & 1 != 0 {
             return false;
         }
@@ -837,7 +836,7 @@ impl ZArray {
 
     #[inline(always)]
     pub(crate) fn overwrite_packed_long(&self, idx: usize, value: i64) -> bool {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         if body.storage_flags.get() & 1 != 0 {
             return false;
         }
@@ -942,7 +941,7 @@ impl ZArray {
     /// to hash storage. Do not insert missing keys or replace references.
     #[inline]
     pub(crate) fn overwrite_int_scalar(&mut self, index: i64, value: Zval) -> bool {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         let Some(pos) = body.find_int_pos(index) else {
             return false;
         };
@@ -984,7 +983,7 @@ impl ZArray {
     /// must apply PHP's numeric key conversion before reaching this point.
     #[inline]
     pub(crate) fn overwrite_string_scalar(&mut self, name: &ZStr, value: Zval) -> bool {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         let Some(position) = body.find_zstr_pos(name) else {
             return false;
         };
@@ -1075,9 +1074,6 @@ impl ZArray {
                 Ok(pos) => pos,
                 Err(vacant) => {
                     let v = val();
-                    if v.is_ref() {
-                        body.clear_flag(ArrayBody::NO_DIRECT_REFS);
-                    }
                     body.insert_probed(Key::Str(key.clone()), v, vacant);
                     return true;
                 }
@@ -1094,12 +1090,7 @@ impl ZArray {
             let value = val();
             let flags = ArrayBody::value_flags(&value);
             let old = slot.displace(value);
-            // Neither a rejected write nor a known non-reference can
-            // invalidate a negative scan. No mutable slot escapes here.
-            if flags & ArrayBody::MAY_HAVE_DIRECT_REFS != 0 {
-                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
-            }
-            body.set_flag(flags);
+            body.note_value_flags(flags);
             old
         };
         drop(displaced);
@@ -1172,7 +1163,7 @@ impl ZArray {
         default: i64,
         delta: i64,
     ) -> bool {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         if let Some(position) = body.find_zstr_pos(key) {
             let slot = body.val_slot_mut_known(position);
             return match &**slot {
@@ -1213,7 +1204,7 @@ impl ZArray {
         default: i64,
         delta: i64,
     ) -> u8 {
-        let mut body = self.body.borrow_for_scalar_overwrite();
+        let mut body = self.body.borrow_for_known_write();
         if let Some(position) = body.find_str_pos(key) {
             let slot = body.val_slot_mut_known(position);
             return match &**slot {
@@ -2093,14 +2084,22 @@ impl ZArray {
     pub fn push(&mut self, value: Zval) -> Option<usize> {
         self.native_push(value).ok()
     }
+    #[inline]
     pub fn lookup_or_insert(&mut self, key: Key, default: Zval) -> (usize, bool) {
-        self.native_lookup_or_insert(key, default)
+        if self.body.shared.get().is_some() {
+            return self.native_lookup_or_insert(key, default);
+        }
+        let body = self.body.inline.get_mut();
+        match body.probe_write(&key) {
+            Ok(position) => (position, false),
+            Err(vacant) => (body.insert_probed(key, default, vacant), true),
+        }
     }
 
     pub(crate) fn native_lookup_or_insert(&self, key: Key, default: Zval) -> (usize, bool) {
         // Keep an unused default outside the storage operation: its destructor
         // may reenter the engine even when no insertion was needed.
-        let mut body = self.body.borrow_mut();
+        let mut body = self.body.borrow_for_known_write();
         match body.probe_write(&key) {
             Ok(position) => {
                 drop(body);
@@ -2258,6 +2257,38 @@ mod scalar_tests {
             let mut seen = false;
             table.for_each_direct_ref(|found| seen = ZRef::ptr_eq(&r, found));
             assert!(seen);
+        }
+    }
+
+    #[test]
+    fn lookup_or_insert_only_invalidates_a_negative_scan_for_a_new_reference() {
+        let _request = crate::RequestGuard::begin();
+        for native in [false, true] {
+            for key in [Key::Int(0), Key::from("field")] {
+                let mut table = ZArray::new();
+                table.for_each_direct_ref(|_| unreachable!());
+                let mut insert = |key, default| {
+                    let result = if native {
+                        table.native_lookup_or_insert(key, default)
+                    } else {
+                        table.lookup_or_insert(key, default)
+                    };
+                    (
+                        result,
+                        table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS),
+                    )
+                };
+                let r = ZRef::new(Zval::Long(2));
+                assert_eq!(insert(key.clone(), Zval::Null), ((0, true), true));
+                assert_eq!(insert(key, Zval::Ref(r.clone())), ((0, false), true));
+                assert_eq!(
+                    insert(Key::from("new"), Zval::Ref(r.clone())),
+                    ((1, true), false)
+                );
+                let mut seen = false;
+                table.for_each_direct_ref(|found| seen = ZRef::ptr_eq(&r, found));
+                assert!(seen);
+            }
         }
     }
 

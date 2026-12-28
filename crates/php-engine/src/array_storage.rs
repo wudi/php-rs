@@ -228,7 +228,7 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
-    /// Retire the only possible owner in a plain packed table. Leave a
+    /// Retire the only possible value owner in a plain table. Leave a
     /// hole before dropping it so the vector still owns a valid suffix
     /// and the entire allocation if a release unwinds.
     #[inline(always)]

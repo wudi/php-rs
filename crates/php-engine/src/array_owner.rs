@@ -102,6 +102,18 @@ impl PendingHeader {
         }
     }
 
+    // Keep the fallible charge and reservation together. Only the heap
+    // hint crosses this call, so a freshly built table can move straight
+    // from its constructor into the initialized slot.
+    #[inline(never)]
+    fn reserve(origin: Option<IndexHeap>) -> (Self, RcSlot<ArrayData<SHARED_REQUEST>>) {
+        let heap = origin.unwrap_or_else(IndexHeap::current);
+        let heap = heap.accounting();
+        let header = Self::charge(heap);
+        let slot = KernelRc::reserve_on(Some(heap));
+        (header, slot)
+    }
+
     #[inline(always)]
     fn publish(self, slot: RcSlot<ArrayData<SHARED_REQUEST>>, table: ZArray) -> ArrayHandle {
         let owner = slot.write(ArrayData {
@@ -117,15 +129,7 @@ impl PendingHeader {
 impl ArrayHandle {
     #[inline]
     pub fn new(mut table: ZArray) -> Self {
-        // Reuse the packed slots' or probe buffer's worker for both
-        // the header charge and the physical Rc slot.
-        let heap = table.body.index_heap().unwrap_or_else(IndexHeap::current);
-        // Leave an already-built descriptor in its incoming storage until
-        // both fallible operations finish. Capturing it in a builder moves
-        // the entire table into successive unwind guards.
-        let heap = heap.accounting();
-        let header = PendingHeader::charge(heap);
-        let slot = KernelRc::reserve_on(Some(heap));
+        let (header, slot) = PendingHeader::reserve(table.body.index_heap());
         header.publish(slot, table)
     }
 

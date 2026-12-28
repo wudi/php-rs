@@ -219,15 +219,7 @@ impl ZStr {
 
     #[inline]
     pub(crate) fn concat_exact(left: &Self, right: &Self) -> Self {
-        let empty_left = left.is_empty();
-        if empty_left | right.is_empty() {
-            return if empty_left { right } else { left }.clone();
-        }
-        Self::from_template(
-            StringHandle::concat_handles(&left.0, &right.0),
-            left.is_valid_utf8() & right.is_valid_utf8(),
-            false,
-        )
+        Self(StringHandle::concat_handles(&left.0, &right.0))
     }
 
     #[inline]
@@ -820,6 +812,42 @@ mod string_storage_tests {
         assert!(!source.is_interned());
         assert!(ZStr::from_slice_fast(b"\xff").is_interned());
         assert!(!ZStr::from_slice_fast(b"\xff").is_valid_utf8());
+    }
+
+    #[test]
+    fn exact_concat_preserves_empty_operand_identity_and_intersects_utf8_views() {
+        let _request = crate::RequestGuard::begin();
+        let empty = ZStr::empty();
+        let inputs = [
+            ZStr::one_byte(b'x'),
+            ZStr::one_byte(0xff),
+            ZStr::from_slice(b"slab\0"),
+            ZStr::new_valid_utf8(b"transferred".to_vec()),
+            ZStr::interned_empty(),
+        ];
+        for left in &inputs {
+            assert!(ZStr::ptr_eq(&ZStr::concat_exact(&empty, left), left));
+            for right in &inputs {
+                let result = ZStr::concat_exact(left, right);
+                if left.is_empty() || right.is_empty() {
+                    let kept = if left.is_empty() { right } else { left };
+                    assert!(ZStr::ptr_eq(&result, kept));
+                    assert_eq!(result.0.metadata(), kept.0.metadata());
+                } else {
+                    assert_eq!(
+                        result.as_bytes(),
+                        [left.as_bytes(), right.as_bytes()].concat()
+                    );
+                    assert_eq!(
+                        result.is_valid_utf8(),
+                        left.is_valid_utf8() && right.is_valid_utf8()
+                    );
+                    assert!(!result.is_interned());
+                    assert_eq!(result.rc_count(), 1);
+                    assert_eq!(result.cached_array_hash(), 0);
+                }
+            }
+        }
     }
 
     #[test]
