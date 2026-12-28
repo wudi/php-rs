@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use pcre2_sys::*;
 
+use super::string::cached_bytes_equal;
 use super::{arg, has_arg};
 use crate::array::{FastIndexMap, Key, ZArray};
 use crate::byte_buffer::ByteBuffer;
@@ -270,19 +271,13 @@ impl ShortCaptures {
     }
 }
 
-// Keep both ends in the match entry. Together with the search length these
-// identify up to 16 bytes exactly, even when the two words overlap. Only
-// longer subjects need a second allocation lookup to verify their middle.
-const INLINE_SUBJECT: usize = 16;
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SubjectKey {
-    first: u64,
-    last: u64,
-}
+// Keep each pair of candidates compact. The word is exact for up to
+// eight bytes. Longer keys also compare the saved subject in full.
+const INLINE_SUBJECT: usize = 8;
 
 struct ShortMatch {
     pattern: std::rc::Weak<Pce>,
-    key: SubjectKey,
+    word: u64,
     search: u32,
     result: ShortResult,
 }
@@ -305,62 +300,35 @@ impl<'a> MatchSubject<'a> {
     }
 
     #[inline]
-    fn hash(self) -> u64 {
-        match self {
-            Self::Bytes(bytes) => crate::array::hash_bytes(bytes),
-            Self::String(s) => s.array_hash(),
-        }
-    }
-}
-
-impl SubjectKey {
-    #[inline]
-    fn prefix(subject: &[u8]) -> u64 {
-        // The length is checked separately. Two overlapping words cover
-        // four through seven bytes, including any embedded or trailing NULs.
+    fn word(self) -> u64 {
+        let subject = self.bytes();
+        // Length is checked separately. Overlapping loads preserve all
+        // bytes of a short input, including embedded or trailing NULs.
         match subject {
             [] => 0,
             [a] => u64::from(*a),
             [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
             [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
-            _ if subject.len() < 8 => {
+            _ if subject.len() <= INLINE_SUBJECT => {
                 let first = u32::from_le_bytes(*subject.first_chunk().unwrap());
                 let last = u32::from_le_bytes(*subject.last_chunk().unwrap());
                 u64::from(first) | (u64::from(last) << 32)
             }
-            _ => u64::from_le_bytes(*subject.first_chunk().unwrap()),
-        }
-    }
-
-    #[inline]
-    fn new(subject: &[u8]) -> Self {
-        Self {
-            first: Self::prefix(subject),
-            last: if subject.len() > 8 {
-                u64::from_le_bytes(*subject.last_chunk().unwrap())
-            } else {
-                0
+            _ if subject.len() <= 16 => {
+                let first = u64::from_le_bytes(*subject.first_chunk().unwrap());
+                let last = u64::from_le_bytes(*subject.last_chunk().unwrap());
+                first ^ last.rotate_left(29)
+            }
+            _ => match self {
+                Self::Bytes(bytes) => crate::array::hash_bytes(bytes),
+                Self::String(s) => s.array_hash(),
             },
         }
     }
 
     #[inline]
-    fn index(self, input: MatchSubject<'_>, pce: &Pce, start: usize) -> usize {
-        let subject = input.bytes();
-        let len = subject.len();
-        let word = if len > 32 {
-            input.hash()
-        } else {
-            let mut word = self.first ^ self.last.rotate_left(29) ^ (len as u64).rotate_left(17);
-            if len > INLINE_SUBJECT {
-                word ^= u64::from_le_bytes(*subject[8..].first_chunk().unwrap()).rotate_left(23);
-                if len > 24 {
-                    word ^=
-                        u64::from_le_bytes(*subject[16..].first_chunk().unwrap()).rotate_left(41);
-                }
-            }
-            word
-        };
+    fn index(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
+        let word = word ^ (len as u64).rotate_left(17);
         // Mix aligned pattern addresses and subject bytes before selecting
         // the set. The index alone never establishes equality.
         let pattern = (std::ptr::from_ref(pce) as usize >> 4) ^ start;
@@ -382,7 +350,7 @@ struct MatchState {
     // together so choosing the first way does not depend on a candidate load.
     short_matches: Box<[[Option<ShortMatch>; 2]]>,
     recent_way: [bool; SHORT_MATCH_SLOTS / 2],
-    subject_middle: Box<[[u8; CACHED_SUBJECT - INLINE_SUBJECT]]>,
+    subjects: Box<[[u8; CACHED_SUBJECT]]>,
     mctx: *mut pcre2_match_context_8,
     // None is the initialized default context, including its JIT stack.
     applied_limits: Option<MatchLimits>,
@@ -438,10 +406,9 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                             .take(SHORT_MATCH_SLOTS / 2)
                             .collect()
                     },
-                    subject_middle: {
+                    subjects: {
                         let _metadata = crate::mem::pause();
-                        vec![[0; CACHED_SUBJECT - INLINE_SUBJECT]; SHORT_MATCH_SLOTS]
-                            .into_boxed_slice()
+                        vec![[0; CACHED_SUBJECT]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
                     applied_limits: None,
@@ -1022,6 +989,7 @@ struct Matcher<'a> {
 /// validating PCRE search and a direct JIT search can have different limits.
 #[derive(Clone, Copy)]
 struct MatchSlot {
+    word: u64,
     set: u16,
     way: bool,
     search: u32,
@@ -1030,7 +998,9 @@ struct MatchSlot {
 impl MatchState {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
-    #[inline]
+    /// Inline to specialize byte slices versus string owners and fold the
+    /// zero offset used by predicate and replacement callers.
+    #[inline(always)]
     fn probe_match(
         &mut self,
         pce: &Pce,
@@ -1051,8 +1021,8 @@ impl MatchState {
             u8::from(options == 0),
             self.limit_epoch,
         ]);
-        let key = SubjectKey::new(subject);
-        let set = key.index(input, pce, start);
+        let word = input.word();
+        let set = MatchSubject::index(word, subject.len(), pce, start);
         let entries = &self.short_matches[set];
         let recent = &mut self.recent_way[set];
         let lookup = |way: bool| {
@@ -1062,10 +1032,9 @@ impl MatchState {
             if let Some(entry) = &entries[i]
                 && std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && entry.search == search
-                && entry.key == key
+                && entry.word == word
                 && (subject.len() <= INLINE_SUBJECT
-                    || self.subject_middle[2 * set + i][..subject.len() - INLINE_SUBJECT]
-                        == subject[8..subject.len() - 8])
+                    || cached_bytes_equal(&self.subjects[2 * set + i][..subject.len()], subject))
             {
                 Some(&entry.result)
             } else {
@@ -1076,10 +1045,9 @@ impl MatchState {
             *recent = !*recent;
             lookup(*recent)
         });
-        // Only a cache fill needs to retain the subject words. Keep the
-        // probe result to a slot descriptor and a borrowed result.
         (
             Some(MatchSlot {
+                word,
                 set: set as u16,
                 way: *recent,
                 search,
@@ -1091,22 +1059,20 @@ impl MatchState {
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
         let set = usize::from(slot.set);
         let way = usize::from(slot.way);
-        let key = SubjectKey::new(subject);
         if subject.len() > INLINE_SUBJECT {
-            let middle = &subject[8..subject.len() - 8];
-            self.subject_middle[2 * set + way][..middle.len()].copy_from_slice(middle);
+            self.subjects[2 * set + way][..subject.len()].copy_from_slice(subject);
         }
         let target = &mut self.short_matches[set][way];
         if let Some(entry) = target
             && std::ptr::eq(entry.pattern.as_ptr(), pce)
         {
-            entry.key = key;
+            entry.word = slot.word;
             entry.search = slot.search;
             entry.result = result;
         } else {
             *target = Some(ShortMatch {
                 pattern: pce.identity.clone(),
-                key,
+                word: slot.word,
                 search: slot.search,
                 result,
             });
@@ -1124,7 +1090,7 @@ impl PatternCache {
         let slot = (regex.len() ^ usize::from(middle)) % self.recent.len();
         let recent = &mut self.recent[slot];
         if let Some((key, pce)) = self.entries.get_index(recent[0])
-            && key.as_slice() == regex
+            && cached_bytes_equal(key, regex)
         {
             return Some(pce);
         }
@@ -1140,7 +1106,7 @@ impl PatternCache {
         recent: &mut [usize; 2],
     ) -> Option<&'a Rc<Pce>> {
         if let Some((key, pce)) = entries.get_index(recent[1])
-            && key.as_slice() == regex
+            && cached_bytes_equal(key, regex)
         {
             recent.swap(0, 1);
             return Some(pce);

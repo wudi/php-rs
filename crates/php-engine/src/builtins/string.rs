@@ -3256,7 +3256,10 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
         return LAST_TRANSLATION.with_borrow_mut(|entry| {
             let from = &from[..n];
             let to = &to[..n];
-            if entry.len != n || entry.from[..n] != *from || entry.to[..n] != *to {
+            if entry.len != n
+                || !cached_bytes_equal(&entry.from[..n], from)
+                || !cached_bytes_equal(&entry.to[..n], to)
+            {
                 entry.from[..n].copy_from_slice(from);
                 entry.to[..n].copy_from_slice(to);
                 entry.len = n;
@@ -3266,6 +3269,26 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
         });
     }
     translate_bytes(st, &translation_table(from, to))
+}
+
+/// Compare binary cache keys. Overlapping fixed-size loads cover every
+/// byte of common short keys without a variable-length comparison call.
+#[inline]
+pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        8..=16 => {
+            (a.first_chunk::<8>() == b.first_chunk::<8>())
+                & (a.last_chunk::<8>() == b.last_chunk::<8>())
+        }
+        17..=32 => {
+            (a.first_chunk::<16>() == b.first_chunk::<16>())
+                & (a.last_chunk::<16>() == b.last_chunk::<16>())
+        }
+        _ => a == b,
+    }
 }
 
 // Keep bounded, owned bytes only. A PHP string may be mutated in place or
