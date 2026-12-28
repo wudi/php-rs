@@ -1386,10 +1386,10 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
     }
 }
 
-/// Copy a join fragment into its exact scratch span. Overlapping ends
+/// Copy a byte slice into its exact scratch span. Overlapping ends
 /// avoid a variable-size copy call for short pieces and separators.
 #[inline(always)]
-fn copy_join_span(dst: &mut [u8], src: &[u8]) {
+fn copy_short_span(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     match src {
         [] => {}
@@ -1413,8 +1413,8 @@ fn copy_join_span(dst: &mut [u8], src: &[u8]) {
 #[inline]
 fn stage_join(dst: &mut [u8], first: &[u8], second: &[u8]) {
     let (left, right) = dst.split_at_mut(first.len());
-    copy_join_span(left, first);
-    copy_join_span(right, second);
+    copy_short_span(left, first);
+    copy_short_span(right, second);
 }
 
 // Borrow both live buckets through the join. With room for the separator
@@ -3288,8 +3288,9 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
                 entry.to[..n].copy_from_slice(to);
                 entry.len = n;
                 entry.map = translation_table(from, to);
+                entry.recent.fill_with(Default::default);
             }
-            translate_bytes(st, &entry.map)
+            entry.translate(st)
         });
     }
     translate_bytes(st, &translation_table(from, to))
@@ -3303,6 +3304,10 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     match a.len() {
+        4..=7 => {
+            (a.first_chunk::<4>() == b.first_chunk::<4>())
+                & (a.last_chunk::<4>() == b.last_chunk::<4>())
+        }
         8..=16 => {
             (a.first_chunk::<8>() == b.first_chunk::<8>())
                 & (a.last_chunk::<8>() == b.last_chunk::<8>())
@@ -3324,6 +3329,48 @@ struct Translation {
     from: [u8; CACHED_ALPHABET],
     to: [u8; CACHED_ALPHABET],
     map: [u8; 256],
+    recent: [Option<ShortTranslation>; 16],
+}
+
+// Keep one exact translation per short input length with the alphabet
+// that produced it. Never retain PHP owners or share changed results.
+struct ShortTranslation {
+    input: [u8; 16],
+    output: [u8; 16],
+    changed: bool,
+}
+
+impl Translation {
+    #[inline]
+    fn translate(&mut self, input: &ZStr) -> Zval {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        if !(4..=16).contains(&len) {
+            return translate_bytes(input, &self.map);
+        }
+        let slot = &mut self.recent[len - 1];
+        let entry = match slot {
+            Some(hit) if cached_bytes_equal(&hit.input[..len], bytes) => hit,
+            _ => {
+                let mut key = [0; 16];
+                copy_short_span(&mut key[..len], bytes);
+                let mut output = key;
+                for byte in &mut output[..len] {
+                    *byte = self.map[usize::from(*byte)];
+                }
+                slot.insert(ShortTranslation {
+                    input: key,
+                    output,
+                    changed: key != output,
+                })
+            }
+        };
+        Zval::Str(if entry.changed {
+            ZStr::from_slice(&entry.output[..len])
+        } else {
+            input.clone()
+        })
+    }
 }
 
 thread_local! {
@@ -3333,6 +3380,7 @@ thread_local! {
             from: [0; CACHED_ALPHABET],
             to: [0; CACHED_ALPHABET],
             map: [0; 256],
+            recent: [const { None }; 16],
         })
     };
 }

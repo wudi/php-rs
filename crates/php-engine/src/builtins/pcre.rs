@@ -3,7 +3,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use pcre2_sys::*;
@@ -48,6 +48,7 @@ pub struct Pce {
     capture_count: u32,
     name_count: u32,
     byte_class: Option<Box<ByteClass>>,
+    byte_predicates: OnceCell<Box<[Cell<Option<bool>>; 256]>>,
     subpats_table: RefCell<Option<Rc<Vec<Option<ZStr>>>>>,
     cached_md: Cell<(*mut pcre2_match_data_8, usize)>,
 }
@@ -394,9 +395,15 @@ fn match_set(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
 // Keep the immutable compiled entry borrowed while updating match state.
 // Only a caller that outlives the thread-local borrow needs another owner.
 struct PatternCache {
-    entries: FastIndexMap<Vec<u8>, Rc<Pce>>,
-    /// Candidate positions in the compiled cache, without retaining PHP strings.
-    recent: [[usize; 2]; 64],
+    entries: FastIndexMap<Rc<[u8]>, Rc<Pce>>,
+    recent: [[Option<RecentPattern>; 2]; 64],
+}
+
+// Share the compiled cache's immutable bytes. A PHP string address alone
+// can be reused for a different pattern between consecutive calls.
+struct RecentPattern {
+    key: Rc<[u8]>,
+    pce: Rc<Pce>,
 }
 
 struct MatchState {
@@ -449,7 +456,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             Globals {
                 patterns: PatternCache {
                     entries: FastIndexMap::default(),
-                    recent: [[usize::MAX; 2]; 64],
+                    recent: [const { [None, None] }; 64],
                 },
                 matches: MatchState {
                     next_way: [0; MATCH_SETS],
@@ -671,13 +678,13 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     if cached.is_some() {
         return cached;
     }
-    let key: Vec<u8> = match &ctype {
+    let key: Rc<[u8]> = match &ctype {
         Some(c) => {
             let mut k = c.clone();
             k.extend_from_slice(regex);
-            k
+            k.into()
         }
-        None => regex.to_vec(),
+        None => Rc::from(regex),
     };
     if ctype.is_some()
         && let Some(p) = with_g(|g| g.patterns.entries.get(&key).cloned())
@@ -892,13 +899,14 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         capture_count,
         name_count,
         byte_class: ByteClass::recognize(pattern, coptions),
+        byte_predicates: OnceCell::new(),
         subpats_table: RefCell::new(None),
         cached_md: Cell::default(),
     });
     with_g(|g| {
         if g.patterns.entries.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
-            g.patterns.recent.fill([usize::MAX; 2]);
+            g.patterns.recent.fill_with(Default::default);
             g.matches.short_matches.fill_with(Default::default);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.patterns.entries.retain(|_, v| {
@@ -910,7 +918,10 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
                 }
             });
         }
-        g.patterns.entries.insert(key, pce.clone());
+        if g.patterns.entries.insert(key, pce.clone()).is_some() {
+            // A diagnostic handler may have compiled the same key reentrantly.
+            g.patterns.recent.fill_with(Default::default);
+        }
     });
     Some(pce)
 }
@@ -1135,39 +1146,44 @@ impl MatchState {
 }
 
 impl PatternCache {
-    /// Pattern delimiters and prefixes often repeat. Use an interior byte
-    /// and length to select a candidate, then verify the entire binary key.
-    /// Insertions keep indices stable. Eviction clears them before retain.
+    /// Probe the two recent owners directly, without chasing an index
+    /// through the full table. Interior bytes distinguish common prefixes
+    /// and suffixes. Only exact binary equality establishes a hit.
     #[inline(always)]
     fn lookup(&mut self, regex: &[u8]) -> Option<&Rc<Pce>> {
-        let middle = regex.get(regex.len() / 2).copied().unwrap_or(0);
-        let slot = (regex.len() ^ usize::from(middle)) % self.recent.len();
-        let recent = &mut self.recent[slot];
-        if let Some((key, pce)) = self.entries.get_index(recent[0])
-            && cached_bytes_equal(key, regex)
-        {
-            return Some(pce);
+        let len = regex.len();
+        if len == 0 {
+            return None;
         }
-        Self::lookup_full(&self.entries, regex, recent)
+        let slot = len ^ usize::from(regex[len / 2]) ^ (usize::from(regex[len / 3]) << 4);
+        let recent = &mut self.recent[slot % self.recent.len()];
+        if !recent[0]
+            .as_ref()
+            .is_some_and(|entry| cached_bytes_equal(&entry.key, regex))
+        {
+            Self::promote(&self.entries, regex, recent)?;
+        }
+        recent[0].as_ref().map(|entry| &entry.pce)
     }
 
-    // Alternating patterns can share the same length and middle byte.
-    // Promote the second candidate before resorting to a full hash lookup.
     #[inline(never)]
-    fn lookup_full<'a>(
-        entries: &'a FastIndexMap<Vec<u8>, Rc<Pce>>,
+    fn promote(
+        entries: &FastIndexMap<Rc<[u8]>, Rc<Pce>>,
         regex: &[u8],
-        recent: &mut [usize; 2],
-    ) -> Option<&'a Rc<Pce>> {
-        if let Some((key, pce)) = entries.get_index(recent[1])
-            && cached_bytes_equal(key, regex)
+        recent: &mut [Option<RecentPattern>; 2],
+    ) -> Option<()> {
+        if !recent[1]
+            .as_ref()
+            .is_some_and(|entry| cached_bytes_equal(&entry.key, regex))
         {
-            recent.swap(0, 1);
-            return Some(pce);
+            let (_, key, pce) = entries.get_full(regex)?;
+            recent[1] = Some(RecentPattern {
+                key: key.clone(),
+                pce: pce.clone(),
+            });
         }
-        let (index, _, pce) = entries.get_full(regex)?;
-        *recent = [index, recent[0]];
-        Some(pce)
+        recent.swap(0, 1);
+        Some(())
     }
 }
 
@@ -1510,8 +1526,28 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        g.test_pattern::<false>(pce, subject, options)
-            .map(|matched| Zval::Long(matched.into()))
+        // A single byte determines both the subject and UTF validation mode.
+        // Keep default-limit predicates out of the shared capture cache. Only
+        // publish a result after any anchored nonempty retry has succeeded.
+        let matched = if let [byte] = subject
+            && g.applied_limits.is_none()
+        {
+            let table = pce.byte_predicates.get_or_init(|| {
+                let _metadata = crate::mem::pause();
+                Box::new([const { Cell::new(None) }; 256])
+            });
+            let entry = &table[usize::from(*byte)];
+            if let Some(hit) = entry.get() {
+                hit
+            } else {
+                let hit = g.search_pattern::<false>(pce, subject, options, None, None)?;
+                entry.set(Some(hit));
+                hit
+            }
+        } else {
+            g.test_pattern::<false>(pce, subject, options)?
+        };
+        Some(Zval::Long(matched.into()))
     })
 }
 
@@ -1717,7 +1753,7 @@ pub fn reset() {
     UNMATCHED_PAIRS.set([None, None]);
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
-            globals.patterns.recent.fill([usize::MAX; 2]);
+            globals.patterns.recent.fill_with(Default::default);
             globals.matches.short_matches.fill_with(Default::default);
         }
     });
