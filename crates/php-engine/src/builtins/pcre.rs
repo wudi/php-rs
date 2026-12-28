@@ -2070,12 +2070,15 @@ enum Repl<'a> {
     Func(crate::vm::calls::FixedCallback<'a, 1>, i64),
 }
 
-/// Literal and callback replacements know the length of each piece. Build
-/// short results directly in a PHP string. Backreferences need truncation,
-/// and larger results use a growable buffer to avoid copying large prefixes.
+/// Keep short literal and callback output local until the final length is
+/// known. No callback return value is retained across another invocation.
+/// Backreferences need truncation and start in the growable buffer.
 enum ReplacementOutput {
     Unchanged,
-    Short(ZStr),
+    Short {
+        bytes: [u8; CACHED_SUBJECT],
+        len: usize,
+    },
     Buffer(ByteBuffer),
 }
 
@@ -2084,7 +2087,9 @@ impl ReplacementOutput {
         match self {
             Self::Buffer(out) => return out,
             Self::Unchanged => *self = Self::Buffer(ByteBuffer::new()),
-            Self::Short(s) => *self = Self::Buffer(ByteBuffer::from_slice(s)),
+            Self::Short { bytes, len } => {
+                *self = Self::Buffer(ByteBuffer::from_slice(&bytes[..*len]));
+            }
         }
         let Self::Buffer(out) = self else {
             unreachable!()
@@ -2093,17 +2098,24 @@ impl ReplacementOutput {
     }
 
     fn append(&mut self, piece: &[u8], replacement: &[u8], tail_len: usize) -> Option<()> {
-        const SHORT: usize = 256;
         let added = piece.len().checked_add(replacement.len())?;
         let projected = added.saturating_add(tail_len);
-        if matches!(self, Self::Unchanged) && projected <= SHORT {
-            *self = Self::Short(ZStr::with_capacity(projected));
-        }
-        if let Self::Short(out) = self
-            && projected <= SHORT - out.len()
+        if matches!(self, Self::Unchanged)
+            && projected <= CACHED_SUBJECT
+            && crate::mem::has_string_result_headroom(projected)
         {
-            out.extend_from_slice(piece);
-            out.extend_from_slice(replacement);
+            *self = Self::Short {
+                bytes: [0; CACHED_SUBJECT],
+                len: 0,
+            };
+        }
+        if let Self::Short { bytes, len } = self
+            && projected <= bytes.len() - *len
+        {
+            let mid = *len + piece.len();
+            bytes[*len..mid].copy_from_slice(piece);
+            *len += added;
+            bytes[mid..*len].copy_from_slice(replacement);
             return Some(());
         }
         let out = self.buffer();
@@ -2127,11 +2139,8 @@ impl ReplacementOutput {
         let tail = &subject[last_end..];
         match self {
             Self::Unchanged => Some(subject.clone()),
-            Self::Short(mut out) => {
-                out.extend_exact(tail);
-                if out.is_empty() {
-                    return Some(ZStr::from_slice(&[]));
-                }
+            Self::Short { bytes, len } => {
+                let out = ZStr::concat_bytes(&bytes[..len], tail, len == 0 && tail.is_empty());
                 (!crate::mem::overflow_pending()).then_some(out)
             }
             Self::Buffer(mut out) => {

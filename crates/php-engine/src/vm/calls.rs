@@ -2953,10 +2953,26 @@ impl Vm<'_> {
                 out.set(Zval::arr(result));
                 Some(Zval::Null)
             }
+            [Zval::Null, Zval::Arr(input)]
+                if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
+            {
+                Some(Zval::Arr(input.clone()))
+            }
             [Zval::Obj(callback), Zval::Arr(input)]
                 if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
             {
                 self.map_string_closure(callback, input)
+            }
+            [Zval::Arr(input)]
+            | [Zval::Arr(input), Zval::Null]
+            | [Zval::Arr(input), Zval::Null, Zval::Long(_)]
+                if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn)
+                    && can_omit()
+                    && input.used() <= 64
+                    && input.has_only_scalars()
+                    && crate::mem::has_reference_headroom() =>
+            {
+                array::filter_scalars(input)
             }
             [Zval::Arr(first), Zval::Arr(second)]
                 if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn)
@@ -3071,22 +3087,18 @@ impl Vm<'_> {
     /// a resolved callback per row. Only speculate on short dense lists.
     /// A partial prefix contains strings only and cannot have invoked PHP.
     fn map_string_closure(&self, callback: &ZObj, input: &ZArray) -> Option<Zval> {
-        let func = {
+        let builtin = {
             let extra = callback.extra.borrow();
             let crate::object::Extra::Closure(c) = &*extra else {
                 return None;
             };
             if c.fake
                 || c.magic_name.is_some()
-                || c.this.is_some()
-                || !matches!(
-                    c.func.op_array()?.leaf_plan(),
-                    crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
-                )
+                || c.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
             {
                 return None;
             }
-            c.func.clone()
+            self.checked_string_transform(&c.func, crate::zval::Ty::String)?
         };
         let len = input.len();
         if !(1..=64).contains(&len)
@@ -3097,12 +3109,30 @@ impl Vm<'_> {
         {
             return None;
         }
-        // map_string_prefix checks the live builtin binding, parameter and
-        // return types, coverage, stack space and each string allocation.
-        let mut output = ZArray::with_capacity(len);
-        if self.map_string_prefix(&Call::new(func), input, &mut output) != len
-            || !crate::mem::has_reference_headroom()
-        {
+        // The wrapper and its target are fixed for this non-reentrant loop.
+        // Initialize the final buckets in order. On a miss finish initializing
+        // the private table with nulls and discard it before normal dispatch.
+        let mut complete = true;
+        let output = ZArray::from_exact_values((0..len).map(|i| {
+            if complete
+                && let Some(Some(result)) = input.query_entry_at(i, |_, value| {
+                    let Zval::Str(text) = value else { return None };
+                    let bound = super::calls_fast::unary_scalar_bound(builtin, text.len())?;
+                    if !self.can_enter_direct_call()
+                        || crate::mem::overflow_pending()
+                        || !crate::mem::has_string_result_headroom(bound)
+                    {
+                        return None;
+                    }
+                    self.eval_fast_fused_builtin(builtin, &[value])
+                })
+            {
+                return result;
+            }
+            complete = false;
+            Zval::Null
+        }));
+        if !complete || !crate::mem::has_reference_headroom() {
             return None;
         }
         let result = Zval::arr(output);
@@ -3494,10 +3524,24 @@ impl Vm<'_> {
         nested: bool,
         ctor_func: Option<&FuncRef>,
     ) -> Option<Zval> {
-        let h = self.frames[idx].func.builtin_handler().unwrap();
-        let mut args = self.frames[idx].args.share();
-        let r = h(self, &mut args);
-        drop(args);
+        use crate::builtins::array;
+        use crate::func::BuiltinFn;
+
+        let frame = &self.frames[idx];
+        let h = frame.func.builtin_handler().unwrap();
+        // These handlers consume a fixed snapshot and never write arguments.
+        // Keep the internal frame for reentry, but skip the shared argument
+        // view and indirect call. The snapshot owns every value across PHP.
+        let r = if std::ptr::fn_addr_eq(h, array::array_map as BuiltinFn) && frame.args.len() == 2 {
+            let values = frame.args.deref_prefix();
+            array::map_single(self, values)
+        } else if std::ptr::fn_addr_eq(h, array::array_filter as BuiltinFn) {
+            let values = frame.args.deref_prefix();
+            array::filter_values(self, values)
+        } else {
+            let mut args = self.frames[idx].args.share();
+            h(self, &mut args)
+        };
         // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
         // call, with its frame still on the stack for the trace. An
         // earlier queued OOM is reported here, not before the call.
@@ -4940,29 +4984,39 @@ impl Vm<'_> {
 
     /// The caller has ruled out magic dispatch and unbuffered receivers.
     fn capture_transform(&self, func: &FuncRef) -> Option<crate::func::FastBuiltin> {
+        self.checked_string_transform(func, crate::zval::Ty::Array)
+    }
+
+    // A map supplies a string directly. A regex callback receives an array
+    // whose zero bucket is the whole match. Both require a live unary target.
+    fn checked_string_transform(
+        &self,
+        func: &FuncRef,
+        input: crate::zval::Ty,
+    ) -> Option<crate::func::FastBuiltin> {
         use crate::opcode::LeafPlan;
         use crate::zval::Ty;
 
         let oa = func.op_array()?;
-        let LeafPlan::StringUnaryTransform {
-            key: Some(key),
-            builtin,
-        } = oa.leaf_plan()
-        else {
+        let LeafPlan::StringUnaryTransform { key, builtin } = oa.leaf_plan() else {
             return None;
         };
+        match (input, key) {
+            (Ty::String, None) => {}
+            (Ty::Array, Some(i)) if matches!(oa.literals.get(i as usize), Some(Zval::Long(0))) => {}
+            _ => return None,
+        }
         let [param] = func.params.as_slice() else {
             return None;
         };
-        if !matches!(oa.literals.get(key as usize), Some(Zval::Long(0)))
-            || !oa.statics.is_empty()
+        if !oa.statics.is_empty()
             || func.flags & (acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) != 0
             || func.hook.is_some()
             || param.default.is_some()
             || param
                 .ty
                 .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(Ty::Array))
+                .is_some_and(|ty| !ty.accepts_scalar(input))
             || func
                 .ret_type
                 .as_ref()

@@ -686,7 +686,10 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if args.len() != 2 {
         return array_map_multiple(vm, args);
     }
-    let [cb, input] = args.deref_prefix();
+    map_single(vm, args.deref_prefix())
+}
+
+pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     let a = match input {
         Zval::Arr(a) => a,
         _ => ArrayHandle::new(ZArray::new()),
@@ -700,7 +703,8 @@ pub(crate) fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let n = a.len();
     if n == 0 {
-        return Zval::arr(ZArray::new());
+        // PHP returns the input, including its next free integer key.
+        return Zval::Arr(a);
     }
     if a.is_packed() && n == a.used() {
         if n == 1
@@ -896,8 +900,21 @@ enum FilterCallback<'a> {
     Both(FixedCallback<'a, 2>),
 }
 
-fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let [input, cb, mode] = args.deref_prefix();
+/// The caller excluded complex values and bounded the table size. NAN
+/// diagnostics still need the original frame and a live bucket cursor.
+pub(crate) fn filter_scalars(input: &ZArray) -> Option<Zval> {
+    let mut out = ZArray::new();
+    if input.filter_prefix(&mut out, filter_truth).is_some() {
+        return None;
+    }
+    Some(Zval::arr(out))
+}
+
+pub(crate) fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    filter_values(vm, args.deref_prefix())
+}
+
+pub(crate) fn filter_values(vm: &mut Vm, [input, cb, mode]: [Zval; 3]) -> Zval {
     let Zval::Arr(a) = input else {
         return Zval::new_arr();
     };
