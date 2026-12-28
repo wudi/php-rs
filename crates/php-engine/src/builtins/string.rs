@@ -132,7 +132,18 @@ pub(super) fn transform_bytes(
 /// Both decoders return a fresh string even when the input is unchanged.
 /// Copy plain bytes into the final allocation without a temporary Vec.
 pub(crate) fn url_decode_string(st: &[u8], plus: bool) -> ZStr {
-    let first = if plus {
+    // Two overlapping loads cover a short component. Only presence
+    // matters here, since decoding the entire component is inexpensive.
+    let first = if (4..=8).contains(&st.len()) {
+        let first = u32::from_ne_bytes(*st.first_chunk().unwrap());
+        let last = u32::from_ne_bytes(*st.last_chunk().unwrap());
+        let word = u64::from(first) | (u64::from(last) << 32);
+        let contains = |byte| {
+            let x = word ^ u64::from_ne_bytes([byte; 8]);
+            x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+        };
+        (contains(b'%') || (plus && contains(b'+'))).then_some(0)
+    } else if plus {
         memchr::memchr2(b'%', b'+', st)
     } else {
         memchr::memchr(b'%', st)
@@ -3284,15 +3295,17 @@ pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
                 || !cached_bytes_equal(&entry.from[..n], from)
                 || !cached_bytes_equal(&entry.to[..n], to)
             {
-                entry.from[..n].copy_from_slice(from);
-                entry.to[..n].copy_from_slice(to);
-                entry.len = n;
-                entry.map = translation_table(from, to);
-                entry.recent.fill_with(Default::default);
+                entry.reset(from, to);
             }
             entry.translate(st)
         });
     }
+    translate_uncached(st, from, to)
+}
+
+// Keep the full table off the stack on a cache hit.
+#[inline(never)]
+fn translate_uncached(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
     translate_bytes(st, &translation_table(from, to))
 }
 
@@ -3329,11 +3342,11 @@ struct Translation {
     from: [u8; CACHED_ALPHABET],
     to: [u8; CACHED_ALPHABET],
     map: [u8; 256],
-    recent: [Option<ShortTranslation>; 16],
+    recent: [[Option<ShortTranslation>; 2]; 16],
 }
 
-// Keep one exact translation per short input length with the alphabet
-// that produced it. Never retain PHP owners or share changed results.
+// Keep two examples per length so alternating equal-width inputs can
+// reuse their translations. Never retain PHP owners or share changed results.
 struct ShortTranslation {
     input: [u8; 16],
     output: [u8; 16],
@@ -3341,6 +3354,15 @@ struct ShortTranslation {
 }
 
 impl Translation {
+    #[inline(never)]
+    fn reset(&mut self, from: &[u8], to: &[u8]) {
+        self.len = from.len();
+        self.from[..self.len].copy_from_slice(from);
+        self.to[..self.len].copy_from_slice(to);
+        self.map = translation_table(from, to);
+        self.recent.fill_with(Default::default);
+    }
+
     #[inline]
     fn translate(&mut self, input: &ZStr) -> Zval {
         let bytes = input.as_bytes();
@@ -3348,27 +3370,39 @@ impl Translation {
         if !(4..=16).contains(&len) {
             return translate_bytes(input, &self.map);
         }
-        let slot = &mut self.recent[len - 1];
-        let entry = match slot {
-            Some(hit) if cached_bytes_equal(&hit.input[..len], bytes) => hit,
-            _ => {
-                let mut key = [0; 16];
-                copy_short_span(&mut key[..len], bytes);
-                let mut output = key;
-                for byte in &mut output[..len] {
-                    *byte = self.map[usize::from(*byte)];
-                }
-                slot.insert(ShortTranslation {
-                    input: key,
-                    output,
-                    changed: key != output,
-                })
-            }
+        let entries = &mut self.recent[len - 1];
+        let entry = match entries
+            .iter()
+            .flatten()
+            .find(|hit| cached_bytes_equal(&hit.input[..len], bytes))
+        {
+            Some(hit) => hit,
+            None => Self::remember(entries, bytes, &self.map),
         };
         Zval::Str(if entry.changed {
             ZStr::from_slice(&entry.output[..len])
         } else {
             input.clone()
+        })
+    }
+
+    #[inline(never)]
+    fn remember<'a>(
+        entries: &'a mut [Option<ShortTranslation>; 2],
+        bytes: &[u8],
+        map: &[u8; 256],
+    ) -> &'a ShortTranslation {
+        let mut key = [0; 16];
+        copy_short_span(&mut key[..bytes.len()], bytes);
+        let mut output = key;
+        for byte in &mut output[..bytes.len()] {
+            *byte = map[usize::from(*byte)];
+        }
+        entries[1] = entries[0].take();
+        entries[0].insert(ShortTranslation {
+            input: key,
+            output,
+            changed: key != output,
         })
     }
 }
@@ -3380,7 +3414,7 @@ thread_local! {
             from: [0; CACHED_ALPHABET],
             to: [0; CACHED_ALPHABET],
             map: [0; 256],
-            recent: [const { None }; 16],
+            recent: [const { [None, None] }; 16],
         })
     };
 }

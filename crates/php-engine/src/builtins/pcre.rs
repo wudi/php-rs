@@ -186,10 +186,11 @@ impl ByteClass {
         }
         if subject.len() > 16 {
             return self.long_blocks(subject).all(|(saved, block)| {
-                if saved.get() == *block {
+                let diff = u128::from_le_bytes(saved.get()) ^ u128::from_le_bytes(*block);
+                if diff == 0 {
                     return true;
                 }
-                if !self.known_bytes(block) {
+                if !self.known_changes(diff, block) {
                     return false;
                 }
                 saved.set(*block);
@@ -197,6 +198,18 @@ impl ByteClass {
             });
         }
         self.known_bytes(subject)
+    }
+
+    // Unchanged ends already have a membership proof. Bound the new
+    // check to the differing span, including for an overlapping tail.
+    #[inline]
+    fn known_changes(&self, diff: u128, block: &[u8; 16]) -> bool {
+        if diff as u8 != 0 && diff >> 120 != 0 {
+            return self.known_bytes(block);
+        }
+        let first = diff.trailing_zeros() as usize / 8;
+        let end = block.len() - diff.leading_zeros() as usize / 8;
+        self.known_bytes(&block[first..end])
     }
 
     // Cover the tail with an overlapping full block. Each block is a
@@ -1420,27 +1433,22 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
             return None;
         }
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-        let matched = g.test_pattern::<true>(pce, subject, options)?;
+        let matched = g.test_pattern::<true>(pce, subject, options, None)?;
         (!matched).then_some(pce.utf())
     })
 }
 
 impl MatchState {
-    /// Errors retry in the framed handler so it can publish the PCRE error.
+    /// Keep the set probe and capture handling out of the byte predicate
+    /// path. Errors retry in the framed handler to publish the PCRE error.
+    #[inline(never)]
     fn test_pattern<const KEEP_CAPTURES: bool>(
         &mut self,
         pce: &Pce,
         subject: &[u8],
         options: u32,
+        class: Option<&ByteClass>,
     ) -> Option<bool> {
-        let class = if !KEEP_CAPTURES && subject.len() < u64::BITS as usize {
-            pce.byte_class.as_deref()
-        } else {
-            None
-        };
-        if class.is_some_and(|c| c.accepts(subject, self.applied_limits)) {
-            return Some(true);
-        }
         let (index, cached) = self.probe_match(pce, subject, options, 0);
         if let Some(result) = cached {
             return match result {
@@ -1521,10 +1529,12 @@ impl MatchState {
 /// patterns with zero Frame/Arguments/ZArray allocation.
 pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
     with_cached_pattern(vm, regex, |g, pce| {
-        let options = if pce.utf() && !subject.is_ascii() {
-            0
-        } else {
-            PCRE2_NO_UTF_CHECK
+        let options = || {
+            if pce.utf() && !subject.is_ascii() {
+                0
+            } else {
+                PCRE2_NO_UTF_CHECK
+            }
         };
         // A single byte determines both the subject and UTF validation mode.
         // Keep default-limit predicates out of the shared capture cache. Only
@@ -1540,12 +1550,19 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
             if let Some(hit) = entry.get() {
                 hit
             } else {
-                let hit = g.search_pattern::<false>(pce, subject, options, None, None)?;
+                let hit = g.search_pattern::<false>(pce, subject, options(), None, None)?;
                 entry.set(Some(hit));
                 hit
             }
         } else {
-            g.test_pattern::<false>(pce, subject, options)?
+            let class = pce
+                .byte_class
+                .as_deref()
+                .filter(|_| subject.len() < u64::BITS as usize);
+            if class.is_some_and(|c| c.accepts(subject, g.applied_limits)) {
+                return Some(Zval::Long(1));
+            }
+            g.test_pattern::<false>(pce, subject, options(), class)?
         };
         Some(Zval::Long(matched.into()))
     })
