@@ -85,9 +85,17 @@ enum BuiltinPlan {
     LiteralReplace,
 }
 
+/// Exact closure calls can retain their two inputs while the SEND buffer
+/// is still borrowed. Other callbacks read through the installed frame.
+enum CheckedCallback {
+    Map(ZObj, ArrayHandle),
+    Filter(ArrayHandle, ZObj, i64),
+    General(CallbackPlan),
+}
+
 enum BuiltinDispatch {
     Return(Zval),
-    Callback(CallbackPlan),
+    Callback(CheckedCallback),
     Frame(Option<usize>),
 }
 
@@ -660,11 +668,16 @@ fn accepts_class_member(ty: &crate::types::TypeDecl, ce: &ClassEntry) -> bool {
     }
     for member in &ty.classes {
         if let crate::types::TypeClass::Name(name) = member {
-            let nbytes = name.as_bytes();
-            if ce.lcname.as_bytes().len() == nbytes.len() && ce.lcname.eq_ignore_ascii_case(nbytes)
-            {
+            // Class names normally use the declaration's spelling. Compare
+            // those bytes directly before folding a differently cased name.
+            let matches = |class: &ClassEntry| {
+                class.name.len() == name.len()
+                    && (class.name == *name || class.lcname.eq_ignore_ascii_case(name.as_bytes()))
+            };
+            if matches(ce) {
                 return true;
             }
+            let nbytes = name.as_bytes();
             if (nbytes.len() == 4 && nbytes.eq_ignore_ascii_case(b"self"))
                 || (nbytes.len() == 6 && nbytes.eq_ignore_ascii_case(b"parent"))
             {
@@ -672,16 +685,12 @@ fn accepts_class_member(ty: &crate::types::TypeDecl, ce: &ClassEntry) -> bool {
             }
             let mut cur = ce.parent.as_deref();
             while let Some(p) = cur {
-                if p.lcname.as_bytes().len() == nbytes.len()
-                    && p.lcname.eq_ignore_ascii_case(nbytes)
-                {
+                if matches(p) {
                     return true;
                 }
                 cur = p.parent.as_deref();
             }
-            if ce.interfaces.iter().any(|ic| {
-                ic.lcname.as_bytes().len() == nbytes.len() && ic.lcname.eq_ignore_ascii_case(nbytes)
-            }) {
+            if ce.interfaces.iter().any(|ic| matches(ic)) {
                 return true;
             }
         }
@@ -3004,6 +3013,8 @@ impl Vm<'_> {
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         if matches!(call.func.body, FuncBody::Builtin(_))
             && call.magic_name.is_none()
+            && !call.has_named
+            && call.named.is_none()
             && call.func.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
@@ -3012,7 +3023,7 @@ impl Vm<'_> {
             // The stack and attribute guards above already cover ordinary
             // method calls, including constructors. Named and magic calls
             // still need the argument checks in do_call.
-            if call.func.scope.is_some() && !call.has_named && call.named.is_none() {
+            if call.func.scope.is_some() {
                 self.dispatch_pending_call::<true>(fi, op.result, unused);
                 return;
             }
@@ -3025,7 +3036,8 @@ impl Vm<'_> {
                 self.finish_prepared_builtin(fi, op, value);
                 return;
             }
-            if call.func.scope.is_none() && call.called_scope.is_none() {
+            // Scoped functions already returned through the bound path.
+            if call.called_scope.is_none() {
                 let call = self.frames[fi].calls.pop().unwrap();
                 let builtin = PositionalBuiltin {
                     func: call.func,
@@ -3180,7 +3192,7 @@ impl Vm<'_> {
                 return BuiltinDispatch::Return(value);
             }
             if let BuiltinPlan::Callback(callback) = plan {
-                return BuiltinDispatch::Callback(callback);
+                return BuiltinDispatch::Callback(CheckedCallback::General(callback));
             }
         }
         BuiltinDispatch::Frame(checked)
@@ -3245,12 +3257,30 @@ impl Vm<'_> {
         idx
     }
 
-    /// Read the owned inputs only after frame installation. No argument
-    /// borrow survives a callback, even when it suspends or replaces a slot.
+    /// No argument borrow survives a callback, even when it suspends
+    /// or replaces a slot. The frame retains the original arguments.
     #[inline(never)]
-    fn invoke_positional_callback(&mut self, idx: usize, n: usize, callback: CallbackPlan) -> Zval {
+    fn invoke_positional_callback(
+        &mut self,
+        idx: usize,
+        n: usize,
+        callback: CheckedCallback,
+    ) -> Zval {
+        let plan = match callback {
+            CheckedCallback::Map(cb, input) => {
+                return crate::builtins::array::map_single(self, [Zval::Obj(cb), Zval::Arr(input)]);
+            }
+            CheckedCallback::Filter(input, cb, mode) => {
+                return crate::builtins::array::filter_values(
+                    self,
+                    [Zval::Arr(input), Zval::Obj(cb)],
+                    mode,
+                );
+            }
+            CheckedCallback::General(plan) => plan,
+        };
         let args = &mut self.frames[idx].args;
-        match callback {
+        match plan {
             CallbackPlan::Map => {
                 let values = args.deref_prefix();
                 crate::builtins::array::map_single(self, values)
@@ -3476,24 +3506,35 @@ impl Vm<'_> {
         if !call.func.plain_builtin_arity(2) {
             return None;
         }
-        let framed = BuiltinDispatch::Callback(plan);
         let builtin = {
             let extra = callback.extra.borrow();
             let crate::object::Extra::Closure(c) = &*extra else {
                 return None;
             };
-            if !matches!(plan, CallbackPlan::Map)
-                || c.fake
+            if let CallbackPlan::Filter(mode) = plan {
+                return Some(BuiltinDispatch::Callback(CheckedCallback::Filter(
+                    input.clone(),
+                    callback.clone(),
+                    mode,
+                )));
+            }
+            if c.fake
                 || c.magic_name.is_some()
                 || c.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
                 || c.func.op_array().is_none_or(|oa| !oa.statics.is_empty())
             {
-                return Some(framed);
+                None
+            } else {
+                self.checked_string_transform(&c.func, crate::zval::Ty::String)
             }
-            self.checked_string_transform(&c.func, crate::zval::Ty::String)
         };
-        let result = builtin.and_then(|b| self.map_string_closure(callback, input, b));
-        Some(result.map_or(framed, BuiltinDispatch::Return))
+        if let Some(result) = builtin.and_then(|b| self.map_string_closure(callback, input, b)) {
+            return Some(BuiltinDispatch::Return(result));
+        }
+        Some(BuiltinDispatch::Callback(CheckedCallback::Map(
+            callback.clone(),
+            input.clone(),
+        )))
     }
 
     /// A complete, non-reentrant map needs neither an internal frame nor

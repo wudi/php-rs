@@ -73,13 +73,12 @@ pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
 // Keep the suppression and unwind guards off the plain prefix's stack.
 #[inline(never)]
 fn clear_builtin_owners(values: &mut [Zval]) {
-    crate::vm::gc::suppress_roots(|| {
-        if let [last] = values {
-            // No remaining suffix needs an unwind guard.
-            drop(std::mem::take(last));
-        } else {
-            crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {});
-        }
+    crate::vm::gc::suppress_roots(|| match values {
+        [last] => drop(std::mem::take(last)),
+        // A temporary callback can be the first of two owners. Array
+        // drop glue retires both in order even if the first drop unwinds.
+        [first, last] => drop([std::mem::take(first), std::mem::take(last)]),
+        _ => crate::kernel::vec::reset_slot_owners::<true>(values, |_, _| {}),
     });
 }
 

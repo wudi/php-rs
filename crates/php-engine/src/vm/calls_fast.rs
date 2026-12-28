@@ -173,35 +173,34 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
             .unwrap_or(Zval::Bool(false))
     }
 
-    fn contains(array: &ZArray, found: impl Fn(&Zval) -> bool) -> Zval {
+    fn search(array: &ZArray, builtin: FastBuiltin, found: impl Fn(&Zval) -> bool) -> Zval {
+        if builtin == FastBuiltin::ArraySearch {
+            return find_key(array, found);
+        }
         let hit = array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
         Zval::Bool(hit.is_err())
     }
 
     fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
-        let found = |value: &Zval| match value {
+        search(array, builtin, |value| match value {
             Zval::Ref(r) => matches_reference(r, &matches),
             value => matches(value),
-        };
-        if builtin == FastBuiltin::ArraySearch {
-            return find_key(array, found);
-        }
-        contains(array, found)
+        })
     }
 
     match needle {
         Zval::Str(text) => {
-            // For scalar tables a string miss cannot hide a reference.
-            // Check lengths before loading either string's byte storage.
+            // Test the string tag first. A string table needs neither a
+            // separate flags probe nor a reference test for each string.
             let len = text.len();
-            let matches = |value: &Zval| {
-                matches!(value, Zval::Str(s) if s.len() == len &&
-                    (ZStr::ptr_eq(s, text) || s.as_bytes() == text.as_bytes()))
+            let equal = |s: &ZStr| {
+                s.len() == len && (ZStr::ptr_eq(s, text) || s.as_bytes() == text.as_bytes())
             };
-            if builtin == FastBuiltin::InArray && array.has_only_scalars() {
-                return Some(contains(array, matches));
-            }
-            Some(scan(array, builtin, matches))
+            Some(search(array, builtin, |value| match value {
+                Zval::Str(s) => equal(s),
+                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if equal(s))),
+                _ => false,
+            }))
         }
         Zval::Long(n) => {
             let n = *n;
@@ -3692,7 +3691,7 @@ impl Vm<'_> {
 
     /// Both framed and frameless positional dispatch need an ordinary
     /// global builtin. Nested calls must establish these guards themselves.
-    #[inline]
+    #[inline(always)]
     pub(super) fn can_dispatch_positional_builtin(&self, call: &Call) -> bool {
         !call.has_named
             && call.named.is_none()
