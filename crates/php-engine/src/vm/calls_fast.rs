@@ -109,19 +109,17 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
     }
 }
 
-/// A membership scan only needs a stop bit. Keep key conversion and the
-/// owned result out of its loop, including for packed integer keys.
+/// Keep the reference borrow and its cleanup out of the per-bucket
+/// comparison. Only a matching array_search entry needs an owned key.
 fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<Zval> {
-    fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
-        let found = |value: &Zval| match value {
-            Zval::Ref(r) => matches(&r.borrow()),
-            value => matches(value),
-        };
-        if builtin == FastBuiltin::InArray {
-            let hit =
-                array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
-            return Zval::Bool(hit.is_err());
-        }
+    #[inline(never)]
+    fn matches_reference(r: &crate::zval::ZRef, matches: &impl Fn(&Zval) -> bool) -> bool {
+        matches(&r.borrow())
+    }
+
+    // Keep key conversion and the owned result off the membership path.
+    #[inline(never)]
+    fn find_key(array: &ZArray, found: impl Fn(&Zval) -> bool) -> Zval {
         array
             .try_for_each_entry(|key, value| {
                 if found(value) {
@@ -134,17 +132,35 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
             .unwrap_or(Zval::Bool(false))
     }
 
+    fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
+        let found = |value: &Zval| match value {
+            Zval::Ref(r) => matches_reference(r, &matches),
+            value => matches(value),
+        };
+        if builtin == FastBuiltin::ArraySearch {
+            return find_key(array, found);
+        }
+        let hit = array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
+        Zval::Bool(hit.is_err())
+    }
+
     match needle {
-        Zval::Str(text) => Some(scan(
-            array,
-            builtin,
-            |value| matches!(value, Zval::Str(s) if s == text),
-        )),
-        Zval::Long(n) => Some(scan(
-            array,
-            builtin,
-            |value| matches!(value, Zval::Long(i) if i == n),
-        )),
+        Zval::Str(text) => {
+            // Resolve buffered versus inline needle storage once per search.
+            let bytes = text.as_bytes();
+            Some(scan(array, builtin, |value| {
+                matches!(value, Zval::Str(s) if ZStr::ptr_eq(s, text)
+                    || (s.len() == bytes.len() && s.as_bytes() == bytes))
+            }))
+        }
+        Zval::Long(n) => {
+            let n = *n;
+            Some(scan(
+                array,
+                builtin,
+                |value| matches!(value, Zval::Long(i) if *i == n),
+            ))
+        }
         Zval::Null | Zval::Bool(_) | Zval::Double(_) | Zval::Obj(_) => {
             Some(scan(array, builtin, |value| match (needle, value) {
                 (Zval::Null, Zval::Null) => true,
@@ -2724,7 +2740,7 @@ impl Vm<'_> {
                 }
                 true
             }
-            FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, &func),
+            FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, func),
             FuncBody::Native(_) | FuncBody::None => false,
         }
     }
@@ -2871,7 +2887,7 @@ impl Vm<'_> {
         fi: usize,
         ip: usize,
         site: &[Op],
-        func: &FuncRef,
+        func: FuncRef,
     ) -> bool {
         let [_, sends @ .., call] = site else {
             unreachable!()
@@ -2880,7 +2896,7 @@ impl Vm<'_> {
         let nargs = sends.len();
         if (3..=6).contains(&nargs)
             && func.name.as_bytes() == b"preg_replace_callback"
-            && self.bundled_function_semantics(func)
+            && self.bundled_function_semantics(&func)
             && let Some(value) = self.replacement_without_callback(fi, sends)
         {
             self.finish_direct_result(fi, end, call, value);
@@ -2895,7 +2911,7 @@ impl Vm<'_> {
             && let Operand::Cv(matches_cv) = sends[2].op1
             && self.sandbox.is_none()
             && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            && self.bundled_function_semantics(func)
+            && self.bundled_function_semantics(&func)
             && (!self.timer.armed() || !self.timer.expired())
         {
             let frame = &self.frames[fi];
@@ -2956,12 +2972,12 @@ impl Vm<'_> {
         }
         let frame = &self.frames[fi];
         let Some(builtin) = func.fast_builtin() else {
-            return false;
+            return self.try_adjacent_positional_builtin(fi, end, call, func, sends);
         };
         if nargs > 5
             || self.sandbox.is_some()
             || !func.accepts_positional_values(nargs)
-            || !self.bundled_function_semantics(func)
+            || !self.bundled_function_semantics(&func)
             || (self.timer.armed() && self.timer.expired())
         {
             return false;
@@ -3672,27 +3688,40 @@ impl Vm<'_> {
         });
     }
 
-    #[inline(always)]
-    /// Only exact arguments can be handled without entering a builtin frame.
-    /// Keep the pending call intact until the operation has accepted them.
+    /// Both framed and frameless positional dispatch need an ordinary
+    /// global builtin. Nested calls must establish these guards themselves.
+    #[inline]
+    pub(super) fn can_dispatch_positional_builtin(&self, call: &Call) -> bool {
+        !call.has_named
+            && call.named.is_none()
+            && call.closure.is_none()
+            && call.this.is_none()
+            && !call.is_ctor
+            && !self.exc_handler_call
+            && !self.error_handler_call
+            && self.exception.is_none()
+            && !self.bailout
+            && self.sandbox.is_none()
+            && self.bundled_function_semantics(&call.func)
+    }
+
+    #[inline]
     pub(super) fn prepared_builtin_result(&self, call: &Call) -> Option<Zval> {
+        if !self.can_dispatch_positional_builtin(call) {
+            return None;
+        }
+        self.prepared_positional_result(call)
+    }
+
+    /// Keep the pending call intact until the operation accepts its inputs.
+    #[inline(always)]
+    pub(super) fn prepared_positional_result(&self, call: &Call) -> Option<Zval> {
         let func = &call.func;
-        // A handler that always needs its frame can skip the omission guards.
         let builtin = func.fast_builtin();
         if (builtin.is_none() && func.flags & acc::FAST_STRING_QUERY == 0)
-            || call.has_named
-            || call.named.is_some()
-            || call.closure.is_some()
-            || call.this.is_some()
-            || call.is_ctor
-            || self.exc_handler_call
-            || self.error_handler_call
-            || self.exception.is_some()
-            || self.bailout
             || self.exiting
             || self.delayed_oom.is_some()
             || self.safepoint.get() != 0
-            || self.sandbox.is_some()
             || crate::builtins::pcntl::asynchronous_interrupts_enabled()
         {
             return None;
@@ -3700,7 +3729,6 @@ impl Vm<'_> {
         let args = &call.args;
         if let Some(builtin) = builtin
             && args.len() <= 5
-            && self.bundled_function_semantics(func)
             && (!self.timer.armed() || !self.timer.expired())
         {
             // Borrow the supplied prefix without initializing spare slots.
