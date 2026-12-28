@@ -95,9 +95,15 @@ impl<T> FrameControlBuffer<T> {
         pool: &mut Vec<OwnedVec<T>>,
         init: impl FnOnce() -> T,
     ) {
-        self.values
-            .get_or_insert_with(|| pool.pop().unwrap_or_default())
-            .push_with(init);
+        if let Some(values) = &mut self.values {
+            values.push_with(init);
+        } else {
+            // Fill the detached vector before publishing its descriptor.
+            // The first push can use the pool's length and capacity directly.
+            let mut values = pool.pop().unwrap_or_default();
+            values.push_with(init);
+            self.install_payload(values);
+        }
     }
 
     #[inline(always)]

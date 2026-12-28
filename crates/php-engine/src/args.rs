@@ -18,8 +18,7 @@ pub type ArgumentValues = OwnedVec<Zval>;
 pub use crate::slot::{DisplacedValue, ValueRead as Argument};
 use crate::slot::{SlotHandle, ValueSlot};
 
-/// Only called after the plain builtin signature check has excluded
-/// expressions and defaults that could invoke PHP.
+/// The caller has verified that this default is a literal.
 #[inline]
 pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
     let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
@@ -720,8 +719,8 @@ impl Arguments {
         storage.push(value);
     }
 
-    /// A plain signature has only literal defaults. Clone each one just
-    /// before its push so growth and heap charges follow the normal order.
+    /// Append a run of literal defaults. If growth is needed, clone each
+    /// just before its push so heap charges follow the normal order.
     #[inline]
     pub(crate) fn push_defaults(&mut self, params: &[crate::func::ParamInfo]) {
         if params.is_empty() {

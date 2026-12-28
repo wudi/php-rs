@@ -192,9 +192,18 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         Zval::Str(text) => {
             // Test the string tag first. A string table needs neither a
             // separate flags probe nor a reference test for each string.
-            let len = text.len();
+            let bytes = text.as_bytes();
             let equal = |s: &ZStr| {
-                s.len() == len && (ZStr::ptr_eq(s, text) || s.as_bytes() == text.as_bytes())
+                if s.len() != bytes.len() {
+                    return false;
+                }
+                if ZStr::ptr_eq(s, text) {
+                    return true;
+                }
+                // Reject unrelated equal-length strings before a full byte
+                // comparison. Empty strings and embedded NULs are ordinary data.
+                let candidate = s.as_bytes();
+                candidate.first() == bytes.first() && candidate == bytes
             };
             Some(search(array, builtin, |value| match value {
                 Zval::Str(s) => equal(s),
@@ -514,25 +523,31 @@ impl Vm<'_> {
     }
 
     #[inline(always)]
+    pub(super) fn direct_call_context(&self) -> bool {
+        !self.exc_handler_call && !self.error_handler_call && self.frames.len() < MAX_FRAMES
+    }
+
+    #[inline(always)]
     fn direct_call_ready(&self) -> bool {
-        self.delayed_oom.is_none()
-            && self.exception.is_none()
-            && !self.exc_handler_call
-            && !self.error_handler_call
-            && self.safepoint.get() == 0
-            && self.frames.len() < MAX_FRAMES
+        self.delayed_oom.is_none() && self.exception.is_none() && self.safepoint.get() == 0
+    }
+
+    #[inline(always)]
+    pub(super) fn direct_call_events_clear(&self) -> bool {
+        self.direct_call_ready() && !crate::builtins::pcntl::interrupt_requested()
     }
 
     #[inline(always)]
     pub(crate) fn can_enter_direct_call(&self) -> bool {
-        self.direct_call_ready() && !crate::builtins::pcntl::interrupt_requested()
+        self.direct_call_context() && self.direct_call_events_clear()
     }
 
     /// Omitting a frame already checks for pending interrupts as part of
     /// rejecting asynchronous delivery. Check the native stack only once.
     #[inline]
     pub(super) fn can_omit_direct_call(&self) -> bool {
-        self.direct_call_ready()
+        self.direct_call_context()
+            && self.direct_call_ready()
             && !self.exiting
             && !self.bailout
             && !self.abandoning

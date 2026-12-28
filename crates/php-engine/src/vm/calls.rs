@@ -369,10 +369,20 @@ impl Call {
         pool: &mut crate::value_buffer::SlotPool,
         value: Zval,
     ) {
-        if self.args.capacity() == 0 {
-            self.reserve_positional(pool);
+        if self.args.capacity() != 0 {
+            self.args.push(value);
+        } else {
+            self.push_first_positional(pool, value);
         }
-        self.args.push(value);
+    }
+
+    /// Initialize the first slot while the reservation is still local.
+    /// Later sends need neither the allocation path nor a buffer move.
+    #[inline(never)]
+    fn push_first_positional(&mut self, pool: &mut crate::value_buffer::SlotPool, value: Zval) {
+        let mut args = self.positional_reservation(pool);
+        args.push(value);
+        self.install_reservation(args);
     }
 
     /// The first SEND can write straight into the final reservation. A
@@ -384,8 +394,11 @@ impl Call {
     }
 
     #[inline]
-    fn reserve_positional(&mut self, pool: &mut crate::value_buffer::SlotPool) {
-        let args = match &self.func.body {
+    fn positional_reservation(
+        &self,
+        pool: &mut crate::value_buffer::SlotPool,
+    ) -> crate::value_buffer::ValueBuffer {
+        match &self.func.body {
             FuncBody::User(oa) if oa.auto_globals.is_empty() && !self.func.is_variadic() => {
                 let count = oa.num_slots as usize;
                 if self.magic_name.is_none() && !oa.is_generator {
@@ -397,14 +410,12 @@ impl Call {
             FuncBody::Builtin(_) if self.magic_name.is_none() => {
                 // Include literal defaults. A full stack uses ordinary SEND growth.
                 let count = PositionalBuiltin::reservation(&self.func);
-                let Some(values) = ArgumentValues::try_stack_capacity(count) else {
-                    return;
-                };
-                crate::value_buffer::ValueBuffer::from_values(values)
+                ArgumentValues::try_stack_capacity(count)
+                    .map(crate::value_buffer::ValueBuffer::from_values)
+                    .unwrap_or_default()
             }
-            _ => return,
-        };
-        self.install_reservation(args);
+            _ => Default::default(),
+        }
     }
 
     /// A positional list sent entirely by value needs no key snapshot or
@@ -423,7 +434,7 @@ impl Call {
             return false;
         }
         if n != 0 && self.args.capacity() == 0 {
-            self.reserve_positional(pool);
+            self.install_reservation(self.positional_reservation(pool));
         }
         self.args.reserve(n);
         array.for_each_entry(|_, value| self.args.push(value.deref()));
@@ -3017,10 +3028,8 @@ impl Vm<'_> {
             return;
         };
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        if matches!(call.func.body, FuncBody::Builtin(_))
+        if let FuncBody::Builtin(handler) = call.func.body
             && call.magic_name.is_none()
-            && !call.has_named
-            && call.named.is_none()
             && call.func.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
@@ -3030,7 +3039,11 @@ impl Vm<'_> {
             // method calls, including constructors. Named and magic calls
             // still need the argument checks in do_call.
             if call.func.scope.is_some() {
-                self.dispatch_pending_call::<true>(fi, op.result, unused);
+                if call.has_named || call.named.is_some() {
+                    self.dispatch_pending_call::<false>(fi, op.result, unused);
+                } else {
+                    self.dispatch_pending_call::<true>(fi, op.result, unused);
+                }
                 return;
             }
             if !self.can_dispatch_positional_builtin(call) {
@@ -3042,15 +3055,21 @@ impl Vm<'_> {
                 self.finish_prepared_builtin(fi, op, value);
                 return;
             }
-            // Scoped functions already returned through the bound path.
+            // Discard the empty binding fields before the handler can
+            // reenter. Only the function and SEND buffer need to survive.
             if call.called_scope.is_none() {
-                let call = self.frames[fi].calls.pop().unwrap();
+                let Call {
+                    func,
+                    args,
+                    dynamic,
+                    ..
+                } = self.frames[fi].calls.pop().unwrap();
                 let builtin = PositionalBuiltin {
-                    func: call.func,
-                    args: call.args,
-                    dynamic: call.dynamic,
+                    func,
+                    args,
+                    dynamic,
                 };
-                self.dispatch_positional_builtin(fi, op, builtin);
+                self.dispatch_positional_builtin(fi, op, builtin, handler);
                 return;
             }
         }
@@ -3102,11 +3121,9 @@ impl Vm<'_> {
             Operand::Const(i) => &literals[i as usize],
             _ => unreachable!(),
         };
+        let handler = func.builtin_handler().unwrap();
         if let [first, second] = sends
-            && std::ptr::fn_addr_eq(
-                func.builtin_handler().unwrap(),
-                crate::builtins::array::array_replace as BuiltinFn,
-            )
+            && std::ptr::fn_addr_eq(handler, crate::builtins::array::array_replace as BuiltinFn)
             && let (Zval::Arr(first), Zval::Arr(second)) = (read(first), read(second))
         {
             // A local or literal still owns the first array. Mirror its SEND
@@ -3119,8 +3136,12 @@ impl Vm<'_> {
         let Some(mut values) = ArgumentValues::try_stack_capacity(count) else {
             return false;
         };
-        for send in sends {
-            values.push(read(send).clone());
+        // The whole stack reservation starts as Undef. Expose the supplied
+        // prefix once and fill each slot without another capacity check.
+        values.resize_undef(sends.len());
+        for (slot, send) in values.iter_mut().zip(sends) {
+            debug_assert!(slot.is_undef());
+            std::mem::forget(std::mem::replace(slot, read(send).clone()));
         }
         let call = PositionalBuiltin {
             func,
@@ -3129,15 +3150,20 @@ impl Vm<'_> {
         };
         // Diagnostics and callbacks must see the DO_FCALL line and resume IP.
         self.frames[fi].ip = end as u32 + 1;
-        self.dispatch_positional_builtin(fi, op, call);
+        self.dispatch_positional_builtin(fi, op, call, handler);
         true
     }
 
     /// Install one internal frame for either kind of handler. Checked
     /// callbacks supply their own optional arguments and need no defaults.
     #[inline(never)]
-    fn dispatch_positional_builtin(&mut self, fi: usize, op: &Op, mut call: PositionalBuiltin) {
-        let handler = call.func.builtin_handler().unwrap();
+    fn dispatch_positional_builtin(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        mut call: PositionalBuiltin,
+        handler: BuiltinFn,
+    ) {
         let n = call.args.len();
         let dispatch = self.positional_dispatch(&call, handler);
         if let BuiltinDispatch::Return(value) = dispatch {
@@ -4464,8 +4490,27 @@ impl Vm<'_> {
         } else {
             nparams
         };
-        for (i, p) in func.params.iter().enumerate().take(defaults_end).skip(n) {
+        let mut i = n;
+        while i < defaults_end {
+            let p = &func.params[i];
             match &p.default {
+                // Scoped and custom parsers also have literal defaults.
+                // Stop before any expression that can reenter or leave a
+                // parameter absent, and release the store before evaluating it.
+                Some(crate::constexpr::CExpr::Lit(_)) => {
+                    let start = i;
+                    i += 1;
+                    while i < defaults_end
+                        && matches!(
+                            func.params[i].default,
+                            Some(crate::constexpr::CExpr::Lit(_))
+                        )
+                    {
+                        i += 1;
+                    }
+                    self.frames[idx].args.push_defaults(&func.params[start..i]);
+                    continue;
+                }
                 // the `= UNKNOWN` cvalue sentinel is not a real default:
                 // the arg stays absent and the body reads it as not passed
                 // (array_keys' $filter_value, mt_rand()). Later positional
@@ -4496,6 +4541,7 @@ impl Vm<'_> {
                     return false;
                 }
             }
+            i += 1;
         }
         if n == 0 && named.is_none() {
             return true;
@@ -5493,16 +5539,18 @@ impl Vm<'_> {
     }
 
     #[inline]
-    fn can_invoke_direct_user(&self) -> bool {
+    fn direct_user_context(&self) -> bool {
         #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
         if !self.can_skip_dispatch_for_coverage() {
             return false;
         }
-        self.can_enter_direct_call()
-            && !self.exiting
-            && !self.bailout
-            && !self.abandoning
+        self.direct_call_context()
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+    }
+
+    #[inline]
+    fn direct_user_ready(&self) -> bool {
+        self.direct_call_events_clear() && !self.exiting && !self.bailout && !self.abandoning
     }
 
     #[inline]
@@ -5511,7 +5559,8 @@ impl Vm<'_> {
         func: &'f FuncRef,
         n: usize,
     ) -> Option<&'f crate::opcode::OpArrayRef> {
-        Self::positional_user_body(func, n).filter(|_| self.can_invoke_direct_user())
+        Self::positional_user_body(func, n)
+            .filter(|_| self.direct_user_context() && self.direct_user_ready())
     }
 
     /// A fresh one-element array can be omitted when the callback only
@@ -5712,17 +5761,26 @@ impl Vm<'_> {
         let binding = &invoker.binding;
         let func = binding.func;
         if let Some(oa) = binding.body
-            && self.can_invoke_direct_user()
+            && self.direct_user_context()
         {
-            let fi = self.frames.len() - 1;
             if let Some((key, builtin)) = invoker.transform
                 && let [value @ (Zval::Str(_) | Zval::Arr(_))] = args.as_slice()
                 && binding.this.as_ref().is_none_or(|o| o.gc_idx.get() != 0)
-                && let Some(result) =
-                    self.string_transform_leaf(fi, func, Operand::Unused, key, builtin, value)
+                && self.direct_user_ready()
+                && let Some(result) = self.string_transform_leaf(
+                    self.frames.len() - 1,
+                    func,
+                    Operand::Unused,
+                    key,
+                    builtin,
+                    value,
+                )
             {
                 return Some(result);
             }
+            // try_call_frameless_args checks the live event and exit state
+            // itself before compiling or consuming any argument. Only the
+            // interpreter paths need a separate readiness check.
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
@@ -5745,7 +5803,11 @@ impl Vm<'_> {
             } else {
                 args
             };
-            return self.invoke_fixed_frame(*binding, oa, args);
+            return if self.direct_user_ready() {
+                self.invoke_fixed_frame(*binding, oa, args)
+            } else {
+                self.invoke_callback_fallback(invoker.callback, args)
+            };
         }
         self.invoke_callback_fallback(invoker.callback, args)
     }
@@ -5871,7 +5933,7 @@ impl Vm<'_> {
             && call.magic_name.is_none()
             && args.size_hint().0 != 0
         {
-            call.reserve_positional(&mut self.slot_pool);
+            call.install_reservation(call.positional_reservation(&mut self.slot_pool));
         }
         for (i, v) in args.enumerate() {
             let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
