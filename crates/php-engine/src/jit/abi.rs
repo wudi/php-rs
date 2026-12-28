@@ -3380,29 +3380,32 @@ unsafe fn call_fixed(
         .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
+    let argc = args.len();
     let mut slots = direct_slots(vm, oa.num_slots as usize);
-    // Each fresh destination owns nothing. A moved TMP only needs its
-    // tag reset, without reading the empty destination back into it.
-    for (i, (dst, &arg)) in slots[..args.len()].iter_mut().zip(args).enumerate() {
+    // Write straight to each fresh slot. Keep moved and copied arguments
+    // separate so neither needs a common intermediate Zval.
+    for (i, (dst, &arg)) in slots[..argc].iter_mut().zip(args).enumerate() {
         debug_assert!(dst.is_undef());
-        let value = if site.moves & (1 << i) != 0 {
-            std::mem::take(unsafe { &mut *arg.cast_mut() })
+        if site.moves & (1 << i) != 0 {
+            let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
+            std::mem::forget(std::mem::replace(dst, moved));
         } else {
-            crate::kernel::vec::clone_slot(unsafe { &*arg })
-        };
-        std::mem::forget(std::mem::replace(dst, value));
+            let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
+            std::mem::forget(std::mem::replace(dst, copy));
+        }
     }
-    vm.frames[fi].ip = site.resume;
+    let frames = &mut vm.frames;
+    frames[fi].ip = site.resume;
     // Carry the pinned site through growth, then read its metadata once
     // in the initializer for the final frame slot.
-    vm.frames.push_with(|| {
+    frames.push_with(|| {
         DirectFrame {
             func: &site.func,
             oa,
             scope: site.scope.clone(),
             this,
             entry: site.entry,
-            argc: args.len() as u32,
+            argc: argc as u32,
             implicit_this: matches!(site.receiver, ShortReceiver::This),
             is_ctor: matches!(site.receiver, ShortReceiver::Constructor(_)),
             line: site.line,
@@ -3618,8 +3621,9 @@ impl DirectFrame<'_> {
     }
 }
 
-/// Both calling conventions have installed a complete child frame. Keep
-/// compilation, exception dispatch, and frame retirement identical.
+/// Inline entry into the frame installer so the slot pointer and receiver
+/// are still available. Share the uncommon VM and compilation paths.
+#[inline(always)]
 unsafe fn run_direct_frame(
     vm: &mut Vm<'_>,
     fi: usize,
@@ -3639,9 +3643,7 @@ unsafe fn run_direct_frame(
         // Only the two empty sentinels can reach this path. Carry one
         // bit across native entry instead of keeping a saved owner live.
         let restore_null = matches!(vm.nested_ret, Zval::Null);
-        if restore_null {
-            std::mem::forget(std::mem::take(&mut vm.nested_ret));
-        }
+        std::mem::forget(std::mem::take(&mut vm.nested_ret));
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -3711,16 +3713,21 @@ fn direct_frame_result(
         Some(super::MethodRunOutcome::FrameDone) => {}
         // Match the exits separately so the native path never has to
         // repack a FramedReturn into another optional outcome for resumption.
-        Some(super::MethodRunOutcome::ResumeAt(next_ip)) => {
-            if let Some(child) = vm.frames.get_mut(child_fi) {
-                child.ip = next_ip as u32;
-            }
-            vm.execute(child_fi);
-        }
-        None => vm.execute(child_fi),
+        Some(super::MethodRunOutcome::ResumeAt(ip)) => resume_direct_frame(vm, child_fi, Some(ip)),
+        None => resume_direct_frame(vm, child_fi, None),
     }
     // A return through the VM delivers its value in nested_ret instead.
     std::mem::replace(&mut vm.nested_ret, saved_nested)
+}
+
+#[inline(never)]
+fn resume_direct_frame(vm: &mut Vm<'_>, child_fi: usize, ip: Option<usize>) {
+    if let Some(ip) = ip
+        && let Some(child) = vm.frames.get_mut(child_fi)
+    {
+        child.ip = ip as u32;
+    }
+    vm.execute(child_fi);
 }
 
 /// Both entry paths must finish at the original caller. The caller owns
@@ -5515,8 +5522,8 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
     if let [a, b] = &*plan.columns {
         let Some(left) = read(a) else { return 0 };
         let Some(right) = read(b) else { return 0 };
-        overwrite_fetch_scalar(&mut slots[a.2 as usize], left);
-        overwrite_fetch_scalar(&mut slots[b.2 as usize], right);
+        overwrite_scalar_slot(&mut slots[a.2 as usize], left);
+        overwrite_scalar_slot(&mut slots[b.2 as usize], right);
         return 3;
     }
     let mut values = [const { Zval::Undef }; FetchList::LIMIT];
@@ -5525,7 +5532,7 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
         *value = copy;
     }
     for (&(_, _, dst), value) in plan.columns.iter().zip(values) {
-        overwrite_fetch_scalar(&mut slots[dst as usize], value);
+        overwrite_scalar_slot(&mut slots[dst as usize], value);
     }
     3
 }
@@ -5628,20 +5635,24 @@ fn commit_fetch(
     value: Zval,
     dst_is_tmp: bool,
 ) {
-    // Install the whole slot in one move. The old owner is already
-    // guarded, so its release does not depend on the incoming tag. Only
-    // a reference bound to a CV needs a separate read of the referent.
-    let value = if dst_is_tmp { value } else { value.unref() };
-    release_guarded_slot(std::mem::replace(value_dst, value));
+    match (value_dst, value) {
+        // Object collections repeatedly replace just the handle. No
+        // dereference or second dispatch on the displaced tag is needed.
+        (Zval::Obj(dst), Zval::Obj(next)) => std::mem::replace(dst, next).drop_borrow(),
+        (dst, next) => {
+            let next = if dst_is_tmp { next } else { next.unref() };
+            release_guarded_slot(std::mem::replace(dst, next));
+        }
+    }
     if let Some(dst) = key_dst {
-        overwrite_fetch_scalar(dst, key);
+        overwrite_scalar_slot(dst, key);
     }
 }
 
-/// The key and list guards admit only scalars and strings. Only a string
+/// The destination guard admits only scalars and strings. Only a string
 /// can own storage, even when a projection writes the same local twice.
 #[inline(always)]
-fn overwrite_fetch_scalar(dst: &mut Zval, value: Zval) {
+pub(super) fn overwrite_scalar_slot(dst: &mut Zval, value: Zval) {
     debug_assert!(crate::vm::execute::slot_is_safe_overwrite(dst));
     match std::mem::replace(dst, value) {
         Zval::Str(text) => drop(text),

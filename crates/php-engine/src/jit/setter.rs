@@ -345,11 +345,20 @@ pub(super) unsafe extern "C" fn jit_store(
     let Some(old) = props.get_mut(plan.slot) else {
         return 0;
     };
-    if !can_release_slot(old) {
+    // Scalars and strings need no collector checks. For object-to-object
+    // stores keep the tag in place and avoid a retain/release on self-copy.
+    if crate::vm::execute::slot_is_safe_overwrite(old) {
+        super::abi::overwrite_scalar_slot(old, crate::kernel::vec::clone_slot(value));
+    } else if !can_release_slot(old) {
         return 0;
+    } else if let (Zval::Obj(dst), Zval::Obj(src)) = (&mut *old, value) {
+        if !crate::object::ZObj::ptr_eq(dst, src) {
+            std::mem::replace(dst, src.clone()).drop_borrow();
+        }
+    } else {
+        let displaced = std::mem::replace(old, crate::kernel::vec::clone_slot(value));
+        super::abi::release_guarded_slot(displaced);
     }
-    let displaced = std::mem::replace(old, crate::kernel::vec::clone_slot(value));
-    super::abi::release_guarded_slot(displaced);
     drop(props);
     // The omitted parameter and explicit receiver would each release a
     // non-final owner. Preserve their order in the collector's root buffer.
