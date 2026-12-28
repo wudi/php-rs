@@ -3,12 +3,13 @@
 //! prefix. Framed calls can also use the committed call packet.
 
 use super::{
-    BuiltinDispatch, ClassId, FastBuiltin, FuncBody, FuncRef, HashMap, InlinedLeafCall,
-    METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand, PinnedTables, Rc, ResolvedUserCall,
-    UserCallArm, UserCallReceiver, VirtualArg, VirtualBuiltinCall, VirtualInterOp, VirtualUserCall,
-    Vm, Zval, acc, assertion_sends, assertion_target, fetch_class, is_direct_jit_safe_builtin,
-    is_framed_direct_eligible, is_frameless_eligible, is_inline_literal_copyable, is_readable_op,
-    lexical_constructor, resolve_folded_class_const, resolve_this_prop_slot,
+    BuiltinDispatch, ClassId, FastBuiltin, FuncBody, FuncRef, HashMap, InlinedLeafCall, Op,
+    OpArray, Opcode, Operand, PinnedTables, Rc, ResolvedUserCall, UserCallArm, UserCallReceiver,
+    VirtualArg, VirtualBuiltinCall, VirtualInterOp, VirtualUserCall, Vm, Zval, acc,
+    assertion_sends, assertion_target, dispatch::InstanceTargets, fetch_class,
+    is_direct_jit_safe_builtin, is_framed_direct_eligible, is_frameless_eligible,
+    is_inline_literal_copyable, is_readable_op, lexical_constructor, resolve_folded_class_const,
+    resolve_this_prop_slot,
 };
 use crate::jit::abi::{PendingOuter, PendingReceiver};
 
@@ -401,37 +402,22 @@ pub(super) fn promote_nested_user_calls(
                     && (op.op1.is_unused()
                         || (pending.is_some() && matches!(op.op1, Operand::Cv(_)))) =>
             {
-                let site = op.ext & !METHOD_NAME_LOWERCASE;
-                let entries = oa.method_cache.entries_at(site);
-                if entries.is_empty() || (pending.is_some() && entries.len() != 1) {
+                let targets = InstanceTargets::resolve(oa, op, scope_id, expected_this_ce);
+                if pending.is_some() && targets.arms.len() != 1 {
                     i += 1;
                     continue;
                 }
                 let mut res = Vec::new();
-                for (ce_id, method_idx) in &entries {
-                    if pending.is_some()
-                        && oa.method_cache.get_scoped(site, *ce_id, scope_id) != Some(*method_idx)
-                    {
+                for (ce, method) in targets.arms {
+                    if pending.is_some() && ce.has_internal_handlers {
                         continue;
                     }
-                    let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
-                        if pending.is_some() && ce.has_internal_handlers {
-                            return None;
-                        }
-                        let (_, m) = ce.methods.get_index(*method_idx)?;
-                        if let FuncBody::User(callee_oa) = &m.body
-                            && !m.is_static()
-                            && (is_frameless_eligible(m, callee_oa)
-                                || is_framed_direct_eligible(m, callee_oa))
-                        {
-                            Some((Some(*ce_id), m.clone(), callee_oa.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten();
-                    if let Some(item) = maybe {
-                        res.push(item);
+                    if let FuncBody::User(body) = &method.body
+                        && !method.is_static()
+                        && (is_frameless_eligible(&method, body)
+                            || is_framed_direct_eligible(&method, body))
+                    {
+                        res.push((Some(ce.id), method.clone(), body.clone()));
                     }
                 }
                 if res.is_empty() {

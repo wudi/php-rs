@@ -1,6 +1,7 @@
 //! Native user-call lowering, from receiver lookup through argument transfer,
 //! framed fallback, parent recovery and result publication.
 
+use super::call_result::{Assignment, guard_output, publish_output};
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, BLOCKED_OBJ_FLAGS, CALL_TMP, Cond, EmitMode,
     InMask, Label, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MJ_SAVED_SP, MJ_SCR0, MJ_SCR1,
@@ -429,6 +430,15 @@ pub(super) fn emit_virtual_user_call(
     {
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst_tmp, slow_init);
     }
+    // A temporary receiver has its own post-call retirement edge.
+    // Nested calls must publish into their enclosing argument packet.
+    let assign = Assignment::after(ops, ucall.do_ip).filter(|_| {
+        override_slow_init.is_none()
+            && !matches!(
+                ucall.receiver,
+                UserCallReceiver::Tmp(_) | UserCallReceiver::DynamicClosureTmp(_)
+            )
+    });
     if !result_unused
         && let Operand::Tmp(dst) = do_op.result
         && !ucall.args.contains(&VirtualArg::Op(do_op.result))
@@ -436,7 +446,7 @@ pub(super) fn emit_virtual_user_call(
         && ucall.receiver != UserCallReceiver::Tmp(dst)
         && ucall.receiver != UserCallReceiver::DynamicClosureTmp(dst)
     {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
+        guard_output(a, abi, dst, assign, slow_init);
     }
     for &t in &ucall.produced_tmps {
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, t, slow_init);
@@ -1309,8 +1319,7 @@ pub(super) fn emit_virtual_user_call(
     } else if let Operand::Tmp(dst) = do_op.result
         && deferred_receiver != Some(dst)
     {
-        a.load_scratch(MJ_SCR0, MJ_SCR1);
-        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+        publish_output(a, abi, dst, assign, labels, slow_sites, lbl_stub_drop);
     }
 
     if let Some(slot) = deferred_receiver {
@@ -1413,6 +1422,7 @@ pub(super) fn emit_virtual_user_call(
             let destination = match do_op.result {
                 Operand::Tmp(dst)
                     if direct_return
+                        && assign.is_none()
                         && !result_unused
                         && !ucall.args.contains(&VirtualArg::Op(do_op.result))
                         && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) =>

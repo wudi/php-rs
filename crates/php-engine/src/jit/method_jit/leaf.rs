@@ -1,13 +1,13 @@
 //! Resolve and lower guarded no-argument returns for both method tiers.
 
+use super::call_result::{Assignment, guard_output};
 use super::{
     ARG0, ARG1, Assembler, BLOCKED_OBJ_FLAGS, CALL_TMP, ClassId, Cond, FuncBody, FuncRef, HashMap,
-    InMask, Label, METHOD_NAME_LOWERCASE, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
-    MJ_SLOTS, MJ_THIS, MJ_VM, OFF_SCRATCH_ZVAL, Op, OpArray, OpArrayRef, Opcode, Operand,
-    OutsideMask, PinnedTables, RET0, RET1, SP, SlowSite, UserCallReceiver, Vm, Zval, ZvalAbi, acc,
-    emit_guard_return_tag, emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_retain_plain,
-    emit_subtype_check, jit_note_obj_possible_root, make_dtor_exit, oflags, plain_tag_mask,
-    request::leaf_context_stub, resolve_single_type_class_id, stack_header,
+    InMask, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_VM,
+    OFF_SCRATCH_ZVAL, Op, OpArray, OpArrayRef, Opcode, Operand, OutsideMask, PinnedTables, RET0,
+    RET1, SP, SlowSite, UserCallReceiver, Vm, Zval, ZvalAbi, acc, dispatch::InstanceTargets,
+    emit_guard_return_tag, emit_retain_plain, emit_subtype_check, jit_note_obj_possible_root,
+    oflags, plain_tag_mask, request::leaf_context_stub, resolve_single_type_class_id, stack_header,
     type_decl_fast_tag_mask,
 };
 use crate::jit::abi;
@@ -240,6 +240,8 @@ fn classify_inlined_leaf(
 pub(super) fn analyze_inlined_leaf_calls(
     vm: &Vm<'_>,
     oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
     jump_targets: &[bool],
     cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, InlinedLeafCall> {
@@ -260,7 +262,6 @@ pub(super) fn analyze_inlined_leaf_calls(
         let mut max_slots = 0;
         let (receiver, arms): (UserCallReceiver, Vec<InlinedLeafArm>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 => {
-                let site = op.ext & !METHOD_NAME_LOWERCASE;
                 let recv = match op.op1 {
                     Operand::Unused => UserCallReceiver::This,
                     Operand::Cv(cv) => UserCallReceiver::Cv(cv),
@@ -270,38 +271,25 @@ pub(super) fn analyze_inlined_leaf_calls(
                         continue;
                     }
                 };
-                let entries = oa.method_cache.entries_at(site);
-                if entries.is_empty() {
-                    cold_sites.push(i as u32);
-                    i += 1;
-                    continue;
-                }
-                let mut resolved = Vec::new();
-                for (ce_id, method_idx) in &entries {
-                    let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
-                        let (_, m) = ce.methods.get_index(*method_idx)?;
-                        if m.flags & acc::STATIC != 0 {
-                            return None;
-                        }
-                        if let FuncBody::User(callee_oa) = &m.body {
-                            let body = classify_inlined_leaf(vm, Some(ce), m, callee_oa)?;
-                            max_slots = max_slots.max(callee_oa.num_slots);
-                            Some(InlinedLeafArm {
-                                ce_id: Some(*ce_id),
-                                body,
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten();
-                    if let Some(arm) = maybe {
-                        resolved.push(arm);
+                let targets = InstanceTargets::resolve(oa, op, scope_id, expected_this_ce);
+                let mut resolved = Vec::with_capacity(targets.arms.len());
+                for (ce, method) in &targets.arms {
+                    if !method.is_static()
+                        && let FuncBody::User(body) = &method.body
+                        && let Some(leaf) = classify_inlined_leaf(vm, Some(ce), method, body)
+                    {
+                        max_slots = max_slots.max(body.num_slots);
+                        resolved.push(InlinedLeafArm {
+                            ce_id: Some(ce.id),
+                            body: leaf,
+                        });
                     }
                 }
-                if resolved.is_empty() || resolved.len() != entries.len() {
-                    // Only inline when every observed class at this site is a pure leaf;
-                    // otherwise leave mixed/polymorphic sites to `virtual_user_calls`.
+                // Mixed sites need the ordinary call plan for non-leaf arms.
+                if resolved.is_empty() || resolved.len() != targets.arms.len() {
+                    if targets.cold {
+                        cold_sites.push(i as u32);
+                    }
                     i += 1;
                     continue;
                 }
@@ -582,25 +570,14 @@ pub(super) struct LeafResult {
     tmp: Option<u32>,
     receiver: UserCallReceiver,
     next: usize,
-    assign: Option<u32>,
+    assign: Option<Assignment>,
 }
 
 impl InlinedLeafCall {
-    fn assignment(&self, ops: &[Op], tmp: u32) -> Option<u32> {
-        let [assign, _, ..] = ops.get(self.do_ip + 1..)? else {
-            return None;
-        };
-        let Operand::Cv(cv) = assign.op1 else {
-            return None;
-        };
-        // A mixed getter may produce a resource. Only skip ASSIGN's plain
-        // value guard if every successful arm has already proved it.
-        (assign.code == Opcode::Assign
-            && assign.result.is_unused()
-            && assign.op2 == Operand::Tmp(tmp)
-            && cv != tmp
-            && self.returns_plain())
-        .then_some(cv)
+    fn assignment(&self, ops: &[Op]) -> Option<Assignment> {
+        // A mixed getter may produce a resource. Only omit the result
+        // guard if every successful arm already proved a plain value.
+        Assignment::after(ops, self.do_ip).filter(|_| self.returns_plain())
     }
 
     pub(super) fn returns_plain(&self) -> bool {
@@ -624,16 +601,9 @@ impl InlinedLeafCall {
         tmp: Option<u32>,
         miss: Label,
     ) -> LeafResult {
-        let assign = tmp.and_then(|slot| self.assignment(ops, slot));
+        let assign = self.assignment(ops);
         if let Some(slot) = tmp {
-            if assign.is_some() {
-                // A fused transfer leaves this slot untouched throughout.
-                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
-                a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
-                a.b_cond(Cond::Ne, miss);
-            } else {
-                emit_guard_scalar_slot(a, abi, MJ_SLOTS, slot, miss);
-            }
+            guard_output(a, abi, slot, assign, miss);
         }
         LeafResult {
             tmp,
@@ -681,16 +651,8 @@ impl LeafResult {
             }
             a.bind(rooted);
         }
-        if let (Some(tmp), Some(cv)) = (self.tmp, self.assign) {
-            let reference = a.label();
-            a.ldrb_slot(MJ_SCR3, MJ_SLOTS, cv, MJ_SCR4);
-            a.cmp_w_imm(MJ_SCR3, abi.tag_ref.into());
-            a.b_cond(Cond::Eq, reference);
-            let exit = make_dtor_exit(a, slow_sites, self.next + 1);
-            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, cv, drop_slot, exit);
-            a.b(labels[self.next + 1]);
-            a.bind(reference);
-            a.stp_slot(RET0, RET1, MJ_SLOTS, tmp, MJ_SCR3);
+        if let Some(plan) = self.assign {
+            plan.publish::<true>(a, abi, labels, slow_sites, drop_slot);
         }
     }
 }
@@ -731,17 +693,17 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"1bb1bbb");
         let oa = vm.functions[b"collectrows".as_slice()].op_array().unwrap();
-        let leaves =
-            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        let leaves = analyze_inlined_leaf_calls(
+            &vm,
+            oa,
+            None,
+            None,
+            &collect_jump_targets(oa),
+            &mut Vec::new(),
+        );
         assert_eq!(leaves.len(), 2);
         for leaf in leaves.values() {
-            let Operand::Tmp(tmp) = oa.ops[leaf.do_ip].result else {
-                panic!()
-            };
-            assert_eq!(
-                leaf.assignment(&oa.ops, tmp).is_some(),
-                leaf.returns_plain()
-            );
+            assert_eq!(leaf.assignment(&oa.ops).is_some(), leaf.returns_plain());
         }
         assert_eq!(
             leaves.values().filter(|leaf| leaf.returns_plain()).count(),
@@ -783,8 +745,14 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"init:init:type");
         let oa = vm.functions[b"readbox".as_slice()].op_array().unwrap();
-        let leaves =
-            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        let leaves = analyze_inlined_leaf_calls(
+            &vm,
+            oa,
+            None,
+            None,
+            &collect_jump_targets(oa),
+            &mut Vec::new(),
+        );
         assert!(
             leaves
                 .values()
@@ -856,8 +824,14 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"600:2:late:4:4:type");
         let oa = vm.functions[b"readitem".as_slice()].op_array().unwrap();
-        let leaves =
-            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        let leaves = analyze_inlined_leaf_calls(
+            &vm,
+            oa,
+            None,
+            None,
+            &collect_jump_targets(oa),
+            &mut Vec::new(),
+        );
         assert!(
             leaves
                 .values()
@@ -870,8 +844,14 @@ mod tests {
                 )))
         );
         let oa = vm.functions[b"readbox".as_slice()].op_array().unwrap();
-        let leaves =
-            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        let leaves = analyze_inlined_leaf_calls(
+            &vm,
+            oa,
+            None,
+            None,
+            &collect_jump_targets(oa),
+            &mut Vec::new(),
+        );
         assert!(leaves.values().any(|leaf| {
             leaf.arms
                 .iter()

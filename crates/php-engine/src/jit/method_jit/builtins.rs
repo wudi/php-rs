@@ -677,7 +677,7 @@ mod tests {
         let targets = collect_jump_targets(oa);
         let mut tables = PinnedTables::default();
         let mut cold = Vec::new();
-        let leaves = analyze_inlined_leaf_calls(&vm, oa, &targets, &mut cold);
+        let leaves = analyze_inlined_leaf_calls(&vm, oa, None, None, &targets, &mut cold);
         let builtins = analyze_virtual_builtin_calls(
             &vm,
             oa,

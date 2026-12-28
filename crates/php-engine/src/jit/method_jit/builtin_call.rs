@@ -1,6 +1,7 @@
 //! Virtual builtin call spans. Guards precede any speculative writes, and a
 //! committed child call must resume at its SEND if the outer probe misses.
 
+use super::call_result::{Assignment, guard_output, publish_output};
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, BLOCKED_OBJ_FLAGS, BuiltinDispatch, CALL_TMP,
     Cond, EmitMode, FastBuiltin, InMask, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SLOTS,
@@ -50,12 +51,13 @@ pub(super) fn emit_virtual_builtin_call(
         a.label()
     };
 
+    let assign = Assignment::after(ops, vcall.do_ip);
     if !result_unused
         && let Operand::Tmp(dst) = do_op.result
         && !vcall.args.contains(&VirtualArg::Op(do_op.result))
         && !vcall.produced_tmps.contains(&dst)
     {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
+        guard_output(a, abi, dst, assign, slow_init);
     }
     for &arg in &vcall.args {
         if let VirtualArg::Defaulted { cv, tmp, .. } = arg {
@@ -211,8 +213,7 @@ pub(super) fn emit_virtual_builtin_call(
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
     } else if let Operand::Tmp(dst) = do_op.result {
-        a.load_scratch(MJ_SCR0, MJ_SCR1);
-        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+        publish_output(a, abi, dst, assign, labels, slow_sites, lbl_stub_drop);
     }
 
     if !vcall.produced_tmps.is_empty() || lbl_post_err.is_some() {
