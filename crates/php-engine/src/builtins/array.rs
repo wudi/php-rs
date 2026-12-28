@@ -118,8 +118,7 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// Project each live bucket directly into its final packed slot. Neither
 /// projection can invoke PHP while the input table is borrowed.
-fn packed_projection(a: &ZArray, project: impl Fn(&Key, &Zval) -> Zval) -> Zval {
-    let mut out = ZArray::with_capacity(a.len());
+fn packed_projection(a: &ZArray, mut out: ZArray, project: impl Fn(&Key, &Zval) -> Zval) -> Zval {
     a.for_each_entry(|key, value| {
         assert!(out.push_reserved(|| project(key, value)));
     });
@@ -147,27 +146,41 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // A dense packed table has implicit keys. Fill the output directly
     // without reading values or constructing intermediate Keys.
-    if a.is_packed() && a.len() == a.used() {
+    let len = a.len();
+    if a.is_packed() && len == a.used() {
         return Zval::arr(ZArray::from_exact_values(
-            (0..a.len()).map(|i| Zval::Long(i as i64)),
+            (0..len).map(|i| Zval::Long(i as i64)),
         ));
     }
-    packed_projection(&a, |key, _| key_zval(key))
+    packed_projection(&a, ZArray::with_capacity(len), |key, _| key_zval(key))
 }
 
 fn array_values(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     array_values_from(arr(args, 0))
 }
 
+// array.c:4625 shares the entire dense table, including its cursor and
+// reference wrappers. A removed tail can leave a larger append index.
+#[inline]
 pub(crate) fn array_values_from(a: ArrayHandle) -> Zval {
-    // An empty input yields a fresh empty array with next free index 0.
-    if a.is_empty() {
-        return Zval::new_arr();
-    }
-    if a.is_packed() && a.is_list() && a.next_index() == a.len() as i64 {
+    let len = a.len();
+    if len != 0 && a.is_packed() && a.used() == len && a.next_index() == len as i64 {
         return Zval::Arr(a);
     }
-    packed_projection(&a, |_, value| crate::array::unref_copy(value))
+    reindex_values(&a, len)
+}
+
+#[inline(never)]
+fn reindex_values(a: &ZArray, len: usize) -> Zval {
+    if len == 0 {
+        return Zval::new_arr();
+    }
+    // Unpacking skips holes and updates the destination metadata once.
+    let mut out = ZArray::with_capacity(len);
+    if out.unpack_packed(a) {
+        return Zval::arr(out);
+    }
+    packed_projection(a, out, |_, value| crate::array::unref_copy(value))
 }
 
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -717,50 +730,41 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
     if cb.is_null() {
         return Zval::Arr(a);
     }
-    // A packed by-value closure can start iterating from its binding.
-    // Only multi-row string transforms need a Call for bulk evaluation.
-    if matches!(cb, Zval::Obj(_)) && a.is_packed() {
+    // Only a multi-row packed transform needs a full Call for bulk
+    // evaluation. Other by-value closures can use their binding directly.
+    if let Some(callback) = vm.closure_callback(&cb, |body| {
         let n = a.len();
-        if n != 0
-            && n == a.used()
-            && let Some(callback) =
-                vm.closure_callback(&cb, |body| n > 1 && map_bulk_transform(body))
-        {
-            if n == 1 {
-                return map_one(vm, &a, &callback);
-            }
-            return map_packed(vm, &a, &callback, n);
-        }
+        n > 1
+            && matches!(
+                body.leaf_plan(),
+                crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
+            )
+            && a.is_packed()
+            && a.used() == n
+    }) {
+        return map_bound(vm, a, &callback);
     }
-    map_resolved(vm, &cb, a)
+    map_call(vm, &cb, a)
 }
 
-fn map_bulk_transform(body: &crate::opcode::OpArrayRef) -> bool {
-    matches!(
-        body.leaf_plan(),
-        crate::opcode::LeafPlan::StringUnaryTransform { key: None, .. }
-    )
+// Keep full Call storage off the stack of closures with a direct binding.
+#[inline(never)]
+fn map_call(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
+    let Some(call) = prepare_cb(vm, cb) else {
+        return Zval::Null;
+    };
+    map_bound(vm, a, &vm.fixed_callback(&call))
+}
+
+// Copy only the argument at this physical position. End the bucket
+// borrow before invoking PHP, which can change the next input.
+#[inline]
+fn packed_argument(a: &ZArray, position: usize) -> Option<Zval> {
+    a.query_entry_at(position, |_, value| value.deref())
 }
 
 #[inline]
-fn map_one(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>) -> Zval {
-    // Both callers checked the packed length and live count. Read the
-    // single argument directly, before any callback can change the table.
-    let Some((_, _, value)) = a.next_valid_entry(0, false) else {
-        return Zval::arr(ZArray::with_capacity(1));
-    };
-    let Some(r) = vm.invoke_fixed_callback(callback, [value]) else {
-        return Zval::Null;
-    };
-    Zval::arr(ZArray::from_exact_values(std::iter::once(r)))
-}
-
-#[inline(never)]
-fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
-    let mut fallback = None;
-    let Some(callback) = vm.resolve_fixed_callback(cb, &mut fallback, map_bulk_transform) else {
-        return Zval::Null;
-    };
+fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>) -> Zval {
     let n = a.len();
     if n == 0 {
         // PHP returns the input, including its next free integer key.
@@ -768,16 +772,40 @@ fn map_resolved(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
     }
     // array.c:6915 passes the bucket itself. A by-reference parameter must
     // see an existing alias, while an ordinary value still warns on SEND.
-    // Capturing callbacks have already passed the by-value signature check.
     let by_ref = callback
         .resolved_call()
         .is_some_and(|call| call.magic_name.is_none() && call.func.arg_by_ref(0));
-    if !by_ref && a.is_packed() && n == a.used() {
-        if n == 1 {
-            return map_one(vm, &a, &callback);
-        }
-        return map_packed(vm, &a, &callback, n);
+    if by_ref || !a.is_packed() || a.used() != n {
+        return map_keyed(vm, &a, callback, by_ref, n);
     }
+    if n != 1 {
+        return map_packed(vm, &a, callback, n);
+    }
+    // The same scalar evaluator as the bulk path can consume a borrowed
+    // bucket. Coercions and interrupts still need ordinary callback dispatch.
+    if let Some(call) = callback.resolved_call()
+        && let Some(builtin) = vm.unary_callback_builtin(call)
+        && let Some(Some(result)) =
+            a.query_entry_at(0, |_, value| vm.eval_unary_scalar(builtin, value))
+    {
+        return Zval::arr(ZArray::from_exact_values(std::iter::once(result)));
+    }
+    let Some(value) = packed_argument(&a, 0) else {
+        return Zval::arr(ZArray::with_capacity(1));
+    };
+    let Some(result) = vm.invoke_fixed_callback(callback, [value]) else {
+        return Zval::Null;
+    };
+    Zval::arr(ZArray::from_exact_values(std::iter::once(result)))
+}
+
+fn map_keyed(
+    vm: &mut Vm,
+    a: &ZArray,
+    callback: &FixedCallback<'_, 1>,
+    by_ref: bool,
+    n: usize,
+) -> Zval {
     let mut out = ZArray::with_capacity(n);
     let invoker = callback.invoker();
     for position in 0..a.used() {
@@ -820,21 +848,17 @@ fn map_packed(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>, n: usize
             vm.map_string_prefix(call, a, &mut out);
         }
     }
-    let mut position = out.len();
-    if position == n {
+    let start = out.len();
+    if start == n {
         return Zval::arr(out);
     }
-    // Read each live value immediately before its callback. A pending
-    // write during suspension can leave holes in the original range.
+    // A pending write during suspension can leave holes in the original
+    // range. Read each argument immediately before its callback.
     let invoker = callback.invoker();
-    while position < n {
-        let Some((next, _, value)) = a.next_valid_entry(position, false) else {
-            break;
+    for position in start..n {
+        let Some(value) = packed_argument(a, position) else {
+            continue;
         };
-        if next > n {
-            break;
-        }
-        position = next;
         let Some(r) = invoker.invoke(vm, [value]) else {
             return Zval::Null;
         };
@@ -1044,25 +1068,9 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
 #[cfg(not(target_os = "wasi"))]
 fn filter_list(vm: &mut Vm, a: ArrayHandle, invoker: &CallbackInvoker<'_, 1>) -> Zval {
     let len = a.len();
-    // Physical positions are the keys. Use the same keyless cursor as
-    // map_packed, releasing the bucket borrow before each callback.
-    let read = |i| {
-        a.next_valid_entry(i, false)
-            .expect("dense temporary list")
-            .2
-    };
-    let prefix = |count| match count {
-        0 => ZArray::new(),
-        1 => ZArray::from_exact_values(std::iter::once(read(0))),
-        _ => {
-            let mut out = ZArray::with_capacity(count);
-            let _ = a.try_for_each_entry(|_, v| {
-                assert!(out.push_reserved(|| crate::kernel::vec::clone_slot(v)));
-                if out.len() == count { Err(()) } else { Ok(()) }
-            });
-            out
-        }
-    };
+    let read = |i| packed_argument(&a, i).expect("dense temporary list");
+    // Once the prefix length is known, fill its final slots in one pass.
+    let prefix = |count| ZArray::from_exact_values((0..count).map(read));
     for pos in 0..len {
         let Some(result) = invoker.invoke(vm, [read(pos)]) else {
             return Zval::Null;
