@@ -314,52 +314,10 @@ impl ObjectProps {
             DefaultKind::Null => {
                 Self::Heap(OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)))
             }
+            // A cached class can evaluate different defaults in a later
+            // request. Retain each current owner in the same pass as the copy.
             DefaultKind::General => Self::from_slice(&defaults),
-            DefaultKind::Plain => Self::map_heap(&defaults, Self::copy_plain_default),
-            DefaultKind::Unclassified => Self::classify_defaults(ce, &defaults),
         }
-    }
-
-    #[inline(never)]
-    fn classify_defaults(ce: &ClassEntry, defaults: &[Zval]) -> Self {
-        ce.default_kind
-            .set(if defaults.iter().all(Self::plain_default) {
-                DefaultKind::Plain
-            } else {
-                DefaultKind::General
-            });
-        Self::from_slice(defaults)
-    }
-
-    /// Arrays share their COW table even when a nested value is a reference.
-    /// The other plain defaults have no owner to retain.
-    #[inline(always)]
-    fn plain_default(value: &Zval) -> bool {
-        matches!(
-            value,
-            Zval::Undef
-                | Zval::Null
-                | Zval::Bool(_)
-                | Zval::Long(_)
-                | Zval::Double(_)
-                | Zval::Arr(_)
-        ) || matches!(value, Zval::Str(text) if text.counted().is_none())
-    }
-
-    // A worker can re-evaluate constant expressions in a later request.
-    // Keep the ownership check local so a stale hint only costs a slow copy.
-    #[inline(always)]
-    fn copy_plain_default(value: &Zval) -> Zval {
-        if Self::plain_default(value) {
-            clone_slot(value)
-        } else {
-            Self::copy_owned_default(value)
-        }
-    }
-
-    #[inline(never)]
-    fn copy_owned_default(value: &Zval) -> Zval {
-        clone_default_slot(value)
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -1078,26 +1036,28 @@ impl Drop for ZObject {
             return;
         }
         let result = STORE.try_with(|state| {
-            // Root removal checks the buffer's own weak identity. Only
-            // handle-based cleanup needs a store lookup before retirement.
-            // reset_store marks surviving objects FREE_CALLED.
-            if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0
-                && let Ok(store) = state.handles.try_borrow()
-                && !store.owns_handle(self)
-            {
-                return;
-            }
-            // Root removal and the non-reentrant slot prefix cannot queue
-            // destructors. Only monitor the suffix for ordinary objects.
-            let defer = if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
-                && self.dyn_props.get_mut().is_none()
-                && matches!(*self.extra.get_mut(), Extra::None)
-            {
+            let check_handle =
+                flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0;
+            let defer = if !check_handle && self.dyn_props.get_mut().is_none() {
                 if self.gc_idx.get() != 0 {
                     RootBuffer::remove_object(&state.roots, self);
                 }
-                self.release_final_slots(Some(state))
+                if matches!(*self.extra.get_mut(), Extra::None) {
+                    self.release_final_slots(Some(state))
+                } else {
+                    // Even a slotless closure can queue a destructor when
+                    // it releases its captures. Keep its handle reserved.
+                    state.queued_during(|| self.release_slots_and_extra())
+                }
             } else {
+                // reset_store marks surviving objects FREE_CALLED. Do not
+                // apply handle-based cleanup to a newer request's occupant.
+                if check_handle
+                    && let Ok(store) = state.handles.try_borrow()
+                    && !store.owns_handle(self)
+                {
+                    return;
+                }
                 state.queued_during(|| self.release_properties())
             };
             if let Ok(mut store) = state.handles.try_borrow_mut() {
@@ -1147,12 +1107,12 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        self.release_final_slots(None);
-        self.release_extra();
+        self.release_slots_and_extra();
     }
 
     #[inline]
-    fn release_extra(&mut self) {
+    fn release_slots_and_extra(&mut self) {
+        self.release_final_slots(None);
         let extra = self.extra.get_mut();
         if !matches!(*extra, Extra::None) {
             drop(std::mem::replace(extra, Extra::None));
@@ -1210,8 +1170,20 @@ impl ZObj {
     #[inline]
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
         if props.is_empty() {
-            return Self::allocate(ce, ObjectProps::Empty, extra);
+            return Self::allocate_empty(ce, extra);
         }
+        Self::new_with_properties(ce, props, extra)
+    }
+
+    // Keep the empty constructor independent of Vec conversion and unwind
+    // cleanup. Callers passing Vec::new() can omit the vector altogether.
+    #[inline(never)]
+    fn allocate_empty(ce: Rc<ClassEntry>, extra: Extra) -> ZObj {
+        Self::allocate(ce, ObjectProps::Empty, extra)
+    }
+
+    #[inline(never)]
+    fn new_with_properties(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
         Self::new_owned(ce, ObjectProps::from_exact_iter(props.into_iter()), extra)
     }
 
@@ -1277,22 +1249,20 @@ impl ZObj {
     /// Other slots can acquire their owners directly, including objects.
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(|value| match value {
-            // Keep the common scalar, string, array and object tags together.
-            Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_) => Self::clone_special_slot(value),
-            _ => clone_slot(value),
+        let props = self.props.borrow().map_values(|value| {
+            if let Zval::Ref(reference) = value
+                && reference.refcount() == 1
+            {
+                return clone_default_slot(&reference.borrow());
+            }
+            // Keep object retains inline. The default copier handles strings
+            // and arrays directly and marks any retained reference source.
+            if let Zval::Obj(object) = value {
+                return Zval::Obj(object.clone());
+            }
+            clone_default_slot(value)
         });
         Self::allocate(self.ce.clone(), props, extra)
-    }
-
-    #[cold]
-    fn clone_special_slot(value: &Zval) -> Zval {
-        if let Zval::Ref(reference) = value
-            && reference.refcount() == 1
-        {
-            return clone_default_slot(&reference.borrow());
-        }
-        clone_default_slot(value)
     }
 
     /// Copy initialized defaults for a class with no native create handler.
@@ -1740,10 +1710,9 @@ mod tests {
     }
 
     #[test]
-    fn plain_default_hint_survives_reevaluation_with_owners() {
+    fn mixed_defaults_retain_owners_after_reevaluation() {
         let _request = crate::RequestGuard::begin();
         let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
-        ce.default_kind.set(DefaultKind::Unclassified);
         ce.defaults.replace(vec![
             Zval::Undef,
             Zval::Null,
@@ -1753,8 +1722,6 @@ mod tests {
             Zval::empty_str(),
             Zval::new_arr(),
         ]);
-        drop(ObjectProps::from_defaults(&ce));
-        assert!(ce.default_kind.get() == DefaultKind::Plain);
         let copy = ObjectProps::from_defaults(&ce);
         assert!(
             matches!(&copy[..], [Zval::Undef, Zval::Null, Zval::Bool(false),

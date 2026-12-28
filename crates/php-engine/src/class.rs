@@ -220,6 +220,8 @@ pub struct ClassEntryData {
 
 const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassEntryData>());
 const INTERFACE_BUCKETS: usize = 4;
+const INDEXED_INTERFACES: usize = u8::BITS as usize - 1;
+const CHECK_HIERARCHY: u8 = 1 << INDEXED_INTERFACES;
 
 /// The arena and all live handles keep one shared allocation per class entry.
 pub struct ClassEntry {
@@ -231,8 +233,8 @@ pub struct ClassEntry {
     pub(crate) plain_instantiation: bool,
     pub(crate) object_handlers: Option<&'static crate::builtins::classes::ObjectHandlers>,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
-    /// One-based canonical interface position by name length, or a
-    /// collision marker. This fits in the class header's trailing padding.
+    /// Candidate interface bits by name length. The high bit covers the
+    /// remaining interfaces, class names and declared aliases.
     interface_slots: [u8; INTERFACE_BUCKETS],
     pub(crate) default_kind: Cell<DefaultKind>,
 }
@@ -241,8 +243,6 @@ pub struct ClassEntry {
 pub(crate) enum DefaultKind {
     Null,
     Undef,
-    Unclassified,
-    Plain,
     General,
 }
 
@@ -269,7 +269,7 @@ impl DefaultKind {
         {
             kind
         } else {
-            Self::Unclassified
+            Self::General
         }
     }
 }
@@ -316,15 +316,7 @@ impl ClassEntry {
         let object_handlers = data
             .builtin
             .and_then(crate::builtins::extensions::registered_object_handlers);
-        let mut interface_slots = [0; INTERFACE_BUCKETS];
-        for (index, interface) in data.interfaces.iter().enumerate() {
-            let slot = &mut interface_slots[interface.lcname.len() % INTERFACE_BUCKETS];
-            *slot = if *slot == 0 {
-                u8::try_from(index + 1).unwrap_or(u8::MAX)
-            } else {
-                u8::MAX
-            };
-        }
+        let interface_slots = Self::hierarchy_index(&data);
         let default_kind = Cell::new(DefaultKind::for_table(&data));
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
@@ -420,25 +412,51 @@ impl ClassEntry {
         self.instance_of(&class_by_id(id))
     }
 
+    fn hierarchy_index(data: &ClassEntryData) -> [u8; INTERFACE_BUCKETS] {
+        // Inherited interfaces already have positions in this class's table.
+        // Only the fallback bits for ancestor names carry over unchanged.
+        let mut buckets = data
+            .parent
+            .as_ref()
+            .map_or([0; INTERFACE_BUCKETS], |parent| {
+                parent.interface_slots.map(|mask| mask & CHECK_HIERARCHY)
+            });
+        for name in std::iter::once(&data.lcname)
+            .chain(&data.pending_parent)
+            .chain(&data.extra_interface_names)
+        {
+            buckets[name.len() % INTERFACE_BUCKETS] |= CHECK_HIERARCHY;
+        }
+        for (index, interface) in data.interfaces.iter().enumerate() {
+            buckets[interface.lcname.len() % INTERFACE_BUCKETS] |=
+                1 << index.min(INDEXED_INTERFACES);
+        }
+        buckets
+    }
+
     /// Compare against an ASCII-lowercased class or interface name.
     #[inline]
     pub fn is_subclass_of_name(&self, lcname: &[u8]) -> bool {
-        // Iterator and type checks often ask for an inherited interface.
-        // A unique length bucket needs just one exact comparison.
-        let slot = self.interface_slots[lcname.len() % INTERFACE_BUCKETS];
-        if slot != 0
-            && slot != u8::MAX
-            && self.interfaces[slot as usize - 1].lcname.as_bytes() == lcname
-        {
-            return true;
+        let mask = self.interface_slots[lcname.len() % INTERFACE_BUCKETS];
+        let mut candidates = mask & !CHECK_HIERARCHY;
+        while candidates != 0 {
+            let index = candidates.trailing_zeros() as usize;
+            if self.interfaces[index].lcname.as_bytes() == lcname {
+                return true;
+            }
+            candidates &= candidates - 1;
         }
-        self.matches_hierarchy(lcname, slot == u8::MAX)
+        mask & CHECK_HIERARCHY != 0 && self.matches_hierarchy(lcname)
     }
 
-    fn matches_hierarchy(&self, lcname: &[u8], scan_interfaces: bool) -> bool {
+    fn matches_hierarchy(&self, lcname: &[u8]) -> bool {
         let matches = |name: &ZStr| name.len() == lcname.len() && name.as_bytes() == lcname;
         if matches(&self.lcname)
-            || (scan_interfaces && self.interfaces.iter().any(|i| matches(&i.lcname)))
+            || self
+                .interfaces
+                .iter()
+                .skip(INDEXED_INTERFACES)
+                .any(|i| matches(&i.lcname))
         {
             return true;
         }
@@ -477,6 +495,39 @@ impl ClassEntry {
 impl std::hash::Hash for ClassEntry {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state)
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn length_buckets_cover_collisions_overflow_and_unlinked_ancestors() {
+        let _request = crate::RequestGuard::begin();
+        let mut parent = ClassEntry::placeholder(0, "Base".into());
+        parent.pending_parent = Some("PeNdInG".into());
+        parent.extra_interface_names.push("DeclaredAlias".into());
+        let mut child = ClassEntry::placeholder(1, "Child".into());
+        child.parent = Some(ClassEntry::shared(parent));
+        for i in 0..12 {
+            child
+                .interfaces
+                .push(ClassEntry::shared(ClassEntry::placeholder(
+                    i + 2,
+                    format!("Iface{i}").into(),
+                )));
+        }
+        let child = ClassEntry::shared(child);
+        for name in ["base", "pending", "declaredalias", "child"] {
+            assert!(child.is_subclass_of_name(name.as_bytes()), "{name}");
+        }
+        for i in 0..12 {
+            assert!(child.is_subclass_of_name(format!("iface{i}").as_bytes()));
+        }
+        for name in ["", "none", "ifacex", "iface12", "otheralias"] {
+            assert!(!child.is_subclass_of_name(name.as_bytes()), "{name}");
+        }
     }
 }
 
