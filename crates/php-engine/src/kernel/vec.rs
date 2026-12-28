@@ -914,25 +914,34 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     };
     let mut live = &mut slots[..=last];
     while let Some(slot) = live.first_mut() {
+        // Release before writing the tag so the decrement can reuse the
+        // count just checked. Only non-final, callback-free releases may
+        // run here. The guarded suffix clears each tag before destruction.
         if let Zval::Str(text) = slot {
             if text.counted().is_some() && text.rc_count() == 1 {
                 break;
             }
-            drop(take_slot_owner!(slot, text));
-        } else if scalar_slot(slot) {
-            // SAFETY: scalar slots carry no owned resources.
-            unsafe { ptr::write(slot, Zval::Undef) };
-        } else if let Zval::Arr(array) = slot
-            && crate::array::ArrayHandle::strong_count(array) > 1
-        {
-            drop(take_slot_owner!(slot, array));
-        } else if let Zval::Obj(object) = slot
-            && object.is_buffered_and_shared()
-        {
-            take_slot_owner!(slot, object).drop_borrow();
-        } else {
-            break;
+            // SAFETY: a permanent or shared string cannot free its storage.
+            unsafe { ptr::drop_in_place(text) };
+        } else if !scalar_slot(slot) {
+            if let Zval::Arr(array) = slot
+                && crate::array::ArrayHandle::strong_count(array) > 1
+            {
+                // SAFETY: another owner keeps the array alive.
+                unsafe { ptr::drop_in_place(array) };
+            } else if let Zval::Obj(object) = slot
+                && object.is_buffered_and_shared()
+            {
+                // SAFETY: this consumes only the slot's count. No destructor
+                // or root notification can run before the overwrite below.
+                unsafe { ptr::read(object) }.drop_borrow();
+            } else {
+                break;
+            }
         }
+        // SAFETY: the slot was scalar or its non-final release completed
+        // without unwinding. Overwrite it without running drop glue again.
+        unsafe { ptr::write(slot, Zval::Undef) };
         live = &mut live[1..];
     }
     if !live.is_empty() {

@@ -353,43 +353,50 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
     free_info: Option<(u64, usize, bool)>,
 ) {
     if bin != LARGE_BIN {
-        let b = bin as usize;
-        // Copy both pointers before a final retired free can release the chunk.
         let header = unsafe { chunk_header(ptr) };
-        if header.heap.is_null() {
-            free_retired_slot();
-        } else {
-            unsafe { (*header.heap).free_bin(ptr.as_ptr(), b) };
-        }
-        if let Some((state_epoch, old_size, raw)) = free_info {
-            // SAFETY: slab owners are thread-local. The accounting key
-            // outlives the chunks and checks the ticket's request epoch.
-            unsafe {
-                (*header.accounting).note_buffer_free_on(
-                    state_epoch,
-                    ptr.as_ptr() as usize,
-                    old_size,
-                    raw,
-                );
+        if !header.heap.is_null() {
+            unsafe { (*header.heap).free_bin(ptr.as_ptr(), bin as usize) };
+            if let Some((epoch, size, raw)) = free_info {
+                // SAFETY: the accounting key outlives every slab on this thread.
+                unsafe {
+                    (*header.accounting).note_buffer_free_on(
+                        epoch,
+                        ptr.as_ptr() as usize,
+                        size,
+                        raw,
+                    );
+                }
             }
+            return;
         }
-        return;
     }
-    unsafe { release_large_buffer(ptr, cap, free_info) };
+    // Pass the charge by value so an ordinary bin return need not spill a
+    // ticket or preserve its fields across a call to the retired heap.
+    let (epoch, size, raw) = free_info.unwrap_or_default();
+    unsafe { release_unpooled_buffer(ptr, bin, cap, epoch, size, raw) };
 }
 
-// Keep the global deallocation and its TLS accounting off the slab return path.
-// SAFETY: ptr must own a large allocation with the given aligned capacity.
+// SAFETY: ptr owns either a large allocation of the given aligned capacity
+// or a slot in a retired chunk. The last retired free can destroy the chunk.
 #[cold]
 #[inline(never)]
-unsafe fn release_large_buffer(
+unsafe fn release_unpooled_buffer(
     ptr: NonNull<u8>,
+    bin: u8,
     cap: usize,
-    free_info: Option<(u64, usize, bool)>,
+    epoch: u64,
+    size: usize,
+    raw: bool,
 ) {
-    unsafe { free_large(ptr, cap) };
-    if let Some((state_epoch, old_size, raw)) = free_info {
-        crate::mem::note_buffer_change(state_epoch, ptr.as_ptr() as usize, old_size, 0, 0, raw);
+    let address = ptr.as_ptr() as usize;
+    if bin == LARGE_BIN {
+        unsafe { free_large(ptr, cap) };
+    } else {
+        free_retired_slot();
+    }
+    if epoch != 0 {
+        // The destructor-free key still identifies this thread's accounting.
+        crate::mem::with_heap(|heap| heap.note_buffer_free_on(epoch, address, size, raw));
     }
 }
 
@@ -583,6 +590,55 @@ mod tests {
             assert_eq!(c, size);
             ptr::write_bytes(p.as_ptr(), 0xCD, size);
             free_bytes(p, b, c);
+        }
+    }
+
+    #[test]
+    fn late_buffer_releases_only_refund_the_current_request() {
+        use crate::kernel::vec::KernelVec;
+        use crate::mem;
+        use std::cell::RefCell;
+
+        struct Buffers {
+            stale: KernelVec<u8>,
+            current: KernelVec<u8>,
+            baseline: usize,
+        }
+
+        impl Drop for Buffers {
+            fn drop(&mut self) {
+                let live = mem::usage_now();
+                assert!(live > self.baseline);
+                self.stale = KernelVec::new();
+                assert_eq!(mem::usage_now(), live);
+                self.current = KernelVec::new();
+                assert_eq!(mem::usage_now(), self.baseline);
+                assert!(RETIRED_CHUNKS.take().is_none());
+            }
+        }
+
+        thread_local! {
+            static CACHE: RefCell<Option<Buffers>> = const { RefCell::new(None) };
+        }
+
+        // Initialize the cache before the slab heap so its destructor runs last.
+        for capacity in [128, MAX_SMALL_SIZE + 1] {
+            std::thread::spawn(move || {
+                CACHE.with(|cache| {
+                    let stale = KernelVec::with_capacity(capacity);
+                    mem::reset_request();
+                    mem::calibrate();
+                    let baseline = mem::usage_now();
+                    let current = KernelVec::with_capacity(capacity);
+                    *cache.borrow_mut() = Some(Buffers {
+                        stale,
+                        current,
+                        baseline,
+                    });
+                });
+            })
+            .join()
+            .unwrap();
         }
     }
 

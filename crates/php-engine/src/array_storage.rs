@@ -170,6 +170,22 @@ impl ArraySlot<crate::array::Key> {
         }
     }
 
+    /// A nested table can also contain keys retained by a read handle.
+    /// Keep the version's finalizer out of the inline bucket walk.
+    #[inline(always)]
+    pub(crate) fn release_key(self) {
+        #[inline(never)]
+        fn release_version(version: Rc<crate::array::Key>) {
+            drop(version);
+        }
+
+        match self.0 {
+            Repr::Inline(crate::array::Key::Str(text)) => drop(text),
+            Repr::Read(version) => release_version(version),
+            Repr::Inline(crate::array::Key::Int(_)) | Repr::Hole | Repr::Vacant => {}
+        }
+    }
+
     /// Keep the tag check separate from accessing the string header.
     #[inline(always)]
     pub(crate) fn counted_string_key(&self) -> Option<crate::kernel::string::CountedString<'_>> {
@@ -224,6 +240,15 @@ impl ArraySlot<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn release_except_array(self) -> Option<crate::array::ArrayHandle> {
         use crate::zval::Zval;
+
+        #[inline(never)]
+        fn release_version(version: Rc<Zval>) -> Option<crate::array::ArrayHandle> {
+            match Rc::into_inner(version) {
+                Some(Zval::Arr(array)) => Some(array),
+                _ => None,
+            }
+        }
+
         match self.0 {
             Repr::Inline(Zval::Str(text)) => drop(text),
             Repr::Inline(Zval::Arr(array)) => return Some(array),
@@ -233,11 +258,7 @@ impl ArraySlot<crate::zval::Zval> {
             | Repr::Hole
             | Repr::Vacant => {}
             Repr::Inline(other) => drop(other),
-            Repr::Read(version) => {
-                if let Some(Zval::Arr(array)) = Rc::into_inner(version) {
-                    return Some(array);
-                }
-            }
+            Repr::Read(version) => return release_version(version),
         }
         None
     }

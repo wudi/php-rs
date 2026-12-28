@@ -772,7 +772,7 @@ impl DropIter {
     #[inline]
     fn next_hash(buckets: &mut crate::owned_vec::IntoIter<Bucket>) -> Option<ArrayHandle> {
         for Bucket { key, val } in buckets {
-            drop(key);
+            key.release_key();
             if let Some(child) = Self::release(val) {
                 return Some(child);
             }
@@ -971,7 +971,7 @@ impl ArrayBody {
         index.fill_unique(entries.into_iter().map(|(key, value)| {
             flags |= Self::value_flags(&value);
             let hash = key.array_hash();
-            buckets.push(Bucket {
+            buckets.push_with(|| Bucket {
                 key: ArraySlot::new(Key::Str(key)),
                 val: ArraySlot::new(value),
             });
@@ -1560,7 +1560,7 @@ impl ArrayBody {
                 if i >= old_ip && new_ip.is_none() {
                     new_ip = Some(buckets.len());
                 }
-                buckets.push(Bucket {
+                buckets.push_with(|| Bucket {
                     key: ArraySlot::new(Key::Int(i as i64)),
                     val: slot,
                 });
@@ -1663,7 +1663,7 @@ impl ArrayBody {
             unreachable!("hash insertion requires mixed storage");
         };
         let p = buckets.len();
-        buckets.push(Bucket {
+        buckets.push_with(|| Bucket {
             key: ArraySlot::new(key),
             val: ArraySlot::new(val),
         });
@@ -1773,7 +1773,7 @@ impl ArrayBody {
             self.note_val(&value);
             let index = HashIndex::singleton(hash_key(&k));
             let mut buckets = OwnedVec::with_capacity(4);
-            buckets.push(Bucket {
+            buckets.push_with(|| Bucket {
                 key: ArraySlot::new(k),
                 val: ArraySlot::new(value),
             });
