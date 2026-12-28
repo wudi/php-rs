@@ -70,14 +70,16 @@ enum PlainPass {
 impl GcScratch {
     /// The plain walk discovered a mixed graph or a white destructor.
     /// Keep the original slots (including holes) and root marks. Only
-    /// children discovered speculatively must lose their marks and holds
-    /// before the general collector samples any reference counts.
-    fn transfer_object_roots(&mut self, graph: &mut Graph, count: usize) {
+    /// children discovered speculatively must lose their marks and holds.
+    /// Their indices are disjoint from the root prefix, so they cannot
+    /// change a root's count. Seed each trial node while its owner is hot.
+    fn transfer_object_roots(&mut self, graph: &mut Graph, count: usize) -> Vec<Option<Node>> {
         let entries = &mut graph.registry.get_mut().entries;
         debug_assert!(entries.is_empty());
         debug_assert!(self.roots.is_empty() && self.refs.is_empty());
         entries.reserve(count);
         self.roots.reserve(count);
+        let mut nodes = Vec::with_capacity(count);
         for (index, owner) in self.fast_objs.drain(..).enumerate() {
             let owner = owner.expect("plain walk retains every discovered object");
             debug_assert_eq!(owner.gc_mark.get() as usize, index);
@@ -89,9 +91,14 @@ impl GcScratch {
                 continue;
             }
             owner.gc_idx.set(0);
+            nodes.push(Some(Node::new(
+                NodeKind::Obj,
+                KernelRc::strong_count(&owner) as isize - 1,
+            )));
             entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(&owner))));
             self.roots.push(owner);
         }
+        nodes
     }
 }
 
@@ -607,6 +614,19 @@ struct Node {
     has_incoming: bool,
 }
 
+impl Node {
+    fn new(kind: NodeKind, rc: isize) -> Self {
+        Self {
+            rc,
+            kind,
+            color: Color::Black,
+            hold: usize::MAX,
+            extra_root: false,
+            has_incoming: false,
+        }
+    }
+}
+
 enum WeakNode {
     Obj(WeakZObj),
     Arr(WeakArray),
@@ -645,14 +665,7 @@ impl WeakNode {
     }
 
     fn trial_node(&self) -> Node {
-        Node {
-            rc: self.strong_count(),
-            kind: self.kind(),
-            color: Color::Black,
-            hold: usize::MAX,
-            extra_root: false,
-            has_incoming: false,
-        }
+        Node::new(self.kind(), self.strong_count())
     }
 
     fn upgrade(&self) -> Option<StrongNode> {
@@ -1872,13 +1885,10 @@ impl Vm<'_> {
         // discovery before the graph is built.
         let _gc_pause = crate::mem::pause();
         let mut graph = Graph::default();
-        let root_count = match self.try_gc_run_plain_objects(&carry, scratch) {
+        let (root_count, nodes) = match self.try_gc_run_plain_objects(&carry, scratch) {
             PlainPass::Collected(count, scanned) => return (count, scanned, None),
-            PlainPass::Skipped => scratch.gather_roots(&graph, &carry),
-            PlainPass::Mixed(count) => {
-                scratch.transfer_object_roots(&mut graph, count);
-                count
-            }
+            PlainPass::Skipped => (scratch.gather_roots(&graph, &carry), Vec::new()),
+            PlainPass::Mixed(count) => (count, scratch.transfer_object_roots(&mut graph, count)),
         };
         let roots = &mut scratch.roots;
         let refs = &mut scratch.refs;
@@ -1897,7 +1907,7 @@ impl Vm<'_> {
         STATS.with(|s| s.borrow_mut().runs += 1);
         let mut c = Collector {
             graph,
-            nodes: Vec::with_capacity(root_count),
+            nodes,
             wm: FastHashMap::default(),
             extra: Vec::new(),
         };
@@ -1909,7 +1919,9 @@ impl Vm<'_> {
         } else {
             work.strong = Some(edges);
         }
-        c.seed_roots();
+        if c.nodes.is_empty() {
+            c.seed_roots();
+        }
         for k in 0..root_count {
             if c.nodes[k].as_ref().unwrap().color != Color::Grey {
                 c.mark_grey(k, &mut work);
@@ -2911,7 +2923,14 @@ mod request_reset_tests {
             scratch.fast_objs.push(Some(object.rc().clone()));
         }
         let mut graph = Graph::default();
-        scratch.transfer_object_roots(&mut graph, 2);
+        let nodes = scratch.transfer_object_roots(&mut graph, 2);
+        assert_eq!(nodes.len(), 2);
+        assert!(
+            nodes
+                .iter()
+                .flatten()
+                .all(|node| node.rc == 1 && node.kind == NodeKind::Obj)
+        );
         assert_eq!(scratch.slots, [None, None, Some(0), None, Some(1), None]);
         assert!(scratch.fast_objs.is_empty());
         assert_eq!((a.gc_idx.get(), b.gc_idx.get()), (0, 0));

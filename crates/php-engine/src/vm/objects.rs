@@ -3568,10 +3568,7 @@ impl Vm<'_> {
         if !ce.defaults_ready.get() {
             self.init_class_defaults(ce);
         }
-        let props = {
-            let defaults = ce.defaults.borrow();
-            crate::object::ObjectProps::from_slice(&defaults)
-        };
+        let props = crate::object::ObjectProps::from_defaults(ce);
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
             && ce.builtin.is_some_and(|handlers| {

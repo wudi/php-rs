@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
-use crate::class::{ClassEntry, PropInfoRef};
+use crate::class::{ClassEntry, ImplicitDefault, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
@@ -295,6 +295,27 @@ impl ObjectProps {
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
         Self::map_slice(slice, clone_default_slot)
+    }
+
+    #[inline]
+    pub(crate) fn from_defaults(ce: &ClassEntry) -> Self {
+        let defaults = ce.defaults.borrow();
+        if let Some(kind) = ce.implicit_defaults
+            && ce.defaults_ready.get()
+        {
+            // A uniform implicit table has no owners. Fill the destination
+            // directly without loading or dispatching on each source tag.
+            let len = defaults.len();
+            debug_assert!(defaults.iter().all(|v| matches!(
+                (kind, v),
+                (ImplicitDefault::Undef, Zval::Undef) | (ImplicitDefault::Null, Zval::Null)
+            )));
+            return Self::Heap(match kind {
+                ImplicitDefault::Undef => OwnedVec::from_exact_iter((0..len).map(|_| Zval::Undef)),
+                ImplicitDefault::Null => OwnedVec::from_exact_iter((0..len).map(|_| Zval::Null)),
+            });
+        }
+        Self::from_slice(&defaults)
     }
 
     /// Copy directly from each source slot into its final location. In
@@ -802,6 +823,16 @@ struct ObjectState {
     dtors: RefCell<Vec<KernelRc<ZObject>>>,
 }
 
+impl ObjectState {
+    /// Keep the handle reserved and both borrows clear during nested drops.
+    #[inline]
+    fn queued_during(&self, release: impl FnOnce()) -> bool {
+        let before = self.dtors.borrow().len();
+        release();
+        self.dtors.borrow().len() > before
+    }
+}
+
 thread_local! {
     static STORE: ObjectState = const { ObjectState {
         handles: RefCell::new(Store {
@@ -995,12 +1026,19 @@ impl Drop for ZObject {
             {
                 return;
             }
-            // Keep the handle reserved, but leave the store unborrowed for
-            // the entire release. A nested drop can queue a destructor or
-            // search for a surviving typed property source.
-            let before = state.dtors.borrow().len();
-            self.release_properties();
-            let defer = state.dtors.borrow().len() > before;
+            // Root removal and the non-reentrant slot prefix cannot queue
+            // destructors. Only monitor the suffix for ordinary objects.
+            let defer = if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
+                && self.dyn_props.get_mut().is_none()
+                && matches!(*self.extra.get_mut(), Extra::None)
+            {
+                if self.gc_idx.get() != 0 {
+                    crate::vm::gc::remove_object_root(self);
+                }
+                self.release_final_slots(Some(state))
+            } else {
+                state.queued_during(|| self.release_properties())
+            };
             if let Ok(mut store) = state.handles.try_borrow_mut() {
                 store.release_handle(self, defer);
             }
@@ -1024,7 +1062,7 @@ impl ObjectProps {
 }
 
 impl ZObject {
-    #[inline]
+    #[inline(never)]
     fn release_properties(&mut self) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
@@ -1048,7 +1086,7 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        self.release_final_slots();
+        self.release_final_slots(None);
         self.release_extra();
     }
 
@@ -1065,13 +1103,24 @@ impl ZObject {
     /// search. The collector instead detaches the table while it holds the
     /// object alive.
     #[inline]
-    fn release_final_slots(&mut self) {
+    fn release_final_slots(&mut self, monitor: Option<&ObjectState>) -> bool {
         let props = self.props.get_mut();
         if matches!(props, ObjectProps::Empty) {
-            return;
+            return false;
         }
-        Self::release_slots(&self.ce, props);
+        let slots = &mut props[..];
+        let first = crate::kernel::vec::reset_property_prefix(slots);
+        let mut queued = false;
+        if first < slots.len() {
+            let mut release = || Self::release_slot_owners(&self.ce, &mut slots[first..], first);
+            if let Some(state) = monitor {
+                queued = state.queued_during(release);
+            } else {
+                release();
+            }
+        }
         std::mem::take(props).discard_cleared();
+        queued
     }
 
     pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
@@ -1080,17 +1129,6 @@ impl ZObject {
         if !matches!(props, ObjectProps::Empty) {
             Self::release_slot_owners(&self.ce, &mut props, 0);
             props.discard_cleared();
-        }
-    }
-
-    /// Release non-reentrant owners directly, including wide property tables.
-    /// Only the suffix needs guarded cleanup. Keep the original slot indices
-    /// for typed references after the prefix.
-    #[inline]
-    fn release_slots(ce: &ClassEntry, slots: &mut [Zval]) {
-        let first = crate::kernel::vec::reset_property_prefix(slots);
-        if first < slots.len() {
-            Self::release_slot_owners(ce, &mut slots[first..], first);
         }
     }
 
@@ -1172,24 +1210,25 @@ impl ZObj {
         }
     }
 
-    /// Only a sole reference needs a different source. The default copier
-    /// marks retained references and acquires all other owners directly.
+    /// Only references need separation or shared-source bookkeeping.
+    /// Other slots can acquire their owners directly, including objects.
     /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(|value| {
-            if let Zval::Ref(reference) = value
-                && reference.refcount() == 1
-            {
-                return Self::clone_reference_slot(reference);
-            }
-            clone_default_slot(value)
+        let props = self.props.borrow().map_values(|value| match value {
+            Zval::Ref(reference) => Self::clone_reference_slot(reference),
+            _ => clone_slot(value),
         });
         Self::allocate(self.ce.clone(), props, extra)
     }
 
     #[cold]
     fn clone_reference_slot(reference: &ZRef) -> Zval {
-        clone_default_slot(&reference.borrow())
+        if reference.refcount() == 1 {
+            clone_default_slot(&reference.borrow())
+        } else {
+            reference.0.allocation.mark_shared_source();
+            Zval::Ref(reference.clone())
+        }
     }
 
     /// Copy initialized defaults for a class with no native create handler.
@@ -1201,10 +1240,7 @@ impl ZObj {
     /// Like `from_defaults`, consuming an already-owned `Rc<ClassEntry>` without an extra clone.
     #[inline]
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
-        let props = {
-            let defaults = ce.defaults.borrow();
-            ObjectProps::from_slice(&defaults)
-        };
+        let props = ObjectProps::from_defaults(&ce);
         Self::allocate(ce, props, Extra::None)
     }
 

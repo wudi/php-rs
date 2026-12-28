@@ -219,6 +219,7 @@ pub struct ClassEntryData {
 }
 
 const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassEntryData>());
+const INTERFACE_BUCKETS: usize = 4;
 
 /// The arena and all live handles keep one shared allocation per class entry.
 pub struct ClassEntry {
@@ -230,6 +231,39 @@ pub struct ClassEntry {
     pub(crate) plain_instantiation: bool,
     pub(crate) object_handlers: Option<&'static crate::builtins::classes::ObjectHandlers>,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
+    /// One-based canonical interface position by name length, or a
+    /// collision marker. This fits in the class header's trailing padding.
+    interface_slots: [u8; INTERFACE_BUCKETS],
+    pub(crate) implicit_defaults: Option<ImplicitDefault>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImplicitDefault {
+    Null,
+    Undef,
+}
+
+impl ImplicitDefault {
+    // Only declarations without an initializer are independent of default
+    // evaluation, including when a cached class starts a new request.
+    fn for_table(data: &ClassEntryData) -> Option<Self> {
+        if data.slots.len() <= 2 || data.has_internal_handlers || data.flags & cflags::INTERNAL != 0
+        {
+            return None;
+        }
+        let classify = |p: &PropInfoRef| {
+            if p.ty.is_none() && !p.is_virtual() {
+                Self::Null
+            } else {
+                Self::Undef
+            }
+        };
+        let kind = classify(&data.slots[0]);
+        data.slots
+            .iter()
+            .all(|p| !p.has_default && classify(p) == kind)
+            .then_some(kind)
+    }
 }
 
 impl std::ops::Deref for ClassEntry {
@@ -274,6 +308,16 @@ impl ClassEntry {
         let object_handlers = data
             .builtin
             .and_then(crate::builtins::extensions::registered_object_handlers);
+        let mut interface_slots = [0; INTERFACE_BUCKETS];
+        for (index, interface) in data.interfaces.iter().enumerate() {
+            let slot = &mut interface_slots[interface.lcname.len() % INTERFACE_BUCKETS];
+            *slot = if *slot == 0 {
+                u8::try_from(index + 1).unwrap_or(u8::MAX)
+            } else {
+                u8::MAX
+            };
+        }
+        let implicit_defaults = ImplicitDefault::for_table(&data);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         let mut entry = Self {
@@ -283,6 +327,8 @@ impl ClassEntry {
             plain_instantiation: false,
             object_handlers,
             _allocation: allocation,
+            interface_slots,
+            implicit_defaults,
         };
         entry.plain_instantiation = entry.builtin.is_none()
             && entry.flags & cflags::NOT_INSTANTIABLE == 0
@@ -367,11 +413,25 @@ impl ClassEntry {
     }
 
     /// Compare against an ASCII-lowercased class or interface name.
+    #[inline]
     pub fn is_subclass_of_name(&self, lcname: &[u8]) -> bool {
-        // Check the header length before resolving the string's byte storage.
-        // The interface list already includes inherited canonical entries.
+        // Iterator and type checks often ask for an inherited interface.
+        // A unique length bucket needs just one exact comparison.
+        let slot = self.interface_slots[lcname.len() % INTERFACE_BUCKETS];
+        if slot != 0
+            && slot != u8::MAX
+            && self.interfaces[slot as usize - 1].lcname.as_bytes() == lcname
+        {
+            return true;
+        }
+        self.matches_hierarchy(lcname, slot == u8::MAX)
+    }
+
+    fn matches_hierarchy(&self, lcname: &[u8], scan_interfaces: bool) -> bool {
         let matches = |name: &ZStr| name.len() == lcname.len() && name.as_bytes() == lcname;
-        if matches(&self.lcname) || self.interfaces.iter().any(|i| matches(&i.lcname)) {
+        if matches(&self.lcname)
+            || (scan_interfaces && self.interfaces.iter().any(|i| matches(&i.lcname)))
+        {
             return true;
         }
         let mut class = self;
