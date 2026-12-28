@@ -1,0 +1,196 @@
+//! Integer offsets on local arrays and strings. Keep both operands intact
+//! until the fast read has succeeded, including when the key reuses the result.
+
+use super::{
+    ARG0, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
+    MJ_SLOTS, Op, Opcode, Operand, OutsideMask, RET0, RET1, Zval, ZvalAbi, emit_retain_plain,
+    emit_store_bool_const, emit_store_undef, emit_string_offset, integer_offset_candidate,
+    plain_tag_mask,
+};
+use crate::jit::abi::jit_packed_read_view;
+
+pub(super) struct IntegerOffset {
+    src: u32,
+    key: Operand,
+    dst: u32,
+    isset: bool,
+}
+
+impl IntegerOffset {
+    pub(super) fn analyze(op: &Op, literals: &[Zval]) -> Option<Self> {
+        let (Operand::Cv(src), key, Operand::Tmp(dst)) = (op.op1, op.op2, op.result) else {
+            return None;
+        };
+        let isset = match op.code {
+            Opcode::FetchDimR | Opcode::FetchDimIs => false,
+            Opcode::IssetIsEmptyDimObj if op.ext & 1 == 0 => true,
+            _ => return None,
+        };
+        (src != dst && integer_offset_candidate(literals, key)).then_some(Self {
+            src,
+            key,
+            dst,
+            isset,
+        })
+    }
+
+    pub(super) fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, literals: &[Zval], done: Label) {
+        let miss = a.label();
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.src, MJ_SCR3);
+        if !self.isset {
+            let array = a.label();
+            a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit.into());
+            a.b_cond(Cond::Hs, array);
+            a.ldr_slot_payload(MJ_SCR2, MJ_SLOTS, self.src, MJ_SCR3);
+            emit_string_offset(a, abi, literals, self.key, self.dst, miss);
+            a.b(done);
+            a.bind(array);
+        }
+        // Larger literals still use the string path above, but cannot be
+        // encoded as a portable immediate in the packed bounds check.
+        let encodable = match self.key {
+            Operand::Const(i) => matches!(literals[i as usize], Zval::Long(0..=4095)),
+            _ => true,
+        };
+        if abi.slot_inline_matches_zval && encodable {
+            a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
+            a.b_cond(Cond::Ne, miss);
+            self.emit_packed(a, abi, literals, miss);
+            if let Operand::Tmp(t) = self.key
+                && t != self.dst
+            {
+                emit_store_undef(a, abi, MJ_SLOTS, t);
+            }
+            a.b(done);
+        }
+        a.bind(miss);
+    }
+
+    /// The view bridge only borrows the array. It returns length zero on a
+    /// miss, so the unsigned bounds check also rejects hash storage, negative
+    /// indices and unavailable views. No calls occur while the pointer is live.
+    fn emit_packed(&self, a: &mut Assembler, abi: &ZvalAbi, literals: &[Zval], miss: Label) {
+        if let Operand::Cv(k) | Operand::Tmp(k) = self.key {
+            a.ldrb_slot(MJ_SCR3, MJ_SLOTS, k, MJ_SCR4);
+            a.cmp_w_imm(MJ_SCR3, abi.tag_long.into());
+            a.b_cond(Cond::Ne, miss);
+        }
+        a.slot_addr(ARG0, MJ_SLOTS, self.src);
+        a.call_abs(CALL_TMP, jit_packed_read_view as *const () as usize);
+        let (base, index) = match self.key {
+            Operand::Const(i) => {
+                let Zval::Long(n) = literals[i as usize] else {
+                    unreachable!()
+                };
+                a.cmp_imm(RET1, n as u16);
+                a.b_cond(Cond::Ls, miss);
+                (RET0, n as u32)
+            }
+            Operand::Cv(k) | Operand::Tmp(k) => {
+                a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, k, MJ_SCR3);
+                a.cmp(MJ_SCR1, RET1);
+                a.b_cond(Cond::Hs, miss);
+                a.add_lsl(MJ_SCR5, RET0, MJ_SCR1, 4);
+                (MJ_SCR5, 0)
+            }
+            _ => unreachable!(),
+        };
+        // A hole or promoted read handle need not have an initialized
+        // payload. Check the tag before loading the full inline value.
+        a.ldrb_slot(MJ_SCR3, base, index, MJ_SCR4);
+        a.cmp_w_imm(MJ_SCR3, 32);
+        a.b_cond(Cond::Hs, miss);
+        a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(miss));
+        if self.isset {
+            let null = a.label();
+            let ready = a.label();
+            a.cmp_w_imm(MJ_SCR3, abi.tag_null.into());
+            a.b_cond(Cond::Eq, null);
+            emit_store_bool_const(a, abi, MJ_SLOTS, self.dst, true);
+            a.b(ready);
+            a.bind(null);
+            emit_store_bool_const(a, abi, MJ_SLOTS, self.dst, false);
+            a.bind(ready);
+        } else {
+            a.ldp_slot(RET0, RET1, base, index, MJ_SCR3);
+            emit_retain_plain(a, abi, plain_tag_mask(abi));
+            a.stp_slot(RET0, RET1, MJ_SLOTS, self.dst, MJ_SCR3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::{Key, ZArray};
+    use crate::jit::arch::{MJ_SAVE_BYTES, align_frame_size};
+    use crate::jit::memory::emit_code;
+    use crate::zval::ZRef;
+
+    /// Return zero on the exact edge that would call the generic helper.
+    fn compile(key: Operand, dst: u32, isset: bool) -> extern "C" fn(&mut [Zval; 3]) -> usize {
+        let mut a = Assembler::new();
+        let done = a.label();
+        let frame = align_frame_size(MJ_SAVE_BYTES);
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        IntegerOffset {
+            src: 0,
+            key,
+            dst,
+            isset,
+        }
+        .emit(&mut a, ZvalAbi::get(), &[Zval::Long(2)], done);
+        a.mov_imm64(RET0, 0);
+        a.emit_func_epilogue(frame);
+        a.bind(done);
+        a.mov_imm64(RET0, 1);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the wrapper takes the three live slots as its sole C
+        // argument and returns one word. The request owns the emitted code.
+        unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn packed_reads_commit_only_plain_in_bounds_values() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let get = compile(Operand::Tmp(1), 2, false);
+        let same = compile(Operand::Tmp(1), 1, false);
+        let isset = compile(Operand::Cv(1), 2, true);
+        let literal = compile(Operand::Const(0), 2, false);
+        let mut array = ZArray::from_exact_values(
+            [
+                Zval::Null,
+                Zval::Long(1),
+                Zval::str("owned"),
+                Zval::Ref(ZRef::new(Zval::Long(4))),
+            ]
+            .into_iter(),
+        );
+        array.remove(&Key::Int(1));
+        let mut slots = [Zval::arr(array), Zval::Long(0), Zval::Undef];
+        assert_eq!(isset(&mut slots), 1);
+        assert!(matches!(slots[2], Zval::Bool(false)));
+        for key in [-1, 1, 3, 4, i64::MAX] {
+            slots[1] = Zval::Long(key);
+            assert_eq!(get(&mut slots), 0);
+            assert!(matches!(slots[1], Zval::Long(n) if n == key));
+            assert!(matches!(slots[2], Zval::Bool(false)));
+        }
+        slots[1] = Zval::Long(2);
+        assert_eq!(isset(&mut slots), 1);
+        assert!(matches!(slots[2], Zval::Bool(true)));
+        assert_eq!(get(&mut slots), 1);
+        assert!(slots[1].is_undef());
+        slots[2] = Zval::Undef;
+        assert_eq!(literal(&mut slots), 1);
+        slots[1] = Zval::Long(2);
+        assert_eq!(same(&mut slots), 1);
+        slots[0] = Zval::Undef;
+        for val in &slots[1..] {
+            assert!(matches!(val, Zval::Str(s) if s.as_bytes() == b"owned"));
+        }
+    }
+}

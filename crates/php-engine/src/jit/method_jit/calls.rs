@@ -8,11 +8,11 @@ use super::{
     OFF_ARG_PTRS, OFF_ARGV, OFF_CALL_TARGET, OFF_CALLED_SCOPE, OFF_CALLEE_ENTRY, OFF_CALLEE_SLOTS,
     OFF_CALLEE_THIS, OFF_FE_ITERS, OFF_FL_LINK, OFF_PREV_CLOSURE, OFF_SAVED_SP, OFF_SCRATCH_ZVAL,
     Op, Operand, OutsideMask, PinnedTables, RET0, RET1, Reg, SP, SlowSite, UserCallArm,
-    UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualUserCall, Vm, Zval,
-    ZvalAbi, array_predicate, emit_byte_table, emit_called_class, emit_drop_slot_already_guarded,
-    emit_guard_plain_value, emit_guard_scalar_slot, emit_leaf_capacity,
-    emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain, emit_store_undef,
-    emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
+    UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualInterOp, VirtualUserCall,
+    Vm, Zval, ZvalAbi, array_predicate, emit_byte_table, emit_called_class,
+    emit_drop_slot_already_guarded, emit_guard_plain_value, emit_guard_scalar_slot,
+    emit_leaf_capacity, emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain,
+    emit_store_undef, emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
     is_inline_literal_copyable, jit_builtin_test, jit_new_initialized_obj, jit_new_plain_obj,
     jit_note_obj_possible_root, load_fi_or_depth, make_dtor_exit, make_slow, method_stubs,
     plain_tag_mask, stack_header,
@@ -27,27 +27,60 @@ use crate::kernel::stack::{
     VM_STACK_SLOTS_OFFSET,
 };
 
-fn emit_guard_user_arg(
+/// Reuse only the last producer's proof. Earlier temporaries may already
+/// have been consumed, for example by an array argument or nested builtin.
+fn plain_send_result(ops: &[VirtualInterOp]) -> Option<u32> {
+    use VirtualInterOp::*;
+    match ops.last()? {
+        StringLength { dst, .. } | ArrayArgument { dst, .. } => Some(*dst),
+        ScalarCast { dst_tmp, .. }
+        | FetchThis { dst_tmp }
+        | IntBinOp { dst_tmp, .. }
+        | BoolNot { dst_tmp, .. }
+        | CloneThisProp { dst_tmp, .. }
+        | Concat { dst_tmp, .. }
+        | InitProps { dst_tmp, .. }
+        | InitArray { dst_tmp, .. }
+        | CoalesceThisProp { dst_tmp, .. } => Some(*dst_tmp),
+        Leaf(leaf, dst) if leaf.returns_plain() => Some(*dst),
+        _ => None,
+    }
+}
+
+/// This pass emits guards only. No calls or writes intervene between two
+/// uses of a local, or between reads of the same receiver's properties.
+fn emit_send_guards(
     a: &mut Assembler,
     abi: &ZvalAbi,
     literals: &[Zval],
-    arg: VirtualArg,
+    args: &[VirtualArg],
+    producers: &[VirtualInterOp],
     slow: Label,
 ) {
-    match arg {
-        VirtualArg::Op(op) => emit_guard_plain_value(a, abi, literals, op, slow),
-        VirtualArg::ThisProp(slot) => {
-            a.cbz(MJ_THIS_PROPS, slow);
-            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
-            a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
-            a.tst_w(MJ_SCR0, MJ_SCR1);
-            a.b_cond(Cond::Ne, slow);
-            a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
-            a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
+    let plain = plain_send_result(producers);
+    let mut checked_this = false;
+    for (i, &arg) in args.iter().enumerate() {
+        match arg {
+            VirtualArg::Op(Operand::Tmp(slot)) if Some(slot) == plain => {}
+            VirtualArg::Op(Operand::Cv(_)) | VirtualArg::ThisProp(_)
+                if args[..i].contains(&arg) => {}
+            VirtualArg::Op(op) => emit_guard_plain_value(a, abi, literals, op, slow),
+            VirtualArg::ThisProp(slot) => {
+                if !checked_this {
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                    a.tst_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, slow);
+                    checked_this = true;
+                }
+                a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
+                a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
+            }
+            VirtualArg::Arithmetic { .. }
+            | VirtualArg::Defaulted { .. }
+            | VirtualArg::ThisDim { .. } => unreachable!(),
         }
-        VirtualArg::Arithmetic { .. }
-        | VirtualArg::Defaulted { .. }
-        | VirtualArg::ThisDim { .. } => unreachable!(),
     }
 }
 
@@ -979,9 +1012,14 @@ pub(super) fn emit_virtual_user_call(
                 lbl_stub_clone,
                 lbl_stub_drop,
             );
-            for &arg in &ucall.args {
-                emit_guard_user_arg(a, abi, literals, arg, lbl_abort_post_closure);
-            }
+            emit_send_guards(
+                a,
+                abi,
+                literals,
+                &ucall.args,
+                &ucall.inter_ops,
+                lbl_abort_post_closure,
+            );
         };
     if shared_sends {
         prepare_sends(a, pinned_consts, pinned_tables);
@@ -1490,4 +1528,34 @@ pub(super) fn emit_virtual_user_call(
     if let Some(done) = predicate_done {
         a.bind(done);
     }
+}
+
+#[test]
+fn send_guards_reuse_only_live_proofs() {
+    let _request = crate::RequestGuard::begin();
+    let _vm = Vm::new();
+    let size = |args: &[VirtualArg], producers: &[VirtualInterOp]| {
+        let mut a = Assembler::new();
+        let miss = a.label();
+        emit_send_guards(&mut a, ZvalAbi::get(), &[], args, producers, miss);
+        a.bind(miss);
+        a.ret();
+        a.finish().unwrap().max_len()
+    };
+    let cv = VirtualArg::Op(Operand::Cv(0));
+    let prop = VirtualArg::ThisProp(1);
+    let tmp = VirtualArg::Op(Operand::Tmp(2));
+    let length = VirtualInterOp::StringLength { src: 0, dst: 2 };
+    assert_eq!(size(&[cv, cv], &[]), size(&[cv], &[]));
+    assert_eq!(size(&[prop, prop], &[]), size(&[prop], &[]));
+    assert!(size(&[prop, VirtualArg::ThisProp(2)], &[]) > size(&[prop], &[]));
+    assert_eq!(
+        size(&[cv, tmp], std::slice::from_ref(&length)),
+        size(&[cv], &[])
+    );
+    let list = VirtualInterOp::ArrayArgument {
+        values: vec![Operand::Tmp(2)],
+        dst: 3,
+    };
+    assert_eq!(size(&[tmp], &[length, list]), size(&[tmp], &[]));
 }
