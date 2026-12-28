@@ -220,6 +220,21 @@ impl Arguments {
         }
     }
 
+    /// Transfer the fixed prefix into parameter slots. The frame owns the
+    /// remaining SEND buffer as an extra-argument view, so even wide variadic
+    /// tails need no second allocation. RECV may replace values in that view.
+    pub(crate) fn take_extras(
+        mut pending: crate::value_buffer::ValueBuffer,
+        params: &mut [Zval],
+    ) -> Self {
+        debug_assert!(pending.len() > params.len());
+        debug_assert!(params.iter().all(Zval::is_undef));
+        pending[..params.len()].swap_with_slice(params);
+        let mut extras = Self::from(pending);
+        extras.start = params.len();
+        extras
+    }
+
     /// Install the pending call's buffer without moving individual owners.
     #[inline]
     pub(crate) fn refill_from_buffer(&mut self, values: crate::value_buffer::ValueBuffer) {
@@ -894,6 +909,40 @@ mod tests {
             matches!((&*read, &restored[0]), (Zval::Ref(a), Zval::Ref(b)) if ZRef::ptr_eq(a, b))
         );
         assert!(args.clear_for_pool());
+    }
+
+    #[test]
+    fn extra_arguments_keep_the_send_buffer_and_hide_moved_parameters() {
+        let _request = crate::RequestGuard::begin();
+        let alias = ZRef::new(Zval::Long(7));
+        for mut values in [
+            ArgumentValues::with_capacity(4),
+            ArgumentValues::try_stack_capacity(4).unwrap(),
+        ] {
+            values.push(Zval::str("fixed"));
+            values.push(Zval::Ref(alias.clone()));
+            values.push(Zval::Long(3));
+            let ptr = values.as_ptr();
+            let mut params = [Zval::Undef];
+            let extras = Arguments::take_extras(
+                crate::value_buffer::ValueBuffer::from_values(values),
+                &mut params,
+            );
+            assert_eq!(
+                extras.storage.as_ref().unwrap().borrow().backing.as_ptr(),
+                ptr
+            );
+            assert!(matches!(&params[0], Zval::Str(s) if s.as_bytes() == b"fixed"));
+            assert_eq!(extras.len(), 2);
+            let read = extras.at(0);
+            drop(extras.replace(0, Zval::Long(9)));
+            assert!(matches!(&*read, Zval::Ref(r) if ZRef::ptr_eq(r, &alias)));
+            assert!(matches!(
+                extras.clone().into_values().as_ref(),
+                [Zval::Long(9), Zval::Long(3)]
+            ));
+        }
+        assert_eq!(alias.refcount(), 1);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::calls_fast::{plain_arguments, positional_slots};
 use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
-use crate::args::ArgumentValues;
+use crate::args::{ArgumentValues, Arguments};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::compile::expr::{
@@ -1638,19 +1638,10 @@ impl Vm<'_> {
         } else if !oa.is_generator && call.has_extra_scalar(nparams) {
             extra_scalar = true;
             call.take_slots_with_extra(num_slots)
-        } else if nparams == 0 && call.func.is_variadic() {
-            // No fixed parameters consume the leading values. Transfer the
-            // entire positional buffer to the frame's extra arguments.
-            extra_args = Some(crate::args::Arguments::from(std::mem::take(&mut call.args)));
-            crate::value_buffer::ValueBuffer::undef(num_slots)
         } else {
-            let mut s = crate::value_buffer::ValueBuffer::undef(num_slots);
-            let mut args = std::mem::take(&mut call.args).into_iter();
-            for i in 0..nparams {
-                s[i] = args.next().unwrap();
-            }
-            extra_args = Some(ArgumentValues::from_exact_iter(args).into());
-            s
+            let mut slots = crate::value_buffer::ValueBuffer::undef(num_slots);
+            extra_args = Some(Arguments::take_extras(call.args, &mut slots[..nparams]));
+            slots
         };
         let implicit_this = call.implicit_this && !oa.is_generator;
         let entry = if n == 0 {
@@ -2144,6 +2135,12 @@ impl Vm<'_> {
             .position(|p| !p.variadic && p.name.as_bytes() == name)
     }
 
+    /// Extra names stay in the named table but take their passing mode
+    /// and diagnostic number from the variadic parameter (execute.c:5540).
+    fn send_index(func: &Func, fixed: Option<usize>) -> usize {
+        fixed.unwrap_or_else(|| func.num_params())
+    }
+
     /// Consume a direct property path without allocating path segments.
     /// No operand is moved before the final access and ownership checks.
     pub(super) fn try_property_path(&mut self, fi: usize, ops: &[Op], ip: usize) -> Option<u32> {
@@ -2412,15 +2409,7 @@ impl Vm<'_> {
             }
             None => Some(argno - 1),
         };
-        let by_ref = !is_magic
-            && match pidx {
-                Some(i) => func.arg_by_ref(i),
-                None => {
-                    named.is_some()
-                        && func.is_variadic()
-                        && func.params.last().is_some_and(|p| p.by_ref)
-                }
-            };
+        let by_ref = !is_magic && func.arg_by_ref(Self::send_index(&func, pidx));
         if by_ref && op.ext & SEND_TEMP_WRITE != 0 {
             self.plain_error("Cannot use temporary expression in write context");
             return;
@@ -2688,16 +2677,17 @@ impl Vm<'_> {
                 Some(n) => Self::param_index(&func, n),
                 None => Some(call.args.len()),
             };
-            let by_ref = call.magic_name.is_none() && pidx.is_some_and(|i| func.arg_by_ref(i));
-            let prefer = by_ref && pidx.is_some_and(|i| func.arg_prefer_ref(i));
+            let index = Self::send_index(&func, pidx);
+            let by_ref = call.magic_name.is_none() && func.arg_by_ref(index);
+            let prefer = by_ref && func.arg_prefer_ref(index);
             let v = if by_ref && !prefer && !v.is_ref() {
                 // a by-value element for a by-ref parameter warns and is
                 // wrapped (vm_def.h:5540)
                 self.warn(format!(
                     "{}(): Argument #{}{} must be passed by reference, value given",
                     super::errors::func_display_name(&func),
-                    pidx.map_or(0, |i| i + 1),
-                    param_suffix(&func, pidx.map_or(0, |i| i + 1))
+                    index + 1,
+                    param_suffix(&func, index + 1)
                 ));
                 Zval::Ref(ZRef::new(v))
             } else if by_ref {
@@ -2785,7 +2775,7 @@ impl Vm<'_> {
                 Some(n) => Self::param_index(&func, n),
                 None => Some(next_pos),
             };
-            let by_ref = !magic && pidx.is_some_and(|i| func.arg_by_ref(i));
+            let by_ref = !magic && func.arg_by_ref(Self::send_index(&func, pidx));
             let v = self.cv_unpack_value(fi, slot, &key, by_ref);
             if name.is_some() {
                 seen_named = true;
@@ -2904,11 +2894,12 @@ impl Vm<'_> {
                 Some(n) => Self::param_index(&func, n),
                 None => Some(call.args.len()),
             };
-            let by_ref = call.magic_name.is_none() && pidx.is_some_and(|i| func.arg_by_ref(i));
+            let index = Self::send_index(&func, pidx);
+            let by_ref = call.magic_name.is_none() && func.arg_by_ref(index);
             // a Traversable cannot alias its current value; a real by-ref
             // parameter warns and receives a fresh reference
-            if from_traversable && by_ref && pidx.is_some_and(|i| !func.arg_prefer_ref(i)) {
-                let n = pidx.map(|i| i + 1).unwrap_or(1);
+            if from_traversable && by_ref && !func.arg_prefer_ref(index) {
+                let n = index + 1;
                 self.warn(format!(
                     "Cannot pass by-reference argument {n} of {}() by unpacking a Traversable, passing by-value instead",
                     super::errors::func_display_name(&func)
@@ -2986,7 +2977,7 @@ impl Vm<'_> {
                     // Unused results retire before the arguments. As in
                     // finish_builtin_frame, argument release cannot add GC roots.
                     // A scalar result may also have allocated an output array.
-                    let value = (!crate::mem::overflow_pending())
+                    let value = (self.safepoint.get() & crate::safepoint::OVERFLOW == 0)
                         .then_some(value)
                         .map(|v| if unused { Zval::Undef } else { v });
                     let calls = &mut self.frames[fi].calls;
@@ -3119,7 +3110,6 @@ impl Vm<'_> {
                 && !self.abandoning
                 && self.can_enter_direct_call()
                 && self.can_omit_prefix_frame()
-                && !crate::mem::overflow_pending()
         };
         match &*call.args {
             [Zval::Str(query), Zval::Ref(out)]
@@ -3315,7 +3305,6 @@ impl Vm<'_> {
                     let Zval::Str(text) = value else { return None };
                     let bound = super::calls_fast::unary_scalar_bound(builtin, text.len())?;
                     if !self.can_enter_direct_call()
-                        || crate::mem::overflow_pending()
                         || !crate::mem::has_string_result_headroom(bound)
                     {
                         return None;
@@ -3516,11 +3505,15 @@ impl Vm<'_> {
                         let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
                         f.slots[i as usize] = Zval::Ref(r);
                     }
-                    let mut args = std::mem::take(&mut call.args).into_iter();
-                    for i in 0..n.min(nparams) {
-                        f.slots[i] = args.next().unwrap();
+                    if oa.auto_globals.is_empty() {
+                        f.args = Arguments::take_extras(call.args, &mut f.slots[..nparams]);
+                    } else {
+                        let mut args = call.args.into_iter();
+                        for i in 0..n.min(nparams) {
+                            f.slots[i] = args.next().unwrap();
+                        }
+                        f.args = ArgumentValues::from_exact_iter(args).into();
                     }
-                    f.args = ArgumentValues::from_exact_iter(args).into();
                     f
                 };
                 f.num_args = n as u32;
@@ -3740,52 +3733,16 @@ impl Vm<'_> {
         ctor_func: Option<&FuncRef>,
         r: Zval,
     ) -> Option<Zval> {
-        // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
-        // call, with its frame still on the stack for the trace. An
-        // earlier queued OOM is reported here, not before the call.
-        if self.delayed_oom.is_some() {
-            self.handle_delayed_oom();
-            return None;
-        }
-        // PHP's bailout aborts inside the builtin, so its frame is
-        // still there for the fatal error's trace
-        if crate::mem::overflow_pending() {
-            self.memory_overflow();
-            self.report_oom_now();
-            return None;
-        }
-        // `VM_FCALL_INTERRUPT_CHECK`: the check runs before the
-        // call frame is freed, so a timeout raised here still shows
-        // the builtin in the trace
-        if self.timer.armed() && self.timer.expired() {
-            self.execution_timeout();
-            return None;
-        }
-        // an internal constructor that threw releases the object held
-        // only by the caller's NEW temp
-        if self.exception.is_some()
-            && let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned())
+        // The VM word mirrors both heap overflow and queued destructors.
+        // Keep the frame visible until all pending events have run in order.
+        if (self.safepoint.get() != 0
+            || self.delayed_oom.is_some()
+            || self.exception.is_some()
+            || (self.timer.armed() && self.timer.expired())
+            || crate::builtins::pcntl::interrupt_requested())
+            && !self.handle_builtin_interrupts(fi, idx)
         {
-            self.release_failed_ctor(&o, fi);
-        }
-        // `VM_FCALL_INTERRUPT_CHECK` after the internal call
-        // returns (and after every user-function call completes).
-        // It runs before the call frame is freed, so a handler the
-        // signal dispatcher runs still sees this builtin in its trace
-        // (vm_def.h:4142).
-        if crate::builtins::pcntl::interrupt_pending() {
-            crate::builtins::pcntl::dispatch_interrupt(self);
-            if self.exception.is_some() || self.exiting || self.bailout {
-                self.frames.truncate(idx);
-                return None;
-            }
-        }
-        // A destructor queued by this builtin (`headers_sent` replacing
-        // a by-ref argument) runs before the frame is popped, so its
-        // trace caller is `[internal function]` and the builtin stays
-        // on the stack (gh17442).
-        if crate::object::dtors_pending() {
-            self.run_dtors_safe();
+            return None;
         }
         if self.frames.len() <= idx {
             return None;
@@ -3818,6 +3775,58 @@ impl Vm<'_> {
         }
         self.set(fi, ret, r);
         None
+    }
+
+    #[inline(never)]
+    fn handle_builtin_interrupts(&mut self, fi: usize, idx: usize) -> bool {
+        // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
+        // call, with its frame still on the stack for the trace. An
+        // earlier queued OOM is reported here, not before the call.
+        if self.delayed_oom.is_some() {
+            self.handle_delayed_oom();
+            return false;
+        }
+        // PHP's bailout aborts inside the builtin, so its frame is
+        // still there for the fatal error's trace
+        if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+            self.memory_overflow();
+            self.report_oom_now();
+            return false;
+        }
+        // `VM_FCALL_INTERRUPT_CHECK`: the check runs before the
+        // call frame is freed, so a timeout raised here still shows
+        // the builtin in the trace
+        if self.timer.armed() && self.timer.expired() {
+            self.execution_timeout();
+            return false;
+        }
+        // an internal constructor that threw releases the object held
+        // only by the caller's NEW temp
+        if self.exception.is_some()
+            && let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this().cloned())
+        {
+            self.release_failed_ctor(&o, fi);
+        }
+        // `VM_FCALL_INTERRUPT_CHECK` after the internal call
+        // returns (and after every user-function call completes).
+        // It runs before the call frame is freed, so a handler the
+        // signal dispatcher runs still sees this builtin in its trace
+        // (vm_def.h:4142).
+        if crate::builtins::pcntl::interrupt_pending() {
+            crate::builtins::pcntl::dispatch_interrupt(self);
+            if self.exception.is_some() || self.exiting || self.bailout {
+                self.frames.truncate(idx);
+                return false;
+            }
+        }
+        // A destructor queued by this builtin (`headers_sent` replacing
+        // a by-ref argument) runs before the frame is popped, so its
+        // trace caller is `[internal function]` and the builtin stays
+        // on the stack (gh17442).
+        if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+            self.run_dtors_safe();
+        }
+        true
     }
 
     /// Only constructor calls keep argument values past frame retirement.
@@ -4944,7 +4953,7 @@ impl Vm<'_> {
     pub fn invoke_call_named(&mut self, mut call: Call, args: &ZArray) -> Option<Zval> {
         // call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error.
-        if crate::mem::overflow_pending() || self.abandoning {
+        if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 || self.abandoning {
             return None;
         }
         self.handle_delayed_oom();
@@ -4994,7 +5003,11 @@ impl Vm<'_> {
                                 ));
                                 return None;
                             }
-                            let value = entry.query(|_, v| v.deref())?;
+                            let value = if call.magic_name.is_some() {
+                                entry.query(|_, v| v.deref())?
+                            } else {
+                                self.named_array_argument(&entry, &call, call.func.num_params())?
+                            };
                             call.named
                                 .get_or_insert_with(|| BoxArray::new(ZArray::new()))
                                 .set(Key::Str(name.clone()), value);
@@ -5145,7 +5158,6 @@ impl Vm<'_> {
             && !self.exiting
             && !self.bailout
             && !self.abandoning
-            && !crate::mem::overflow_pending()
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
     }
 
@@ -5477,7 +5489,8 @@ impl Vm<'_> {
         // call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error, and
         // does not enter another PHP call once one has been handled.
-        if crate::mem::overflow_pending() || self.bailout || self.abandoning {
+        if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 || self.bailout || self.abandoning
+        {
             return None;
         }
         self.handle_delayed_oom();
@@ -5562,14 +5575,88 @@ impl Vm<'_> {
         a
     }
 
-    /// A resolved instance method can receive exact positional values in its
-    /// final slots. Keep a real nested frame for hooks, RECV and backtraces.
+    /// An omitted optional parameter still executes RECV_INIT in the callee.
+    /// Only the supplied prefix needs to accept positional values.
     #[inline]
     fn direct_instance_body(&self, func: &FuncRef, n: usize) -> Option<crate::opcode::OpArrayRef> {
-        if func.is_static() || func.params.len() != n {
+        if func.is_static() || n < func.required as usize || n > func.params.len() {
             return None;
         }
         self.direct_user_body(func, n).cloned()
+    }
+
+    /// VM clients such as iterators already resolved the method. A cached
+    /// read can return directly if retiring the receiver cannot run a
+    /// destructor or enqueue a new root. Never copy a value on a type miss.
+    fn nested_method_result(
+        &self,
+        receiver: &ZObj,
+        func: &FuncRef,
+        oa: &crate::opcode::OpArrayRef,
+    ) -> Option<Zval> {
+        use crate::opcode::LeafPlan;
+
+        let literal = oa.constant_return();
+        let plan = oa.leaf_plan();
+        if literal.is_none()
+            && !matches!(
+                plan,
+                LeafPlan::GetThisProp { .. } | LeafPlan::GetThisPropIsConst { .. }
+            )
+        {
+            return None;
+        }
+        if !func.params.is_empty()
+            || func.flags & (acc::CTOR | acc::CLOSURE | acc::RETURN_REFERENCE) != 0
+            || func.hook.is_some()
+            || !receiver.is_buffered_and_shared()
+            || self.const_expr_loc.is_some()
+            || self.frames.len() == self.frames.capacity()
+            || !self.can_omit_prefix_frame()
+            || !crate::kernel::stack::frame_slots_available(oa.num_slots as usize)
+        {
+            return None;
+        }
+        if let Some(value) = literal {
+            return Some(value.clone());
+        }
+        if receiver.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+            return None;
+        }
+        let slot = |key| oa.property_cache.get(key, receiver.ce().id, func.scope);
+        let accepts = |value: &Zval| {
+            func.ret_type
+                .as_ref()
+                .is_none_or(|ty| accepts_plain_value_cached(ty, value, Some(&oa.ret_ce_cache)))
+        };
+        match plan {
+            LeafPlan::GetThisProp {
+                cache_slot,
+                verify_ret,
+            } => {
+                let props = receiver.props.borrow();
+                let value = &props[slot(cache_slot)?];
+                if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+                    return None;
+                }
+                (!verify_ret || accepts(value)).then(|| value.clone())
+            }
+            LeafPlan::GetThisPropIsConst {
+                cache_slot,
+                const_idx,
+                identical,
+                verify_ret,
+            } => {
+                let same = super::objects::strict_property_identity(
+                    receiver,
+                    slot(cache_slot)?,
+                    &oa.literals[const_idx as usize],
+                )?;
+                let value = Zval::Bool(same == identical);
+                (!verify_ret || accepts(&value)).then_some(value)
+            }
+            _ => None,
+        }
     }
 
     #[inline]
@@ -5711,6 +5798,11 @@ impl Vm<'_> {
         args: impl ExactSizeIterator<Item = Zval>,
     ) -> Option<Zval> {
         if let Some(oa) = self.direct_instance_body(&f, args.len()) {
+            if args.len() == 0
+                && let Some(value) = self.nested_method_result(&o, &f, &oa)
+            {
+                return Some(value);
+            }
             return self.enter_instance_method(o, f, oa, args);
         }
         self.call_method_func_args(o, f, args)
