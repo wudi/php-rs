@@ -255,8 +255,9 @@ impl Vm<'_> {
         self.declared_closure(fi, &f, |vm, func| vm.initial_statics(func, false))
     }
 
-    /// The fused SEND planner excludes ordinary static initializers. The
-    /// caller has checked that every capture is a defined value in bind order.
+    /// Validate before allocating. Undefined lexical variables need the
+    /// normal bind handler, which can reenter PHP. A single capture can
+    /// carry its checked value directly into the fresh static table.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -266,24 +267,46 @@ impl Vm<'_> {
         fi: usize,
         f: &FuncRef,
         captures: &[(usize, usize)],
-    ) -> ZObj {
-        self.declared_closure(fi, f, |vm, func| {
-            debug_assert!(func.op_array().is_some_and(|body| {
-                body.statics.len() == captures.len() && body.statics.iter().all(|slot| slot.bound)
-            }));
-            if captures.is_empty() {
-                // No BIND_LEXICAL or BIND_STATIC can write this table.
-                // Only the empty storage is shared, never the closure object.
-                return func.statics.clone();
+        tmp: usize,
+    ) -> Option<ZObj> {
+        let slots = &self.frames[fi].slots;
+        let body = f.op_array()?;
+        if !slots[tmp].is_undef() || body.statics.len() != captures.len() {
+            return None;
+        }
+        debug_assert!(body.statics.iter().all(|slot| slot.bound));
+        let defined = |v: &Zval| !matches!(v, Zval::Undef | Zval::Indirect(_) | Zval::Ref(_));
+        let single = match *captures {
+            [] => None,
+            [(src, 0)] => {
+                let value = &slots[src];
+                if !defined(value) {
+                    return None;
+                }
+                Some(value.clone())
             }
-            let slots = &vm.frames[fi].slots;
-            if let &[(src, _)] = captures {
+            _ => {
+                for (i, &(src, dst)) in captures.iter().enumerate() {
+                    if dst != i || !defined(&slots[src]) {
+                        return None;
+                    }
+                }
+                None
+            }
+        };
+        Some(self.declared_closure(fi, f, |vm, func| {
+            if let Some(value) = single {
                 let mut values = ValueBuffer::with_capacity(1);
-                values.push(slots[src].clone());
+                values.push(value);
                 return Statics::new(values);
             }
-            Self::capture_values(slots, captures)
-        })
+            if captures.is_empty() {
+                // Only the unwritable empty table is shared. Each declaration
+                // still creates an independent closure object.
+                return func.statics.clone();
+            }
+            Self::capture_values(&vm.frames[fi].slots, captures)
+        }))
     }
 
     #[cfg(all(
@@ -298,6 +321,7 @@ impl Vm<'_> {
         Statics::new(ValueBuffer::from_values(values))
     }
 
+    #[inline(always)]
     fn declared_closure(
         &mut self,
         fi: usize,
