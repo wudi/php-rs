@@ -1121,13 +1121,25 @@ impl StrongEdges {
         }
     }
 
-    fn record(&mut self, key: Key, edges: &[Key]) {
-        if key >= self.ranges.len() {
-            self.ranges.resize(key + 1, 0..0);
-        }
+    /// Trace straight into the final adjacency list. Even when this node
+    /// invalidates the snapshot, its edges must be consumed once in order
+    /// before discarding the storage. Tracers can expose temporary owners.
+    fn trace(
+        &mut self,
+        graph: &Graph,
+        key: Key,
+        visit: impl FnOnce(&Graph, Key, &mut Vec<Key>) -> bool,
+    ) -> (&[Key], bool) {
         let start = self.targets.len();
-        self.targets.extend_from_slice(edges);
-        self.ranges[key] = start..self.targets.len();
+        let stable = visit(graph, key, &mut self.targets)
+            && self.targets.len() <= graph.len().saturating_mul(4);
+        if stable {
+            if key >= self.ranges.len() {
+                self.ranges.resize(key + 1, 0..0);
+            }
+            self.ranges[key] = start..self.targets.len();
+        }
+        (&self.targets[start..], stable)
     }
 
     fn get(&self, key: Key) -> &[Key] {
@@ -1216,20 +1228,22 @@ impl Collector {
                     self.note_edge(k, key, val, false, stack);
                 }
             }
-            let stable = children(&self.graph, k, &mut work.edges);
-            if let Some(snapshot) = &mut work.strong {
-                if stable && snapshot.targets.len() + work.edges.len() <= self.graph.len() * 4 {
-                    snapshot.record(k, &work.edges);
-                } else {
-                    work.strong = None;
-                }
-            }
-            for c in work.edges.drain(..) {
+            let (edges, keep) = if let Some(snapshot) = &mut work.strong {
+                snapshot.trace(&self.graph, k, children)
+            } else {
+                work.edges.clear();
+                children(&self.graph, k, &mut work.edges);
+                (work.edges.as_slice(), false)
+            };
+            for &c in edges {
                 let cn = self.node(c);
                 cn.rc -= 1;
                 if cn.color != Color::Grey {
                     stack.push(c);
                 }
+            }
+            if !keep {
+                work.strong = None;
             }
         }
     }
@@ -1369,17 +1383,15 @@ impl Collector {
             garbage.push(k);
             if let Some(snapshot) = &work.strong {
                 stack.extend(snapshot.get(k).iter().rev().copied());
+            } else if let Some(snapshot) = &mut work.white {
+                let (edges, keep) = snapshot.trace(&self.graph, k, reachable);
+                stack.extend(edges.iter().rev().copied());
+                if !keep {
+                    work.white = None;
+                }
             } else {
                 let start = stack.len();
-                let stable = reachable(&self.graph, k, stack);
-                if let Some(snapshot) = &mut work.white {
-                    let edges = &stack[start..];
-                    if stable && snapshot.targets.len() + edges.len() <= self.graph.len() * 4 {
-                        snapshot.record(k, edges);
-                    } else {
-                        work.white = None;
-                    }
-                }
+                reachable(&self.graph, k, stack);
                 stack[start..].reverse();
             }
         }

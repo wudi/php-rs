@@ -684,15 +684,27 @@ impl KernelVec<crate::array::Bucket> {
         }
     }
 
-    /// Copy and retain one group at a time so the key scan and the bucket
-    /// copy use the same source cache lines. Values are scalars or holes.
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
+        self.clone_inline_buckets::<true>(capacity)
+    }
+
+    #[inline]
+    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
+        self.clone_inline_buckets::<false>(capacity)
+    }
+
+    /// Copy whole buckets in cache-local groups. Copying the representation
+    /// preserves integer keys, holes and live Undef slots without rebuilding
+    /// each discriminant. The caller excludes promoted slots and references
+    /// requiring separation. Only a scalar table may omit value retains.
+    #[inline(always)]
+    fn clone_inline_buckets<const SCALARS: bool>(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // SAFETY: the reservation covers all source buckets. Only the
-            // initialized prefix whose owners we retained is live on unwind.
+            // SAFETY: the reservation covers all source buckets. The copied
+            // bytes stay outside the live prefix until both owners are held.
             unsafe {
                 ptr::copy_nonoverlapping(
                     group.as_ptr(),
@@ -700,44 +712,38 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            // A counted string is already known to be inline. Check the
-            // remaining representations only for non-owning keys. Publish
-            // one bucket at a time so a failed check drops just the prefix.
             for bucket in group {
-                if let Some(key) = bucket.key.counted_string_key() {
-                    key.retain();
+                if SCALARS {
+                    if let Some(key) = bucket.key.counted_string_key() {
+                        key.retain();
+                    } else {
+                        assert!(
+                            bucket.key.is_inline_key(),
+                            "expected an unpromoted array key"
+                        );
+                    }
                 } else {
-                    assert!(
-                        bucket.key.is_inline_key(),
-                        "expected an unpromoted array key"
-                    );
+                    // Keep the key guard until the value check succeeds. A
+                    // panic drops that key and the completed prefix exactly once.
+                    let key = bucket.key.inline_key().clone();
+                    std::mem::forget(bucket.val.copy_inline());
+                    std::mem::forget(key);
                 }
                 out.len += 1;
             }
         }
         for bucket in tail {
             let key = bucket.key.inline_key().clone();
-            // SAFETY: as above, with one initialized inline key.
+            if !SCALARS {
+                std::mem::forget(bucket.val.copy_inline());
+            }
+            // SAFETY: as above, with all owners of this bucket retained.
             unsafe {
                 ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1);
             }
             std::mem::forget(key);
             out.len += 1;
         }
-        out
-    }
-
-    /// Read each key and value once, retaining both owners directly into
-    /// the new buffer. No intermediate bitwise duplicate owns unretained
-    /// handles, even if a representation check fails mid-bucket.
-    #[inline]
-    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
-        debug_assert!(capacity >= self.len);
-        let mut out = Self::with_capacity(capacity);
-        out.extend_exact(self.iter().map(|bucket| crate::array::Bucket {
-            key: crate::array_storage::ArraySlot::new(bucket.key.inline_key().clone()),
-            val: bucket.val.copy_inline(),
-        }));
         out
     }
 }
@@ -874,17 +880,30 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Stack frames can contain repeated aliases followed by the final owner.
-/// Give the whole live prefix one unwind guard. Each owner then needs just
-/// its ordinary decrement, without a separate refcount probe and restart
-/// when a slot needs destruction or a GC notification.
+/// Inert slots cannot unwind. Retire them before setting up the owner loop
+/// so a scalar-only frame never needs its destructor state. A moved tail
+/// is reset separately by the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = match slots {
         [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
         _ => slots,
     };
-    reset_slot_owners::<true>(live, |_, _| {});
+    for (index, slot) in live.iter_mut().enumerate() {
+        if !inert_slot(slot) {
+            reset_stack_owners(&mut live[index..]);
+            return;
+        }
+        // SAFETY: an inert slot carries no count or other owned resource.
+        unsafe { ptr::write(slot, Zval::Undef) };
+    }
+}
+
+/// Start at the first owner and guard the entire remaining suffix. Aliases
+/// may become final owners as earlier slots are destroyed.
+#[inline(never)]
+fn reset_stack_owners(slots: &mut [Zval]) {
+    reset_slot_owners::<true>(slots, |_, _| {});
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
@@ -934,18 +953,21 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
-        // Permanent strings and all scalars, including Undef, occupy
-        // adjacent tags. Reset this range with one tag write on the stack.
-        // Counted interned views still own a count and must be dropped.
-        if inert_slot(slot) {
+        // Handle the string tag range once, before dispatching on the
+        // remaining variants. Its drop distinguishes counted views from
+        // permanent strings without reading a permanent string's header.
+        if let Zval::Str(text) = slot {
+            drop(take_slot_owner!(slot, text));
+            continue;
+        }
+        if scalar_slot(slot) {
             if ON_STACK {
-                // SAFETY: neither variant owns a count or other resource.
+                // SAFETY: scalar slots carry no owned resources.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
             continue;
         }
         match slot {
-            Zval::Str(text) => drop(take_slot_owner!(slot, text)),
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
                 let owner = take_slot_owner!(slot, object);
@@ -993,7 +1015,7 @@ impl Drop for StackFreeGuard {
 
 /// SAFETY: the reservation is exclusive, with a live prefix and an
 /// initialized Undef suffix. Keep moved ranges off the ordinary return path.
-#[inline(never)]
+#[inline]
 unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize) {
     let _guard = StackFreeGuard { ptr, cap };
     // SAFETY: the initialized live prefix contains exactly len slots.
@@ -1411,25 +1433,27 @@ mod tests {
 
         let _request = crate::RequestGuard::begin();
         let text = ZStr::from_slice(b"repeated");
-        let mut buckets = KernelVec::with_capacity(5);
-        for _ in 0..5 {
-            buckets.push(Bucket {
-                key: ArraySlot::new(Key::Str(text.clone())),
-                val: ArraySlot::new(Zval::Str(text.clone())),
-            });
+        // Fail at every position in two full groups and the partial tail.
+        // The read holds a slot version without adding a PHP string owner.
+        for stop in 0..11 {
+            let mut buckets = KernelVec::with_capacity(11);
+            for _ in 0..11 {
+                buckets.push(Bucket {
+                    key: ArraySlot::new(Key::Str(text.clone())),
+                    val: ArraySlot::new(Zval::Str(text.clone())),
+                });
+            }
+            let copy = buckets.clone_hash_no_refs_memcpy(12);
+            assert_eq!(text.rc_count(), 45);
+            drop(copy);
+            let read = buckets[stop].val.read();
+            let result = catch_unwind(AssertUnwindSafe(|| buckets.clone_hash_no_refs_memcpy(12)));
+            assert!(result.is_err());
+            assert_eq!(text.rc_count(), 23);
+            drop(read);
+            drop(buckets);
+            assert_eq!(text.rc_count(), 1);
         }
-        let copy = buckets.clone_hash_no_refs_memcpy(6);
-        assert_eq!(text.rc_count(), 21);
-        drop(copy);
-        // Force failure after retaining the last key. The read holds the
-        // slot version without introducing a separate PHP string owner.
-        let read = buckets[4].val.read();
-        let result = catch_unwind(AssertUnwindSafe(|| buckets.clone_hash_no_refs_memcpy(6)));
-        assert!(result.is_err());
-        assert_eq!(text.rc_count(), 11);
-        drop(read);
-        drop(buckets);
-        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]
