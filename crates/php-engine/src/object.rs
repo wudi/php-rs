@@ -299,14 +299,21 @@ impl ObjectProps {
 
     /// Copy directly from each source slot into its final location. In
     /// particular the heap path need not route each value through Option<Zval>.
-    #[inline]
+    #[inline(always)]
     fn map_slice(slice: &[Zval], copy: impl Fn(&Zval) -> Zval) -> Self {
         match slice {
             [] => Self::Empty,
             [a] => Self::from_one(copy(a)),
             [a, b] => Self::from_two(copy(a), copy(b)),
-            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(copy))),
+            many => Self::map_heap(many, copy),
         }
+    }
+
+    // Keep allocation and partial-initialization cleanup out of inline
+    // object construction. The exact iterator publishes each owner once.
+    #[inline(never)]
+    fn map_heap(values: &[Zval], copy: impl Fn(&Zval) -> Zval) -> Self {
+        Self::Heap(OwnedVec::from_exact_iter(values.iter().map(copy)))
     }
 
     #[inline(always)]
@@ -334,7 +341,7 @@ impl ObjectProps {
             Self::Empty => Self::Empty,
             Self::One([a]) => Self::from_one(copy(a)),
             Self::Two([a, b]) => Self::from_two(copy(a), copy(b)),
-            Self::Heap(values) => Self::Heap(OwnedVec::from_exact_iter(values.iter().map(copy))),
+            Self::Heap(values) => Self::map_heap(values, copy),
         }
     }
 
@@ -677,9 +684,9 @@ struct Store {
     // handle is removed by ZObject::drop before the rest of the payload drops.
     serials: Vec<u64>,
     objects: OwnedVec<Option<KernelWeak<ZObject>>>,
-    // Keep the most recently freed handle next to the table descriptor.
-    // Alternating releases and allocations never touch the spill vector.
-    free_head: u32,
+    // Keep both handles of a release pair next to the table descriptor.
+    // Replacing a temporary and then its owner need not touch the spill vector.
+    free_head: [u32; 2],
     free: Vec<u32>,
     // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `objects_store_call_destructors`
     // a freed handle is NOT put back on the free list.
@@ -728,9 +735,10 @@ impl Store {
     #[inline]
     fn push_free(&mut self, h: u32) {
         debug_assert_ne!(h, 0);
-        let previous = std::mem::replace(&mut self.free_head, h);
-        if previous != 0 {
-            self.free.push(previous);
+        let [head, older] = self.free_head;
+        self.free_head = [h, head];
+        if older != 0 {
+            self.free.push(older);
         }
     }
 
@@ -739,9 +747,12 @@ impl Store {
     /// indexing an empty vec (object.rs:249).
     #[inline]
     fn pop_free(&mut self) -> Option<u32> {
-        let head = std::mem::take(&mut self.free_head);
-        if head != 0 && (head as usize) < self.objects.len() {
-            return Some(head);
+        while self.free_head[0] != 0 {
+            let [head, older] = self.free_head;
+            self.free_head = [older, 0];
+            if (head as usize) < self.objects.len() {
+                return Some(head);
+            }
         }
         while let Some(h) = self.free.pop() {
             if (h as usize) < self.objects.len() {
@@ -783,7 +794,7 @@ thread_local! {
         handles: RefCell::new(Store {
             objects: OwnedVec::new(),
             serials: Vec::new(),
-            free_head: 0,
+            free_head: [0; 2],
             free: Vec::new(),
             no_reuse: false,
             gc_pending: false,
@@ -1051,8 +1062,12 @@ impl ZObject {
     }
 
     pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
-        Self::release_slots(&self.ce, &mut props);
-        props.discard_cleared();
+        // Detached cycle members have already lost their root indices, so
+        // the buffered-owner prefix would stop at the first such edge.
+        if !matches!(props, ObjectProps::Empty) {
+            Self::release_slot_owners(&self.ce, &mut props, 0);
+            props.discard_cleared();
+        }
     }
 
     /// Release non-reentrant owners directly, including wide property tables.
@@ -1066,6 +1081,8 @@ impl ZObject {
         }
     }
 
+    // Keep the unwind guard and typed-source search out of the prefix loop.
+    #[inline(never)]
     fn release_slot_owners(ce: &ClassEntry, slots: &mut [Zval], first: usize) {
         crate::kernel::vec::reset_slot_owners::<false>(slots, |offset, reference| {
             if let Some(info) = ce.slots.get(first + offset) {
@@ -1142,22 +1159,24 @@ impl ZObj {
         }
     }
 
-    /// Separate sole references and mark the sources of retained references
-    /// while filling the destination. No property borrow crosses allocation
-    /// of the object handle.
+    /// Only a sole reference needs a different source. The default copier
+    /// marks retained references and acquires all other owners directly.
+    /// No property borrow crosses allocation of the object handle.
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow().map_values(|value| match value {
-            Zval::Ref(_) => Self::clone_reference_slot(value),
-            _ => clone_slot(value),
+        let props = self.props.borrow().map_values(|value| {
+            if let Zval::Ref(reference) = value
+                && reference.refcount() == 1
+            {
+                return Self::clone_reference_slot(reference);
+            }
+            clone_default_slot(value)
         });
         Self::allocate(self.ce.clone(), props, extra)
     }
 
     #[cold]
-    fn clone_reference_slot(value: &Zval) -> Zval {
-        let copy = Vm::separate_clone_prop(value);
-        Self::mark_shared_source(&copy);
-        copy
+    fn clone_reference_slot(reference: &ZRef) -> Zval {
+        clone_default_slot(&reference.borrow())
     }
 
     /// Copy initialized defaults for a class with no native create handler.
@@ -1196,9 +1215,7 @@ impl ZObj {
                     (s.objects.len() - 1) as u32
                 }
             };
-            if !s.serials.is_empty()
-                && let Some(serial) = s.serials.get_mut(handle as usize)
-            {
+            if let Some(serial) = s.serials.get_mut(handle as usize) {
                 *serial = 0;
             }
             handle
@@ -1469,7 +1486,7 @@ pub fn reset_store() {
         let mut s = s.handles.borrow_mut();
         s.objects.clear();
         s.serials.clear();
-        s.free_head = 0;
+        s.free_head = [0; 2];
         s.free.clear();
         s.no_reuse = false;
     });
@@ -1564,7 +1581,7 @@ mod tests {
         let mut s = Store {
             objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
             serials: Vec::new(),
-            free_head: 1,
+            free_head: [1, 0],
             free: vec![2, 467],
             no_reuse: false,
             gc_pending: false,

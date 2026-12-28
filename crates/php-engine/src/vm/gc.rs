@@ -697,12 +697,18 @@ impl Graph {
         key
     }
 
-    #[inline]
+    #[inline(always)]
     fn object(&self, value: &KernelRc<ZObject>) -> Key {
-        let mark = value.gc_mark.get();
-        if mark != u32::MAX {
-            return mark as Key;
+        match value.gc_mark.get() {
+            u32::MAX => self.register_object(value),
+            mark => mark as Key,
         }
+    }
+
+    // Most edges revisit a root or a previously discovered child. Keep the
+    // registry borrow and post-callback identity lookup off that path.
+    #[inline(never)]
+    fn register_object(&self, value: &KernelRc<ZObject>) -> Key {
         let mut registry = self.registry.borrow_mut();
         let key = registry.entries.len();
         if registry.after_callbacks || key >= u32::MAX as usize {
@@ -805,11 +811,14 @@ fn arr_key(graph: &Graph, a: &ArrayHandle, out: &mut Vec<Key>) {
 
 #[inline]
 fn value_key(graph: &Graph, v: &Zval) -> Option<Key> {
-    match v {
-        Zval::Obj(o) => Some(graph.object(o.rc())),
-        Zval::Arr(a) if !a.is_immutable() => Some(graph.array(a)),
-        Zval::Ref(r) => Some(graph.reference(&r.0)),
-        _ => None,
+    if let Zval::Obj(o) = v {
+        Some(graph.object(o.rc()))
+    } else if let Zval::Arr(a) = v {
+        (!a.is_immutable()).then(|| graph.array(a))
+    } else if let Zval::Ref(r) = v {
+        Some(graph.reference(&r.0))
+    } else {
+        None
     }
 }
 
@@ -953,6 +962,10 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> Trace {
                     // order in both walks and invoke no native tracer.
                     match &*extra {
                         Extra::Closure(_) => {}
+                        // The backing store owns one array or object. Both
+                        // trace modes visit it without running callbacks.
+                        Extra::Native(data)
+                            if data.is::<crate::builtins::spl_array::SplArrayData>() => {}
                         // A map's tracer is empty. Its conditional edges are
                         // processed separately by the key and map walks.
                         Extra::Native(data)
@@ -1188,6 +1201,14 @@ impl StrongEdges {
         key: Key,
         visit: impl FnOnce(&Graph, Key, &mut Vec<Key>) -> Trace,
     ) -> (&[Key], bool) {
+        // An opaque trace can invalidate an entire grey pass before the
+        // ordered scan. Reuse its storage once the caller has consumed the
+        // last trace. Amortize resetting the dense ranges over a full pass.
+        if self.valid_from == self.targets.len() && self.valid_from >= self.ranges.len() {
+            self.targets.clear();
+            self.ranges.clear();
+            self.valid_from = 0;
+        }
         let start = self.targets.len();
         let trace = visit(graph, key, &mut self.targets);
         if trace == Trace::Unstable {
@@ -1434,13 +1455,18 @@ impl Collector {
             if let Some(links) = self.graph.weak_links(k) {
                 self.scan_black_weak(k, links, stack);
             }
-            work.edges.clear();
-            if children(&self.graph, k, &mut work.edges) == Trace::Unstable
-                && let Some(white) = &mut work.white
-            {
-                white.invalidate();
-            }
-            for &c in &work.edges {
+            let edges = if let Some(edges) = work.white.as_ref().and_then(|s| s.scanned(k)) {
+                edges
+            } else {
+                work.edges.clear();
+                if children(&self.graph, k, &mut work.edges) == Trace::Unstable
+                    && let Some(white) = &mut work.white
+                {
+                    white.invalidate();
+                }
+                &work.edges
+            };
+            for &c in edges {
                 let cn = self.node(c);
                 cn.rc += 1;
                 if cn.color != Color::Black {
@@ -2622,6 +2648,32 @@ mod request_reset_tests {
         edges.trace(&graph, key, duplicate);
         assert_eq!(edges.scanned(key), Some([key, key].as_slice()));
         assert_eq!(edges.scanned(1), None);
+    }
+
+    #[test]
+    fn retracing_reuses_invalidated_storage_without_reviving_old_ranges() {
+        let graph = Graph::default();
+        let first = ArrayHandle::new(ZArray::new());
+        let second = ArrayHandle::new(ZArray::new());
+        let a = graph.array(&first);
+        let b = graph.array(&second);
+        let mut edges = StrongEdges::new(2);
+        edges.trace(&graph, a, |_, _, out| {
+            out.extend([a, b]);
+            Trace::Stable
+        });
+        let (last, _) = edges.trace(&graph, b, |_, _, out| {
+            out.push(a);
+            Trace::Unstable
+        });
+        assert_eq!(last, [a]);
+        edges.trace(&graph, b, |_, _, out| {
+            out.extend([b, a]);
+            Trace::Stable
+        });
+        assert_eq!(edges.targets, [b, a]);
+        assert_eq!(edges.scanned(a), None);
+        assert_eq!(edges.scanned(b), Some([b, a].as_slice()));
     }
 
     #[test]
