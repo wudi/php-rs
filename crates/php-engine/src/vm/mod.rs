@@ -551,6 +551,89 @@ struct FiberActivation<'stack> {
 #[cfg(not(target_os = "wasi"))]
 pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 
+pub use ini_map::IniMap;
+
+// Keep the backing map private even to VM handlers. All writes must go
+// through the revisioned methods, so there is deliberately no DerefMut.
+mod ini_map {
+    use crate::array::FastHashMap;
+    use crate::zval::ZStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Live INI settings. A thread-local consumer can see many requests
+    /// and VMs, including clones with the same keys but different values.
+    pub struct IniMap {
+        entries: FastHashMap<ZStr, ZStr>,
+        revision: u64,
+    }
+
+    fn next_revision() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("INI revision space exhausted")
+    }
+
+    impl Default for IniMap {
+        fn default() -> Self {
+            Self {
+                entries: FastHashMap::default(),
+                revision: next_revision(),
+            }
+        }
+    }
+
+    impl Clone for IniMap {
+        fn clone(&self) -> Self {
+            Self {
+                entries: self.entries.clone(),
+                revision: next_revision(),
+            }
+        }
+    }
+
+    impl std::ops::Deref for IniMap {
+        type Target = FastHashMap<ZStr, ZStr>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.entries
+        }
+    }
+
+    impl<'a> IntoIterator for &'a IniMap {
+        type Item = (&'a ZStr, &'a ZStr);
+        type IntoIter = std::collections::hash_map::Iter<'a, ZStr, ZStr>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            self.entries.iter()
+        }
+    }
+
+    impl IniMap {
+        #[inline]
+        pub fn revision(&self) -> u64 {
+            self.revision
+        }
+
+        pub fn insert(&mut self, key: ZStr, value: ZStr) -> Option<ZStr> {
+            self.revision = next_revision();
+            self.entries.insert(key, value)
+        }
+
+        pub fn remove<Q: std::hash::Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<ZStr>
+        where
+            ZStr: std::borrow::Borrow<Q>,
+        {
+            self.revision = next_revision();
+            self.entries.remove(key)
+        }
+
+        pub fn clear(&mut self) {
+            self.revision = next_revision();
+            self.entries.clear();
+        }
+    }
+}
+
 /// Request-owned data. Its address does not depend on the execution wrapper.
 pub struct VmState {
     pub(crate) request_identity: u64,
@@ -723,7 +806,7 @@ pub struct VmState {
     pub exception_param_max_len: i64,
     pub included: crate::array::FastHashSet<ZStr>,
     pub included_order: Vec<ZStr>,
-    pub ini: crate::array::FastHashMap<ZStr, ZStr>,
+    pub ini: IniMap,
     /// `ini_entry.modified` with PHP_INI_SYSTEM: names a
     /// `php_admin_value`/`php_admin_flag` locked so a later `.user.ini` or
     /// `ini_set` cannot change them (`fpm_php_apply_defines_ex` with
@@ -1904,7 +1987,9 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    #[inline(never)]
+    // The return sites already have the frame index and VM state live.
+    // Share their native prologue and keep storage recycling out of line.
+    #[inline(always)]
     pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
         self.pop_or_recycle_frame_used(fi, used);
     }
@@ -4091,6 +4176,26 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(test)]
 mod request_state_tests {
     use super::*;
+
+    #[test]
+    fn ini_revisions_distinguish_maps_and_writes() {
+        let mut ini = IniMap::default();
+        let mut revisions = std::collections::HashSet::from([0, ini.revision()]);
+        assert!(revisions.insert(IniMap::default().revision()));
+        let key = ZStr::from_slice(b"precision");
+        for value in [b"14", b"17"] {
+            ini.insert(key.clone(), ZStr::from_slice(value));
+            assert!(revisions.insert(ini.revision()));
+        }
+        let copy = ini.clone();
+        assert!(revisions.insert(copy.revision()));
+        ini.remove(key.as_bytes());
+        assert!(revisions.insert(ini.revision()));
+        ini.clear();
+        assert!(revisions.insert(ini.revision()));
+        assert_eq!(copy[&key].as_bytes(), b"17");
+        assert_eq!((&copy).into_iter().count(), 1);
+    }
 
     #[test]
     fn class_owned_objects_are_released_after_shutdown() {

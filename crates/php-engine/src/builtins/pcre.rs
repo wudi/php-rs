@@ -449,6 +449,7 @@ struct MatchState {
     mctx: *mut pcre2_match_context_8,
     // Search keys follow the live INI settings even when a cached result
     // lets us defer configuring the native context.
+    seen_rev: u64,
     limits: Option<MatchLimits>,
     context_dirty: bool,
     limit_epoch: u8,
@@ -508,6 +509,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                         vec![[0; CACHED_SUBJECT]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
+                    seen_rev: 0,
                     limits: None,
                     context_dirty: false,
                     limit_epoch: 0,
@@ -578,33 +580,25 @@ const RECURSION_LIMIT: &[u8] = b"pcre.recursion_limit";
 const JIT: &[u8] = b"pcre.jit";
 
 impl MatchState {
-    /// The VM exposes a mutable INI map. Even when its size is unchanged,
-    /// ini_set or ini_restore can replace a key or change its value.
     #[inline]
     fn select_limits(&mut self, vm: &Vm) {
-        let has_candidate = vm.ini.capacity() > 14
-            || vm.ini.keys().any(|key| {
-                let n = key.len();
-                n == BACKTRACK_LIMIT.len()
-                    || n == RECURSION_LIMIT.len()
-                    || (!cfg!(target_os = "wasi") && n == JIT.len())
-            });
-        if has_candidate || self.limits.is_some() {
-            self.sync_limits(vm, has_candidate);
+        let rev = vm.ini.revision();
+        if self.seen_rev != rev {
+            self.sync_limits(vm, rev);
         }
     }
 
     #[inline(never)]
-    fn sync_limits(&mut self, vm: &Vm, has_candidate: bool) {
-        let limits = has_candidate
-            .then(|| {
-                (
-                    ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
-                    ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
-                    ini_jit(vm),
-                )
-            })
-            .filter(|limits| *limits != DEFAULT_LIMITS);
+    fn sync_limits(&mut self, vm: &Vm, rev: u64) {
+        let limits = (
+            ini_long(vm, BACKTRACK_LIMIT, DEFAULT_LIMITS.0.into()) as u32,
+            ini_long(vm, RECURSION_LIMIT, DEFAULT_LIMITS.1.into()) as u32,
+            ini_jit(vm),
+        );
+        let limits = (limits != DEFAULT_LIMITS).then_some(limits);
+        // Unrelated INI writes leave both cached searches and any pending
+        // native context update intact.
+        self.seen_rev = rev;
         if self.limits == limits {
             return;
         }
@@ -3213,3 +3207,30 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     php_function!("pcre", preg_last_error() -> int),
     php_function!("pcre", preg_last_error_msg() -> string),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_context_follows_the_active_ini_map_across_requests() {
+        for limited in [true, false] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = Vm::new();
+            let pattern = get_compiled(&mut vm, b"~(*NO_JIT)^a+$~").unwrap();
+            let search = |vm: &Vm| Matcher::new(vm, &pattern, b"aaa").first(0, PCRE2_NO_UTF_CHECK);
+            if limited {
+                vm.ini
+                    .insert(ZStr::from_slice(BACKTRACK_LIMIT), ZStr::from_slice(b"0"));
+                assert_eq!(search(&vm), PCRE2_ERROR_MATCHLIMIT);
+                let saved = vm.ini.clone();
+                vm.ini.clear();
+                assert_eq!(search(&vm), 1);
+                vm.ini = saved;
+                assert_eq!(search(&vm), PCRE2_ERROR_MATCHLIMIT);
+            } else {
+                assert_eq!(search(&vm), 1);
+            }
+        }
+    }
+}

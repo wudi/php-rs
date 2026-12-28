@@ -1453,6 +1453,15 @@ fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
     out
 }
 
+// Keep the heap check and result allocation out of the per-bucket visitor.
+// Only the last live bucket can finish a staged join.
+#[inline(never)]
+fn finish_staged_join(prefix: &[u8], tail: &ZStr) -> Option<ZStr> {
+    let len = prefix.len() + tail.len();
+    (len != 0 && crate::mem::has_string_result_headroom(len))
+        .then(|| ZStr::concat_bytes(prefix, tail, false))
+}
+
 /// Measure the live buckets in order. The length also acts as the write
 /// cursor until the prefix outgrows the scratch buffer. The final piece
 /// can be copied directly from its bucket regardless of its size.
@@ -1467,8 +1476,8 @@ fn implode_many(glue: &[u8], pieces: &ZArray, mut remaining: usize) -> Option<ZS
             let end = len.checked_add(s.len()).ok_or(())?;
             remaining -= 1;
             if remaining == 0 {
-                if len <= prefix.len() && end != 0 && crate::mem::has_string_result_headroom(end) {
-                    joined = Some(ZStr::concat_bytes(&prefix[..len], s, false));
+                if let Some(staged) = prefix.get(..len) {
+                    joined = finish_staged_join(staged, s);
                 }
                 len = end;
             } else {
