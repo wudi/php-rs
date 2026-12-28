@@ -173,12 +173,21 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
             .unwrap_or(Zval::Bool(false))
     }
 
+    // Keep each membership loop independent of the other needle types and
+    // the owned key result. In particular, a string miss needs only a bool.
+    #[inline(never)]
+    fn contains(array: &ZArray, found: impl Fn(&Zval) -> bool) -> bool {
+        array
+            .try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) })
+            .is_err()
+    }
+
+    #[inline]
     fn search(array: &ZArray, builtin: FastBuiltin, found: impl Fn(&Zval) -> bool) -> Zval {
         if builtin == FastBuiltin::ArraySearch {
             return find_key(array, found);
         }
-        let hit = array.try_for_each_entry(|_, value| if found(value) { Err(()) } else { Ok(()) });
-        Zval::Bool(hit.is_err())
+        Zval::Bool(contains(array, found))
     }
 
     fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
@@ -192,9 +201,9 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         Zval::Str(text) => {
             // Test the string tag first. A string table needs neither a
             // separate flags probe nor a reference test for each string.
-            let bytes = text.as_bytes();
-            let equal = |s: &ZStr| {
-                if s.len() != bytes.len() {
+            let len = text.len();
+            let equal = move |s: &ZStr| {
+                if s.len() != len {
                     return false;
                 }
                 if ZStr::ptr_eq(s, text) {
@@ -202,12 +211,13 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
                 }
                 // Reject unrelated equal-length strings before a full byte
                 // comparison. Empty strings and embedded NULs are ordinary data.
+                let bytes = text.as_bytes();
                 let candidate = s.as_bytes();
                 candidate.first() == bytes.first() && candidate == bytes
             };
-            Some(search(array, builtin, |value| match value {
+            Some(search(array, builtin, move |value| match value {
                 Zval::Str(s) => equal(s),
-                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if equal(s))),
+                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if s == text)),
                 _ => false,
             }))
         }

@@ -275,10 +275,14 @@ impl Arguments {
         if let Some(storage) = self.storage.as_mut().and_then(KernelRc::get_mut) {
             let storage = storage.get_mut();
             debug_assert!(storage.slots.is_empty() && storage.backing.is_empty());
-            // A nullary call can reuse the idle store as it stands. An
-            // empty buffer with reserved slots still transfers ownership.
+            // A retired store has already returned its reservation. A
+            // zero-capacity descriptor owns neither slots nor a stack range.
+            // Keep the normal release for an empty but reserved backing.
             if values.capacity() != 0 || storage.backing.capacity() != 0 {
-                storage.backing = values.into_values();
+                let idle = std::mem::replace(&mut storage.backing, values.into_values());
+                if idle.capacity() == 0 {
+                    std::mem::forget(idle);
+                }
             }
             storage.pooled = false;
             self.start = 0;

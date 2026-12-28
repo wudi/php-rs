@@ -674,23 +674,25 @@ pub(crate) fn accepts_plain_object(
 // Only accept classes that can be resolved without consulting the scope.
 #[inline(never)]
 fn accepts_class_member(ty: &crate::types::TypeDecl, ce: &ClassEntry) -> bool {
+    // Most candidates in a polymorphic hierarchy differ in length. Keep
+    // that test in the walk, outside the byte comparison and case folding.
+    #[inline(never)]
+    fn same_name(class: &ClassEntry, name: &ZStr) -> bool {
+        class.name == *name || class.lcname.eq_ignore_ascii_case(name.as_bytes())
+    }
+
     if ty.mask & crate::types::mask::CALLABLE != 0 && ce.magic.invoke.is_some() {
         return true;
     }
     for member in &ty.classes {
         if let crate::types::TypeClass::Name(name) = member {
-            // Class names normally use the declaration's spelling. Compare
-            // those bytes directly before folding a differently cased name.
-            let matches = |class: &ClassEntry| {
-                class.name.len() == name.len()
-                    && (class.name == *name || class.lcname.eq_ignore_ascii_case(name.as_bytes()))
-            };
+            let len = name.len();
+            let matches = |class: &ClassEntry| class.name.len() == len && same_name(class, name);
             if matches(ce) {
                 return true;
             }
-            let nbytes = name.as_bytes();
-            if (nbytes.len() == 4 && nbytes.eq_ignore_ascii_case(b"self"))
-                || (nbytes.len() == 6 && nbytes.eq_ignore_ascii_case(b"parent"))
+            if (len == 4 && name.eq_ignore_ascii_case(b"self"))
+                || (len == 6 && name.eq_ignore_ascii_case(b"parent"))
             {
                 continue;
             }
@@ -2085,12 +2087,12 @@ impl Vm<'_> {
     /// Check the argument slots after allocation and class initialization.
     /// If either scheduled work, resume at the normal NEW event boundary
     /// with the object and the pending constructor already installed.
-    fn direct_constructor(
+    fn direct_constructor<'a>(
         &self,
         fi: usize,
         cursor: &super::execute::DispatchCursor<'_>,
-        ctor: &FuncRef,
-    ) -> Option<super::OpArrayRef> {
+        ctor: &'a FuncRef,
+    ) -> Option<&'a super::OpArrayRef> {
         let len = cursor.op.class_call_span();
         if len == 0
             || cursor.timeout_countdown <= len
@@ -2118,7 +2120,7 @@ impl Vm<'_> {
         {
             return None;
         }
-        Some(oa.clone())
+        Some(oa)
     }
 
     pub(crate) fn op_new(&mut self, fi: usize, cursor: &mut super::execute::DispatchCursor<'_>) {
@@ -2151,7 +2153,7 @@ impl Vm<'_> {
         // the object (PHP does the same). With no constructor the result is
         // the only handle: cloning and then dropping this one would root an
         // object PHP leaves unrooted (`bug70805` fills the buffer two early).
-        match ce.magic.ctor.clone() {
+        match &ce.magic.ctor {
             None => {
                 self.set(fi, op.result, Zval::Obj(o));
                 // `pass_function`: no constructor still evaluates the
@@ -2190,12 +2192,12 @@ impl Vm<'_> {
                         self.plain_error(format!(
                             "Call to {} {}() from {from}",
                             super::objects::visibility_str(ctor.flags),
-                            super::errors::func_display_name(&ctor)
+                            super::errors::func_display_name(ctor)
                         ));
                         return;
                     }
                 }
-                if let Some(oa) = self.direct_constructor(fi, cursor, &ctor) {
+                if let Some(oa) = self.direct_constructor(fi, cursor, ctor) {
                     let len = op.class_call_span();
                     let end = ip + len as usize;
                     let sends = &cursor.ops[ip + 1..end];
@@ -2204,12 +2206,12 @@ impl Vm<'_> {
                     cursor.op = call;
                     cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    if self
-                        .init_promoted_properties(fi, &ctor, &o, sends)
-                        .is_some()
-                    {
+                    if self.init_promoted_properties(fi, ctor, &o, sends).is_some() {
                         return;
                     }
+                    // Only a real frame needs its own function and code owners.
+                    let oa = oa.clone();
+                    let ctor = ctor.clone();
                     let slots = positional_slots(&self.frames[fi], sends, oa.num_slots as usize);
                     let scope = ctor
                         .scope
@@ -2232,6 +2234,7 @@ impl Vm<'_> {
                     });
                     return;
                 }
+                let ctor = ctor.clone();
                 self.push_call_with(fi, || {
                     let mut call = Call::new(ctor);
                     call.this = Some(o);
@@ -3089,8 +3092,7 @@ impl Vm<'_> {
         sends: &[Op],
     ) -> bool {
         let count = PositionalBuiltin::reservation(&func);
-        if sends.is_empty()
-            || sends.len() > count
+        if sends.len() > count
             || func.scope.is_some()
             || func.flags & acc::FAST_STRING_QUERY != 0
             || self.bailout
@@ -3133,16 +3135,22 @@ impl Vm<'_> {
             self.finish_prepared_builtin(fi, op, result);
             return true;
         }
-        let Some(mut values) = ArgumentValues::try_stack_capacity(count) else {
+        // A nullary call has no SEND reservation. Leave any defaults to
+        // the internal frame, just as for an empty pending call.
+        let values = if sends.is_empty() {
+            ArgumentValues::new()
+        } else if let Some(mut values) = ArgumentValues::try_stack_capacity(count) {
+            // The reservation starts as Undef. Expose the supplied prefix
+            // once and fill each slot without another capacity check.
+            values.resize_undef(sends.len());
+            for (slot, send) in values.iter_mut().zip(sends) {
+                debug_assert!(slot.is_undef());
+                std::mem::forget(std::mem::replace(slot, read(send).clone()));
+            }
+            values
+        } else {
             return false;
         };
-        // The whole stack reservation starts as Undef. Expose the supplied
-        // prefix once and fill each slot without another capacity check.
-        values.resize_undef(sends.len());
-        for (slot, send) in values.iter_mut().zip(sends) {
-            debug_assert!(slot.is_undef());
-            std::mem::forget(std::mem::replace(slot, read(send).clone()));
-        }
         let call = PositionalBuiltin {
             func,
             args: crate::value_buffer::ValueBuffer::from_values(values),
