@@ -1388,13 +1388,14 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
 
 /// Copy a join fragment into its exact scratch span. Overlapping ends
 /// avoid a variable-size copy call for short pieces and separators.
-#[inline]
+#[inline(always)]
 fn copy_join_span(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     match src {
         [] => {}
         [byte] => dst[0] = *byte,
         [a, b] => [dst[0], dst[1]] = [*a, *b],
+        [a, b, c] => [dst[0], dst[1], dst[2]] = [*a, *b, *c],
         _ if (4..=8).contains(&src.len()) => {
             *dst.first_chunk_mut().unwrap() = *src.first_chunk::<4>().unwrap();
             *dst.last_chunk_mut().unwrap() = *src.last_chunk::<4>().unwrap();
@@ -1407,6 +1408,15 @@ fn copy_join_span(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+// Stage a piece and its separator together. Splitting the exact span
+// keeps both copies local to the same bounds check.
+#[inline]
+fn stage_join(dst: &mut [u8], first: &[u8], second: &[u8]) {
+    let (left, right) = dst.split_at_mut(first.len());
+    copy_join_span(left, first);
+    copy_join_span(right, second);
+}
+
 // Borrow both live buckets through the join. With room for the separator
 // and the shorter side, the longer one goes straight to the result storage.
 fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
@@ -1414,17 +1424,16 @@ fn join_pair(left: &[u8], glue: &[u8], right: &[u8], len: usize) -> ZStr {
         return ZStr::concat_bytes(left, right, false);
     }
     let mut scratch = [0; 64];
-    let short = left.len().min(right.len());
-    if short + glue.len() <= scratch.len() {
-        let span = &mut scratch[..short + glue.len()];
-        if left.len() <= right.len() {
-            copy_join_span(&mut span[..short], left);
-            copy_join_span(&mut span[short..], glue);
-            return ZStr::concat_bytes(span, right, false);
-        }
-        copy_join_span(&mut span[..glue.len()], glue);
-        copy_join_span(&mut span[glue.len()..], right);
-        return ZStr::concat_bytes(left, span, false);
+    let prefix = left.len() <= right.len();
+    let (first, second) = if prefix { (left, glue) } else { (glue, right) };
+    if let Some(span) = scratch.get_mut(..first.len() + second.len()) {
+        stage_join(span, first, second);
+        let (a, b) = if prefix {
+            (&*span, right)
+        } else {
+            (left, &*span)
+        };
+        return ZStr::concat_bytes(a, b, false);
     }
     let mut out = ZStr::with_capacity(len);
     out.extend_from_slice(left);
@@ -1453,9 +1462,8 @@ fn implode_many(glue: &[u8], pieces: &ZArray, mut remaining: usize) -> Option<ZS
                 len = end;
             } else {
                 let next = end.checked_add(glue.len()).ok_or(())?;
-                if next <= prefix.len() {
-                    copy_join_span(&mut prefix[len..end], s);
-                    copy_join_span(&mut prefix[end..next], glue);
+                if let Some(dst) = prefix.get_mut(len..next) {
+                    stage_join(dst, s, glue);
                 }
                 len = next;
             }

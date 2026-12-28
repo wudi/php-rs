@@ -126,6 +126,9 @@ struct ByteClass {
     // One exact success per length covered by two overlapping words.
     // The corresponding lengths bit guards both initialization and limits.
     examples: [Cell<[u64; 2]>; 9],
+    // Longer subjects can reuse individual proven blocks. Group by block
+    // count so that every slot read has been initialized by a success.
+    blocks: [[Cell<[u8; 16]>; 4]; 3],
     lengths: Cell<u64>,
     limits: Cell<Option<MatchLimits>>,
 }
@@ -164,6 +167,7 @@ impl ByteClass {
         Some(Box::new(Self {
             members: [const { Cell::new(false) }; 256],
             examples: [const { Cell::new([0; 2]) }; 9],
+            blocks: [const { [const { Cell::new([0; 16]) }; 4] }; 3],
             lengths: Cell::new(0),
             limits: Cell::new(None),
         }))
@@ -179,6 +183,37 @@ impl ByteClass {
         {
             return true;
         }
+        if subject.len() > 16 {
+            return self.long_blocks(subject).all(|(saved, block)| {
+                if saved.get() == *block {
+                    return true;
+                }
+                if !self.known_bytes(block) {
+                    return false;
+                }
+                saved.set(*block);
+                true
+            });
+        }
+        self.known_bytes(subject)
+    }
+
+    // Cover the tail with an overlapping full block. Each block is a
+    // membership proof on its own, even if a later block fails.
+    fn long_blocks<'a>(
+        &'a self,
+        subject: &'a [u8],
+    ) -> impl Iterator<Item = (&'a Cell<[u8; 16]>, &'a [u8; 16])> {
+        debug_assert!((17..64).contains(&subject.len()));
+        let last = (subject.len() - 1) / 16;
+        let prefix = subject[..last * 16].as_chunks::<16>().0;
+        self.blocks[last - 1]
+            .iter()
+            .zip(prefix.iter().chain(subject.last_chunk()))
+    }
+
+    #[inline]
+    fn known_bytes(&self, subject: &[u8]) -> bool {
         // Independent table loads avoid a variable shift and branch per byte.
         let known = |b: u8| self.members[usize::from(b)].get();
         let (groups, tail) = subject.as_chunks::<4>();
@@ -190,6 +225,7 @@ impl ByteClass {
 
     fn remember(&self, subject: &[u8], limits: Option<MatchLimits>) {
         // Limits affect execution, but never change class membership.
+        // Repopulate every block before enabling a length under new limits.
         if self.limits.replace(limits) != limits {
             self.lengths.set(0);
         }
@@ -198,6 +234,10 @@ impl ByteClass {
         }
         if (8..=16).contains(&subject.len()) {
             self.examples[subject.len() - 8].set(subject_ends(subject));
+        } else if subject.len() > 16 {
+            for (saved, block) in self.long_blocks(subject) {
+                saved.set(*block);
+            }
         }
         self.lengths.set(self.lengths.get() | (1 << subject.len()));
     }
@@ -210,7 +250,10 @@ pub(crate) const SHORT_SUBJECT: usize = 64;
 const CACHED_SUBJECT: usize = 128;
 const SHORT_OFFSETS: usize = 8;
 const SHORT_MATCH_SLOTS: usize = 512;
-const _: () = assert!(SHORT_MATCH_SLOTS <= u16::MAX as usize);
+const MATCH_WAYS: usize = 4;
+const MATCH_SETS: usize = SHORT_MATCH_SLOTS / MATCH_WAYS;
+const _: () = assert!(MATCH_SETS.is_power_of_two() && MATCH_SETS <= u16::MAX as usize);
+const _: () = assert!(MATCH_WAYS <= u8::MAX as usize);
 const _: () = assert!(CACHED_SUBJECT < u8::MAX as usize);
 const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 
@@ -283,7 +326,7 @@ impl ShortCaptures {
     }
 }
 
-// Keep each pair of candidates compact. The word is exact for up to
+// Keep the candidates compact. The word is exact for up to
 // eight bytes. Longer keys also compare the saved subject in full.
 const INLINE_SUBJECT: usize = 8;
 
@@ -325,7 +368,15 @@ fn subject_word(subject: &[u8]) -> u64 {
             }
             let middle = (subject.len() - 8) / 2;
             let word = u64::from_le_bytes(*subject[middle..].first_chunk().unwrap());
-            ends ^ word.rotate_left(43)
+            let key = ends ^ word.rotate_left(43);
+            // Three words leave gaps for subjects longer than 24 bytes.
+            // Sample both inner edges as well, covering every byte up to
+            // 40 bytes without walking longer inputs.
+            if subject.len() <= 24 {
+                return key;
+            }
+            let [left, right] = subject_ends(&subject[8..subject.len() - 8]);
+            key ^ left.rotate_left(13) ^ right.rotate_left(53)
         }
     }
 }
@@ -337,7 +388,7 @@ fn match_set(word: u64, len: usize, pce: &Pce, start: usize) -> usize {
     // the set. The index alone never establishes equality.
     let pattern = (std::ptr::from_ref(pce) as usize >> 4) ^ start;
     let mixed = (word ^ pattern as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed >> (u64::BITS - (SHORT_MATCH_SLOTS / 2).ilog2())) as usize
+    (mixed >> (u64::BITS - MATCH_SETS.ilog2())) as usize
 }
 
 // Keep the immutable compiled entry borrowed while updating match state.
@@ -349,10 +400,9 @@ struct PatternCache {
 }
 
 struct MatchState {
-    // Select both candidates with one bounds check. Keep the recent bits
-    // together so choosing the first way does not depend on a candidate load.
-    short_matches: Box<[[Option<ShortMatch>; 2]]>,
-    recent_way: [bool; SHORT_MATCH_SLOTS / 2],
+    // Each set fills from the front. A probe never writes to the cache.
+    short_matches: Box<[[Option<ShortMatch>; MATCH_WAYS]]>,
+    next_way: [u8; MATCH_SETS],
     subjects: Box<[[u8; CACHED_SUBJECT]]>,
     mctx: *mut pcre2_match_context_8,
     // None is the initialized default context, including its JIT stack.
@@ -402,11 +452,11 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     recent: [[usize::MAX; 2]; 64],
                 },
                 matches: MatchState {
-                    recent_way: [false; SHORT_MATCH_SLOTS / 2],
+                    next_way: [0; MATCH_SETS],
                     short_matches: {
                         let _metadata = crate::mem::pause();
-                        std::iter::repeat_with(|| [None, None])
-                            .take(SHORT_MATCH_SLOTS / 2)
+                        std::iter::repeat_with(Default::default)
+                            .take(MATCH_SETS)
                             .collect()
                     },
                     subjects: {
@@ -519,7 +569,7 @@ fn update_match_limits(g: &mut MatchState, overrides: Option<MatchLimits>) {
     // together and retire old entries before their epoch can recur.
     g.limit_epoch = g.limit_epoch.wrapping_add(1);
     if g.limit_epoch == 0 {
-        g.short_matches.fill_with(|| [None, None]);
+        g.short_matches.fill_with(Default::default);
     }
     configure_context(g.mctx, g.jit_stack, overrides.unwrap_or(DEFAULT_LIMITS));
     g.applied_limits = overrides;
@@ -849,7 +899,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         if g.patterns.entries.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
             g.patterns.recent.fill([usize::MAX; 2]);
-            g.matches.short_matches.fill_with(|| [None, None]);
+            g.matches.short_matches.fill_with(Default::default);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.patterns.entries.retain(|_, v| {
                 if num_clean > 0 && Rc::strong_count(v) == 1 {
@@ -994,17 +1044,17 @@ struct Matcher<'a> {
 struct MatchSlot {
     word: u64,
     set: u16,
-    way: bool,
+    way: u8,
     search: u32,
 }
 
 impl MatchState {
-    /// Probe the recent way first. On a miss return the older slot for
-    /// replacement, so a stream of new subjects cannot evict a hot neighbor.
+    /// Look for a hit or the first vacant way. Only a full set needs
+    /// the round-robin cursor, which advances when a result is stored.
     /// Inline to fold the zero offset used by predicate and replacement callers.
     #[inline(always)]
     fn probe_match(
-        &mut self,
+        &self,
         pce: &Pce,
         subject: &[u8],
         options: u32,
@@ -1025,20 +1075,25 @@ impl MatchState {
         let word = subject_word(subject);
         let set = match_set(word, subject.len(), pce, start);
         let entries = &self.short_matches[set];
-        let recent = &mut self.recent_way[set];
+        let mut way = self.next_way[set];
         let mut result = None;
-        for way in [*recent, !*recent] {
-            *recent = way;
-            let i = usize::from(way);
+        for (i, candidate) in entries.iter().enumerate() {
+            let Some(entry) = candidate else {
+                way = i as u8;
+                break;
+            };
             // Weak reserves the address even after cache eviction. Only
             // read the offset vector if the caller actually needs captures.
-            if let Some(entry) = &entries[i]
-                && std::ptr::eq(entry.pattern.as_ptr(), pce)
+            if std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && entry.search == search
                 && entry.word == word
                 && (subject.len() <= INLINE_SUBJECT
-                    || cached_bytes_equal(&self.subjects[2 * set + i][..subject.len()], subject))
+                    || cached_bytes_equal(
+                        &self.subjects[MATCH_WAYS * set + i][..subject.len()],
+                        subject,
+                    ))
             {
+                way = i as u8;
                 result = Some(&entry.result);
                 break;
             }
@@ -1047,7 +1102,7 @@ impl MatchState {
             Some(MatchSlot {
                 word,
                 set: set as u16,
-                way: *recent,
+                way,
                 search,
             }),
             result,
@@ -1057,8 +1112,9 @@ impl MatchState {
     fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
         let set = usize::from(slot.set);
         let way = usize::from(slot.way);
+        self.next_way[set] = ((way + 1) % MATCH_WAYS) as u8;
         if subject.len() > INLINE_SUBJECT {
-            self.subjects[2 * set + way][..subject.len()].copy_from_slice(subject);
+            self.subjects[MATCH_WAYS * set + way][..subject.len()].copy_from_slice(subject);
         }
         let target = &mut self.short_matches[set][way];
         if let Some(entry) = target
@@ -1662,7 +1718,7 @@ pub fn reset() {
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
             globals.patterns.recent.fill([usize::MAX; 2]);
-            globals.matches.short_matches.fill_with(|| [None, None]);
+            globals.matches.short_matches.fill_with(Default::default);
         }
     });
 }
