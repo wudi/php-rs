@@ -38,9 +38,13 @@ impl Backing {
         if ArrayHandle::strong_count(&a) == 2 {
             return Self::Array(a);
         }
-        // array_dup retains the append index even on an empty input.
-        // Only a mixed table with holes needs a compaction pass.
-        let mut copy = ArrayHandle::new((*a).clone());
+        Self::duplicate(&a)
+    }
+
+    // array_dup retains the append index even on an empty input.
+    // Only a mixed table with holes needs a compaction pass.
+    fn duplicate(a: &ZArray) -> Self {
+        let mut copy = ArrayHandle::new(a.clone());
         if !copy.is_packed() && copy.len() != copy.used() {
             ArrayHandle::get_mut(&mut copy).unwrap().compact();
         }
@@ -739,8 +743,9 @@ pub(crate) fn try_fetch_array(
         return fetch_registered(o, d, first, need_key);
     };
     // Keep the direct result separate from the fallible view lookup.
-    let (pos, entry) = a.cursor_entry(slot.get(), !*first, need_key);
-    commit_fetch(slot, first, pos);
+    let advance = !*first;
+    let (pos, entry) = a.cursor_entry(slot.get(), advance, need_key);
+    commit_fetch(slot, first, advance, pos);
     Some(entry)
 }
 
@@ -754,22 +759,23 @@ fn fetch_registered(
     need_key: bool,
 ) -> Option<Option<(Zval, Zval)>> {
     let slot = d.cursor.slot()?;
+    let advance = !*first;
     let (pos, entry) = match &d.backing {
-        Backing::Array(a) => a.cursor_entry(slot.get(), !*first, need_key),
-        _ => fetch_view(o, d, slot.get(), !*first, need_key)?,
+        Backing::Array(a) => a.cursor_entry(slot.get(), advance, need_key),
+        _ => fetch_view(o, d, slot.get(), advance, need_key)?,
     };
-    commit_fetch(slot, first, pos);
+    commit_fetch(slot, first, advance, pos);
     Some(entry)
 }
 
 #[inline]
-fn commit_fetch(slot: &Cell<usize>, first: &mut bool, pos: usize) {
+fn commit_fetch(slot: &Cell<usize>, first: &mut bool, advance: bool, pos: usize) {
     // Rewind already positioned the first entry. A read may skip a
     // hole, but only an advance changes the object's shared cursor.
-    if *first {
-        *first = false;
-    } else {
+    if advance {
         slot.set(pos);
+    } else {
+        *first = false;
     }
 }
 
@@ -1469,19 +1475,26 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if !matches!(d.backing, Backing::Empty) || d.flags != 0 || d.sorting != 0 {
                 return false;
             }
-            let (a, flags) = if nargs == 1 {
-                let [Zval::Arr(a)] = args.deref_prefix() else {
-                    return false;
-                };
-                (a, 0)
-            } else {
-                let [Zval::Arr(a), Zval::Long(flags)] = args.deref_prefix() else {
-                    return false;
-                };
-                (a, flags & !SPL_ARRAY_INT_MASK)
+            if nargs == 1 {
+                // Inspect the frame slot itself. With no local owner, a
+                // shared argument already needs an eager array_dup.
+                return args.matching_prefix(1, |value| {
+                    let Zval::Arr(a) = value else {
+                        return false;
+                    };
+                    d.backing = if ArrayHandle::strong_count(a) == 1 {
+                        Backing::Array(a.clone())
+                    } else {
+                        Backing::duplicate(a)
+                    };
+                    true
+                }) == 1;
+            }
+            let [Zval::Arr(a), Zval::Long(flags)] = args.deref_prefix() else {
+                return false;
             };
             d.backing = Backing::from_argument(a);
-            d.flags = flags;
+            d.flags = flags & !SPL_ARRAY_INT_MASK;
             true
         }) == Some(true)
     {
