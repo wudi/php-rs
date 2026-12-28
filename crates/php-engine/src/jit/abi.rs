@@ -3233,6 +3233,25 @@ pub(super) unsafe extern "C" fn jit_call_wide(
     unsafe { call_fixed(vm, fi, site, out, args) }
 }
 
+/// A stack reservation is already entirely Undef. Expose its full length
+/// before joining the heap path so the stack case needs no tail checks.
+#[inline(always)]
+fn direct_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuffer {
+    if let Some(mut values) = crate::args::ArgumentValues::try_stack_capacity(count) {
+        values.resize_undef(count);
+        crate::value_buffer::ValueBuffer::from_values(values)
+    } else {
+        direct_heap_slots(vm, count)
+    }
+}
+
+#[inline(never)]
+fn direct_heap_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::ValueBuffer {
+    let mut slots = vm.slot_pool.acquire(count);
+    slots.resize_undef(count);
+    slots
+}
+
 #[inline(always)]
 unsafe fn call_fixed(
     vm: &mut Vm<'_>,
@@ -3288,19 +3307,17 @@ unsafe fn call_fixed(
         .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
-    let count = oa.num_slots as usize;
-    let mut slots = vm.slot_pool.pending(count);
-    slots.resize_undef(count);
-    // The fixed prefix is fresh Undef storage. Swap a moved argument
-    // directly into its slot, leaving the original temporary empty.
-    for (i, dst) in slots[..args.len()].iter_mut().enumerate() {
+    let mut slots = direct_slots(vm, oa.num_slots as usize);
+    // Each fresh destination owns nothing. A moved TMP only needs its
+    // tag reset, without reading the empty destination back into it.
+    for (i, (dst, &arg)) in slots[..args.len()].iter_mut().zip(args).enumerate() {
         debug_assert!(dst.is_undef());
-        if site.moves & (1 << i) != 0 {
-            std::mem::swap(dst, unsafe { &mut *args[i].cast_mut() });
+        let value = if site.moves & (1 << i) != 0 {
+            std::mem::take(unsafe { &mut *arg.cast_mut() })
         } else {
-            let value = crate::kernel::vec::clone_slot(unsafe { &*args[i] });
-            std::mem::forget(std::mem::replace(dst, value));
-        }
+            crate::kernel::vec::clone_slot(unsafe { &*arg })
+        };
+        std::mem::forget(std::mem::replace(dst, value));
     }
     vm.frames[fi].ip = site.resume;
     DirectFrame {
@@ -5358,8 +5375,8 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
     if let [a, b] = &*plan.columns {
         let Some(left) = read(a) else { return 0 };
         let Some(right) = read(b) else { return 0 };
-        slots[a.2 as usize] = left;
-        slots[b.2 as usize] = right;
+        overwrite_fetch_scalar(&mut slots[a.2 as usize], left);
+        overwrite_fetch_scalar(&mut slots[b.2 as usize], right);
         return 3;
     }
     let mut values = [const { Zval::Undef }; FetchList::LIMIT];
@@ -5368,7 +5385,7 @@ pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &Fe
         *value = copy;
     }
     for (&(_, _, dst), value) in plan.columns.iter().zip(values) {
-        slots[dst as usize] = value;
+        overwrite_fetch_scalar(&mut slots[dst as usize], value);
     }
     3
 }
@@ -5475,11 +5492,18 @@ fn commit_fetch(
         replace_fetch_value(value_dst, value, dst_is_tmp);
     }
     if let Some(dst) = key_dst {
-        match std::mem::replace(dst, key) {
-            Zval::Str(text) => drop(text),
-            Zval::Undef | Zval::Long(_) => {}
-            other => drop(other),
-        }
+        overwrite_fetch_scalar(dst, key);
+    }
+}
+
+/// The key and list guards admit only scalars and strings. Only a string
+/// can own storage, even when a projection writes the same local twice.
+#[inline(always)]
+fn overwrite_fetch_scalar(dst: &mut Zval, value: Zval) {
+    debug_assert!(crate::vm::execute::slot_is_safe_overwrite(dst));
+    match std::mem::replace(dst, value) {
+        Zval::Str(text) => drop(text),
+        scalar => std::mem::forget(scalar),
     }
 }
 

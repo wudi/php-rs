@@ -7,7 +7,10 @@ use crate::func::{FuncRef, acc};
 use crate::object::{ZObject, oflags};
 use crate::opcode::{LeafPlan, METHOD_NAME_LOWERCASE, OpArray, Opcode, Operand, fetch_class};
 use crate::types::{TypeDecl, mask};
-use crate::vm::{Vm, calls::accepts_plain_value_cached, execute::slot_is_safe_overwrite};
+use crate::vm::{
+    Vm, calls::accepts_plain_object, execute::slot_is_safe_overwrite,
+    typecheck::plain_type_mask_pub,
+};
 use crate::zval::Zval;
 
 pub(super) struct Setter {
@@ -23,6 +26,7 @@ pub(super) struct StorePlan {
     class: ClassId,
     slot: usize,
     frame_slots: usize,
+    plain_mask: u32,
     parameter: Option<TypeDecl>,
     property: Option<TypeDecl>,
     hook: bool,
@@ -186,16 +190,39 @@ impl StorePlan {
             return None;
         }
         let hook = func.hook.is_some();
+        // A value must pass both declarations without coercion. Resolve
+        // builtin types once. Class and callable checks need the live object.
+        let plain_mask = [param.ty.as_ref(), info.ty.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|ty| !ty.is_mixed())
+            .fold(mask::ANY, |bits, ty| bits & ty.mask);
         Some(Self {
             class: ce.id,
             slot: info.slot as usize,
             frame_slots: body.num_slots as usize,
+            plain_mask,
             parameter: param.ty.clone(),
             property: (param.ty != info.ty).then(|| info.ty.clone()).flatten(),
             hook,
             condition: None,
             release_receiver: hook,
         })
+    }
+
+    #[inline]
+    fn accepts(&self, value: &Zval) -> bool {
+        if value.is_undef() {
+            return false;
+        }
+        if self.plain_mask & plain_type_mask_pub(value) != 0 {
+            return true;
+        }
+        let Zval::Obj(obj) = value else { return false };
+        [&self.parameter, &self.property]
+            .into_iter()
+            .flatten()
+            .all(|ty| ty.is_mixed() || accepts_plain_object(ty, obj.ce(), None))
     }
 }
 
@@ -283,16 +310,7 @@ pub(super) unsafe extern "C" fn jit_store(
     if receiver.ce.id != plan.class
         || receiver.flags.get() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
         || receiver.slot_flag(plan.slot) != 0
-        || !matches!(
-            value,
-            Zval::Null
-                | Zval::Bool(_)
-                | Zval::Long(_)
-                | Zval::Double(_)
-                | Zval::Str(_)
-                | Zval::Obj(_)
-                | Zval::Arr(_)
-        )
+        || !plan.accepts(value)
         || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
         || vm.const_expr_loc.is_some()
         || (plan.hook
@@ -309,11 +327,6 @@ pub(super) unsafe extern "C" fn jit_store(
         && !matches!(receiver.ce.statics[slot].try_borrow().as_deref(), Ok(Zval::Bool(b)) if *b == expected)
     {
         return 0;
-    }
-    for ty in [&plan.parameter, &plan.property].into_iter().flatten() {
-        if !ty.is_mixed() && !accepts_plain_value_cached(ty, value, None) {
-            return 0;
-        }
     }
     let Ok(mut props) = receiver.props.try_borrow_mut() else {
         return 0;
