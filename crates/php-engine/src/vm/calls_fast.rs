@@ -3085,6 +3085,18 @@ impl Vm<'_> {
         }
     }
 
+    /// Borrow only an already loaded class. A query that needs to load
+    /// code must return to its normal handler before entering PHP.
+    fn loaded_query_class(&self, name: &ZStr) -> Option<&ClassEntry> {
+        let raw = name
+            .as_bytes()
+            .strip_prefix(b"\\")
+            .unwrap_or(name.as_bytes());
+        let mut buffer = [0; 128];
+        let key = super::lowercase_lookup_name(raw, &mut buffer);
+        self.classes.get(key.as_ref()).map(Rc::as_ref)
+    }
+
     #[inline(never)]
     fn eval_other_builtin(&self, builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
         match (builtin, args) {
@@ -3310,56 +3322,45 @@ impl Vm<'_> {
             ) => crate::builtins::string::fast_str_replace(search, replace, subject),
             (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
-                let lc = raw.to_ascii_lowercase();
+                let mut buffer = [0; 128];
+                let lc = super::lowercase_lookup_name(raw, &mut buffer);
                 // A miss can still resolve a host function or load indexed code.
-                (self.functions.contains_key(lc.as_slice())
-                    || self.builtin_fns.contains_key(lc.as_slice()))
+                (self.functions.contains_key(lc.as_ref())
+                    || self.builtin_fns.contains_key(lc.as_ref()))
                 .then_some(Zval::Bool(true))
             }
             (FastBuiltin::IsCallable, [Zval::Obj(o)]) if o.ce().magic.invoke.is_some() => {
                 Some(Zval::Bool(true))
             }
-            (FastBuiltin::ClassExists, [Zval::Str(s)])
-            | (FastBuiltin::ClassExists, [Zval::Str(s), Zval::Bool(_)]) => {
-                let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
-                let lc = raw.to_ascii_lowercase();
-                self.classes.get(lc.as_slice()).map(|ce| {
-                    Zval::Bool(
-                        ce.flags & (crate::class::cflags::INTERFACE | crate::class::cflags::TRAIT)
-                            == 0,
-                    )
-                })
+            (
+                FastBuiltin::ClassExists | FastBuiltin::InterfaceExists,
+                [Zval::Str(name)] | [Zval::Str(name), Zval::Bool(_)],
+            ) => {
+                use crate::class::cflags;
+                let ce = self.loaded_query_class(name)?;
+                Some(Zval::Bool(if builtin == FastBuiltin::ClassExists {
+                    ce.flags & (cflags::INTERFACE | cflags::TRAIT) == 0
+                } else {
+                    ce.flags & cflags::INTERFACE != 0
+                }))
             }
-            (FastBuiltin::InterfaceExists, [Zval::Str(s)])
-            | (FastBuiltin::InterfaceExists, [Zval::Str(s), Zval::Bool(_)]) => {
-                let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
-                let lc = raw.to_ascii_lowercase();
-                self.classes
-                    .get(lc.as_slice())
-                    .map(|ce| Zval::Bool(ce.flags & crate::class::cflags::INTERFACE != 0))
-            }
-            (FastBuiltin::MethodExists, [Zval::Obj(o), Zval::Str(m)])
-                if !o.ce().has_internal_handlers && o.ce().lcname.as_bytes() != b"closure" =>
-            {
-                let lc = m.as_bytes().to_ascii_lowercase();
-                Some(Zval::Bool(o.ce().methods.contains_key(lc.as_slice())))
-            }
-            (FastBuiltin::MethodExists, [Zval::Str(c), Zval::Str(m)]) => {
-                let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
-                let clc = raw.to_ascii_lowercase();
-                if clc.as_slice() == b"closure" {
+            (FastBuiltin::MethodExists, [subject, Zval::Str(method)]) => {
+                let ce = match subject {
+                    Zval::Obj(o) => o.ce().as_ref(),
+                    Zval::Str(name) => self.loaded_query_class(name)?,
+                    _ => return None,
+                };
+                if ce.has_internal_handlers || ce.lcname.as_bytes() == b"closure" {
                     return None;
                 }
-                if let Some(ce) = self.classes.get(clc.as_slice())
-                    && !ce.has_internal_handlers
-                {
-                    let mlc = m.as_bytes().to_ascii_lowercase();
-                    Some(Zval::Bool(ce.methods.get(mlc.as_slice()).is_some_and(
-                        |f| f.flags & acc::PRIVATE == 0 || f.scope == Some(ce.id),
-                    )))
-                } else {
-                    None
-                }
+                let mut buffer = [0; 64];
+                let key = super::lowercase_lookup_name(method.as_bytes(), &mut buffer);
+                // Only a class-name lookup excludes inherited private methods.
+                Some(Zval::Bool(ce.methods.get(key.as_ref()).is_some_and(|f| {
+                    matches!(subject, Zval::Obj(_))
+                        || f.flags & acc::PRIVATE == 0
+                        || f.scope == Some(ce.id)
+                })))
             }
             (FastBuiltin::Rawurldecode | FastBuiltin::Urldecode, [Zval::Str(s)])
                 if crate::mem::has_string_result_headroom(s.len()) =>
@@ -3382,55 +3383,21 @@ impl Vm<'_> {
             (FastBuiltin::ArrayLast, [Zval::Arr(a)]) => {
                 Some(a.last().map(|(_, v)| v.deref()).unwrap_or(Zval::Null))
             }
-            (FastBuiltin::IsA, [Zval::Obj(o), Zval::Str(c)])
-            | (FastBuiltin::IsA, [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
-                let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
-                let lc = raw.to_ascii_lowercase();
-                let ok = self
-                    .classes
-                    .get(lc.as_slice())
-                    .is_some_and(|target| o.ce().instance_of(target));
-                Some(Zval::Bool(ok))
-            }
-            (FastBuiltin::IsA, [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
-                let raw_o = obj_c
-                    .as_bytes()
-                    .strip_prefix(b"\\")
-                    .unwrap_or(obj_c.as_bytes());
-                let lc_o = raw_o.to_ascii_lowercase();
-                let ce = self.classes.get(lc_o.as_slice())?;
-                let raw_t = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
-                let lc_t = raw_t.to_ascii_lowercase();
-                let ok = self
-                    .classes
-                    .get(lc_t.as_slice())
-                    .is_some_and(|target| ce.instance_of(target));
-                Some(Zval::Bool(ok))
-            }
-            (FastBuiltin::IsSubclassOf, [Zval::Obj(o), Zval::Str(c)])
-            | (FastBuiltin::IsSubclassOf, [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
-                let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
-                let lc = raw.to_ascii_lowercase();
-                let ok = self
-                    .classes
-                    .get(lc.as_slice())
-                    .is_some_and(|target| o.ce().id != target.id && o.ce().instance_of(target));
-                Some(Zval::Bool(ok))
-            }
-            (FastBuiltin::IsSubclassOf, [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
-                let raw_o = obj_c
-                    .as_bytes()
-                    .strip_prefix(b"\\")
-                    .unwrap_or(obj_c.as_bytes());
-                let lc_o = raw_o.to_ascii_lowercase();
-                let ce = self.classes.get(lc_o.as_slice())?;
-                let raw_t = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
-                let lc_t = raw_t.to_ascii_lowercase();
-                let ok = self
-                    .classes
-                    .get(lc_t.as_slice())
-                    .is_some_and(|target| ce.id != target.id && ce.instance_of(target));
-                Some(Zval::Bool(ok))
+            (
+                FastBuiltin::IsA | FastBuiltin::IsSubclassOf,
+                [subject, Zval::Str(name), rest @ ..],
+            ) => {
+                let ce = match (subject, rest) {
+                    (Zval::Obj(o), [] | [Zval::Bool(_)]) => o.ce().as_ref(),
+                    (Zval::Str(class), [Zval::Bool(true)]) => self.loaded_query_class(class)?,
+                    _ => return None,
+                };
+                Some(Zval::Bool(self.loaded_query_class(name).is_some_and(
+                    |target| {
+                        (builtin == FastBuiltin::IsA || ce.id != target.id)
+                            && ce.instance_of(target)
+                    },
+                )))
             }
             (FastBuiltin::Intdiv, [Zval::Long(a), Zval::Long(b)])
                 if *b != 0 && !(*a == i64::MIN && *b == -1) =>
