@@ -1442,49 +1442,6 @@ impl Vm<'_> {
         self.run_dtors();
     }
 
-    /// Snapshot rewind eligibility under one borrow. The iterator handle
-    /// must be allocated after the closed check and before the first resume.
-    pub(super) fn rewind_foreach_generator(
-        &mut self,
-        obj: &ZObj,
-        by_ref: bool,
-    ) -> Option<(IterHandle, GenState)> {
-        let (state, advanced, permitted) = with_gen(obj, |g| {
-            (
-                g.state,
-                g.advanced,
-                !by_ref || g.func.as_ref().is_some_and(|f| f.returns_ref()),
-            )
-        })?;
-        if !permitted {
-            self.throw_error(
-                "Exception",
-                "You can only iterate a generator by-reference if it declared that it yields by-reference",
-            );
-            return None;
-        }
-        if state == GenState::Finished {
-            self.throw_error("Exception", "Cannot traverse an already closed generator");
-            return None;
-        }
-        let handle = IterHandle::take();
-        if state == GenState::Created {
-            self.gen_resume(obj, None, None);
-            if self.exception.is_some() {
-                return None;
-            }
-            return Some((handle, Self::gen_state(obj)));
-        }
-        if advanced {
-            self.throw_error(
-                "Exception",
-                "Cannot rewind a generator that was already run",
-            );
-            return None;
-        }
-        Some((handle, state))
-    }
-
     /// Run the generator to its first yield if it hasn't started.
     pub fn gen_ensure_initialized(&mut self, o: &ZObj) {
         let st = with_gen(o, |g| g.state).unwrap_or(GenState::Finished);
@@ -1524,24 +1481,6 @@ impl Vm<'_> {
             )
         })
         .unwrap_or((Zval::Null, Zval::Null))
-    }
-
-    /// A non-delegating generator already owns the first yield. Skip
-    /// temporary object releases only if they cannot add a GC root.
-    #[inline]
-    pub(super) fn gen_first_buffered(obj: &ZObj, want_key: bool) -> Option<(Zval, Zval)> {
-        if obj.gc_idx.get() == 0 {
-            return None;
-        }
-        with_gen(obj, |g| {
-            (g.state == GenState::Suspended && g.child.is_none()).then(|| {
-                (
-                    if want_key { g.key.clone() } else { Zval::Null },
-                    g.value.clone(),
-                )
-            })
-        })
-        .flatten()
     }
 
     /// Combined `next() + valid() + current()/key()` for `foreach` on a Generator.
@@ -2289,11 +2228,7 @@ impl Vm<'_> {
     fn call_get_iterator(&mut self, receiver: &ZObj) -> Option<Zval> {
         // Keep a PHP owner across the call, including materialization. Its
         // release can register a GC root even on a frameless return.
-        let owner = receiver.clone();
-        let ce = receiver.ce();
-        let Some(func) = ce.find_method(b"getiterator") else {
-            return self.call_method_by_name(&Zval::Obj(owner), b"getiterator", Vec::new());
-        };
+        let obj = Zval::Obj(receiver.clone());
         #[cfg(all(
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
@@ -2301,11 +2236,13 @@ impl Vm<'_> {
         {
             use crate::func::acc;
             use crate::jit::FramelessCallOutcome;
+            let ce = receiver.ce();
             #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
             let observed = !self.can_skip_dispatch_for_coverage();
             #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
             let observed = false;
             if !ce.has_internal_handlers
+                && let Some(func) = ce.find_method(b"getiterator")
                 && let Some(oa) = func.op_array()
                 && func.scope == Some(ce.id)
                 && func.flags
@@ -2347,23 +2284,18 @@ impl Vm<'_> {
                 }
             }
         }
-        // A skipped frameless entry still has the exact lookup result.
-        self.call_method_func(owner.clone(), func.clone(), Vec::new())
+        self.call_method_by_name(&obj, b"getiterator", vec![])
     }
 
     /// Resolve IteratorAggregate chains to an Iterator object.
     pub fn get_iterator(&mut self, o: &ZObj) -> Option<ZObj> {
-        if o.ce().is_subclass_of_name(b"iterator") {
-            return Some(o.clone());
-        }
-        self.resolve_non_iterator(o.clone())
-    }
-
-    /// The caller has ruled out Iterator. Native handlers take precedence
-    /// over any aggregate method inherited by the object.
-    pub(super) fn resolve_non_iterator(&mut self, mut cur: ZObj) -> Option<ZObj> {
+        let mut cur = o.clone();
         let mut guard = 0;
         loop {
+            if cur.ce().is_subclass_of_name(b"iterator") {
+                return Some(cur);
+            }
+            // This flag includes inherited handlers on user subclasses.
             if cur.ce().has_internal_handlers {
                 if Self::is_generator(&cur) || crate::builtins::classes::has_native_iterator(&cur) {
                     return Some(cur);
@@ -2372,36 +2304,32 @@ impl Vm<'_> {
                     return crate::builtins::datetime::native_period_iterator(self, cur);
                 }
             }
-            if !cur.ce().is_subclass_of_name(b"iteratoraggregate") {
-                return Some(cur);
-            }
-            let result = self.call_get_iterator(&cur)?;
-            // Iterator extends Traversable. Classify the common terminal
-            // result once, before probing any other native handlers.
-            let (next, terminal) = match result {
-                Zval::Obj(next) if next.ce().is_subclass_of_name(b"iterator") => (next, true),
-                Zval::Obj(next) if next.ce().is_subclass_of_name(b"traversable") => (next, false),
-                _ => {
-                    if self.exception.is_none() {
-                        self.throw_error(
-                            "Exception",
-                            format!(
-                                "Objects returned by {}::getIterator() must be traversable or implement interface Iterator",
-                                cur.class_name().c_str()
-                            ),
-                        );
+            if cur.ce().is_subclass_of_name(b"iteratoraggregate") {
+                let r = self.call_get_iterator(&cur)?;
+                match r {
+                    Zval::Obj(n) if n.ce().is_subclass_of_name(b"traversable") => {
+                        cur = n;
                     }
+                    _ => {
+                        if self.exception.is_none() {
+                            self.throw_error(
+                                "Exception",
+                                format!(
+                                    "Objects returned by {}::getIterator() must be traversable or implement interface Iterator",
+                                    cur.class_name().c_str()
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                }
+                guard += 1;
+                if guard > 1000 {
                     return None;
                 }
-            };
-            cur = next;
-            guard += 1;
-            if guard > 1000 {
-                return None;
+                continue;
             }
-            if terminal {
-                return Some(cur);
-            }
+            return Some(cur);
         }
     }
 
@@ -2429,9 +2357,20 @@ impl Vm<'_> {
             return;
         };
         if Self::is_generator(&it) {
-            let Some((_wrapper, _)) = self.rewind_foreach_generator(&it, false) else {
+            // `generator_get_iterator` + `generator_rewind`
+            if Self::gen_state(&it) == GenState::Finished {
+                self.throw_error("Exception", "Cannot traverse an already closed generator");
                 return;
-            };
+            }
+            let _wrapper = IterHandle::take();
+            if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced_peek(&it) {
+                self.throw_error(
+                    "Exception",
+                    "Cannot rewind a generator that was already run",
+                );
+                return;
+            }
+            self.gen_ensure_initialized(&it);
             let mut first = true;
             loop {
                 if self.exception.is_some() {

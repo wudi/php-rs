@@ -1985,48 +1985,16 @@ impl Vm<'_> {
         frame.calls.push_pooled_with(&mut state.call_buf_pool, init);
     }
 
-    /// A compiled return identifies the live slot prefix. Keep the stack
-    /// case separate from suffix unwinding and cold or pooled heap storage.
+    /// Compiled RETURN supplies the live prefix. Truncation detaches the
+    /// frame before dropping it in place, preserving field order without
+    /// copying the frame and its buffers onto the native stack.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline(never)]
     pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
-        let state: &mut VmState = self;
-        let frame = &state.frames[fi];
-        if state.frames.len() != fi + 1
-            || frame.cold.is_some()
-            || !frame.slots.is_on_stack()
-            || !frame.calls.is_empty()
-        {
-            return self.pop_or_recycle_frame_used(fi, used);
-        }
-
-        // Detach before releasing any owners. Keep the stack and absent
-        // cold-state checks visible to the individual field drops. Empty
-        // pending-call buffers can still have capacity to return to the pool.
-        let mut frame = state.frames.pop().unwrap();
-        frame.release_borrowed_this();
-        let used = if frame.flags & fflags::EXTRA_SCALAR != 0 {
-            frame.slots.len()
-        } else {
-            used
-        };
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::retire(&frame, used);
-        frame.slots.clamp_frame_len(used);
-        drop(frame.slots);
-        drop(frame.args);
-        drop(frame.this);
-        drop(frame.closure);
-        frame.calls.recycle_into(&mut state.call_buf_pool);
-        drop(frame.calls);
-        drop(frame.cold);
-        drop(frame.func);
-        drop(frame.oa);
-        drop(frame.scope);
-        drop(frame.called_scope);
+        self.pop_or_recycle_frame_used(fi, used);
     }
 
     /// The innermost frame running user code.

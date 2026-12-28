@@ -14,7 +14,7 @@ use super::{Call, Frame, Vm, fflags};
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::builtins::string::{explode_value, substr_value};
 use crate::class::ClassEntry;
-use crate::func::{BuiltinFn, FastBuiltin, FuncBody, FuncRef, ReferencePlan, acc};
+use crate::func::{FastBuiltin, FuncBody, FuncRef, ReferencePlan, acc};
 use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
@@ -258,37 +258,6 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
         }
         _ => None,
     }
-}
-
-/// A mixed join can read scalars in place. Release each reference
-/// borrow before moving to the next bucket or falling back to conversion.
-#[inline(never)]
-fn implode_scalars(glue: &[u8], array: &ZArray) -> Option<ZStr> {
-    fn append(out: &mut Vec<u8>, value: &Zval) -> Result<(), ()> {
-        match value {
-            Zval::Str(s) => out.extend_from_slice(s.as_bytes()),
-            Zval::Long(n) => out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes()),
-            Zval::Null | Zval::Bool(false) => {}
-            Zval::Bool(true) => out.push(b'1'),
-            _ => return Err(()),
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    let mut first = true;
-    array
-        .try_for_each_entry(|_, value| {
-            if !first && !glue.is_empty() {
-                out.extend_from_slice(glue);
-            }
-            first = false;
-            match value {
-                Zval::Ref(r) => append(&mut out, &r.borrow()),
-                value => append(&mut out, value),
-            }
-        })
-        .ok()?;
-    Some(ZStr::from(out))
 }
 
 /// Dense lists have implicit integer keys. For sparse and mixed arrays,
@@ -2992,10 +2961,7 @@ impl Vm<'_> {
                 }
                 true
             }
-            FuncBody::Builtin(handler) => {
-                let handler = *handler;
-                self.try_direct_fused_builtin(fi, ip, site, func, handler)
-            }
+            FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, func),
             FuncBody::Native(_) | FuncBody::None => false,
         }
     }
@@ -3135,67 +3101,6 @@ impl Vm<'_> {
         Some(Zval::Str(subject.clone()))
     }
 
-    // A capture output needs writable storage. Keep its validation and
-    // result array off the stack of read-only builtin calls.
-    #[inline(never)]
-    fn try_direct_match(&mut self, fi: usize, end: usize, call: &Op, sends: &[Op]) -> bool {
-        let [pattern, subject, output, options @ ..] = sends else {
-            return false;
-        };
-        if output.code != Opcode::SendVarEx
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        {
-            return false;
-        }
-        let Operand::Cv(index) = output.op1 else {
-            return false;
-        };
-        let frame = &self.frames[fi];
-        let literals = &frame.oa.as_ref().unwrap().literals;
-        // adjacent_call_end restricts these positional SENDs to CVs and literals.
-        let read = |send: &Op| match send.op1 {
-            Operand::Cv(i) => &frame.slots[i as usize],
-            Operand::Const(i) => &literals[i as usize],
-            _ => unreachable!(),
-        };
-        // A destructor can inspect or change the output before PCRE
-        // fills it. Leave that release to the builtin frame.
-        let safe = match &frame.slots[index as usize] {
-            Zval::Ref(r) => !r.has_sources() && can_replace_matches(&r.borrow()),
-            value => can_replace_matches(value),
-        };
-        if !safe {
-            return false;
-        }
-        let (Zval::Str(pattern), Zval::Str(subject)) = (read(pattern), read(subject)) else {
-            return false;
-        };
-        let option = |i| match options.get(i).map(read) {
-            None => Some(0),
-            Some(Zval::Long(value)) => Some(*value),
-            _ => None,
-        };
-        let (Some(flags), Some(offset)) = (option(0), option(1)) else {
-            return false;
-        };
-        let Some((result, captures)) = crate::builtins::pcre::fast_preg_match_matches(
-            self,
-            pattern,
-            subject.as_bytes(),
-            flags,
-            offset,
-        ) else {
-            return false;
-        };
-        let old = match &mut self.frames[fi].slots[index as usize] {
-            Zval::Ref(r) => r.set(Zval::arr(captures)),
-            slot => std::mem::replace(slot, Zval::arr(captures)),
-        };
-        drop(old);
-        self.finish_direct_result(fi, end, call, result);
-        true
-    }
-
     // Keep builtin argument scratch space off the user function call path.
     #[inline(never)]
     fn try_direct_fused_builtin(
@@ -3204,40 +3109,100 @@ impl Vm<'_> {
         ip: usize,
         site: &[Op],
         func: FuncRef,
-        handler: BuiltinFn,
     ) -> bool {
         let [_, sends @ .., call] = site else {
             unreachable!()
         };
         let end = ip + site.len() - 1;
         let nargs = sends.len();
-        if func.scope.is_some() || !self.bundled_function_semantics(&func) {
-            return false;
-        }
         let Some(builtin) = func.fast_builtin() else {
             if (3..=6).contains(&nargs)
-                && std::ptr::fn_addr_eq(
-                    handler,
-                    crate::builtins::pcre::preg_replace_callback as BuiltinFn,
-                )
+                && func.name.as_bytes() == b"preg_replace_callback"
+                && self.bundled_function_semantics(&func)
                 && let Some(value) = self.replacement_without_callback(fi, sends)
             {
                 self.finish_direct_result(fi, end, call, value);
                 return true;
             }
-            return self.try_adjacent_positional_builtin(fi, end, call, func, handler, sends);
+            return self.try_adjacent_positional_builtin(fi, end, call, func, sends);
         };
-        if nargs > 5 || self.sandbox.is_some() || (self.timer.armed() && self.timer.expired()) {
-            return false;
-        }
-        // A failed capture call cannot use the two-argument evaluator.
-        if builtin == FastBuiltin::PregMatch && nargs >= 3 {
-            return self.try_direct_match(fi, end, call, sends);
-        }
-        if !func.accepts_positional_values(nargs) {
-            return false;
+        // adjacent_call_end checked the argument order and restricted
+        // sources to locals and constants. Only SEND_VAR_EX can supply
+        // the writable output of this builtin.
+        if builtin == FastBuiltin::PregMatch
+            && (3..=5).contains(&nargs)
+            && sends[2].code == Opcode::SendVarEx
+            && let Operand::Cv(matches_cv) = sends[2].op1
+            && self.sandbox.is_none()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && self.bundled_function_semantics(&func)
+            && (!self.timer.armed() || !self.timer.expired())
+        {
+            let frame = &self.frames[fi];
+            let lits = &frame.oa.as_ref().unwrap().literals;
+            let resolve_zstr = |opnd: Operand| -> Option<&ZStr> {
+                let v = match opnd {
+                    Operand::Cv(i) => &frame.slots[i as usize],
+                    Operand::Const(i) => &lits[i as usize],
+                    _ => return None,
+                };
+                match v {
+                    Zval::Str(s) => Some(s),
+                    _ => None,
+                }
+            };
+            let resolve_long = |idx: usize, def: i64| -> Option<i64> {
+                if nargs < idx {
+                    return Some(def);
+                }
+                let s = &sends[idx - 1];
+                let v = match s.op1 {
+                    Operand::Cv(i) => &frame.slots[i as usize],
+                    Operand::Const(i) => &lits[i as usize],
+                    _ => return None,
+                };
+                match v {
+                    Zval::Long(n) => Some(*n),
+                    _ => None,
+                }
+            };
+            // A destructor can inspect or change the output before
+            // PCRE fills it. Leave that release to the builtin frame.
+            let matches_ok = match &frame.slots[matches_cv as usize] {
+                Zval::Ref(r) => !r.has_sources() && can_replace_matches(&r.borrow()),
+                value => can_replace_matches(value),
+            };
+            if matches_ok
+                && let Some(pat) = resolve_zstr(sends[0].op1)
+                && let Some(subj) = resolve_zstr(sends[1].op1)
+                && let Some(flags) = resolve_long(4, 0)
+                && let Some(offset) = resolve_long(5, 0)
+                && let Some((ret_val, matches_arr)) = crate::builtins::pcre::fast_preg_match_matches(
+                    self,
+                    pat,
+                    subj.as_bytes(),
+                    flags,
+                    offset,
+                )
+            {
+                let old_m = match &mut self.frames[fi].slots[matches_cv as usize] {
+                    Zval::Ref(r) => r.set(Zval::arr(matches_arr)),
+                    slot => std::mem::replace(slot, Zval::arr(matches_arr)),
+                };
+                drop(old_m);
+                self.finish_direct_result(fi, end, call, ret_val);
+                return true;
+            }
         }
         let frame = &self.frames[fi];
+        if nargs > 5
+            || self.sandbox.is_some()
+            || !func.accepts_positional_values(nargs)
+            || !self.bundled_function_semantics(&func)
+            || (self.timer.armed() && self.timer.expired())
+        {
+            return false;
+        }
         let literals = &frame.oa.as_ref().unwrap().literals;
         let argument = |send: &Op| match send.op1 {
             Operand::Cv(i) => match &frame.slots[i as usize] {
@@ -3382,42 +3347,6 @@ impl Vm<'_> {
                 Some(crate::builtins::array::array_values_from(a.clone()))
             }
             (FastBuiltin::ArrayKeys, [Zval::Arr(a)]) => Some(array_keys(a)),
-            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off)]) => {
-                Some(substr_value(s, *off, None))
-            }
-            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Null]) => {
-                Some(substr_value(s, *off, None))
-            }
-            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Long(len)]) => {
-                Some(substr_value(s, *off, Some(*len)))
-            }
-            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s)]) if !sep.is_empty() => {
-                Some(explode_value(sep, s, i64::MAX))
-            }
-            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s), Zval::Long(limit)])
-                if !sep.is_empty() =>
-            {
-                Some(explode_value(sep, s, *limit))
-            }
-            (FastBuiltin::Rawurldecode | FastBuiltin::Urldecode, [Zval::Str(s)])
-                if crate::mem::has_string_result_headroom(s.len()) =>
-            {
-                Some(Zval::Str(crate::builtins::string::url_decode_string(
-                    s,
-                    builtin == FastBuiltin::Urldecode,
-                )))
-            }
-            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Arr(map)]) => {
-                crate::builtins::string::fast_strtr_map(s, map)
-            }
-            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
-                Some(crate::builtins::string::translate_string(s, from, to))
-            }
-            (FastBuiltin::Implode | FastBuiltin::Join, [Zval::Str(glue), Zval::Arr(a)]) => {
-                crate::builtins::string::implode_strings(glue, a)
-                    .or_else(|| implode_scalars(glue, a))
-                    .map(Zval::Str)
-            }
             _ => self.eval_other_builtin(builtin, args),
         }
     }
@@ -3503,6 +3432,15 @@ impl Vm<'_> {
             (FastBuiltin::Ord, [Zval::Str(s)]) if s.len() == 1 => {
                 Some(Zval::Long(s.as_bytes()[0] as i64))
             }
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off)]) => {
+                Some(substr_value(s, *off, None))
+            }
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Null]) => {
+                Some(substr_value(s, *off, None))
+            }
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Long(len)]) => {
+                Some(substr_value(s, *off, Some(*len)))
+            }
             (FastBuiltin::HtmlSpecialChars, args) => {
                 crate::builtins::html::fast_specialchars(self, args)
             }
@@ -3536,6 +3474,46 @@ impl Vm<'_> {
                 },
                 None => Some(Zval::Null),
             },
+            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s)]) if !sep.is_empty() => {
+                Some(explode_value(sep, s, i64::MAX))
+            }
+            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s), Zval::Long(limit)])
+                if !sep.is_empty() =>
+            {
+                Some(explode_value(sep, s, *limit))
+            }
+            (FastBuiltin::Implode, [Zval::Str(glue), Zval::Arr(a)])
+            | (FastBuiltin::Join, [Zval::Str(glue), Zval::Arr(a)]) => {
+                if let Some(joined) = crate::builtins::string::implode_strings(glue, a) {
+                    return Some(Zval::Str(joined));
+                }
+                let mut out = Vec::new();
+                let gb = glue.as_bytes();
+                let mut first = true;
+                let ok = a
+                    .try_for_each_entry(|_, v| {
+                        if !first && !gb.is_empty() {
+                            out.extend_from_slice(gb);
+                        }
+                        first = false;
+                        match v.deref() {
+                            Zval::Str(s) => out.extend_from_slice(s.as_bytes()),
+                            Zval::Long(l) => {
+                                let mut buf = itoa::Buffer::new();
+                                out.extend_from_slice(buf.format(l).as_bytes());
+                            }
+                            Zval::Null | Zval::Bool(false) => {}
+                            Zval::Bool(true) => out.push(b'1'),
+                            _ => return Err(()),
+                        }
+                        Ok(())
+                    })
+                    .is_ok();
+                if !ok {
+                    return None;
+                }
+                Some(Zval::Str(ZStr::from(out)))
+            }
             (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let mut buffer = [0; 128];
@@ -3578,6 +3556,14 @@ impl Vm<'_> {
                         || f.scope == Some(ce.id)
                 })))
             }
+            (FastBuiltin::Rawurldecode | FastBuiltin::Urldecode, [Zval::Str(s)])
+                if crate::mem::has_string_result_headroom(s.len()) =>
+            {
+                Some(Zval::Str(crate::builtins::string::url_decode_string(
+                    s,
+                    builtin == FastBuiltin::Urldecode,
+                )))
+            }
             (FastBuiltin::Rawurlencode | FastBuiltin::Urlencode, [Zval::Str(s)]) => {
                 let enc = crate::builtins::string::url_encode(
                     s.as_bytes(),
@@ -3611,6 +3597,12 @@ impl Vm<'_> {
                 if *b != 0 && !(*a == i64::MIN && *b == -1) =>
             {
                 Some(Zval::Long(a / b))
+            }
+            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Arr(map)]) => {
+                crate::builtins::string::fast_strtr_map(s, map)
+            }
+            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
+                Some(crate::builtins::string::translate_string(s, from, to))
             }
             (FastBuiltin::Strpbrk, [Zval::Str(s), Zval::Str(chars)]) if !chars.is_empty() => {
                 let mask = chars.as_bytes();
@@ -3866,28 +3858,33 @@ impl Vm<'_> {
         builtin: Option<FastBuiltin>,
         args: &[Zval],
     ) -> Option<Zval> {
-        // Tagged string queries already cover their exact shapes. Only
-        // untagged handlers need the secondary name-based evaluator.
-        let Some(builtin) = builtin else {
-            debug_assert_ne!(func.flags & acc::FAST_STRING_QUERY, 0);
-            let value = crate::builtins::string::fast_string_query(func.name.as_bytes(), args)?;
-            return (!self.timer.armed() || !self.timer.expired()).then_some(value);
-        };
-        if args.len() > 5 || (self.timer.armed() && self.timer.expired()) {
-            return None;
+        if let Some(builtin) = builtin
+            && args.len() <= 5
+            && (!self.timer.armed() || !self.timer.expired())
+        {
+            // Validate each operand as its address is collected. A
+            // reference or missing argument still needs normal dispatch.
+            let plain = |v: &Zval| !matches!(v, Zval::Undef | Zval::Ref(_));
+            let refs: &[&Zval] = match args {
+                [] => &[],
+                [a] if plain(a) => &[a],
+                [a, b] if plain(a) && plain(b) => &[a, b],
+                [a, b, c] if plain(a) && plain(b) && plain(c) => &[a, b, c],
+                [a, b, c, d] if args.iter().all(plain) => &[a, b, c, d],
+                [a, b, c, d, e] if args.iter().all(plain) => &[a, b, c, d, e],
+                _ => return None,
+            };
+            if let Some(value) = self.eval_fast_fused_builtin(builtin, refs) {
+                return Some(value);
+            }
         }
-        // Validate each operand as its address is collected. A
-        // reference or missing argument still needs normal dispatch.
-        let plain = |v: &Zval| !matches!(v, Zval::Undef | Zval::Ref(_));
-        let refs: &[&Zval] = match args {
-            [] => &[],
-            [a] if plain(a) => &[a],
-            [a, b] if plain(a) && plain(b) => &[a, b],
-            [a, b, c] if plain(a) && plain(b) && plain(c) => &[a, b, c],
-            [a, b, c, d] if args.iter().all(plain) => &[a, b, c, d],
-            [a, b, c, d, e] if args.iter().all(plain) => &[a, b, c, d, e],
-            _ => return None,
-        };
-        self.eval_fast_fused_builtin(builtin, refs)
+        if func.flags & acc::FAST_STRING_QUERY != 0
+            && let Some(value) =
+                crate::builtins::string::fast_string_query(func.name.as_bytes(), args)
+            && (!self.timer.armed() || !self.timer.expired())
+        {
+            return Some(value);
+        }
+        None
     }
 }

@@ -5022,11 +5022,26 @@ impl Vm<'_> {
                     }
                     Opcode::DoFcall => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        // The helper validates the pending call and its leaf plan.
-                        direct_call = (ip >= 3
+                        let pure_numeric_leaf_call = ip >= 3
                             && ops[ip - 3].ext == crate::opcode::FUSE_PURE_NUMERIC_CALL
-                            && self.try_pending_pure_numeric_leaf(fi, op))
-                            || self.try_fast_do_fcall_user(fi, op);
+                            && self.frames[fi].calls.last().is_some_and(|call| {
+                                matches!(
+                                    &call.func.body,
+                                    crate::func::FuncBody::User(callee)
+                                        if matches!(
+                                            callee.leaf_plan(),
+                                            crate::opcode::LeafPlan::UnaryNumeric { .. }
+                                                | crate::opcode::LeafPlan::ConditionalNumeric { .. }
+                                                | crate::opcode::LeafPlan::ComposedUnaryNumeric { .. }
+                                        )
+                                )
+                            });
+                        direct_call = if pure_numeric_leaf_call {
+                            self.try_pending_pure_numeric_leaf(fi, op)
+                                || self.try_fast_do_fcall_user(fi, op)
+                        } else {
+                            self.try_fast_do_fcall_user(fi, op)
+                        };
                     }
                     Opcode::Return
                         if fi == base
@@ -5120,13 +5135,12 @@ impl Vm<'_> {
                     // consuming its operands. Service it at the completed
                     // DO_FCALL, without replaying INIT or any of the sends.
                 } else {
+                    self.frames[fi].ip = ip as u32 + 1;
                     #[cfg(feature = "vm-profile")]
                     dispatch(op.code, DispatchStage::General);
                     if op.code == Opcode::DoFcall {
-                        // The pending-call probes already published the return IP.
                         self.op_do_fcall(fi, op);
                     } else {
-                        self.frames[fi].ip = ip as u32 + 1;
                         self.dispatch(fi, &mut cursor);
                     }
                     if cursor.fast_pure {
@@ -5464,8 +5478,8 @@ impl Vm<'_> {
 
         // Match the JIT's private MAX_MATERIALIZATION_DEPTH. The native
         // recursion limit in finish_jit_dispatch bounds a different stack.
-        debug_assert_eq!(self.frames.len(), fi + 1);
-        if self.jit_materialization_depth >= 12
+        if self.frames.len() != fi + 1
+            || self.jit_materialization_depth >= 12
             || !self.nested_ret.is_null()
             || self.const_expr_loc.is_some()
             || !self.can_omit_direct_call()
@@ -5562,46 +5576,32 @@ impl Vm<'_> {
     ) -> (usize, usize) {
         let depth = fi + 1;
         loop {
-            let mut len = self.frames.len();
-            let child = len > depth;
+            let child = self.frames.len() > depth;
             if child {
                 // Avoid deep C-stack recursion through Vm::execute.
                 if self.depth >= 24 {
                     return (0, 2);
                 }
-                if len == depth + 1 {
-                    self.run_jit_child(depth);
-                    len = self.frames.len();
-                }
+                self.run_jit_child(depth);
                 // A side exit can leave the child or a deeper call live.
                 // Resume only those frames, at their published IPs.
-                if len > depth {
+                if self.frames.len() > depth {
                     self.execute(depth);
-                    len = self.frames.len();
+                }
+                if self.frames.len() == depth && self.safepoint.get() & crate::safepoint::DTORS != 0
+                {
+                    self.run_dtors_safe();
                 }
             }
-            if len != depth {
+            if self.frames.len() != depth {
                 return (0, 2);
-            }
-            if child && self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                self.run_dtors_safe();
-                if self.frames.len() != depth {
-                    return (0, 2);
-                }
-            }
-
-            // A completed child has handled its own opcode boundary. With
-            // no enclosing call, its published IP is the final continuation.
-            let frame = &self.frames[fi];
-            let next_ip = frame.ip as usize;
-            let has_call = !frame.calls.is_empty();
-            if child && !has_call {
-                return (next_ip, usize::from(self.jit_has_pending_events()));
             }
 
             // A slow argument expression or a nested call can finish just
             // before a SEND. Only look ahead for a pending call on fallthrough.
-            if has_call
+            let frame = &self.frames[fi];
+            let next_ip = frame.ip as usize;
+            if !frame.calls.is_empty()
                 && cursor.timeout_countdown > 1
                 && next_ip == cursor.ip + 1
                 && let Some(next) = cursor.ops.get(next_ip)
@@ -6388,7 +6388,17 @@ impl Vm<'_> {
         match op.code {
             Nop => {}
             Ticks => self.run_ticks(op.ext),
-            FusedBitAndFetchDim | FusedBitAndFetchDimAdd => {
+            FusedBitAndFetchDim => {
+                let a = self.rd(fi, op.op1);
+                let b = self.rd(fi, op.op2);
+                let r = self.binary_op(BwAnd, &a, &b);
+                if self.exception.is_none() {
+                    self.set(fi, op.result, r);
+                }
+                drop(a);
+                drop(b);
+            }
+            FusedBitAndFetchDimAdd => {
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
                 let r = self.binary_op(BwAnd, &a, &b);

@@ -47,9 +47,6 @@ pub struct Pce {
     compile_options: u32,
     capture_count: u32,
     name_count: u32,
-    // Last non-inline subject's length and slot. This is only a hint:
-    // another pattern or request may have replaced the entry.
-    recent_subject: Cell<(u8, u16)>,
     byte_class: Option<Box<ByteClass>>,
     byte_predicates: OnceCell<Box<[Cell<Option<bool>>; 256]>>,
     subpats_table: OnceCell<CaptureNames>,
@@ -983,7 +980,6 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         compile_options: coptions,
         capture_count,
         name_count,
-        recent_subject: Cell::default(),
         byte_class: ByteClass::recognize(pattern, coptions),
         byte_predicates: OnceCell::new(),
         subpats_table: OnceCell::new(),
@@ -1170,31 +1166,6 @@ impl MatchState {
             u8::from(options == 0),
             self.limit_epoch,
         ]);
-        // Consecutive searches of the same bytes need neither another
-        // sampled hash nor a four-way probe. Only non-inline keys have
-        // saved bytes. Check the live owner and search mode after eviction.
-        let (len, slot) = pce.recent_subject.get();
-        if subject.len() > INLINE_SUBJECT && usize::from(len) == subject.len() {
-            let index = usize::from(slot);
-            let set = index / MATCH_WAYS;
-            let way = index % MATCH_WAYS;
-            let bucket = &self.short_matches[set];
-            if let Some(entry) = &bucket.entries[way]
-                && entry.search == search
-                && entry.pattern.ptr_eq(&pce.identity)
-                && cached_bytes_equal(&self.subjects[index][..subject.len()], subject)
-            {
-                return (
-                    Some(MatchSlot {
-                        key: bucket.keys[way],
-                        set: set as u16,
-                        way: way as u8,
-                        search,
-                    }),
-                    Some(&entry.result),
-                );
-            }
-        }
         let key = match_key(subject, pce, search);
         let set = (key >> (u64::BITS - MATCH_SETS.ilog2())) as usize;
         let bucket = &self.short_matches[set];
@@ -1215,10 +1186,6 @@ impl MatchState {
                         subject,
                     ))
             {
-                if subject.len() > INLINE_SUBJECT {
-                    pce.recent_subject
-                        .set((subject.len() as u8, (MATCH_WAYS * set + i) as u16));
-                }
                 return (Some(slot(i as u8)), Some(&entry.result));
             }
         }
@@ -1235,9 +1202,7 @@ impl MatchState {
         }
         bucket.keys[way] = slot.key;
         if subject.len() > INLINE_SUBJECT {
-            let index = MATCH_WAYS * set + way;
-            self.subjects[index][..subject.len()].copy_from_slice(subject);
-            pce.recent_subject.set((subject.len() as u8, index as u16));
+            self.subjects[MATCH_WAYS * set + way][..subject.len()].copy_from_slice(subject);
         }
         let target = &mut bucket.entries[way];
         if let Some(entry) = target

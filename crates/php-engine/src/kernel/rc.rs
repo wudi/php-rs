@@ -489,11 +489,9 @@ impl<T> Drop for KernelWeak<T> {
             // The payload may be uninitialized or already destroyed.
             let weak = &(*self.ptr.as_ptr()).weak;
             let w = weak.get() - 1;
+            weak.set(w);
             if w == 0 {
-                // No observer can read the count after the final release.
                 free_rc_inner(self.ptr);
-            } else {
-                weak.set(w);
             }
         }
     }

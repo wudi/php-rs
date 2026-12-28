@@ -944,10 +944,6 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         _ => slots,
     };
     while let Some(slot) = live.first_mut() {
-        if slot.is_undef() {
-            live = &mut live[1..];
-            continue;
-        }
         // Release before writing the tag so the decrement can reuse the
         // count just checked. Only non-final, callback-free releases may
         // run here. The guarded suffix clears each tag before destruction.
@@ -991,9 +987,13 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
 /// last owner has been cleared even if a destructor unwinds.
 #[inline(never)]
 fn reset_stack_owners(slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
-    // The prefix stopped on an owner. Use the same typed release even
-    // for a single slot, without moving a whole Zval into drop glue.
-    reset_slot_owners::<true>(slots, |_, _| {});
+    if let [last] = slots {
+        // No live suffix remains to guard. Keep the reservation through
+        // normal drop glue, including a possible object root notification.
+        drop(std::mem::take(last));
+    } else {
+        reset_slot_owners::<true>(slots, |_, _| {});
+    }
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
@@ -1044,7 +1044,7 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
         if inert_slot(slot) {
-            if ON_STACK && !slot.is_undef() {
+            if ON_STACK {
                 // SAFETY: scalars and permanent strings have no release.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
@@ -1126,11 +1126,9 @@ unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags:
     // SAFETY: an untouched tail is already Undef, even after clamping.
     let live = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
     let owners = reset_stack_prefix(live);
-    if owners.is_empty() {
-        // SAFETY: the prefix and any untouched tail are already Undef.
-        unsafe { free_frame_slots(ptr, cap) };
-    } else {
-        reset_stack_owners(owners, Some(StackFreeGuard { ptr, cap }));
+    let reservation = StackFreeGuard { ptr, cap };
+    if !owners.is_empty() {
+        reset_stack_owners(owners, Some(reservation));
     }
 }
 

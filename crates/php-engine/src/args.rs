@@ -34,15 +34,19 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Only final owners that can run user cleanup need suppression.
-        // Dropping a string already distinguishes permanent and counted
-        // storage, including interned views of counted strings.
+        // Permanent strings have no owner. Interned views of counted
+        // strings still need their ordinary release.
+        if matches!(
+            slot,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) || matches!(slot, Zval::Str(s) if s.counted().is_none())
+        {
+            std::mem::forget(std::mem::take(slot));
+            continue;
+        }
+        // Leave the first final owner that can run user cleanup in
+        // place. Dispatch counted payloads directly after the guard.
         match slot {
-            Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                std::mem::forget(std::mem::take(slot));
-                continue;
-            }
             Zval::Str(_) => {}
             Zval::Obj(o) if o.refcount() > 1 => {}
             Zval::Ref(r) if r.refcount() > 1 => {}
@@ -281,30 +285,20 @@ impl Arguments {
         extras
     }
 
-    /// Adopt the SEND reservation before publishing the internal frame.
-    #[inline]
-    pub(crate) fn from_builtin_buffer(
-        values: crate::value_buffer::ValueBuffer,
-        pool: &mut Vec<Self>,
-    ) -> Self {
-        let Some(mut args) = pool.pop() else {
-            return Self::from(values);
-        };
-        args.refill_from_buffer(values);
-        args
-    }
-
     /// Install the pending call's buffer without moving individual owners.
     #[inline]
     pub(crate) fn refill_from_buffer(&mut self, values: crate::value_buffer::ValueBuffer) {
         if let Some(storage) = self.storage.as_mut().and_then(KernelRc::get_mut) {
             let storage = storage.get_mut();
             debug_assert!(storage.slots.is_empty() && storage.backing.is_empty());
-            // An idle descriptor owns no slots or stack range. Only an
-            // empty but reserved backing needs its ordinary release.
-            let idle = std::mem::replace(&mut storage.backing, values.into_values());
-            if idle.capacity() == 0 {
-                std::mem::forget(idle);
+            // A retired store has already returned its reservation. A
+            // zero-capacity descriptor owns neither slots nor a stack range.
+            // Keep the normal release for an empty but reserved backing.
+            if values.capacity() != 0 || storage.backing.capacity() != 0 {
+                let idle = std::mem::replace(&mut storage.backing, values.into_values());
+                if idle.capacity() == 0 {
+                    std::mem::forget(idle);
+                }
             }
             storage.pooled = false;
             self.start = 0;
@@ -409,13 +403,6 @@ impl Arguments {
             return 0;
         };
         let storage = storage.borrow();
-        if self.start == 0 && storage.slots.is_empty() {
-            let count = limit.min(self.end).min(storage.backing.len());
-            return storage.backing[..count]
-                .iter()
-                .take_while(|value| accepts(value))
-                .count();
-        }
         let end = storage
             .backing
             .len()
@@ -461,22 +448,20 @@ impl Arguments {
     /// absent arguments read as null. Callbacks only see the owned copies.
     #[inline]
     pub(crate) fn deref_prefix<const N: usize>(&self) -> [Zval; N] {
-        let Some(storage) = &self.storage else {
-            return [const { Zval::Null }; N];
-        };
-        let storage = storage.borrow();
-        // Unpromoted slots are contiguous, including in a range view.
-        if self.start >= storage.slots.len() {
-            let end = storage.backing.len().min(self.end);
-            let values = storage.backing.get(self.start..end).unwrap_or_default();
-            if let Some(prefix) = values.first_chunk::<N>() {
-                return prefix.each_ref().map(Zval::deref);
-            }
-            return std::array::from_fn(|i| values.get(i).map_or(Zval::Null, Zval::deref));
+        let storage = self.storage.as_ref().map(|s| s.borrow());
+        // Installed builtin frames normally contain a full positional prefix.
+        // Check its bounds and representation once for the entire snapshot.
+        if self.start == 0
+            && self.end >= N
+            && let Some(storage) = &storage
+            && storage.slots.is_empty()
+            && let Some(values) = storage.backing.first_chunk::<N>()
+        {
+            return std::array::from_fn(|i| values[i].deref());
         }
         std::array::from_fn(|i| {
             self.absolute_index(i)
-                .and_then(|index| storage.inspect(index, Zval::deref))
+                .and_then(|index| storage.as_ref()?.inspect(index, Zval::deref))
                 .unwrap_or(Zval::Null)
         })
     }
