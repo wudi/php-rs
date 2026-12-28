@@ -121,6 +121,12 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
     use Opcode::*;
     match (code, operand) {
         (Assign, 1) => true,
+        // A packed call argument may fold intervening class constants
+        // and build the array at SEND. Keep each folded input distinct.
+        (AddArrayElement, 0) if previous == Some(FetchClassConstant) => false,
+        // Literal keys and values are consumed before another instruction
+        // can use their storage. Even reference elements take the raw TMP.
+        (InitArray | AddArrayElement, _) | (AddArrayUnpack, 0) => true,
         (OpData, 0) => matches!(previous, Some(AssignObj | AssignObjOp)),
         // Binary handlers take both temporary inputs with rd(). Numeric
         // shortcuts may leave a plain number behind, but never a live owner.
@@ -150,7 +156,8 @@ fn produces_temporary(code: Opcode) -> bool {
     use Opcode::*;
     matches!(
         code,
-        FetchObjR
+        InitArray
+            | FetchObjR
             | FetchObjIs
             | FetchDimR
             | FetchDimIs
@@ -278,9 +285,19 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
                 temp.taken = takes_operand(op.code, operand, previous);
             }
         }
+        previous = Some(op.code);
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
             if let Some(start) = temp.definition {
+                // Each append mutates the original array temporary in place.
+                // Keep it live from INIT_ARRAY through the final consumer,
+                // including all key and value expressions in between.
+                if oa.ops[start].code == Opcode::InitArray
+                    && matches!(op.code, Opcode::AddArrayElement | Opcode::AddArrayUnpack)
+                    && temp.read.is_none()
+                {
+                    continue;
+                }
                 // For && and || the taken edge writes the same boolean as
                 // the final BOOL on the other edge. Keep the entire interval
                 // live, including any nested conditions on the right.
@@ -298,7 +315,6 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
                 temp.pinned = true;
             }
         }
-        previous = Some(op.code);
     }
 
     let mut next = cvs;
@@ -636,6 +652,58 @@ mod tests {
             (range.slot, range.start, range.call, range.end),
             (1, 2, 2, 4)
         );
+    }
+
+    #[test]
+    fn branch_conditions_do_not_materialize_boolean_results() {
+        let file = compile_generated(
+            "<?php function f($a, $b, $c) {
+                if (!($a && !$b) || $c) return 1;
+                while ($a && ($b || !$c)) { $a = false; }
+                return 0;
+            }"
+            .to_owned(),
+        );
+        let body = file.functions[0].op_array().unwrap();
+        assert_eq!(body.num_slots, 3);
+        assert_eq!(
+            body.ops
+                .iter()
+                .filter(|op| matches!(op.code, Opcode::JmpZ | Opcode::JmpNz))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn array_builders_span_all_appends_and_reuse_consumed_storage() {
+        let build = "$a = [$v, [$v], ...$rest, $v . 'x' => $v . 'y'];";
+        let file = compile_generated(format!(
+            "<?php function f($v, $rest) {{ {} return $a; }}",
+            build.repeat(32)
+        ));
+        let body = file.functions[0].op_array().unwrap();
+        let mut outer = None;
+        let mut builds = 0;
+        for op in &body.ops {
+            match op.code {
+                Opcode::InitArray if outer.is_none() => outer = Some(op.result),
+                Opcode::InitArray => assert_ne!(Some(op.result), outer),
+                Opcode::AddArrayElement | Opcode::AddArrayUnpack => {
+                    assert_eq!(Some(op.result), outer);
+                    assert_ne!(op.result, op.op1);
+                    assert_ne!(op.result, op.op2);
+                }
+                Opcode::Assign => {
+                    assert_eq!(Some(op.op2), outer.take());
+                    builds += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(builds, 32);
+        // Three CVs, one outer array, and at most two simultaneous inputs.
+        assert_eq!(body.num_slots, 6);
     }
 
     #[test]

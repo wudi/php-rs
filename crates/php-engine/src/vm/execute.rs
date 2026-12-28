@@ -5746,6 +5746,7 @@ impl Vm<'_> {
                 self.run_dtors_keep_exception();
             }
             self.free_live_new(fi, &oa, throw_op);
+            self.free_partial_arrays(fi, &oa, throw_op);
             // `cleanup_live_vars` release of a NEW result whose TMPVAR
             // range still covers the throwing op (the object lives past its
             // DO_FCALL, as in `new A() + new B()`). Its `OBJ_RELEASE` runs the
@@ -5791,6 +5792,30 @@ impl Vm<'_> {
             }
             if nested {
                 return false;
+            }
+        }
+    }
+
+    /// An exception during a literal abandons every enclosing builder.
+    /// INIT_ARRAY order is outermost first, even when a nested expression
+    /// has already consumed and reused other temporary slots.
+    fn free_partial_arrays(&mut self, fi: usize, oa: &OpArray, throw_op: u32) {
+        if !self.frames[fi]
+            .slots
+            .iter()
+            .skip(oa.vars.len())
+            .any(|v| matches!(v, Zval::Arr(_)))
+        {
+            return;
+        }
+        for op in oa.ops.iter().take(throw_op as usize + 1) {
+            if op.code == Opcode::InitArray
+                && throw_op < op.jmp
+                && let Operand::Tmp(t) = op.result
+                && let Some(slot @ Zval::Arr(_)) = self.frames[fi].slots.get_mut(t as usize)
+            {
+                drop(std::mem::take(slot));
+                self.run_dtors_keep_exception();
             }
         }
     }

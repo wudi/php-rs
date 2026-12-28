@@ -23,6 +23,39 @@ impl ArrayBody {
         }
     }
 
+    /// Find and read a live bucket in one pass. The caller decides whether
+    /// to preserve a reference wrapper or copy its value under this borrow.
+    #[inline(always)]
+    fn entry_from(&self, mut position: usize, need_key: bool) -> Option<(usize, Zval, &Zval)> {
+        match &self.data {
+            ArrayData::Packed(slots) => loop {
+                let value: &Zval = slots.get(position)?;
+                if !value.is_undef() {
+                    let key = if need_key {
+                        Zval::Long(position as i64)
+                    } else {
+                        Zval::Undef
+                    };
+                    return Some((position, key, value));
+                }
+                position += 1;
+            },
+            ArrayData::Hash(buckets, _) => loop {
+                let bucket = buckets.get(position)?;
+                let value: &Zval = &bucket.val;
+                if !value.is_undef() {
+                    let key = if need_key {
+                        bucket.key.to_zval()
+                    } else {
+                        Zval::Undef
+                    };
+                    return Some((position, key, value));
+                }
+                position += 1;
+            },
+        }
+    }
+
     #[inline(always)]
     fn note_read<T>(&self, read: &SlotRead<T>) {
         if read.is_shared() {
@@ -513,24 +546,25 @@ impl ZArray {
     pub fn valid_pos(&self, position: usize) -> usize {
         self.body.borrow().valid_pos(position)
     }
-    /// Advance a live cursor past the current entry. A deletion may have
-    /// left it on a hole, and a shortened table can end before the cursor.
+    /// Deleting the current entry can leave a cursor on a hole. Skip
+    /// the current live entry before searching for its successor.
     #[inline]
-    fn next_bucket(body: &ArrayBody, position: usize) -> usize {
-        let used = body.used();
-        if body.len() == used {
-            return (position + 1).min(used);
-        }
-        let current = body.valid_pos(position);
-        if current < used {
-            body.valid_pos(current + 1)
+    fn after_current(body: &ArrayBody, position: usize) -> usize {
+        if body.len() == body.used() {
+            position.saturating_add(1)
         } else {
-            used
+            body.valid_pos(position).saturating_add(1)
         }
     }
 
     pub(crate) fn next_live_bucket(&self, position: usize) -> usize {
-        Self::next_bucket(&self.body.borrow(), position)
+        let body = self.body.borrow();
+        let start = Self::after_current(&body, position);
+        if start >= body.used() || body.len() == body.used() {
+            start.min(body.used())
+        } else {
+            body.valid_pos(start)
+        }
     }
 
     /// Read the live entry and its physical position under one borrow.
@@ -543,18 +577,16 @@ impl ZArray {
         need_key: bool,
     ) -> (usize, Option<(Zval, Zval)>) {
         let body = self.body.borrow();
-        let position = if advance {
-            Self::next_bucket(&body, position)
+        let start = if advance {
+            Self::after_current(&body, position)
         } else {
-            body.valid_pos(position)
+            position
         };
-        let entry = body.query_entry_at(position, |key, value| {
-            (
-                if need_key { key.to_zval() } else { Zval::Undef },
-                crate::kernel::vec::clone_slot(value),
-            )
-        });
-        (position, entry)
+        match body.entry_from(start, need_key) {
+            Some((at, key, value)) => (at, Some((key, crate::kernel::vec::clone_slot(value)))),
+            None if !advance && position > body.used() => (body.valid_pos(position), None),
+            None => (body.used(), None),
+        }
     }
 
     pub fn prev_pos(&self, position: usize) -> Option<usize> {
@@ -1509,39 +1541,12 @@ impl ZArray {
     #[inline(always)]
     pub(crate) fn next_valid_entry(
         &self,
-        mut position: usize,
+        position: usize,
         need_key: bool,
     ) -> Option<(usize, Zval, Zval)> {
-        // Inspect the payload once while skipping holes. The snapshot can
-        // contain promoted slots as well as inline values.
         let body = self.body.borrow();
-        match &body.data {
-            ArrayData::Packed(slots) => loop {
-                let value: &Zval = slots.get(position)?;
-                if !value.is_undef() {
-                    let key = if need_key {
-                        Zval::Long(position as i64)
-                    } else {
-                        Zval::Undef
-                    };
-                    return Some((position + 1, key, value.deref()));
-                }
-                position += 1;
-            },
-            ArrayData::Hash(buckets, _) => loop {
-                let bucket = buckets.get(position)?;
-                let value: &Zval = &bucket.val;
-                if !value.is_undef() {
-                    let key = if need_key {
-                        bucket.key.to_zval()
-                    } else {
-                        Zval::Undef
-                    };
-                    return Some((position + 1, key, value.deref()));
-                }
-                position += 1;
-            },
-        }
+        let (at, key, value) = body.entry_from(position, need_key)?;
+        Some((at + 1, key, value.deref()))
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (ArrayRead<'_, Key>, ArrayRead<'_>)> {

@@ -1023,12 +1023,11 @@ impl<'e> Compiler<'e> {
             return Ok(self.lit(Zval::arr(a)));
         }
         let r = self.new_tmp();
-        let mut first = true;
+        let mut init = None;
         for it in items.iter().flatten() {
             if it.unpack {
-                if first {
-                    self.emit(Opcode::InitArray, Operand::Unused, Operand::Unused, r);
-                    first = false;
+                if init.is_none() {
+                    init = Some(self.emit(Opcode::InitArray, Operand::Unused, Operand::Unused, r));
                 }
                 let v = self.compile_expr(&it.value)?;
                 self.emit(Opcode::AddArrayUnpack, v, Operand::Unused, r);
@@ -1049,12 +1048,12 @@ impl<'e> Compiler<'e> {
             } else {
                 self.compile_expr(&it.value)?
             };
-            let code = if first {
+            let code = if init.is_none() {
+                init = Some(self.next_op());
                 Opcode::InitArray
             } else {
                 Opcode::AddArrayElement
             };
-            first = false;
             // Smaller literals already start with the minimum table size.
             let size = if code == Opcode::InitArray && items.len() > 8 {
                 (items.len() as u32) << 1
@@ -1062,6 +1061,12 @@ impl<'e> Compiler<'e> {
                 0
             };
             self.emit_ext(code, val, key, r, size | it.by_ref as u32);
+        }
+        // INIT_ARRAY.jmp is the exclusive end of construction. On an
+        // exception, release the unfinished table before entering a handler
+        // or retiring the frame's locals. Even the first key can throw.
+        if let Some(start) = init {
+            self.patch_to_here(start);
         }
         Ok(r)
     }

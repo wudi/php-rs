@@ -1,6 +1,7 @@
 //! Statements (`compile_stmt` and friends).
 
-use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
+use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UnaryOp, UseKind};
+use smallvec::SmallVec;
 
 use super::{
     BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, SEEN_CLASS,
@@ -729,6 +730,60 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// Emit only the edges that leave the condition. The other outcome
+    /// falls through, so no boolean result has to survive a branch.
+    fn condition_jumps(&mut self, cond: &Expr, jump_if: bool) -> CResult<SmallVec<[usize; 4]>> {
+        let mut jumps = SmallVec::new();
+        self.emit_condition(cond, jump_if, &mut jumps)?;
+        Ok(jumps)
+    }
+
+    fn emit_condition(
+        &mut self,
+        cond: &Expr,
+        jump_if: bool,
+        jumps: &mut SmallVec<[usize; 4]>,
+    ) -> CResult<()> {
+        match &cond.kind {
+            ExprKind::Parenthesized(inner) => self.emit_condition(inner, jump_if, jumps),
+            ExprKind::Unary(UnaryOp::BoolNot, inner) => self.emit_condition(inner, !jump_if, jumps),
+            ExprKind::And(left, right) | ExprKind::Or(left, right) => {
+                let decisive = matches!(cond.kind, ExprKind::Or(..));
+                // Match value compilation: an unreachable right operand
+                // must not declare classes or issue compile diagnostics.
+                if let Some(value) = Self::literal_value(left) {
+                    if crate::vm::ops::truthy(&value) != decisive {
+                        return self.emit_condition(right, jump_if, jumps);
+                    }
+                    if decisive == jump_if {
+                        self.line = cond.line;
+                        jumps.push(self.emit_jmp(Opcode::Jmp, Operand::Unused));
+                    }
+                    return Ok(());
+                }
+                if decisive == jump_if {
+                    self.emit_condition(left, jump_if, jumps)?;
+                    self.emit_condition(right, jump_if, jumps)
+                } else {
+                    // A decisive left operand skips the right side and
+                    // rejoins the fallthrough path of this subexpression.
+                    let skip = self.condition_jumps(left, decisive)?;
+                    self.emit_condition(right, jump_if, jumps)?;
+                    for edge in skip {
+                        self.patch_to_here(edge);
+                    }
+                    Ok(())
+                }
+            }
+            _ => {
+                let value = self.compile_expr(cond)?;
+                let branch = if jump_if { Opcode::JmpNz } else { Opcode::JmpZ };
+                jumps.push(self.emit_jmp(branch, value));
+                Ok(())
+            }
+        }
+    }
+
     fn compile_if(
         &mut self,
         branches: &[php_ast::IfBranch],
@@ -737,13 +792,14 @@ impl<'e> Compiler<'e> {
         let mut end_jumps = Vec::new();
         for (i, b) in branches.iter().enumerate() {
             self.line = b.cond.line;
-            let c = self.compile_expr(&b.cond)?;
-            let jz = self.emit_jmp(Opcode::JmpZ, c);
+            let exits = self.condition_jumps(&b.cond, false)?;
             self.compile_stmts(&b.body)?;
             if i + 1 < branches.len() || else_body.is_some() {
                 end_jumps.push(self.emit_jmp(Opcode::Jmp, Operand::Unused));
             }
-            self.patch_to_here(jz);
+            for edge in exits {
+                self.patch_to_here(edge);
+            }
         }
         if let Some(e) = else_body {
             self.compile_stmts(e)?;
@@ -795,9 +851,9 @@ impl<'e> Compiler<'e> {
         let cond_start = self.next_op();
         self.patch_jmp(jmp_cond, cond_start);
         self.line = cond.line;
-        let c = self.compile_expr(cond)?;
-        let j = self.emit_jmp(Opcode::JmpNz, c);
-        self.patch_jmp(j, body_start);
+        for edge in self.condition_jumps(cond, true)? {
+            self.patch_jmp(edge, body_start);
+        }
         let end = self.next_op();
         self.end_loop(cond_start, end);
         Ok(())
@@ -809,9 +865,9 @@ impl<'e> Compiler<'e> {
         self.compile_stmts(body)?;
         let cond_start = self.next_op();
         self.line = cond.line;
-        let c = self.compile_expr(cond)?;
-        let j = self.emit_jmp(Opcode::JmpNz, c);
-        self.patch_jmp(j, body_start);
+        for edge in self.condition_jumps(cond, true)? {
+            self.patch_jmp(edge, body_start);
+        }
         let end = self.next_op();
         self.end_loop(cond_start, end);
         Ok(())
@@ -849,9 +905,9 @@ impl<'e> Compiler<'e> {
                 if i + 1 < cond.len() {
                     self.compile_expr_stmt(c)?;
                 } else {
-                    let v = self.compile_expr(c)?;
-                    let j = self.emit_jmp(Opcode::JmpNz, v);
-                    self.patch_jmp(j, body_start);
+                    for edge in self.condition_jumps(c, true)? {
+                        self.patch_jmp(edge, body_start);
+                    }
                 }
             }
         }
