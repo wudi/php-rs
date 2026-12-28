@@ -1908,7 +1908,7 @@ impl Vm<'_> {
                     o.flags
                         .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
                     let props = std::mem::take(&mut *o.props.borrow_mut());
-                    o.release_declared_properties(props, 0);
+                    o.release_declared_properties(props);
                     let dynamic = o.dyn_props.borrow_mut().take();
                     if let Some(d) = dynamic {
                         drop(Zval::arr(BoxArray::into_inner(d)));

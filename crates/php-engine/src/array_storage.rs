@@ -174,6 +174,18 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// A separating copy of an unpromoted table can copy each complete
+    /// inline slot while retaining its payload. Preserve holes independently
+    /// of live Undef values. The caller has ruled out reference separation.
+    #[inline(always)]
+    pub(crate) fn copy_inline(&self) -> Self {
+        match &self.0 {
+            Repr::Inline(value) => Self::new(crate::kernel::vec::clone_slot(value)),
+            Repr::Hole => Self::hole(),
+            _ => unreachable!("expected an unpromoted array slot"),
+        }
+    }
+
     /// An unpromoted table with only strings, scalars and holes has
     /// just one owning variant. Avoid general value drop glue in this walk.
     #[inline(always)]

@@ -635,29 +635,16 @@ impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         out
     }
 
-    /// Bulk-copy a packed slot vector via a single `memcpy` followed by a tight
-    /// refcount bump for owning values. Caller guarantees no slot is `Repr::Read`
-    /// and no slot holds a sole `Zval::Ref` requiring unwrapping.
+    /// Copy owning slots in one pass. Each slot copy retains its owner
+    /// before writing the slot bytes. Only the completed prefix is live
+    /// if an invariant check fails.
     #[inline]
     pub(crate) fn clone_packed_no_refs_memcpy(&self, capacity: usize) -> Self {
         debug_assert!(capacity >= self.len);
         let mut out = Self::new();
         out.set_packed_flag(true);
         out.reserve_exact(capacity);
-        let len = self.len;
-        if len > 0 {
-            let dst = out.ptr.as_ptr();
-            unsafe {
-                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
-                for i in 0..len {
-                    let s = &*dst.add(i);
-                    if !s.is_hole() {
-                        bump_zval_refcount(s);
-                    }
-                }
-            }
-            out.len = len;
-        }
+        out.extend_exact(self.iter().map(|slot| slot.copy_inline()));
         out
     }
 }
@@ -738,29 +725,17 @@ impl KernelVec<crate::array::Bucket> {
         out
     }
 
-    /// Bulk-copy a bucket vector via a single `memcpy` followed by a tight
-    /// refcount bump for string keys and owning values. Caller guarantees no
-    /// slot is `Repr::Read` and no value holds a sole `Zval::Ref`.
+    /// Read each key and value once, retaining both owners directly into
+    /// the new buffer. No intermediate bitwise duplicate owns unretained
+    /// handles, even if a representation check fails mid-bucket.
     #[inline]
     pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
         debug_assert!(capacity >= self.len);
-        let mut out = Self::new();
-        out.reserve_exact(capacity);
-        let len = self.len;
-        if len > 0 {
-            let dst = out.ptr.as_ptr();
-            unsafe {
-                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
-                for i in 0..len {
-                    let b = &*dst.add(i);
-                    std::mem::forget(b.key.inline_key().clone());
-                    if !b.val.is_hole() {
-                        bump_zval_refcount(&b.val);
-                    }
-                }
-            }
-            out.len = len;
-        }
+        let mut out = Self::with_capacity(capacity);
+        out.extend_exact(self.iter().map(|bucket| crate::array::Bucket {
+            key: crate::array_storage::ArraySlot::new(bucket.key.inline_key().clone()),
+            val: bucket.val.copy_inline(),
+        }));
         out
     }
 }
@@ -893,40 +868,16 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Release the prefix that cannot run destructors or enqueue roots. Check
-/// each count immediately before consuming it, including repeated aliases.
+/// Stack frames can contain repeated aliases followed by the final owner.
+/// Give the whole live prefix one unwind guard. Each owner then needs just
+/// its ordinary decrement, without a separate refcount probe and restart
+/// when a slot needs destruction or a GC notification.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
-    // Only skip complete groups. The forward walk clears any partial group
-    // along with the live slots, without a second backwards tag scan.
     let live = match slots {
         [prefix @ .., Zval::Undef] => skip_undef_groups(prefix),
         _ => slots,
     };
-    for (index, slot) in live.iter_mut().enumerate() {
-        match slot {
-            Zval::Str(text) if text.counted().is_none() || text.rc_count() > 1 => {
-                drop(take_slot_owner!(slot, text));
-            }
-            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                drop(take_slot_owner!(slot, array));
-            }
-            Zval::Obj(object) if object.is_buffered_and_shared() => {
-                take_slot_owner!(slot, object).drop_borrow();
-            }
-            _ if scalar_slot(slot) => {
-                // SAFETY: a scalar has no owner to release.
-                unsafe { ptr::write(slot, Zval::Undef) };
-            }
-            _ => return reset_stack_owners(&mut live[index..]),
-        }
-    }
-}
-
-/// Establish the unwind guard at the first potentially final release or
-/// GC notification. The entire suffix still owns its original values.
-#[inline(never)]
-fn reset_stack_owners(live: &mut [Zval]) {
     reset_slot_owners::<true>(live, |_, _| {});
 }
 
@@ -983,14 +934,14 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
             drop(take_slot_owner!(slot, text));
             continue;
         }
-        if scalar_slot(slot) {
-            if ON_STACK {
-                // SAFETY: this slot carries no count or other owned resource.
-                unsafe { ptr::write(slot, Zval::Undef) };
-            }
-            continue;
-        }
         match slot {
+            Zval::Undef => {}
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                if ON_STACK {
+                    // SAFETY: this slot carries no count or other owned resource.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
+            }
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
                 let owner = take_slot_owner!(slot, object);
@@ -1002,8 +953,11 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
                 }
             }
             Zval::Ref(reference) => {
-                before_ref(index, reference);
-                drop(take_slot_owner!(slot, reference));
+                // Keep the current owner live across the source check, but
+                // clear its slot even if the check itself unwinds.
+                let owner = take_slot_owner!(slot, reference);
+                before_ref(index, &owner);
+                drop(owner);
             }
             _ => drop_rare_slot(std::mem::take(slot)),
         }
@@ -1367,6 +1321,58 @@ mod tests {
             drop(buckets);
             assert!(keys.iter().all(|key| key.rc_count() == 1));
         }
+    }
+
+    #[test]
+    fn owning_bucket_copy_releases_the_partial_bucket_and_completed_prefix() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::zval::ZStr;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"repeated");
+        let mut buckets = KernelVec::with_capacity(5);
+        for _ in 0..5 {
+            buckets.push(Bucket {
+                key: ArraySlot::new(Key::Str(text.clone())),
+                val: ArraySlot::new(Zval::Str(text.clone())),
+            });
+        }
+        let copy = buckets.clone_hash_no_refs_memcpy(6);
+        assert_eq!(text.rc_count(), 21);
+        drop(copy);
+        // Force failure after retaining the last key. The read holds the
+        // slot version without introducing a separate PHP string owner.
+        let read = buckets[4].val.read();
+        let result = catch_unwind(AssertUnwindSafe(|| buckets.clone_hash_no_refs_memcpy(6)));
+        assert!(result.is_err());
+        assert_eq!(text.rc_count(), 11);
+        drop(read);
+        drop(buckets);
+        assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn slot_cleanup_clears_current_reference_and_suffix_on_unwind() {
+        use crate::zval::{ZRef, ZStr};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"held");
+        let reference = ZRef::new(Zval::Long(3));
+        let mut slots = [
+            Zval::Str(text.clone()),
+            Zval::Ref(reference.clone()),
+            Zval::Str(text.clone()),
+        ];
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            reset_slot_owners::<true>(&mut slots, |_, _| panic!("source check"));
+        }));
+        assert!(result.is_err());
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(reference.refcount(), 1);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

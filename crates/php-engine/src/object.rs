@@ -929,14 +929,14 @@ impl Drop for ZObject {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = self.release_contents(0);
+            let defer_dtor = self.track_destructors(Self::release_properties);
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
             }
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            self.release_contents(0);
+            self.release_properties();
         }
     }
 }
@@ -974,35 +974,42 @@ impl ZObject {
                 if first == props.len() {
                     std::mem::take(props).discard_cleared();
                     guard.recycle_handle(self.handle, false);
-                } else {
-                    drop(guard);
-                    let defer = self.release_contents(first);
-                    if let Ok(mut s) = store.try_borrow_mut() {
-                        s.release_handle(self, defer);
-                    }
+                    return true;
+                }
+
+                // The root and dynamic table are already gone. Only the
+                // remaining declared slots can enqueue a destructor. End
+                // the store borrow before releasing the first such owner.
+                drop(guard);
+                let defer = self.track_destructors(|object| {
+                    object.release_final_slots(first);
+                });
+                if let Ok(mut s) = store.try_borrow_mut() {
+                    s.release_handle(self, defer);
                 }
                 true
             })
             .unwrap_or(false)
     }
 
-    fn release_contents(&mut self, first: usize) -> bool {
+    #[inline]
+    fn track_destructors(&mut self, mut release: impl FnMut(&mut Self)) -> bool {
         // Nested destruction must precede reuse of this handle. Observe
         // the queue itself across the release with one TLS lookup. Do not
         // hold a RefCell borrow while dropping values or notifying weak maps.
         if let Ok(defer) = DTOR_QUEUE.try_with(|queue| {
             let before = queue.borrow().len();
-            self.release_properties(first);
+            release(self);
             queue.borrow().len() > before
         }) {
             return defer;
         }
         // Class statics can outlive the destructor queue.
-        self.release_properties(first);
+        release(self);
         false
     }
 
-    fn release_properties(&mut self, first: usize) {
+    fn release_properties(&mut self) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
@@ -1023,24 +1030,35 @@ impl ZObject {
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
-        let props = std::mem::take(self.props.get_mut());
-        self.release_declared_properties(props, first);
+        self.release_final_slots(0);
         let extra = self.extra.get_mut();
         if !matches!(*extra, Extra::None) {
             drop(std::mem::replace(extra, Extra::None));
         }
     }
 
-    /// The table must be detached before checking which other objects
-    /// still own a typed source. This also applies to cycle collection,
-    /// where the object itself is still alive under a collector hold.
-    pub(crate) fn release_declared_properties(&self, mut props: ObjectProps, first: usize) {
-        crate::kernel::vec::reset_slot_owners::<false>(&mut props[first..], |offset, reference| {
-            if let Some(info) = self.ce.slots.get(first + offset) {
+    /// Final strong release has already made this object impossible to
+    /// upgrade. Retire the suffix in place, including during a typed-source
+    /// search. The collector instead detaches the table while it holds the
+    /// object alive.
+    #[inline]
+    fn release_final_slots(&mut self, first: usize) {
+        let props = self.props.get_mut();
+        Self::release_slot_owners(&self.ce, &mut props[first..], first);
+        std::mem::take(props).discard_cleared();
+    }
+
+    pub(crate) fn release_declared_properties(&self, mut props: ObjectProps) {
+        Self::release_slot_owners(&self.ce, &mut props, 0);
+        props.discard_cleared();
+    }
+
+    fn release_slot_owners(ce: &ClassEntry, slots: &mut [Zval], first: usize) {
+        crate::kernel::vec::reset_slot_owners::<false>(slots, |offset, reference| {
+            if let Some(info) = ce.slots.get(first + offset) {
                 release_property_source(reference, info);
             }
         });
-        props.discard_cleared();
     }
 }
 
