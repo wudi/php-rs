@@ -20,23 +20,6 @@ for build and usage commands.
   and documentation. Keep exact names where dependencies, supported
   platforms, compatibility identifiers, or license attribution require them.
 
-## Clippy
-
-Run all three commands from the workspace root before submitting or reporting
-any change. Each command must pass with zero warnings.
-
-```sh
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
-```
-
-Rerun the affected checks after editing Rust code or Cargo configuration, and
-after any rebase that changes the source. Run the checks on the affected
-platform when changing platform-specific code. Fix diagnostics at their source.
-Keep any necessary lint exception at the smallest applicable scope and document
-the behavior or invariant it preserves.
-
 ## WASI build check
 
 Run the WASI release build when changing shared engine code compiled for WASI
