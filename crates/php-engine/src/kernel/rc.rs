@@ -7,7 +7,8 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
 use super::heap::{
-    BIN_SIZES, LARGE_BIN, alloc_bytes, alloc_storage_from, free_bytes, size_to_bin, slab_accounting,
+    BIN_SIZES, LARGE_BIN, alloc_storage_from, alloc_tail_bytes, free_bytes, size_to_bin,
+    slab_accounting,
 };
 use crate::mem::HeapAccounting;
 
@@ -231,21 +232,106 @@ impl<T> Drop for TailRefMut<'_, T> {
     }
 }
 
-impl<H, T> FlexRc<H, T> {
-    /// # Safety
-    /// The builder must keep the cell inside H for its entire lifetime,
-    /// including on unwind. H must never move it out through shared access
-    /// or during Drop. A general safe closure could let the cell escape.
+/// Unpublished tail. Keep the initialized prefix local to the copy loop,
+/// independent of the cell's borrow state and eventual published length.
+struct TailInitGuard<T> {
+    ptr: NonNull<T>,
+    init: usize,
+}
+
+impl<T> Drop for TailInitGuard<T> {
+    fn drop(&mut self) {
+        // SAFETY: each write advances init only after transferring ownership.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.init)) };
+    }
+}
+
+impl<T> TailInitGuard<T> {
     #[inline(always)]
-    unsafe fn try_new_cyclic_with_tail<E>(
-        len: usize,
-        mut init: impl FnMut(usize) -> Result<T, E>,
-        build_header: impl FnOnce(TailCell<T>, FlexWeak<H, T>) -> H,
-    ) -> Result<Self, E> {
+    fn into_cell(self) -> TailCell<T> {
+        let slots = TailCell {
+            ptr: self.ptr,
+            len: Cell::new(self.init as u32),
+            borrow: Cell::new(0),
+            _invariant: PhantomData,
+        };
+        std::mem::forget(self);
+        slots
+    }
+}
+
+/// The implicit weak protects both the charge and the storage even if a
+/// header builder publishes its registration and then unwinds.
+struct TailAllocation<H, T> {
+    implicit: FlexWeak<H, T>,
+    epoch: u32,
+}
+
+impl<H, T> Drop for TailAllocation<H, T> {
+    fn drop(&mut self) {
+        if self.epoch != 0 {
+            // SAFETY: the implicit weak still owns the initialized prefix.
+            unsafe { release_tail_charge(self.implicit.ptr, self.epoch) };
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn release_tail_charge<H, T>(ptr: NonNull<FlexRcInner<H, T>>, epoch: u32) {
+    // SAFETY: only small slab slots have a nonzero epoch. The original
+    // capacity survives detaching or retiring the live property table.
+    let cap = unsafe { (*ptr.as_ptr()).tail_cap };
+    let bin = size_to_bin(total_bytes::<H, T>(cap)).expect("charged slab tail");
+    let heap = unsafe { slab_accounting(&ptr, bin) }.expect("slab accounting");
+    heap.note_tracked_buffer_free_on(u64::from(epoch), 0, cap as usize * size_of::<T>(), false);
+}
+
+/// A nonzero ticket is installed only alongside a pinned object tail.
+#[derive(Default)]
+pub(crate) struct ObjectTailEpoch(u32);
+
+impl crate::object::ZObject {
+    #[inline(always)]
+    pub(crate) fn release_tail_charge(&mut self) {
+        let epoch = std::mem::take(&mut self.tail_epoch.0);
+        if epoch != 0 {
+            type Object = crate::object::ZObject;
+            type Value = crate::zval::Zval;
+            // SAFETY: the tail pointer retains the provenance of the whole
+            // allocation. Access only the counted prefix, disjoint from the
+            // header being dropped. No charged tail can move out of its owner.
+            unsafe {
+                let ptr = self
+                    .props
+                    .ptr
+                    .byte_sub(tail_offset::<Object, Value>())
+                    .cast::<RcInner<Object>>();
+                release_tail_charge(ptr, epoch);
+            }
+        }
+    }
+}
+
+/// Field order retires the prefix before returning the charge and weak
+/// counts. No handle can upgrade until finish has written the entire header.
+pub(crate) struct TailSlot<H, T> {
+    values: TailInitGuard<T>,
+    allocation: TailAllocation<H, T>,
+    registration: FlexWeak<H, T>,
+}
+
+impl<H, T> TailSlot<H, T> {
+    #[inline(always)]
+    fn reserve(len: usize, charge: bool) -> Self {
         assert!(align_of::<FlexRcInner<H, T>>() <= 8 && align_of::<T>() <= 8);
         let cap = u32::try_from(len).expect("tail length overflow");
         let bytes = total_bytes::<H, T>(cap);
-        let (raw, _, _) = unsafe { alloc_bytes(bytes) };
+        let charge_bytes = if charge && len >= 3 {
+            bytes - tail_offset::<H, T>()
+        } else {
+            0
+        };
+        let (raw, epoch) = unsafe { alloc_tail_bytes(bytes, charge_bytes) };
         let ptr = raw.cast::<FlexRcInner<H, T>>();
         // SAFETY: derive both regions from the original allocation before
         // creating any references. Neither region overlaps the other.
@@ -259,47 +345,74 @@ impl<H, T> FlexRc<H, T> {
             ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(2));
             ptr::addr_of_mut!((*ptr.as_ptr()).tail_cap).write(cap);
         }
-        let implicit = FlexWeak {
-            ptr,
-            _marker: PhantomData,
-        };
-        let registration = FlexWeak {
-            ptr,
-            _marker: PhantomData,
+        let slot = Self {
+            values: TailInitGuard { ptr: tail, init: 0 },
+            allocation: TailAllocation {
+                implicit: FlexWeak {
+                    ptr,
+                    _marker: PhantomData,
+                },
+                epoch,
+            },
+            registration: FlexWeak {
+                ptr,
+                _marker: PhantomData,
+            },
         };
         #[cfg(test)]
-        crate::mem::SlabObservation::new(bytes, false).attach(implicit.as_ptr() as usize);
+        crate::mem::SlabObservation::new(bytes, false).attach(slot.registration.as_ptr() as usize);
+        slot
+    }
 
-        // The cell itself is the initialization guard. Both weak counts
-        // outlive it on error, and the implicit one guards header unwind.
-        let slots = TailCell {
-            ptr: tail,
-            len: Cell::new(0),
-            borrow: Cell::new(0),
-            _invariant: PhantomData,
-        };
-        for i in 0..len {
-            let value = init(i)?;
-            // SAFETY: i is the next uninitialized slot within capacity.
-            unsafe { tail.as_ptr().add(i).write(value) };
-            slots.len.set((i + 1) as u32);
-        }
-        drop(init);
-        let header = build_header(slots, registration);
+    /// # Safety
+    /// The builder must confine the cell and charge to the pinned header,
+    /// including on unwind. A general safe closure could let the cell escape.
+    #[inline(always)]
+    unsafe fn publish(
+        self,
+        build: impl FnOnce(TailCell<T>, FlexWeak<H, T>, u32) -> H,
+    ) -> FlexRc<H, T> {
+        let Self {
+            values,
+            allocation,
+            registration,
+        } = self;
+        let ptr = allocation.implicit.ptr;
+        let header = build(values.into_cell(), registration, allocation.epoch);
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).header).write(header);
             (*ptr.as_ptr()).strong.set(1);
         }
-        std::mem::forget(implicit);
-        Ok(Self {
+        std::mem::forget(allocation);
+        FlexRc {
             ptr,
             _marker: PhantomData,
-        })
+        }
+    }
+}
+
+#[cfg(test)]
+impl<H, T> FlexRc<H, T> {
+    /// # Safety
+    /// Same cell confinement contract as TailSlot::publish.
+    unsafe fn try_new_cyclic_with_tail<E>(
+        len: usize,
+        mut init: impl FnMut(usize) -> Result<T, E>,
+        build_header: impl FnOnce(TailCell<T>, FlexWeak<H, T>) -> H,
+    ) -> Result<Self, E> {
+        let mut slot = TailSlot::<H, T>::reserve(len, false);
+        for i in 0..len {
+            let value = init(i)?;
+            // SAFETY: i is the next uninitialized slot within capacity.
+            unsafe { slot.values.ptr.as_ptr().add(i).write(value) };
+            slot.values.init = i + 1;
+        }
+        drop(init);
+        Ok(unsafe { slot.publish(|props, weak, _| build_header(props, weak)) })
     }
 
     /// # Safety
     /// Same cell confinement contract as try_new_cyclic_with_tail.
-    #[inline(always)]
     unsafe fn new_cyclic_with_tail(
         len: usize,
         mut init: impl FnMut(usize) -> T,
@@ -319,28 +432,66 @@ impl<H, T> FlexRc<H, T> {
     }
 }
 
-impl FlexRc<crate::object::ZObject, crate::zval::Zval> {
+pub(crate) type ObjectTailSlot = TailSlot<crate::object::ZObject, crate::zval::Zval>;
+
+impl ObjectTailSlot {
     #[inline(always)]
-    pub(crate) fn new_object(
-        mut values: impl ExactSizeIterator<Item = crate::zval::Zval>,
-        build: impl FnOnce(
-            FlexWeak<crate::object::ZObject, crate::zval::Zval>,
-        ) -> crate::object::ZObject,
-    ) -> Self {
-        // SAFETY: the caller only sees the weak owner and supplies a
-        // header with empty slots. Install the cell here, where it cannot
-        // escape. ZObject has no interior access to move props out, its
-        // destructor retires them in place, and nonempty tails are pinned.
+    pub(crate) fn repeat(len: usize, value: crate::zval::Zval) -> Self {
+        use crate::zval::Zval;
+        assert!(matches!(value, Zval::Undef | Zval::Null));
+        let mut slot = Self::reserve(len, true);
+        let tail = slot.values.ptr.as_ptr();
+        for i in 0..len {
+            // SAFETY: these two variants own no resources. The loop cannot
+            // unwind and each destination lies within the reserved tail.
+            unsafe { tail.add(i).write(ptr::read(&value)) };
+        }
+        slot.values.init = len;
+        slot
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_slice<S>(values: &[S], copy: impl Fn(&S) -> crate::zval::Zval) -> Self {
+        let mut slot = Self::reserve(values.len(), true);
+        let tail = slot.values.ptr.as_ptr();
+        for (i, source) in values.iter().enumerate() {
+            let value = copy(source);
+            // SAFETY: the slice length is the allocation capacity.
+            unsafe { tail.add(i).write(value) };
+            slot.values.init = i + 1;
+        }
+        slot
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_iter(values: impl ExactSizeIterator<Item = crate::zval::Zval>) -> Self {
+        let len = values.len();
+        let mut slot = Self::reserve(len, true);
+        let tail = slot.values.ptr.as_ptr();
+        // ExactSizeIterator is safe to implement. Bound writes even if an
+        // iterator misreports its size, then reject a short prefix once.
+        for (i, value) in values.take(len).enumerate() {
+            unsafe { tail.add(i).write(value) };
+            slot.values.init = i + 1;
+        }
+        assert_eq!(slot.values.init, len, "short property iterator");
+        slot
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(
+        self,
+        build: impl FnOnce(KernelWeak<crate::object::ZObject>) -> crate::object::ZObject,
+    ) -> KernelRc<crate::object::ZObject> {
+        // SAFETY: the caller sees only the weak owner. Install the cell
+        // and its ticket here, where neither can escape the pinned header.
         unsafe {
-            Self::new_cyclic_with_tail(
-                values.len(),
-                move |_| values.next().expect("short property iterator"),
-                |props, weak| {
-                    let mut header = build(weak);
-                    header.props = props;
-                    header
-                },
-            )
+            self.publish(|props, weak, epoch| {
+                let mut header = build(weak);
+                header.props = props;
+                header.tail_epoch = ObjectTailEpoch(epoch);
+                header
+            })
         }
     }
 }
@@ -938,6 +1089,35 @@ mod tests {
         }));
         assert!(failed.is_err());
         assert_eq!(drops.get(), 7);
+    }
+
+    #[test]
+    fn object_tail_unwind_releases_copied_owners_and_charge() {
+        use crate::zval::{ZStr, Zval};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"owned property");
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        // Bypass the test harness panic hook, whose captured diagnostics
+        // would otherwise be counted as live allocations after the unwind.
+        let fail = || std::panic::resume_unwind(Box::new(()));
+        for fail_at in [2, 4] {
+            let failed = catch_unwind(AssertUnwindSafe(|| {
+                let slot = ObjectTailSlot::from_slice(&[0, 1, 2, 3], |&i| {
+                    if i == fail_at {
+                        fail();
+                    }
+                    Zval::Str(text.clone())
+                });
+                slot.finish(|_| fail());
+            }));
+            assert!(failed.is_err());
+            drop(failed);
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(crate::mem::usage_now(), before);
+        }
     }
 
     #[test]

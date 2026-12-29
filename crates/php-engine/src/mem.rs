@@ -242,6 +242,17 @@ impl HeapAccounting {
         ep
     }
 
+    /// Object headers have four bytes for the request ticket. Never truncate
+    /// a later epoch into an earlier request's live ticket.
+    #[inline(always)]
+    pub(crate) fn charge_object_tail(&self, bytes: usize) -> u32 {
+        let epoch = u32::try_from(self.active_epoch()).unwrap_or(0);
+        if epoch != 0 {
+            self.note_alloc_fast(bytes, false, 0);
+        }
+        epoch
+    }
+
     #[inline(always)]
     pub(crate) fn note_buffer_free_on(
         &self,
@@ -907,6 +918,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn object_tail_charge_ends_at_last_strong_even_after_gc_detaches_slots() {
+        use crate::class::ClassEntry;
+        use crate::object::{Extra, ZObj};
+        use crate::zval::Zval;
+
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "charged".into()));
+        calibrate();
+        for count in [2, 3, 27, 40, 4096] {
+            let object =
+                ZObj::new_exact_iter(ce.clone(), (0..count).map(|_| Zval::Null), Extra::None);
+            let weak = object.downgrade();
+            drop(object.props.take_all());
+            let before = usage_now();
+            drop(object);
+            // The observation of physical storage lasts until the last weak.
+            // Only small-bin tables beyond two slots carry a separate charge.
+            let expected = if matches!(count, 2 | 4096) {
+                0
+            } else {
+                charged(count * size_of::<Zval>(), false)
+            };
+            assert_eq!(before - usage_now(), expected, "count={count}");
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn object_tail_ticket_never_truncates_the_request_epoch() {
+        let heap = init_heap_accounting();
+        heap.epoch.set(u64::from(u32::MAX) + 2);
+        let before = heap.snapshot().values;
+        assert_eq!(heap.charge_object_tail(48), 0);
+        assert_eq!(heap.snapshot().values, before);
     }
 
     #[test]

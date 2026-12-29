@@ -175,12 +175,14 @@ impl RequestHeap {
         // not include the chunk header. Retain the allocation's provenance
         // for the independent header lookup in packed_slab_accounting.
         raw.expose_provenance();
-        unsafe {
-            (raw as *mut ChunkHeader).write(ChunkHeader {
-                heap: self as *mut RequestHeap,
-                accounting: crate::mem::with_heap(|local| local as *const _),
-            });
-        }
+        // Keep the original UnsafeCell pointer. A pointer derived from this
+        // refill's &mut self would be invalidated by later bin accesses.
+        let header = crate::mem::with_heap(|local| ChunkHeader {
+            heap: local.slabs.0.get(),
+            accounting: local,
+        });
+        debug_assert!(ptr::eq(header.heap, self));
+        unsafe { raw.cast::<ChunkHeader>().write(header) };
         // The first 2 MiB chunk corresponds to the initial PHP heap allocation;
         // subsequent chunks charge the request heap model.
         let charge = if self.chunks.is_empty() {
@@ -432,6 +434,24 @@ pub(super) unsafe fn alloc_storage_from<const CHARGE: bool>(
 #[inline(always)]
 pub(crate) unsafe fn alloc_bytes(size: usize) -> (NonNull<u8>, u8, usize) {
     unsafe { alloc_storage::<true>(size) }
+}
+
+/// Charge small object property tables using the same accounting lookup
+/// as the slab allocation. Large storage already carries its entire charge.
+#[inline(always)]
+pub(super) unsafe fn alloc_tail_bytes(size: usize, charge_bytes: usize) -> (NonNull<u8>, u32) {
+    if let Some(bin) = size_to_bin(size) {
+        return crate::mem::with_heap(|local| {
+            let ptr = local.slabs.alloc_bin::<true>(bin as usize);
+            let epoch = if charge_bytes == 0 {
+                0
+            } else {
+                local.charge_object_tail(charge_bytes)
+            };
+            (ptr, epoch)
+        });
+    }
+    (unsafe { alloc_large(size, true) }.0, 0)
 }
 
 #[cold]

@@ -4878,7 +4878,7 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
         }
     }
     let n = entries.len();
-    let mut p = (o.pos.get() as usize).min(n);
+    let mut p = (o.pos() as usize).min(n);
     match op {
         b'r' => p = 0,
         b'e' => p = n.saturating_sub(1),
@@ -4901,7 +4901,7 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
             p = np as usize;
         }
     }
-    o.pos.set(p as u32);
+    o.set_pos(p as u32);
     let entry = entries.get(p);
     match op {
         b'k' => entry

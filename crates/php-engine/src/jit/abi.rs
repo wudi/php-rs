@@ -6181,14 +6181,57 @@ fn initializer_accepts(arg: &Zval, expected: u8) -> bool {
     expected == 0 || expected == kind
 }
 
+/// Keep the argument extent constant through validation and tail allocation.
+/// Only the live prefix of the plan describes property assignments.
+#[inline(always)]
+fn initialized_object(
+    class: &crate::class::ClassEntry,
+    plan: &InitPropsPlan,
+    args: &[&Zval],
+    acquire: impl FnOnce() -> std::rc::Rc<crate::class::ClassEntry>,
+) -> Option<ZObj> {
+    let count = class.slots.len();
+    if args.len() == count {
+        match &plan.slots[..count] {
+            [0] => return ordered_object(plan, &args[..1], acquire),
+            [0, 1] => return ordered_object(plan, &args[..2], acquire),
+            [0, 1, 2] => return ordered_object(plan, &args[..3], acquire),
+            [0, 1, 2, 3] => return ordered_object(plan, &args[..4], acquire),
+            [0, 1, 2, 3, 4] => return ordered_object(plan, &args[..5], acquire),
+            [0, 1, 2, 3, 4, 5] => return ordered_object(plan, &args[..6], acquire),
+            [0, 1, 2, 3, 4, 5, 6] => return ordered_object(plan, &args[..7], acquire),
+            [0, 1, 2, 3, 4, 5, 6, 7] => return ordered_object(plan, &args[..8], acquire),
+            _ => {}
+        }
+    }
+    mapped_object(class, plan, args, acquire)
+}
+
+#[inline(always)]
+fn ordered_object(
+    plan: &InitPropsPlan,
+    args: &[&Zval],
+    acquire: impl FnOnce() -> std::rc::Rc<crate::class::ClassEntry>,
+) -> Option<ZObj> {
+    if !args
+        .iter()
+        .enumerate()
+        .all(|(i, arg)| initializer_accepts(arg, plan.kinds[i]))
+    {
+        return None;
+    }
+    Some(ZObj::new_with_root_from_ptrs(acquire(), args))
+}
+
 /// Validate even overwritten arguments before allocating. The iterator owns
 /// any defaults borrow and copies only the last writer of each slot.
-#[inline(always)]
-fn initialized_props<'a>(
-    class: &'a crate::class::ClassEntry,
+#[inline(never)]
+fn mapped_object(
+    class: &crate::class::ClassEntry,
     plan: &InitPropsPlan,
-    args: &'a [&'a Zval],
-) -> Option<impl ExactSizeIterator<Item = Zval> + 'a> {
+    args: &[&Zval],
+    acquire: impl FnOnce() -> std::rc::Rc<crate::class::ClassEntry>,
+) -> Option<ZObj> {
     use crate::class::DefaultKind;
     use crate::kernel::vec::clone_default_slot;
     const DEFAULT: u8 = u8::MAX;
@@ -6213,7 +6256,7 @@ fn initialized_props<'a>(
     } else {
         None
     };
-    Some((0..count).map(move |slot| {
+    let values = (0..count).map(move |slot| {
         let source = sources[slot];
         if source != DEFAULT {
             clone_default_slot(args[source as usize])
@@ -6224,7 +6267,12 @@ fn initialized_props<'a>(
         } else {
             Zval::Undef
         }
-    }))
+    });
+    Some(ZObj::new_with_root_from_iter(
+        acquire(),
+        values,
+        crate::object::Extra::None,
+    ))
 }
 
 /// Build the final property table directly for a proven positional initializer.
@@ -6250,17 +6298,13 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     let ptr = plan.ce_ptr as *const crate::class::ClassEntry;
     let class = unsafe { &*ptr };
     let _infallible = crate::mem::infallible();
-    let Some(props) = initialized_props(class, plan, args) else {
-        return 0;
-    };
     // Acquire the object's class owner only after the last fallible guard.
-    let ce = unsafe {
+    let Some(obj) = initialized_object(class, plan, args, || unsafe {
         std::rc::Rc::increment_strong_count(ptr);
         std::rc::Rc::from_raw(ptr)
+    }) else {
+        return 0;
     };
-    // Register the handle and buffer the GC root under one store lookup.
-    // On allocation overflow, skip rooting and bail back to the interpreter.
-    let obj = ZObj::new_with_root_from_iter(ce, props, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 0;
     }
@@ -7868,4 +7912,44 @@ fn object_tail_abi_is_direct_and_counted_at_zero() {
     assert_eq!(abi.zobj_rc_delta, 16);
     assert_eq!(abi.zobj_props_tail_off as usize, size_of::<ZObject>());
     assert_eq!(abi.zobj_props_borrow_off, abi.zobj_props_len_off + 4);
+}
+
+#[test]
+fn ordered_initializers_validate_before_acquiring_the_class() {
+    let mut vm = Vm::new();
+    let mut declarations = String::new();
+    for count in 1..=8 {
+        declarations.push_str(&format!("class Ordered{count} {{"));
+        for i in 0..count {
+            declarations.push_str(&format!("public $v{i};"));
+        }
+        declarations.push('}');
+    }
+    assert_eq!(vm.run_direct(&declarations), 0);
+    let text = ZStr::from_slice(b"ordered");
+    for count in 1..=8 {
+        let name = format!("Ordered{count}");
+        let ce = vm.find_class(name.as_bytes()).unwrap();
+        let plan = InitPropsPlan {
+            ce_ptr: std::rc::Rc::as_ptr(&ce) as usize,
+            arity: count as u8,
+            slots: [0, 1, 2, 3, 4, 5, 6, 7],
+            kinds: [4; 8],
+        };
+        let value = Zval::Str(text.clone());
+        let mut args = vec![&value; count];
+        let object = initialized_object(&ce, &plan, &args, || ce.clone()).unwrap();
+        assert_eq!(object.props.len(), count);
+        assert!(
+            object
+                .props
+                .borrow()
+                .iter()
+                .all(|slot| matches!(slot, Zval::Str(s) if ZStr::ptr_eq(s, &text)))
+        );
+        drop(object);
+        args[count - 1] = &Zval::Null;
+        assert!(initialized_object(&ce, &plan, &args, || panic!("invalid argument")).is_none());
+        assert_eq!(text.rc_count(), 2);
+    }
 }

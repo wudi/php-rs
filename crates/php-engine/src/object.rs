@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
 use crate::class::{ClassEntry, DefaultKind, PropInfoRef};
-use crate::kernel::rc::{FlexRc, FlexWeak, TailCell, TailRef};
+use crate::kernel::rc::{FlexRc, FlexWeak, ObjectTailEpoch, ObjectTailSlot, TailCell, TailRef};
 use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
@@ -254,6 +254,8 @@ impl Default for WeakZObj {
 /// objects fit in a smaller slab bin and skip empty `Vec` drops.
 #[derive(Default)]
 pub struct ObjectCold {
+    /// The property table's internal pointer for reset/next/prev.
+    pub pos: u32,
     /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
     pub guards: Vec<(ZStr, u8)>,
     /// property-table order after a sort reordered it (`array_sort` moves
@@ -261,6 +263,20 @@ pub struct ObjectCold {
     pub prop_order: Option<Vec<Key>>,
     /// Per-slot flags (`SLOT_*`) for declared properties with index >= 8.
     pub slot_flags_overflow: Vec<u8>,
+}
+
+/// Reevaluation can install an owning value even in a scalar declaration.
+#[inline(always)]
+fn copy_scalar_default(value: &Zval) -> Zval {
+    match value {
+        Zval::Undef
+        | Zval::Null
+        | Zval::Bool(_)
+        | Zval::Long(_)
+        | Zval::Double(_)
+        | Zval::Str(_) => clone_slot(value),
+        _ => copy_other_property::<false>(value),
+    }
 }
 
 /// Scalars occupy a contiguous tag range. Copy those slots directly and
@@ -334,8 +350,8 @@ pub struct ZObject {
     pub extra: RefCell<Extra>,
     /// rarely used magic-method recursion guards, sort order, and overflow slot flags
     pub cold: RefCell<Option<Box<ObjectCold>>>,
-    /// the object's property table's `nInternalPointer` (reset/next/prev)
-    pub pos: Cell<u32>,
+    /// Logical property storage retires with the last strong owner.
+    pub(crate) tail_epoch: ObjectTailEpoch,
     /// Transient dense GC node index during cycle collection (`u32::MAX` = unvisited).
     pub(crate) gc_mark: Cell<u32>,
 }
@@ -353,6 +369,17 @@ const _: () = {
 };
 
 impl ZObject {
+    pub fn pos(&self) -> u32 {
+        self.cold.borrow().as_ref().map_or(0, |cold| cold.pos)
+    }
+
+    pub fn set_pos(&self, pos: u32) {
+        let mut cold = self.cold.borrow_mut();
+        if pos != 0 || cold.is_some() {
+            cold.get_or_insert_with(Default::default).pos = pos;
+        }
+    }
+
     #[inline(always)]
     pub fn slot_flag(&self, slot: usize) -> u8 {
         if slot < 8 {
@@ -1017,6 +1044,7 @@ fn bump_closure_drop_epoch() {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        self.release_tail_charge();
         if matches!(*self.extra.get_mut(), Extra::Closure(_)) {
             bump_closure_drop_epoch();
         }
@@ -1165,7 +1193,12 @@ impl ZObj {
 
     #[inline]
     pub(crate) fn new_empty(ce: Rc<ClassEntry>, extra: Extra) -> ZObj {
-        Self::allocate_with(ce, std::iter::empty(), || extra, Self::register_handle)
+        Self::allocate_with(
+            ce,
+            ObjectTailSlot::repeat(0, Zval::Undef),
+            || extra,
+            Self::register_handle,
+        )
     }
 
     #[inline]
@@ -1176,7 +1209,7 @@ impl ZObj {
     ) -> ZObj {
         Self::allocate_with(
             ce,
-            values.inspect(Self::mark_shared_source),
+            ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source)),
             || extra,
             Self::register_handle,
         )
@@ -1189,7 +1222,8 @@ impl ZObj {
         values: impl std::ops::Deref<Target = [Zval]>,
         extra: Extra,
     ) -> ZObj {
-        let slots = (0..values.len()).map(move |i| copy_property::<false>(&values[i]));
+        let slots = ObjectTailSlot::from_slice(&values, copy_property::<false>);
+        drop(values);
         Self::allocate_with(ce, slots, || extra, Self::register_handle)
     }
 
@@ -1199,7 +1233,12 @@ impl ZObj {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     pub(crate) fn new_unregistered_for_probe(ce: Rc<ClassEntry>, props: Vec<Zval>) -> ZObj {
-        let obj = Self::allocate_with(ce, props.into_iter(), || Extra::None, |_| 0);
+        let obj = Self::allocate_with(
+            ce,
+            ObjectTailSlot::from_iter(props.into_iter()),
+            || Extra::None,
+            |_| 0,
+        );
         obj.set_flag(oflags::FREE_CALLED | oflags::HANDLE_RELEASED | oflags::DESTRUCTOR_CALLED);
         obj
     }
@@ -1213,8 +1252,6 @@ impl ZObj {
         Self::new_with_root_from_iter(ce, [v0, v1].into_iter(), Extra::None)
     }
 
-    /// The handle borrow ends before publishing the root. Overflow can
-    /// take an additional owner only after the root borrow ends.
     #[cfg(any(
         test,
         all(
@@ -1228,10 +1265,35 @@ impl ZObj {
         values: impl ExactSizeIterator<Item = Zval>,
         extra: Extra,
     ) -> ZObj {
+        let slots = ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source));
+        Self::finish_with_root(ce, slots, extra)
+    }
+
+    /// The initializer has already rejected references and nonscalar owners.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn new_with_root_from_ptrs(ce: Rc<ClassEntry>, args: &[&Zval]) -> ZObj {
+        let slots = ObjectTailSlot::from_slice(args, |arg| clone_default_slot(arg));
+        Self::finish_with_root(ce, slots, Extra::None)
+    }
+
+    /// The handle borrow ends before publishing the root. Overflow can
+    /// take an additional owner only after the root borrow ends.
+    #[cfg(any(
+        test,
+        all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
         STORE.with(|state| {
             let obj = Self::allocate_with(
                 ce,
-                values.inspect(Self::mark_shared_source),
+                slots,
                 || extra,
                 |weak| state.handles.borrow_mut().insert_handle(Some(weak)),
             );
@@ -1253,7 +1315,8 @@ impl ZObj {
 
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
         let props = self.props.borrow();
-        let slots = (0..props.len()).map(move |i| copy_property::<true>(&props[i]));
+        let slots = ObjectTailSlot::from_slice(&props, copy_property::<true>);
+        drop(props);
         Self::allocate_with(self.ce.clone(), slots, || extra, Self::register_handle)
     }
 
@@ -1267,8 +1330,8 @@ impl ZObj {
         Self::from_defaults_with(ce, || Extra::None)
     }
 
-    /// Populate the tail before invoking native creation. The iterator owns
-    /// the defaults borrow and releases it before any callback or store access.
+    /// Release the defaults borrow before moving the class into the header
+    /// and invoking native creation or handle registration.
     #[inline]
     pub(crate) fn from_defaults_with(ce: Rc<ClassEntry>, create: impl FnOnce() -> Extra) -> ZObj {
         let kind = if ce.defaults_ready.get() {
@@ -1276,31 +1339,17 @@ impl ZObj {
         } else {
             DefaultKind::General
         };
-        let slots = 0..ce.slots.len();
-        match kind {
-            DefaultKind::Undef => Self::allocate_with(
-                ce,
-                slots.map(|_| Zval::Undef),
-                create,
-                Self::register_handle,
-            ),
-            DefaultKind::Null => {
-                Self::allocate_with(ce, slots.map(|_| Zval::Null), create, Self::register_handle)
+        let slots = match kind {
+            DefaultKind::Undef => ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef),
+            DefaultKind::Null => ObjectTailSlot::repeat(ce.slots.len(), Zval::Null),
+            DefaultKind::Scalar => {
+                ObjectTailSlot::from_slice(&ce.defaults.borrow(), copy_scalar_default)
             }
-            DefaultKind::Scalar | DefaultKind::General => {
-                let values = ce.defaults.borrow();
-                let slots = (0..values.len()).map(move |i| {
-                    let value = &values[i];
-                    if kind == DefaultKind::Scalar {
-                        // Reevaluation can install an owning value in a scalar table.
-                        clone_default_slot(value)
-                    } else {
-                        copy_property::<false>(value)
-                    }
-                });
-                Self::allocate_with(ce.clone(), slots, create, Self::register_handle)
+            DefaultKind::General => {
+                ObjectTailSlot::from_slice(&ce.defaults.borrow(), copy_property::<false>)
             }
-        }
+        };
+        Self::allocate_with(ce, slots, create, Self::register_handle)
     }
 
     #[inline(never)]
@@ -1311,11 +1360,11 @@ impl ZObj {
     #[inline(always)]
     fn allocate_with(
         ce: Rc<ClassEntry>,
-        values: impl ExactSizeIterator<Item = Zval>,
+        slots: ObjectTailSlot,
         create: impl FnOnce() -> Extra,
         register: impl FnOnce(FlexWeak<ZObject, Zval>) -> u32,
     ) -> ZObj {
-        let obj = FlexRc::new_object(values, |weak| {
+        let obj = slots.finish(|weak| {
             let extra = create();
             let handle = register(weak);
             ZObject {
@@ -1327,7 +1376,7 @@ impl ZObj {
                 extra: RefCell::new(extra),
                 slot_flags_inline: Cell::new(0),
                 cold: RefCell::new(None),
-                pos: Cell::new(0),
+                tail_epoch: ObjectTailEpoch::default(),
                 gc_idx: Cell::new(0),
                 gc_mark: Cell::new(u32::MAX),
             }
@@ -1925,7 +1974,7 @@ mod tests {
             let object = ZObj::allocate_with(
                 bare_object().ce.clone(),
                 // Model the original table before any copy marks its sources.
-                props.iter().map(clone_slot),
+                ObjectTailSlot::from_iter(props.iter().map(clone_slot)),
                 || Extra::None,
                 ZObj::register_handle,
             );
