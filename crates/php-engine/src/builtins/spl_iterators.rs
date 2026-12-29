@@ -1282,7 +1282,7 @@ fn append_next_iterator(vm: &mut Vm, d: &mut DitData) -> bool {
     d.inner_ce = None;
     d.inner_h = None;
     let arr = append_storage(d);
-    match arr.iter().nth(d.append_pos).map(|(_, v)| v.clone()) {
+    match arr.query_nth_value(d.append_pos, Zval::clone) {
         Some(it) => {
             // `inner.ce->get_iterator()` runs here
             if let Zval::Obj(o) = &it
@@ -1427,10 +1427,12 @@ fn append_get_iterator_index(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let (arr, pos) = with_dit(&o, |d| (append_storage(d), d.append_pos)).unwrap();
-    match arr.iter().nth(pos).map(|(k, _)| k.clone()) {
-        Some(k) => k.to_zval(),
-        None => Zval::Null,
+    if arr.used() == arr.len() {
+        return arr
+            .query_entry_at(pos, |key, _| key.to_zval())
+            .unwrap_or(Zval::Null);
     }
+    arr.keys().nth(pos).map_or(Zval::Null, |key| key.to_zval())
 }
 
 fn append_get_array_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -1802,16 +1804,27 @@ pub(crate) fn fe_precheck(vm: &mut Vm, o: &ZObj, by_ref: bool) -> bool {
 /// looked up on the inner iterator's class, bypassing visibility. Returns the
 /// object to bind as `$this`, the function, and whether it is `__call`.
 pub(crate) fn forward(o: &ZObj, name: &[u8]) -> Option<(ZObj, crate::func::FuncRef, bool)> {
-    let inner = if is_dit(o) {
-        with_dit(o, |d| inner_of(d)).flatten()?.0
-    } else if is_rii(o) {
-        let level = with_rii(o, |r| r.level).unwrap_or(0);
-        with_rii(o, |r| sub_at(r, level)).flatten()?
-    } else {
-        return None;
+    forward_impl(o, name, false)
+}
+
+pub(super) fn forward_lowercase(
+    o: &ZObj,
+    name: &[u8],
+) -> Option<(ZObj, crate::func::FuncRef, bool)> {
+    forward_impl(o, name, true)
+}
+
+fn forward_impl(
+    o: &ZObj,
+    name: &[u8],
+    lowercase: bool,
+) -> Option<(ZObj, crate::func::FuncRef, bool)> {
+    let inner = match with_dit(o, |d| d.inner.as_obj().cloned()) {
+        Some(inner) => inner?,
+        None => with_rii(o, |r| sub_at(r, r.level))??,
     };
     let lower;
-    let name = if name.iter().any(u8::is_ascii_uppercase) {
+    let name = if !lowercase && name.iter().any(u8::is_ascii_uppercase) {
         lower = name.to_ascii_lowercase();
         lower.as_slice()
     } else {
@@ -1821,7 +1834,7 @@ pub(crate) fn forward(o: &ZObj, name: &[u8]) -> Option<(ZObj, crate::func::FuncR
         return Some((inner, f, false));
     }
     if is_dit(&inner) || is_rii(&inner) {
-        return forward(&inner, name);
+        return forward_lowercase(&inner, name);
     }
     inner.ce().magic.call.clone().map(|f| (inner, f, true))
 }

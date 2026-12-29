@@ -309,19 +309,24 @@ fn escape_mask(options: i64, text: &ZStr) -> u8 {
 }
 
 #[inline]
-fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
+fn plain_ascii_word(word: u64) -> bool {
     // All ASCII escapes except '<', '>' and '\' are below '0'. Fold
     // the angle brackets together by setting bit 1. Any high bit or
     // subtraction borrow sends the whole word to the exact mask check.
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let low = word.wrapping_sub(u64::from_ne_bytes([b'0'; 8]));
+    let backslash = (word ^ u64::from_ne_bytes([b'\\'; 8])).wrapping_sub(ONES);
+    let angle = ((word | (2 * ONES)) ^ u64::from_ne_bytes([b'>'; 8])).wrapping_sub(ONES);
+    (word | low | backslash | angle) & (128 * ONES) == 0
+}
+
+#[inline]
+fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
     let mut skipped = 0;
     if bytes.len() >= 12 {
-        const ONES: u64 = u64::from_ne_bytes([1; 8]);
         for &chunk in bytes.as_chunks::<8>().0 {
             let word = u64::from_ne_bytes(chunk);
-            let low = word.wrapping_sub(u64::from_ne_bytes([b'0'; 8]));
-            let backslash = (word ^ u64::from_ne_bytes([b'\\'; 8])).wrapping_sub(ONES);
-            let angle = ((word | (2 * ONES)) ^ u64::from_ne_bytes([b'>'; 8])).wrapping_sub(ONES);
-            if (word | low | backslash | angle) & (128 * ONES) != 0 {
+            if !plain_ascii_word(word) {
                 break;
             }
             skipped += 8;
@@ -797,6 +802,23 @@ pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
     if enc.error_code != 0 { None } else { Some(buf) }
 }
 
+// Overlap is harmless for both the conservative check and copy.
+#[inline]
+fn copy_plain_short(dest: &mut [u8], text: &[u8]) -> bool {
+    if !(4..=8).contains(&text.len()) {
+        return false;
+    }
+    let left = *text.first_chunk::<4>().unwrap();
+    let right = *text.last_chunk::<4>().unwrap();
+    let word = u64::from(u32::from_ne_bytes(left)) | (u64::from(u32::from_ne_bytes(right)) << 32);
+    if !plain_ascii_word(word) {
+        return false;
+    }
+    *dest.first_chunk_mut().unwrap() = left;
+    *dest.last_chunk_mut().unwrap() = right;
+    true
+}
+
 /// Stage a string or flat array within the first smart_str allocation.
 /// A failed attempt has neither written to the real buffer nor visited PHP.
 /// Keep the last byte free because reaching capacity grows the buffer.
@@ -818,16 +840,19 @@ impl SmallJson {
     }
 
     #[inline]
-    fn quoted<const KEY: bool>(&mut self, text: &ZStr, options: i64) -> Result<(), ()> {
+    fn write_string<const KEY: bool>(&mut self, text: &ZStr, options: i64) -> Result<(), ()> {
         let end = self.len + text.len() + 2 + usize::from(KEY);
         let dest = self.bytes.get_mut(self.len..end).ok_or(())?;
-        let mask = escape_mask(options, text);
-        let ordinary = unescaped_prefix(text, mask);
-        if ordinary != text.len() {
-            return self.escaped(text, ordinary, mask, options, KEY);
-        }
         dest[0] = b'"';
-        super::string::copy_short_span(&mut dest[1..text.len() + 1], text);
+        let body = &mut dest[1..=text.len()];
+        if !copy_plain_short(body, text) {
+            let mask = escape_mask(options, text);
+            let ordinary = unescaped_prefix(text, mask);
+            if ordinary != text.len() {
+                return self.escaped(text, ordinary, mask, options, KEY);
+            }
+            super::string::copy_short_span(body, text);
+        }
         dest[text.len() + 1] = b'"';
         if KEY {
             dest[text.len() + 2] = b':';
@@ -878,7 +903,7 @@ impl SmallJson {
             }
             if object {
                 match key {
-                    Key::Str(s) => self.quoted::<true>(s, options)?,
+                    Key::Str(s) => self.write_string::<true>(s, options)?,
                     Key::Int(i) => {
                         // Decimal keys contain only digits and an optional sign.
                         self.put(b"\"")?;
@@ -893,7 +918,7 @@ impl SmallJson {
                 Zval::Bool(false) => self.put(b"false"),
                 Zval::Long(n @ 0..=9) => self.put(&[b'0' + *n as u8]),
                 Zval::Long(n) => self.put(itoa::Buffer::new().format(*n).as_bytes()),
-                Zval::Str(s) => self.quoted::<false>(s, options),
+                Zval::Str(s) => self.write_string::<false>(s, options),
                 _ => Err(()),
             }
         })?;
@@ -906,7 +931,7 @@ impl SmallJson {
             len: 0,
         };
         match value {
-            Zval::Str(s) => buf.quoted::<false>(s, options),
+            Zval::Str(s) => buf.write_string::<false>(s, options),
             Zval::Arr(a) => buf.array(a, options),
             _ => return None,
         }
@@ -1606,6 +1631,25 @@ pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
 #[cfg(test)]
 mod small_json_tests {
     use super::*;
+
+    #[test]
+    fn overlapping_words_preserve_short_strings_and_escapes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for len in 4..=8 {
+            let mut text = b"abcdefgh"[..len].to_vec();
+            for i in 0..len {
+                for byte in [b'Z', b'/', b'\\', b'"', b'<', b'>', 0, 0xff] {
+                    text[i] = byte;
+                    let input = Zval::Str(ZStr::from_slice(&text));
+                    let result = SmallJson::encode(&input, HEX_TAG);
+                    let expected = encode_value(&mut vm, &input, HEX_TAG);
+                    assert_eq!(result.as_deref(), expected.as_deref());
+                }
+                text[i] = b'a';
+            }
+        }
+    }
 
     #[test]
     fn word_scan_agrees_with_the_escape_table_in_every_lane() {

@@ -777,31 +777,72 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     position.map(|p| p + from)
 }
 
-fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
-    // last occurrence starting at or before `until`
-    if n.len() > h.len() {
-        return None;
-    }
-    let max = (h.len() - n.len()).min(until);
-    match n {
-        [] => Some(max),
-        [byte] => memchr::memrchr(*byte, &h[..=max]),
-        _ => memchr::memmem::rfind(&h[..max + n.len()], n),
-    }
-}
-
 fn search_offset(len: usize, off: i64) -> Option<usize> {
     let len = len as i64;
     let o = if off < 0 { len + off } else { off };
     (0..=len).contains(&o).then_some(o as usize)
 }
 
-fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> {
-    let offset = search_offset(len, off);
-    if offset.is_none() {
-        vm.arg_value_error(argno, "must be contained in argument #1 ($haystack)");
-    }
-    offset
+// A negative reverse offset limits the last possible *start* of the
+// needle. A positive offset trims the left edge in either direction.
+fn search_position(h: &[u8], n: &[u8], off: i64, reverse: bool, ci: bool) -> Option<Zval> {
+    let offset = search_offset(h.len(), off)?;
+    let (base, bytes) = if reverse && off < 0 {
+        (0, &h[..h.len().min(offset.saturating_add(n.len()))])
+    } else {
+        (offset, &h[offset..])
+    };
+    let found = match n {
+        [] => Some(if reverse { bytes.len() } else { 0 }),
+        _ if n.len() > bytes.len() => None,
+        // string.c:2118 compares an unsigned table entry to a plain char.
+        [byte] if ci && reverse && std::ffi::c_char::MIN != 0 && !byte.is_ascii() => None,
+        [byte] if ci && byte.is_ascii_alphabetic() => {
+            let (lower, upper) = (byte.to_ascii_lowercase(), byte.to_ascii_uppercase());
+            if reverse {
+                memchr::memrchr2(lower, upper, bytes)
+            } else {
+                memchr::memchr2(lower, upper, bytes)
+            }
+        }
+        [byte] => {
+            if reverse {
+                memchr::memrchr(*byte, bytes)
+            } else {
+                memchr::memchr(*byte, bytes)
+            }
+        }
+        _ if !ci => {
+            if reverse {
+                memchr::memmem::rfind(bytes, n)
+            } else {
+                memchr::memmem::find(bytes, n)
+            }
+        }
+        _ if n.len() <= 32 => {
+            // Bound the cost of repeated prefixes. Compare only candidate
+            // windows, without allocating lowercase copies of either input.
+            let starts = &bytes[..=bytes.len() - n.len()];
+            let mut candidates =
+                memchr::memchr2_iter(n[0].to_ascii_lowercase(), n[0].to_ascii_uppercase(), starts);
+            let matches = |&i: &usize| bytes[i..i + n.len()].eq_ignore_ascii_case(n);
+            if reverse {
+                candidates.rfind(matches)
+            } else {
+                candidates.find(matches)
+            }
+        }
+        _ => {
+            let h = bytes.to_ascii_lowercase();
+            let n = n.to_ascii_lowercase();
+            if reverse {
+                memchr::memmem::rfind(&h, &n)
+            } else {
+                memchr::memmem::find(&h, &n)
+            }
+        }
+    };
+    Some(position_result(found.map(|pos| base + pos)))
 }
 
 fn position_result(found: Option<usize>) -> Zval {
@@ -814,6 +855,9 @@ pub(crate) fn is_fast_string_query(name: &[u8], handler: BuiltinFn) -> bool {
         b"parse_url" => parse_url,
         b"str_repeat" => str_repeat,
         b"strpos" => strpos,
+        b"stripos" => stripos,
+        b"strrpos" => strrpos,
+        b"strripos" => strripos,
         b"str_contains" => str_contains,
         b"str_starts_with" => str_starts_with,
         b"str_ends_with" => str_ends_with,
@@ -863,9 +907,19 @@ pub(crate) fn fast_string_query(name: &[u8], args: &[Zval]) -> Option<Zval> {
     let h = h.as_bytes();
     let n = n.as_bytes();
     Some(match (name, rest) {
-        (b"strpos", []) => position_result(find(h, n, 0)),
-        (b"strpos", [Zval::Long(off)]) => {
-            position_result(find(h, n, search_offset(h.len(), *off)?))
+        (b"strpos" | b"stripos" | b"strrpos" | b"strripos", rest) => {
+            let offset = match rest {
+                [] => 0,
+                [Zval::Long(off)] => *off,
+                _ => return None,
+            };
+            return search_position(
+                h,
+                n,
+                offset,
+                matches!(name, b"strrpos" | b"strripos"),
+                matches!(name, b"stripos" | b"strripos"),
+            );
         }
         (b"str_contains", []) => Zval::Bool(find(h, n, 0).is_some()),
         (b"str_starts_with", []) => Zval::Bool(h.starts_with(n)),
@@ -883,74 +937,24 @@ pub(crate) fn fast_string_query(name: &[u8], args: &[Zval]) -> Option<Zval> {
     })
 }
 
-fn strpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
-    let h = s(args, 0);
-    let n = s(args, 1);
-    let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else {
-        return Zval::Null;
-    };
-    let found = if ci {
-        find(&ascii_case::<true>(h), &ascii_case::<true>(n), off)
-    } else {
-        find(&h, &n, off)
-    };
-    position_result(found)
+fn strpos_impl(vm: &mut Vm, args: &CallArgs, reverse: bool, ci: bool) -> Zval {
+    search_position(&s(args, 0), &s(args, 1), l(args, 2, 0), reverse, ci).unwrap_or_else(|| {
+        vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
+        Zval::Null
+    })
 }
 
 fn strpos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    strpos_impl(vm, args, false)
+    strpos_impl(vm, args, false, false)
 }
 fn stripos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    strpos_impl(vm, args, true)
+    strpos_impl(vm, args, false, true)
 }
-
-fn strrpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
-    let h = s(args, 0);
-    let n = s(args, 1);
-    let search = |until| {
-        if ci {
-            rfind(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), until)
-        } else {
-            rfind(&h, &n, until)
-        }
-    };
-    let off = l(args, 2, 0);
-    let len = h.len() as i64;
-    let r = if off >= 0 {
-        if off > len {
-            vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
-            return Zval::Null;
-        }
-        search(h.len()).filter(|&p| p as i64 >= off)
-    } else {
-        // -LONG_MAX is the smallest accepted offset
-        if off == i64::MIN || -off > len {
-            vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
-            return Zval::Null;
-        }
-        // search ends at len+off (the needle may start no later than that)
-        let until = if -off < n.len() as i64 {
-            (len - n.len() as i64).max(0)
-        } else {
-            len + off
-        };
-        if n.len() as i64 > len {
-            None
-        } else {
-            search(until.max(0) as usize)
-        }
-    };
-    match r {
-        Some(p) => Zval::Long(p as i64),
-        None => Zval::Bool(false),
-    }
-}
-
 fn strrpos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    strrpos_impl(vm, args, false)
+    strpos_impl(vm, args, true, false)
 }
 fn strripos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    strrpos_impl(vm, args, true)
+    strpos_impl(vm, args, true, true)
 }
 
 fn str_contains(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1149,7 +1153,10 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     let mut capacity = subject.len();
     let growth = replace.len().saturating_sub(search.len());
     if growth != 0 && subject.len() / search.len() > (LIMIT - subject.len()) / growth {
-        let hits = memchr::memmem::find_iter(subject.as_bytes(), search.as_bytes()).count();
+        let hits = match search.as_bytes() {
+            [byte] => memchr::memchr_iter(*byte, subject).count(),
+            bytes => count_non_overlapping(subject, bytes),
+        };
         if hits == 0 {
             return Some(Zval::Str(subject.clone()));
         }
@@ -1176,6 +1183,18 @@ fn replace_bounded(
     capacity: usize,
     count: &mut i64,
 ) -> Option<ZStr> {
+    if let ([from], [to]) = (search, replace) {
+        let first = memchr::memchr(*from, subject)?;
+        let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        bytes[first] = *to;
+        *count += 1;
+        for pos in memchr::memchr_iter(*from, &subject[first + 1..]) {
+            bytes[first + 1 + pos] = *to;
+            *count += 1;
+        }
+        return Some(out);
+    }
     // php_str_to_str_ex uses string_init_fast for a whole-string
     // match. The one-byte and case-insensitive paths allocate normally.
     if search.len() > 1 && search.len() == subject.len() {
@@ -1196,6 +1215,14 @@ fn replace_bounded(
         if search.len() == 1 || bytes[pos..].starts_with(search) {
             return Some(pos);
         }
+        // For short literals, filter the remaining candidates by their
+        // last byte. A common first byte need not build a substring finder.
+        if search.len() <= 8 {
+            let last = search.len() - 1;
+            return memchr::memchr_iter(search[last], &bytes[pos + search.len()..])
+                .map(|i| pos + 1 + i)
+                .find(|&at| bytes[at..].starts_with(search));
+        }
         let finder = finder.get_or_insert_with(|| memchr::memmem::Finder::new(search));
         finder.find(&bytes[pos + 1..]).map(|i| pos + 1 + i)
     };
@@ -1206,20 +1233,6 @@ fn replace_bounded(
         let len = first + replace.len() + rest.len();
         return Some(join_pair(&subject[..first], replace, rest, len));
     };
-    if let ([from], [to]) = (search, replace) {
-        let mut out = ZStr::from_slice(subject);
-        let bytes = out.unique_bytes_mut();
-        bytes[first] = *to;
-        let mut hits = 0;
-        for byte in &mut bytes[first + 1 + second..] {
-            if *byte == *from {
-                *byte = *to;
-                hits += 1;
-            }
-        }
-        *count += hits;
-        return Some(out);
-    }
     if search.len() == replace.len() {
         // Subsequent searches still read the original, even when the
         // replacement itself contains the start of the search string.
@@ -1238,7 +1251,7 @@ fn replace_bounded(
         }
         return Some(out);
     }
-    let mut out = Vec::with_capacity(capacity);
+    let mut out = ZStr::with_capacity(capacity);
     out.extend_from_slice(&subject[..first]);
     out.extend_from_slice(replace);
     let mut next = second;
@@ -1253,7 +1266,7 @@ fn replace_bounded(
         next = pos;
     }
     out.extend_from_slice(rest);
-    Some(ZStr::new(out))
+    Some(out)
 }
 
 fn str_replace_one(
@@ -3395,10 +3408,28 @@ fn translate_hits<'a>(
 
 /// Plain string rules need no builtin frame or conversion callbacks.
 /// Bound the speculative scan even when the table contains deleted buckets.
-/// Leave empty inputs and the single-rule conversion to their dedicated paths.
+/// Single string rules have the same literal replacement semantics as str_replace.
 pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
-    if input.is_empty() || map.len() < 2 || map.used() >= STRTR_LARGE_MAP {
+    if input.is_empty() || map.used() >= STRTR_LARGE_MAP {
         return None;
+    }
+    if map.len() == 1 {
+        return map.query_entry_at(map.valid_pos(0), |k, v| {
+            let (Key::Str(key), Zval::Str(replace)) = (k, v) else {
+                return None;
+            };
+            if key.is_empty() {
+                return None;
+            }
+            let growth = replace.len().saturating_sub(key.len());
+            let bound = input
+                .len()
+                .saturating_add((input.len() / key.len()).saturating_mul(growth));
+            if !crate::mem::has_string_result_headroom(bound) {
+                return None;
+            }
+            fast_str_replace(key, replace, input)
+        })?;
     }
     translate_small_map(input, map)
 }
@@ -3836,28 +3867,30 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
     map
 }
 
-/// For short inputs, translate both ends into registers. Overlap is
-/// harmless because both groups read the original input. Only copy the
-/// non-overlapping suffix, and keep the original owner on an identity map.
 #[inline]
-fn translate_short<const N: usize, const M: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
-    let bytes = input.as_bytes();
-    let first = bytes.first_chunk::<N>().unwrap();
+fn translate_exact<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
+    let bytes = input.first_chunk::<N>().unwrap();
+    let output = bytes.map(|b| map[usize::from(b)]);
+    if output == *bytes {
+        input.clone()
+    } else {
+        ZStr::from_slice(&output)
+    }
+}
+
+// The first sixteen bytes and the last N cover the input. Overlapping
+// bytes are read from the original string and emitted only once.
+#[inline]
+fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
+    let first = input.first_chunk::<16>().unwrap();
+    let last = input.last_chunk::<N>().unwrap();
     let translate = |b: u8| map[usize::from(b)];
     let left = first.map(translate);
-    if bytes.len() == N {
-        return if left == *first {
-            input.clone()
-        } else {
-            ZStr::from_slice(&left)
-        };
-    }
-    let last = bytes.last_chunk::<M>().unwrap();
     let right = last.map(translate);
     if (left == *first) & (right == *last) {
         return input.clone();
     }
-    ZStr::concat_bytes(&left, &right[N + M - bytes.len()..], false)
+    ZStr::concat_bytes(&left, &right[16 + N - input.len()..], false)
 }
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
@@ -3867,13 +3900,24 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
 fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
     match bytes.len() {
-        1 => return translate_short::<1, 1>(input, map),
-        2..=3 => return translate_short::<2, 1>(input, map),
-        4..=7 => return translate_short::<4, 3>(input, map),
-        8..=12 => return translate_short::<8, 4>(input, map),
-        13..=16 => return translate_short::<8, 8>(input, map),
-        17..=24 => return translate_short::<16, 8>(input, map),
-        25..=32 => return translate_short::<16, 16>(input, map),
+        1 => return translate_exact::<1>(input, map),
+        2 => return translate_exact::<2>(input, map),
+        3 => return translate_exact::<3>(input, map),
+        4 => return translate_exact::<4>(input, map),
+        5 => return translate_exact::<5>(input, map),
+        6 => return translate_exact::<6>(input, map),
+        7 => return translate_exact::<7>(input, map),
+        8 => return translate_exact::<8>(input, map),
+        9 => return translate_exact::<9>(input, map),
+        10 => return translate_exact::<10>(input, map),
+        11 => return translate_exact::<11>(input, map),
+        12 => return translate_exact::<12>(input, map),
+        13 => return translate_exact::<13>(input, map),
+        14 => return translate_exact::<14>(input, map),
+        15 => return translate_exact::<15>(input, map),
+        16 => return translate_exact::<16>(input, map),
+        17..=24 => return translate_short::<8>(input, map),
+        25..=32 => return translate_short::<16>(input, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first
@@ -5105,7 +5149,17 @@ pub(crate) fn byte_span(
         ([a], false) => memchr::memchr(*a, seg).unwrap_or(seg.len()),
         ([a, b], false) => memchr::memchr2(*a, *b, seg).unwrap_or(seg.len()),
         ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
-        ([a], true) => seg.iter().take_while(|c| *c == a).count(),
+        ([a], true) => {
+            let repeated = u64::from_ne_bytes([*a; 8]);
+            let mut rest = seg;
+            while let Some((word, tail)) = rest.split_first_chunk::<8>() {
+                if u64::from_ne_bytes(*word) != repeated {
+                    break;
+                }
+                rest = tail;
+            }
+            seg.len() - rest.len() + rest.iter().take_while(|c| *c == a).count()
+        }
         (mask, _) if seg.len() >= 4 && mask.len() >= 4 => {
             // A long input often starts with the delimiter. Avoid building
             // a table when the span ends before consuming any bytes.
@@ -5936,6 +5990,71 @@ fn _unused() -> [BuiltinFn; 4] {
 #[cfg(test)]
 mod hot_string_tests {
     use super::*;
+
+    #[test]
+    fn position_queries_share_offset_and_byte_rules() {
+        let _request = crate::RequestGuard::begin();
+        for (name, needle, off, expected) in [
+            ("stripos", "aB", -3, Some(2)),
+            ("strrpos", "Ab", 1, Some(2)),
+            ("strripos", "aBA", -4, Some(0)),
+            ("strripos", "aBA", -3, Some(2)),
+            ("strripos", "", -2, Some(3)),
+            ("strrpos", "", 5, Some(5)),
+            ("strripos", "A", 5, None),
+        ] {
+            let args = [Zval::str("AbAba"), Zval::str(needle), Zval::Long(off)];
+            let found = fast_string_query(name.as_bytes(), &args).unwrap();
+            match expected {
+                Some(pos) => assert!(matches!(found, Zval::Long(n) if n == pos)),
+                None => assert!(matches!(found, Zval::Bool(false))),
+            }
+        }
+        assert!(search_position(b"x", b"", i64::MIN, true, true).is_none());
+        let found = search_position(b"x\xff", b"\xff", 0, true, true).unwrap();
+        assert_eq!(matches!(found, Zval::Long(1)), std::ffi::c_char::MIN == 0);
+    }
+
+    #[test]
+    fn short_translations_and_word_spans_cover_every_boundary() {
+        let _request = crate::RequestGuard::begin();
+        let map = translation_table(b"a", b"z");
+        for len in 0..=40 {
+            let mut bytes = vec![b'!'; len];
+            let unchanged = ZStr::from_slice(&bytes);
+            assert!(ZStr::ptr_eq(
+                &translate_mapped(&unchanged, &map),
+                &unchanged
+            ));
+            for i in 0..len {
+                bytes[i] = b'a';
+                assert_eq!(byte_span(&bytes, b"!", 0, None, true), i);
+                let out = translate_mapped(&ZStr::from_slice(&bytes), &map);
+                bytes[i] = b'z';
+                assert_eq!(out.as_bytes(), bytes);
+                bytes[i] = b'!';
+            }
+            assert_eq!(byte_span(&bytes, b"!", 0, None, true), len);
+        }
+    }
+
+    #[test]
+    fn single_rule_translation_skips_holes_and_rejects_empty_keys() {
+        let _request = crate::RequestGuard::begin();
+        let mut map = ZArray::new();
+        map.set(Key::from("gone"), Zval::Null);
+        map.set(Key::from("ab"), Zval::str("XYZ"));
+        map.remove(&Key::from("gone"));
+        let input = ZStr::from("aaabab");
+        let result = fast_strtr_map(&input, &map).unwrap();
+        assert_eq!(result.as_zstr().unwrap().as_bytes(), b"aaXYZXYZ");
+        let mut map = ZArray::new();
+        map.set(Key::from(""), Zval::str("ignored"));
+        assert!(fast_strtr_map(&input, &map).is_none());
+        let mut hits = 2;
+        let out = replace_bounded(b"\0a\0", b"\0", b"x", 3, &mut hits).unwrap();
+        assert_eq!((out.as_bytes(), hits), (b"xax".as_slice(), 4));
+    }
 
     #[test]
     fn cache_keys_compare_every_byte_at_block_boundaries() {

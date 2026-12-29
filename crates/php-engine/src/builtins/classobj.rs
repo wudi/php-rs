@@ -1209,7 +1209,7 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(true);
         }
         // SPL delegating iterators forward to the inner iterator
-        if super::spl_iterators::forward(o, &m).is_some() {
+        if super::spl_iterators::forward_lowercase(o, &m).is_some() {
             return Zval::Bool(true);
         }
     }
@@ -1335,7 +1335,11 @@ fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
             // The target lookup cannot autoload. Pass the string directly
             // to the case-insensitive lookup, which has its own buffer.
             let name = object_lookup_name(vm, args);
-            (o.ce(), vm.find_class_noload(&name))
+            let ce = o.ce();
+            if name == ce.name && vm.linking.is_empty() {
+                return Zval::Bool(!subclass_only);
+            }
+            (ce, vm.find_class_noload(&name))
         }
         Zval::Str(s) if allow_string() => {
             let mut buffer = [0; 128];
@@ -1344,6 +1348,9 @@ fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
                 return Zval::Bool(false);
             };
             resolved = c;
+            if name.as_ref() == resolved.name.as_bytes() && vm.linking.is_empty() {
+                return Zval::Bool(!subclass_only);
+            }
             (&resolved, vm.find_class_noload(&name))
         }
         _ => return Zval::Bool(false),

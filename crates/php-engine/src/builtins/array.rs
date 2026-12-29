@@ -4,6 +4,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -131,15 +132,27 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let needle = arg(args, 1);
         let strict = has_arg(args, 2) && truthy(&arg(args, 2));
         let mut out = ZArray::new();
-        for (k, v) in a.iter() {
-            let v = v.deref();
-            let eq = if strict {
-                crate::vm::ops::is_identical(vm, &v, &needle)
+        let mut matches = |value: &Zval| {
+            if strict {
+                crate::vm::ops::is_identical(vm, value, &needle)
             } else {
-                vm.is_equal(&v, &needle)
-            };
-            if eq {
-                out.push(key_zval(&k));
+                vm.is_equal(value, &needle)
+            }
+        };
+        // Scalar comparisons cannot reenter PHP. Keep the live slots
+        // borrowed and copy just the matching keys into the result.
+        if a.has_only_scalars() && crate::vm::execute::slot_is_safe_overwrite(&needle) {
+            a.for_each_entry(|key, value| {
+                if matches(value) {
+                    out.push(key_zval(key));
+                }
+            });
+        } else {
+            for (k, v) in a.iter() {
+                let value = v.deref();
+                if matches(&value) {
+                    out.push(key_zval(&k));
+                }
             }
         }
         return Zval::arr(out);
@@ -681,13 +694,13 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // Dense packed offsets are physical positions. Project only the
     // requested range, without promoting skipped buckets to read versions.
-    if (!preserve || off == 0) && a.is_packed() {
+    if a.is_packed() {
         let dense = a.used() == n as usize;
         if off == 0 && end == n && (!preserve || dense) {
             return reindex_values(&a, n as usize);
         }
         if dense {
-            return dense_slice(&a, off as usize..end as usize);
+            return dense_slice(&a, off as usize..end as usize, preserve);
         }
     }
     let mut out = ZArray::with_capacity((end - off) as usize);
@@ -712,12 +725,34 @@ fn array_slice(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-/// Dense offsets are live ordinals. Copy just the value of each bucket.
-fn dense_slice(a: &ZArray, range: std::ops::Range<usize>) -> Zval {
-    Zval::arr(ZArray::from_exact_values(range.map(|pos| {
+/// Packed, hole-free arrays have identical ordinals and integer keys.
+/// Read a prefix under one borrow, or jump directly to a later range.
+fn dense_slice(a: &ZArray, range: std::ops::Range<usize>, preserve: bool) -> Zval {
+    if range.is_empty() {
+        return Zval::new_arr();
+    }
+    if range.start == 0 {
+        let mut out = ZArray::with_capacity(range.len());
+        let mut remaining = range.len();
+        let _ = a.try_for_each_entry(|_, value| {
+            assert!(out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value)));
+            remaining -= 1;
+            if remaining == 0 { Err(()) } else { Ok(()) }
+        });
+        return Zval::arr(out);
+    }
+    let value_at = |pos| {
         a.query_nth_value(pos, crate::kernel::vec::clone_separated_slot)
             .expect("dense range within the input")
-    })))
+    };
+    if !preserve {
+        return Zval::arr(ZArray::from_exact_values(range.map(value_at)));
+    }
+    let mut out = ZArray::with_capacity(range.len());
+    for pos in range {
+        out.set(Key::Int(pos as i64), value_at(pos));
+    }
+    Zval::arr(out)
 }
 
 /// `array_slice`'s element copy: `Z_ISREF_P(entry) && Z_REFCOUNT_P(entry) == 1`
@@ -1133,7 +1168,7 @@ fn map_packed(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>, n: usize
 #[inline(never)]
 fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
     let cb = arg(args, 0);
-    let arrays: Vec<ArrayHandle> = (1..args.len())
+    let arrays: ArrayInputs = (1..args.len())
         .map(|i| match arg(args, i) {
             Zval::Arr(a) => a,
             _ => ArrayHandle::new(ZArray::new()),
@@ -1174,7 +1209,7 @@ fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
         (Some(c), _) => Mapper::Wide(c),
     };
     let mut out = ZArray::with_capacity(n);
-    let mut positions = OwnedVec::from_exact_iter(std::iter::repeat_n(0, arrays.len()));
+    let mut positions: SmallVec<[usize; 4]> = smallvec::smallvec![0usize; arrays.len()];
     for _ in 0..n {
         if crate::mem::overflow_pending() {
             return Zval::Null;
@@ -3500,8 +3535,10 @@ impl SetCmp {
     }
 }
 
-fn set_arrays(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<Vec<ArrayHandle>> {
-    let mut out = Vec::with_capacity(n);
+type ArrayInputs = SmallVec<[ArrayHandle; 4]>;
+
+fn set_arrays(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<ArrayInputs> {
+    let mut out = ArrayInputs::with_capacity(n);
     for (i, a) in args.slice(..n).iter().enumerate() {
         match a.deref() {
             Zval::Arr(x) => out.push(x),
@@ -3889,44 +3926,45 @@ fn select_keys(vm: &mut Vm, args: &CallArgs, intersect: bool) -> Zval {
         if len == 0 || (intersect && peer_len == 0) {
             return Zval::new_arr();
         }
-        // A dense peer covers exactly the initial range of integer keys.
-        // Test lookup as well as layout because sorting can reset the index.
-        if b.is_packed()
-            && peer_len == b.used()
-            && a.is_packed()
-            && len == a.used()
-            && (peer_len == 0 || b.contains_int(0))
-        {
-            let end = len.min(peer_len);
-            if intersect {
-                return if end == len {
-                    reindex_values(&a, len)
-                } else {
-                    dense_slice(&a, 0..end)
-                };
-            }
-            if end == 0 {
-                return reindex_values(&a, len);
-            }
-            // The suffix retains its original keys. Its first key can
-            // force mixed storage even if the suffix itself is long.
-            let mut out = ZArray::new();
-            for i in end..len {
-                let value = a
-                    .query_nth_value(i, crate::kernel::vec::clone_separated_slot)
-                    .expect("dense suffix within the input");
-                out.set(Key::Int(i as i64), value);
-            }
-            return Zval::arr(out);
+        if dense_keys(&b, peer_len) && a.is_packed() && len == a.used() {
+            return select_dense(&a, len, peer_len, intersect);
         }
         return select_entries(&a, |key| b.contains_key(key) == intersect);
     }
     let Some(arrays) = set_arrays(vm, args, args.len()) else {
         return Zval::Null;
     };
+    if arrays.iter().all(|a| dense_keys(a, a.len())) {
+        // Intersection ends at the shortest peer, difference starts
+        // after the longest. Each peer covers an initial integer range.
+        let lengths = arrays[1..].iter().map(|a| a.len());
+        let bound = if intersect {
+            lengths.min()
+        } else {
+            lengths.max()
+        };
+        if let Some(bound) = bound {
+            return select_dense(&arrays[0], arrays[0].len(), bound, intersect);
+        }
+    }
     select_entries(&arrays[0], |key| {
         arrays[1..].iter().all(|a| a.contains_key(key) == intersect)
     })
+}
+
+fn dense_keys(a: &ZArray, len: usize) -> bool {
+    // Sorting can temporarily reset lookup even with a dense layout.
+    a.is_packed() && a.used() == len && (len == 0 || a.contains_int(0))
+}
+
+fn select_dense(a: &ZArray, len: usize, peer_len: usize, intersect: bool) -> Zval {
+    let end = len.min(peer_len);
+    let range = if intersect { 0..end } else { end..len };
+    if range.len() == len {
+        reindex_values(a, len)
+    } else {
+        dense_slice(a, range, true)
+    }
 }
 
 fn select_entries(first: &ZArray, keep: impl Fn(&Key) -> bool) -> Zval {
@@ -4108,7 +4146,7 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// ZPP for the variadic array arguments of `array_diff`.
-fn diff_arrays(vm: &mut Vm, args: &CallArgs) -> Option<Vec<ArrayHandle>> {
+fn diff_arrays(vm: &mut Vm, args: &CallArgs) -> Option<ArrayInputs> {
     set_arrays(vm, args, args.len())
 }
 fn array_diff_key(vm: &mut Vm, a: &mut CallArgs) -> Zval {

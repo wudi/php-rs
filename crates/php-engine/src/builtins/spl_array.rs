@@ -45,8 +45,7 @@ impl Backing {
     // Only a mixed table with holes needs a compaction pass.
     fn duplicate(a: &ZArray) -> Self {
         let mut copy = a.clone();
-        if !copy.is_packed() {
-            // compact checks the live count under the same table borrow.
+        if copy.used() != copy.len() && !copy.is_packed() {
             copy.compact();
         }
         Self::Array(ArrayHandle::new(copy))
@@ -842,15 +841,14 @@ fn fetch_bucket(
     first: &mut bool,
     need_key: bool,
 ) -> Option<(Zval, Zval)> {
-    let advance = !*first;
-    let (pos, entry) = a.cursor_entry(slot.get(), advance, need_key);
     // Rewind already positioned the first entry. A read may skip a
     // hole, but only an advance changes the object's shared cursor.
-    if advance {
-        slot.set(pos);
-    } else {
+    if *first {
         *first = false;
+        return a.cursor_entry(slot.get(), false, need_key).1;
     }
+    let (pos, entry) = a.cursor_entry(slot.get(), true, need_key);
+    slot.set(pos);
     entry
 }
 
@@ -1698,6 +1696,23 @@ fn get_array_copy(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+    // Direct tables need neither a temporary store owner nor lazy
+    // initialization. Self-backed and delegated objects still need both.
+    let Some(o) = vm.frames.last().and_then(|frame| frame.this.as_ref()) else {
+        return Zval::Null;
+    };
+    let direct = {
+        let extra = o.extra.borrow();
+        array_data(&extra).and_then(|d| match &d.backing {
+            Backing::Array(a) => Some(a.len()),
+            Backing::Empty if d.flags & SPL_ARRAY_IS_SELF == 0 => Some(0),
+            _ => None,
+        })
+    };
+    if let Some(len) = direct {
+        note_receiver_release(o);
+        return Zval::Long(len as i64);
+    }
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
@@ -2455,3 +2470,56 @@ pub static RECURSIVE_ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_compacts_mixed_holes_but_keeps_packed_indices() {
+        let _request = crate::RequestGuard::begin();
+        let mut a = ZArray::from_list(vec![Zval::Long(1), Zval::Long(2)]);
+        a.remove(&Key::Int(0));
+        let Backing::Array(copy) = Backing::duplicate(&a) else {
+            unreachable!()
+        };
+        assert_eq!(copy.used(), 2);
+        assert!(copy.contains_int(1));
+        a.set(Key::from("field"), Zval::Long(3));
+        a.set(Key::from("last"), Zval::Long(4));
+        a.remove(&Key::from("field"));
+        let Backing::Array(copy) = Backing::duplicate(&a) else {
+            unreachable!()
+        };
+        assert_eq!(copy.used(), copy.len());
+        assert_eq!(copy.next_index(), a.next_index());
+        let owner = ArrayHandle::new(a);
+        let _alias = owner.clone();
+        let Backing::Array(copy) = Backing::from_argument(owner.clone()) else {
+            unreachable!()
+        };
+        assert!(!ArrayHandle::ptr_eq(&copy, &owner));
+    }
+
+    #[test]
+    fn first_fetch_skips_holes_without_moving_the_shared_cursor() {
+        let _request = crate::RequestGuard::begin();
+        let mut a = ZArray::from_list(vec![Zval::Null, Zval::Long(3), Zval::Long(4)]);
+        a.remove(&Key::Int(0));
+        let slot = Cell::new(0);
+        let mut first = true;
+        assert!(matches!(
+            fetch_bucket(&a, &slot, &mut first, true),
+            Some((Zval::Long(1), Zval::Long(3)))
+        ));
+        assert!(!first);
+        assert_eq!(slot.get(), 0);
+        assert!(matches!(
+            fetch_bucket(&a, &slot, &mut first, false),
+            Some((Zval::Undef, Zval::Long(4)))
+        ));
+        assert_eq!(slot.get(), 2);
+        assert!(fetch_bucket(&a, &slot, &mut first, true).is_none());
+        assert_eq!(slot.get(), 3);
+    }
+}

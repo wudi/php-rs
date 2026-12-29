@@ -318,6 +318,7 @@ impl ByteClass {
 pub(crate) const SHORT_SUBJECT: usize = 64;
 // Keep the callback transform scratch buffer independent of the cache key.
 const CACHED_SUBJECT: usize = 128;
+const CACHED_PREFIX: usize = CACHED_SUBJECT - INLINE_SUBJECT;
 const SHORT_OFFSETS: usize = 8;
 const SHORT_MATCH_SLOTS: usize = 512;
 const MATCH_WAYS: usize = 4;
@@ -465,14 +466,23 @@ fn match_key(subject: &[u8], pce: &Pce, search: u32) -> u64 {
 // Cancelling those loads leaves an invertible rotation of the final word.
 // From 25 bytes on, even the middle and penultimate words end before it.
 #[inline]
+fn subject_prefix(subject: &[u8]) -> &[u8] {
+    let len = match subject.len() {
+        0..=8 => 0,
+        9..=16 => 8,
+        17..=24 => 16,
+        n => n - 8,
+    };
+    &subject[..len]
+}
+
+#[inline]
 fn same_subject(saved: &[u8], subject: &[u8]) -> bool {
-    match subject.len() {
-        9..=16 => saved.first_chunk::<8>() == subject.first_chunk::<8>(),
-        17..=24 => saved.first_chunk::<16>() == subject.first_chunk::<16>(),
-        _ => {
-            let prefix = subject.len() - 8;
-            cached_bytes_equal(&saved[..prefix], &subject[..prefix])
-        }
+    let prefix = subject_prefix(subject);
+    match prefix.len() {
+        8 => saved.first_chunk::<8>() == prefix.first_chunk::<8>(),
+        16 => saved.first_chunk::<16>() == prefix.first_chunk::<16>(),
+        _ => cached_bytes_equal(&saved[..prefix.len()], prefix),
     }
 }
 
@@ -493,7 +503,7 @@ struct RecentPattern {
 struct MatchState {
     short_matches: Box<[MatchSet]>,
     next_way: [u8; MATCH_SETS],
-    subjects: Box<[[u8; CACHED_SUBJECT]]>,
+    subjects: Box<[[u8; CACHED_PREFIX]]>,
     mctx: *mut pcre2_match_context_8,
     // Search keys follow the live INI settings even when a cached result
     // lets us defer configuring the native context.
@@ -557,7 +567,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                     },
                     subjects: {
                         let _metadata = crate::mem::pause();
-                        vec![[0; CACHED_SUBJECT]; SHORT_MATCH_SLOTS].into_boxed_slice()
+                        vec![[0; CACHED_PREFIX]; SHORT_MATCH_SLOTS].into_boxed_slice()
                     },
                     mctx,
                     seen_rev: 0,
@@ -1195,10 +1205,7 @@ impl MatchState {
                 && entry.search == search
                 && entry.pattern.ptr_eq(&pce.identity)
                 && (subject.len() <= INLINE_SUBJECT
-                    || same_subject(
-                        &self.subjects[MATCH_WAYS * set + i][..subject.len()],
-                        subject,
-                    ))
+                    || same_subject(&self.subjects[MATCH_WAYS * set + i], subject))
             {
                 return (Some(slot(i as u8)), Some(&entry.result));
             }
@@ -1216,7 +1223,8 @@ impl MatchState {
         }
         bucket.keys[way] = slot.key;
         if subject.len() > INLINE_SUBJECT {
-            self.subjects[MATCH_WAYS * set + way][..subject.len()].copy_from_slice(subject);
+            let prefix = subject_prefix(subject);
+            self.subjects[MATCH_WAYS * set + way][..prefix.len()].copy_from_slice(prefix);
         }
         let target = &mut bucket.entries[way];
         if let Some(entry) = target
@@ -1444,6 +1452,17 @@ pub(crate) fn cached_literal_replace(
     let run = ReplacementSpans::<usize>::collect(vm, regex, subject, false, usize::MAX)?;
     if run.len == 0 {
         return Some((subject.clone(), 0));
+    }
+    if run.len == 1 {
+        let [start, end] = run.pairs[0];
+        let len = (subject.len() - (end - start)).checked_add(replacement.len())?;
+        if !crate::mem::has_string_result_headroom(len) {
+            return None;
+        }
+        return Some((
+            super::string::join_pair(&subject[..start], replacement, &subject[end..], len),
+            1,
+        ));
     }
     let mut len = subject.len();
     for (start, end) in run.pairs() {
@@ -1816,21 +1835,19 @@ impl<'a> Matcher<'a> {
             pce,
             md: MatchData::new(pce),
             mctx,
-            subject,
-        }
-    }
-    fn ptr(&self) -> *const u8 {
-        if self.subject.is_empty() {
-            c"".as_ptr().cast()
-        } else {
-            self.subject.as_ptr()
+            // Give native searches a readable address even for an empty slice.
+            subject: if subject.is_empty() {
+                c"".to_bytes()
+            } else {
+                subject
+            },
         }
     }
     fn pcre_match(&mut self, start: usize, options: u32) -> i32 {
         unsafe {
             pcre2_match_8(
                 self.pce.re,
-                self.ptr(),
+                self.subject.as_ptr(),
                 self.subject.len(),
                 start,
                 options,
@@ -1843,7 +1860,7 @@ impl<'a> Matcher<'a> {
         unsafe {
             pcre2_jit_match_8(
                 self.pce.re,
-                self.ptr(),
+                self.subject.as_ptr(),
                 self.subject.len(),
                 start,
                 PCRE2_NO_UTF_CHECK,
@@ -3376,6 +3393,39 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_prefix_sizes_and_literal_joins_cover_boundaries() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~x~");
+        let pattern = get_compiled(&mut vm, &regex).unwrap();
+        let mut matcher = Matcher::new(&vm, &pattern, &[]);
+        assert_eq!(matcher.first(0, 0), PCRE2_ERROR_NOMATCH);
+        for (len, prefix) in [
+            (8, 0),
+            (9, 8),
+            (16, 8),
+            (17, 16),
+            (24, 16),
+            (25, 17),
+            (128, 120),
+        ] {
+            let mut bytes = vec![0; len];
+            bytes[len / 2] = b'x';
+            let subject = ZStr::from_slice(&bytes);
+            assert_eq!(subject_prefix(&subject).len(), prefix);
+            for replacement in ["two", ""] {
+                let (result, count) =
+                    cached_literal_replace(&vm, &regex, &ZStr::from(replacement), &subject)
+                        .unwrap();
+                assert_eq!(count, 1);
+                let mut expected = bytes.clone();
+                expected.splice(len / 2..=len / 2, replacement.bytes());
+                assert_eq!(result.as_bytes(), expected);
+            }
+        }
+    }
 
     #[test]
     fn equal_match_keys_still_check_the_subject_prefix() {

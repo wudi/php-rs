@@ -93,19 +93,28 @@ pub(crate) fn evaluate(
     {
         return None;
     }
-    let end = memchr::memchr(delimiter, s);
-    let part = &s[..end.unwrap_or(s.len())];
+    // Tiny components often have no delimiter. Avoid setting up a
+    // vector search for less than one word.
+    let end = if s.len() < 8 {
+        s.iter().position(|&byte| byte == delimiter)
+    } else {
+        memchr::memchr(delimiter, s)
+    }
+    .unwrap_or(s.len());
     Some(match consumer {
         // Match explode_parts' ownership for a nonempty unsplit input.
-        FastBuiltin::Explode => Zval::Str(if end.is_none() && !s.is_empty() {
+        FastBuiltin::Explode => Zval::Str(if end == s.len() && end != 0 {
             s.clone()
         } else {
-            ZStr::from_slice_fast(part)
+            ZStr::from_slice_fast(&s[..end])
         }),
-        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => Zval::Str(
-            crate::builtins::string::url_decode_string(part, consumer == FastBuiltin::Urldecode),
-        ),
-        FastBuiltin::Strlen => Zval::Long(part.len() as i64),
+        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => {
+            Zval::Str(crate::builtins::string::url_decode_string(
+                &s[..end],
+                consumer == FastBuiltin::Urldecode,
+            ))
+        }
+        FastBuiltin::Strlen => Zval::Long(end as i64),
         _ => return None,
     })
 }
