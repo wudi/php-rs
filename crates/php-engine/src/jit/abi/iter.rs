@@ -22,7 +22,7 @@ pub(crate) struct ForeachView {
 
 /// Inspect an active `FeIter::Arr` on `frame.cold.iters` for `iter_tmp`.
 /// Writes `(ptr, len, pos)` into `out` and returns `1` on packed array hit, `0` on miss.
-pub(crate) unsafe extern "C" fn jit_foreach_enter(
+pub(crate) unsafe fn jit_foreach_enter(
     vm: *const Vm<'_>,
     fi: usize,
     iter_tmp: u32,

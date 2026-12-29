@@ -877,7 +877,12 @@ impl FrameLayout {
         // Initialize both 32-bit compact scope slots to SCOPE_NONE.
         let raw_words = empty_frame_words.as_mut_ptr().cast::<u8>();
         for off in [Frame::SCOPE_OFFSET, Frame::CALLED_SCOPE_OFFSET] {
-            unsafe { raw_words.add(off as usize).cast::<u32>().write(Frame::SCOPE_NONE) };
+            unsafe {
+                raw_words
+                    .add(off as usize)
+                    .cast::<u32>()
+                    .write(Frame::SCOPE_NONE)
+            };
         }
         let calls = OwnedVec::<Call>::with_capacity(2);
         let owner = locate(&words(&calls), calls.as_ptr().addr())?;

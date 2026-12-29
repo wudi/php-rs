@@ -35,14 +35,7 @@ pub(crate) mod asm_x86_64;
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-mod ir;
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-pub(crate) mod loop_jit {
-    pub(crate) use super::ir::LoopEntryFn;
-}
+pub(crate) mod ir;
 #[cfg(all(
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")

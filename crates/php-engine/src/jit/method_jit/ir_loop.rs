@@ -6,7 +6,7 @@ use super::{
     MJ_TIMEOUT, MJ_VM, OFF_FL_LINK, OpArrayRef, Opcode, RET0, RET1, SP, ScalarOps, Vm, foreach,
     load_fi_or_depth,
 };
-use crate::jit::{abi::LoopExit, loop_jit::LoopEntryFn};
+use crate::jit::{abi::LoopExit, ir::LoopEntryFn};
 use crate::vm::fflags;
 
 // Framed code can use the last word of the materialization packet after

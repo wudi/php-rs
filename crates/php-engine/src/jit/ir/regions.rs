@@ -2,6 +2,8 @@
 use super::*;
 use Opcode::*;
 
+type PrefixEntry = (u32, u32, Option<(u32, i64, i64)>);
+
 #[derive(Default)]
 pub(super) struct Regions {
     // The row is bound in the frame. The view cannot cross another binding.
@@ -9,7 +11,7 @@ pub(super) struct Regions {
     bound: Option<ValueId>,
     cursors: BTreeMap<u32, (Cursor, ValueId, ValueId)>,
     pub(super) object: Option<(u32, u32)>,
-    prefixes: BTreeMap<usize, (u32, u32, Option<(u32, i64, i64)>)>,
+    prefixes: BTreeMap<usize, PrefixEntry>,
 }
 
 impl Builder<'_, '_> {

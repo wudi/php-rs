@@ -13,7 +13,7 @@ use crate::zval::{ZStr, Zval};
 ///
 /// `write_mask`: `0` for read-only; non-zero requires `accepted.mask & write_mask != 0`
 /// and `slot_flags[slot] == 0`.
-pub(crate) unsafe extern "C" fn jit_resolve_declared_prop(
+pub(crate) unsafe fn jit_resolve_declared_prop(
     vm: *const Vm<'_>,
     fi: usize,
     oa: *const OpArray,
@@ -76,7 +76,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_declared_prop(
 }
 
 /// Resolve a loop-invariant dynamic property bucket `*mut ArraySlot<Zval>` for scalar writes.
-pub(crate) unsafe extern "C" fn jit_resolve_dynamic_prop(
+pub(crate) unsafe fn jit_resolve_dynamic_prop(
     vm: *const Vm<'_>,
     fi: usize,
     oa: *const OpArray,
@@ -127,7 +127,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_dynamic_prop(
 }
 
 /// Resolve a loop-invariant declared property holding a packed array (`$obj->items[k] = v`).
-pub(crate) unsafe extern "C" fn jit_resolve_prop_packed_write(
+pub(crate) unsafe fn jit_resolve_prop_packed_write(
     vm: *const Vm<'_>,
     fi: usize,
     oa: *const OpArray,
@@ -195,7 +195,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_prop_packed_write(
 }
 
 /// Resolve a loop-invariant static property cell `*mut Zval` for scalar writes (`C::$v = $i`).
-pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
+pub(crate) unsafe fn jit_resolve_static_prop(
     vm: *const Vm<'_>,
     fi: usize,
     oa: *const OpArray,
@@ -268,7 +268,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
 
 /// Check that a receiver slot holds an object of `expected_ce_id` with no blocked flags,
 /// and return its `*const ZObject` (or null on miss).
-pub(crate) unsafe extern "C" fn jit_check_obj_class(
+pub(crate) unsafe fn jit_check_obj_class(
     vm: *const Vm<'_>,
     fi: usize,
     receiver_op: u32,
@@ -297,10 +297,7 @@ pub(crate) unsafe extern "C" fn jit_check_obj_class(
 }
 
 /// Resolve a property slot `*mut Zval` on a known `*const ZObject` at `slot_idx`.
-pub(crate) unsafe extern "C" fn jit_obj_prop_ptr(
-    obj: *const ZObject,
-    slot_idx: usize,
-) -> *mut Zval {
+pub(crate) unsafe fn jit_obj_prop_ptr(obj: *const ZObject, slot_idx: usize) -> *mut Zval {
     let obj = unsafe { &*obj };
     let Ok(mut props) = obj.props.try_borrow_mut() else {
         return std::ptr::null_mut();

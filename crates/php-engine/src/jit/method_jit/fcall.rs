@@ -693,9 +693,11 @@ fn cached_pending_call(
             if ce.has_internal_handlers {
                 return None;
             }
-            let index =
-                oa.method_cache
-                    .get_scoped(op.ext & !METHOD_NAME_LOWERCASE, ce.id, frame.scope())?;
+            let index = oa.method_cache.get_scoped(
+                op.ext & !METHOD_NAME_LOWERCASE,
+                ce.id,
+                frame.scope(),
+            )?;
             let func = ce.methods.get_index(index)?.1.clone();
             let called_scope = ce.id;
             // Transfer a temporary only after the last possible miss.
