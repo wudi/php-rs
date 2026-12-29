@@ -431,7 +431,8 @@ unsafe extern "C" fn fill_call_pic(
                 .framed
                 .as_ref()
                 .map_or([0; 2], |links| links[ce.id as usize % links.len()].get()),
-            ..CallEntry::EMPTY
+            #[cfg(test)]
+            hits: 0,
         });
     }
     result

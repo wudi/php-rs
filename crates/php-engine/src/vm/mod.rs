@@ -3287,6 +3287,28 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+/// `php_autoglobal_merge`: arrays merge recursively, anything else overwrites.
+fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
+    for (k, v) in src.iter() {
+        let merged = if let Zval::Arr(s) = v.deref() {
+            dest.update(&k, |value| {
+                if let Zval::Arr(d) = value {
+                    merge_autoglobal(ArrayHandle::make_mut(d), &s);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if !merged {
+            dest.set(k.clone(), v.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod request_state_tests {
     use super::*;
@@ -3453,27 +3475,5 @@ mod request_state_tests {
         assert_eq!(next.precision, 17);
         assert_eq!(next.run_direct("echo 'request survived';"), 0);
         assert_eq!(next.take_output(), b"request survived");
-    }
-}
-
-/// `php_autoglobal_merge`: arrays merge recursively, anything else overwrites.
-fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
-    for (k, v) in src.iter() {
-        let merged = if let Zval::Arr(s) = v.deref() {
-            dest.update(&k, |value| {
-                if let Zval::Arr(d) = value {
-                    merge_autoglobal(ArrayHandle::make_mut(d), &s);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
-        } else {
-            false
-        };
-        if !merged {
-            dest.set(k.clone(), v.clone());
-        }
     }
 }

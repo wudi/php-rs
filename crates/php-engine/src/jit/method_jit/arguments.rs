@@ -337,9 +337,10 @@ pub(super) fn emit_virtual_inter_ops(
                 a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, plan.array, MJ_SCR3);
                 a.mov(ARG0, MJ_VM);
                 a.mov_imm64(ARG1, plan.consumer as u64);
-                a.slot_addr(ARG2, MJ_SLOTS, plan.array);
-                emit_operand_ptr(a, plan.key, ARG3);
+                a.mov_imm64(ARG2, 1);
+                a.slot_addr(ARG3, MJ_SLOTS, plan.array);
                 a.slot_addr(super::ARG4, MJ_SLOTS, plan.result);
+                emit_operand_ptr(a, plan.key, super::ARG5);
                 a.call_abs(
                     CALL_TMP,
                     crate::jit::abi::jit_builtin_with_offset::<true> as *const () as usize,

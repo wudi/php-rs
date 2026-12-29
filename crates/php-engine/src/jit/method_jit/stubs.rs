@@ -967,20 +967,20 @@ mod tests {
                 r#"
             class ScalarWide {
                 function run() {
-                    $a = 1; $b = 2; $c = 3; $d = 4; $e = 5;
+                    $a = 1.5; $b = 2; $c = 3; $d = 4; $e = 5;
                     $f = 6; $g = 7; $h = 8; $i = 9; $j = 10;
                     return $a + $b + $c + $d + $e + $f + $g + $h + $i + $j;
                 }
             }
             $w = new ScalarWide();
-            $sum = 0;
+            $sum = 0.0;
             for ($k = 0; $k < 180; ++$k) $sum += $w->run();
-            echo $sum;
+            echo (int)$sum;
         "#
             ),
             0
         );
-        assert_eq!(vm2.take_output(), b"9900");
+        assert_eq!(vm2.take_output(), b"9990");
         let ce = vm2.find_class(b"ScalarWide").unwrap();
         let wide = ce.methods[b"run".as_slice()].op_array().unwrap();
         assert_ne!(wide.jit().frameless_entry.get(), 0);
