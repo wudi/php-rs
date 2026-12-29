@@ -1851,7 +1851,6 @@ impl Vm<'_> {
         } else {
             used
         };
-        let has_payload = frame.args.has_storage() | frame.closure.is_some();
         frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
@@ -1863,9 +1862,9 @@ impl Vm<'_> {
         } else {
             false
         };
-        if top & frame.cold.is_none() & (frame.slots.is_on_stack() | (frame.slots.capacity() == 0))
+        if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
         {
-            if retained_calls | has_payload {
+            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
                 // Keep the full drop glue in place for frames with payloads.
                 // truncate detaches the frame before releasing its owners.
                 frame.slots.clamp_frame_len(used);

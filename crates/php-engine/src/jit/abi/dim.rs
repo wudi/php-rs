@@ -373,12 +373,13 @@ fn copy_slot<const ISSET: bool>(
     value: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> DimensionCopy {
-    out.write(match value {
-        Zval::Str(text) => Zval::Str(text.clone()),
-        Zval::Null | Zval::Undef if ISSET => return DimensionCopy::Missing,
-        Zval::Ref(reference) => return copy_ref::<ISSET>(reference, out),
-        other => crate::kernel::vec::clone_slot(other),
-    });
+    if ISSET && value.is_null() {
+        return DimensionCopy::Missing;
+    }
+    if let Zval::Ref(reference) = value {
+        return copy_ref::<ISSET>(reference, out);
+    }
+    out.write(crate::kernel::vec::clone_slot(value));
     DimensionCopy::Hit
 }
 
@@ -808,18 +809,12 @@ unsafe fn assign_array_dim(
                     next != i64::MAX && array.try_set_int_releasable(next, produce, |_| false)
                 }
             }
-            Some(key) => {
-                // Keep numeric strings on the same integer writer as longs.
-                let offset = match key {
-                    Zval::Long(i) => Ok(*i),
-                    Zval::Str(s) => crate::array::numeric_key(s).ok_or(s),
-                    _ => return 0,
-                };
-                match offset {
-                    Ok(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
-                    Err(s) => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
-                }
-            }
+            Some(Zval::Long(i)) => array.try_set_int_releasable(*i, produce, can_replace_dimension),
+            Some(Zval::Str(s)) => match crate::array::numeric_key(s) {
+                Some(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
+                None => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
+            },
+            _ => return 0,
         }
     } else {
         assign_shared_dim(owner, key, produce)

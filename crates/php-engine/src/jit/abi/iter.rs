@@ -713,15 +713,13 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_inline(
         None => (0, 0),
     };
     let raw = unsafe { std::mem::transmute::<ArrayHandle, usize>(owned) };
-    // The emitter supplies inactive cursor storage. Publish the complete
-    // snapshot without borrowing any uninitialized view fields.
+    // Write each field through the raw pointer so inactive cursor storage
+    // needs neither a &mut borrow nor an intermediate struct copy.
     unsafe {
-        fe.write(JitFeIter {
-            arr_ptr: raw,
-            pos: 0,
-            packed_ptr,
-            packed_len,
-        });
+        (&raw mut (*fe).arr_ptr).write(raw);
+        (&raw mut (*fe).pos).write(0);
+        (&raw mut (*fe).packed_ptr).write(packed_ptr);
+        (&raw mut (*fe).packed_len).write(packed_len);
     }
     0
 }

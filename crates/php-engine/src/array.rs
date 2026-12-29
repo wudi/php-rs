@@ -717,11 +717,15 @@ impl ArrayBody {
         let mut copy = OwnedVec::with_capacity(capacity);
         let mut index = HashIndex::with_capacity(live + 1);
         let skip = remove.unwrap_or(buckets.len());
-        // Exclude the removed bucket once, outside the retain and probe loops.
-        // A temporarily extracted Undef is still addressable, unlike a hole.
-        let (before, rest) = buckets.split_at(skip);
-        let after = rest.get(1..).unwrap_or_default();
-        let survivors = before.iter().chain(after).filter(|b| !b.val.is_hole());
+        let mut ip = 0;
+        let survivors = buckets.iter().enumerate().filter_map(|(pos, bucket)| {
+            // Undef can still be an addressable slot during an owning update.
+            if pos == skip || bucket.val.is_hole() {
+                return None;
+            }
+            ip += u32::from(pos < self.ip as usize);
+            Some(bucket)
+        });
         let mut flags = 0;
         if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
             index.fill_unique(
@@ -748,17 +752,7 @@ impl ArrayBody {
         debug_assert_eq!(copy.len(), live);
         let mut body = self.copy_with_data::<false>(source, ArrayData::Hash(copy, index), flags);
         body.n_live = live as u32;
-        // The usual cursor is at the start. Only an interior cursor needs
-        // to count survivors, including when it points into a deleted run.
-        let at = self.ip as usize;
-        body.ip = if at == 0 || live == 0 {
-            0
-        } else if at >= buckets.len() {
-            live as u32
-        } else {
-            let prefix = buckets[..at].iter().filter(|b| !b.val.is_hole()).count();
-            (prefix - usize::from(skip < at)) as u32
-        };
+        body.ip = ip;
         body.generation = self.generation.wrapping_add(1);
         if skip + 1 == buckets.len() {
             body.record_shrink();
@@ -1032,12 +1026,12 @@ impl Drop for ArrayBody {
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
             ArrayData::Hash(buckets, _) if plain => {
-                // Release both owners in one pass without writing holes.
-                // The iterator guards the unvisited suffix on unwind.
-                for Bucket { key, val } in std::mem::take(buckets) {
-                    val.release_plain();
-                    key.release_inline_key();
+                // Clear counted values in place. Until the last release
+                // succeeds the vector still guards every key and live slot.
+                for bucket in &mut *buckets {
+                    bucket.val.clear_plain_string();
                 }
+                buckets.clear_keys_only_no_val_drop();
             }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {

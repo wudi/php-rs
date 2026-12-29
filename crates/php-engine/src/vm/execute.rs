@@ -8975,10 +8975,12 @@ pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> 
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 fn key_in_array(array: &ArrayHandle, key: &Zval) -> Option<bool> {
+    if let Zval::Str(name) = key {
+        return Some(array.contains_string_offset(name));
+    }
     let index = match key {
-        Zval::Str(name) => return Some(array.contains_string_offset(name)),
         Zval::Long(index) => *index,
         Zval::Bool(value) => i64::from(*value),
         Zval::Ref(reference) => return referenced_key_in_array(array, reference),
@@ -8989,11 +8991,13 @@ fn key_in_array(array: &ArrayHandle, key: &Zval) -> Option<bool> {
 
 // Resolve the subject before borrowing a potentially aliased key.
 #[cold]
+#[inline(never)]
 fn referenced_key_exists(subject: &crate::zval::ZRef, key: &Zval) -> Option<bool> {
     array_key_exists_fast(&subject.borrow(), key)
 }
 
 #[cold]
+#[inline(never)]
 fn referenced_key_in_array(array: &ArrayHandle, key: &crate::zval::ZRef) -> Option<bool> {
     key_in_array(array, &key.borrow())
 }

@@ -1056,25 +1056,6 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     }
 }
 
-/// Native cleanup has already consumed the plain prefix on normal return.
-/// An unwind can supply the entire frame, including unused temporaries.
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-#[inline(always)]
-pub(crate) fn reset_frameless_values(slots: &mut [Zval]) {
-    reset_slot_owners::<true>(trim_undef_tail(slots), |_, _| {});
-}
-
-#[inline(always)]
-fn release_stack_string(text: crate::zval::ZStr) {
-    let owner = std::mem::ManuallyDrop::new(text);
-    let counted = owner.counted().expect("permanent strings are inert");
-    // SAFETY: the detached slot owns one count and skips Drop.
-    unsafe { counted.release_key() };
-}
-
 // A private, unpromoted scalar table can only free strings and storage.
 // Keep the final header and bucket cleanup out of the shared-owner loop.
 #[inline(never)]
@@ -1085,7 +1066,7 @@ fn drop_scalar_array(array: crate::array::ArrayHandle) {
 // Non-final releases may buffer a possible root. Overflow only requests a
 // safepoint. Keep collector access out of the already-buffered paths.
 #[inline(never)]
-fn drop_unbuffered_obj(object: crate::object::ZObj) {
+fn drop_shared_unbuffered_obj(object: crate::object::ZObj) {
     drop(object);
 }
 
@@ -1112,12 +1093,18 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
 /// nor the untouched suffix can own a value when this returns.
 #[inline(always)]
 fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
-    // Trim once before scanning. Carrying a short-frame flag across the
-    // forward pass can duplicate the entire release loop for each case.
-    reset_stack_live(trim_undef_tail(slots))
+    // Short frames need only the forward pass unless we reach a guarded
+    // owner. Long frames can skip whole groups of unused temporaries.
+    let short = slots.len() <= 4;
+    let live = reset_stack_live(if short { slots } else { trim_undef_tail(slots) });
+    if short && !live.is_empty() {
+        trim_undef_tail(live)
+    } else {
+        live
+    }
 }
 
-// The live range ends at the last defined slot.
+// After the first guarded release the suffix has already been trimmed.
 #[inline(always)]
 fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
     while let Some(slot) = live.first_mut() {
@@ -1129,7 +1116,10 @@ fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
                     // Detach before releasing the allocation. The same counted
                     // release as a retired key decrements shared owners inline
                     // and calls the finalizer only for the last occurrence.
-                    release_stack_string(take_slot_owner!(slot, text));
+                    let owner = std::mem::ManuallyDrop::new(take_slot_owner!(slot, text));
+                    let counted = owner.counted().expect("permanent strings are inert");
+                    // SAFETY: owner holds the slot's one count and skips Drop.
+                    unsafe { counted.release_key() };
                     live = &mut live[1..];
                     continue;
                 }
@@ -1148,7 +1138,7 @@ fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
                     unsafe { ptr::read(object) }.drop_borrow();
                 }
                 Zval::Obj(object) if object.refcount() > 1 => {
-                    drop_unbuffered_obj(take_slot_owner!(slot, object));
+                    drop_shared_unbuffered_obj(take_slot_owner!(slot, object));
                     live = &mut live[1..];
                     continue;
                 }
@@ -1174,11 +1164,24 @@ fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
     live
 }
 
-/// Once a release needs a guard, keep one cursor for the entire suffix.
-/// The reservation outlives the cursor, including during unwinding.
+/// The first slot requires general destruction. Guard its suffix only
+/// across that release, then recheck aliases with the same inline count
+/// tests used at frame entry. The reservation outlives every suffix guard.
 #[inline(never)]
-fn reset_stack_owners(slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
-    reset_slot_owners::<true>(slots, |_, _| {});
+fn reset_stack_owners(mut slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
+    while let Some((first, tail)) = slots.split_first_mut() {
+        let remaining = Remaining(tail.iter_mut());
+        // The prefix handled all strings, scalars and non-final handles.
+        // Move only the active payload and clear its slot before callbacks.
+        match first {
+            Zval::Arr(array) => drop(take_slot_owner!(first, array)),
+            Zval::Obj(object) => drop(take_slot_owner!(first, object)),
+            Zval::Ref(reference) => drop(take_slot_owner!(first, reference)),
+            _ => drop_rare_slot(std::mem::take(first)),
+        }
+        std::mem::forget(remaining);
+        slots = reset_stack_live(tail);
+    }
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
@@ -1237,7 +1240,6 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
             continue;
         }
         match slot {
-            Zval::Str(text) if ON_STACK => release_stack_string(take_slot_owner!(slot, text)),
             Zval::Str(text) => drop(take_slot_owner!(slot, text)),
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
@@ -1247,8 +1249,6 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
                 // and runs normal destruction on the last handle.
                 if owner.gc_idx.get() != 0 {
                     owner.drop_borrow();
-                } else if ON_STACK {
-                    drop_unbuffered_obj(owner);
                 }
             }
             Zval::Ref(reference) => {

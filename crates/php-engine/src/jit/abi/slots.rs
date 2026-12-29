@@ -371,7 +371,7 @@ pub(crate) unsafe extern "C" fn jit_reset_frameless_slots(
 ) -> usize {
     if count > 0 {
         let slice = unsafe { std::slice::from_raw_parts_mut(slots, count) };
-        crate::kernel::vec::reset_frameless_values(slice);
+        crate::kernel::vec::reset_stack_values(slice);
     }
     let vm = unsafe { &mut *vm };
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {

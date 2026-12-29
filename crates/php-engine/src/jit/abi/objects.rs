@@ -755,16 +755,15 @@ pub(crate) struct InitPropsPlan {
 
 #[inline(always)]
 fn initializer_accepts(arg: &Zval, expected: u8) -> bool {
-    // The plan fixes the expected kind at this site. Test the argument
-    // tag directly, including the full range of string flags.
-    match expected {
-        0 => crate::vm::execute::slot_is_safe_overwrite(arg) && !arg.is_undef(),
-        1 => matches!(arg, Zval::Long(_)),
-        2 => matches!(arg, Zval::Bool(_)),
-        3 => matches!(arg, Zval::Double(_)),
-        4 => matches!(arg, Zval::Str(_)),
-        _ => false,
-    }
+    let kind = match arg {
+        Zval::Null => 0,
+        Zval::Long(_) => 1,
+        Zval::Bool(_) => 2,
+        Zval::Double(_) => 3,
+        Zval::Str(_) => 4,
+        _ => return false,
+    };
+    expected == 0 || expected == kind
 }
 
 /// Keep the argument extent constant through validation and tail allocation.
