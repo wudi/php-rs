@@ -1,7 +1,7 @@
 //! Block parameters are simultaneous assignments on incoming edges. Every
 //! ordinary definition dominates its uses, including recovery snapshots.
 
-use crate::opcode::Opcode;
+use crate::opcode::{Opcode, Operand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ValueId(pub usize);
@@ -34,6 +34,18 @@ pub(super) enum Slot {
     Local(u32),
     /// The preheader value whose spill area holds the guarded slot address.
     Property(ValueId),
+    /// Iterator state is committed only on an exit. An active iterator
+    /// already owns its array, a nested reset borrows an invariant CV.
+    Cursor(u32, Cursor),
+    BorrowedObject(u32),
+    Prefix(u32, u32),
+    PrefixWritten(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Cursor {
+    Active(Option<u32>),
+    Nested(u32),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,6 +172,26 @@ pub(super) enum Kind {
         bits: u64,
     },
     VerifyCall(usize, usize),
+    VerifyClosure(u32, usize, Option<(usize, u8, u64)>),
+    Receiver(Option<u32>, u32, Option<u32>),
+    /// An active packed iterator supplies data, length and initial position.
+    CursorData(u32, Option<u32>, Option<u32>),
+    CursorPos(ValueId),
+    BindRow {
+        data: ValueId,
+        len: ValueId,
+        index: ValueId,
+        cv: u32,
+        column: Option<Operand>,
+    },
+    Counter {
+        array: u32,
+        prefix: u32,
+        suffix: ValueId,
+        default: i64,
+        delta: i64,
+    },
+    CheckCounter(ValueId),
     Len(ValueId),
     Data(ValueId),
     Mask([u64; 4]),
@@ -196,6 +228,9 @@ impl Kind {
             }
             Self::CallMethod(x, _)
             | Self::ObjectSlot(x, _)
+            | Self::CursorPos(x)
+            | Self::CheckCounter(x)
+            | Self::Counter { suffix: x, .. }
             | Self::SlotLong(x)
             | Self::SlotNull(x)
             | Self::Copy(x)
@@ -247,6 +282,9 @@ impl Kind {
                 visit(value);
             }
             Self::PackedObject(data, len, index, _)
+            | Self::BindRow {
+                data, len, index, ..
+            }
             | Self::Fetch { data, len, index }
             | Self::PackedTest {
                 data, len, index, ..
@@ -283,6 +321,9 @@ impl Kind {
             | Self::LoadByte(_)
             | Self::Literal(_)
             | Self::Property(..)
+            | Self::VerifyClosure(..)
+            | Self::Receiver(..)
+            | Self::CursorData(..)
             | Self::VerifyCall(..)
             | Self::Mask(_) => {}
         }
@@ -294,6 +335,8 @@ impl Kind {
             Self::CallSelf(..)
                 | Self::CallMethod(..)
                 | Self::NewPair(..)
+                | Self::Counter { .. }
+                | Self::BindRow { .. }
                 | Self::Scan(..)
                 | Self::WritableData(_)
                 | Self::IssetLocal(..)
@@ -301,6 +344,9 @@ impl Kind {
                 | Self::ArrayCount(_)
                 | Self::PackedData(_)
                 | Self::LoadByte(_)
+                | Self::VerifyClosure(..)
+                | Self::Receiver(..)
+                | Self::CursorData(..)
                 | Self::VerifyCall(..)
                 | Self::Property(..)
                 | Self::Slice(..)
@@ -368,6 +414,8 @@ impl Block {
 #[derive(Default, Debug)]
 pub(super) struct Graph {
     pub function: Option<super::func::Function>,
+    #[cfg(feature = "jit-profile")]
+    pub starts: Vec<usize>,
     pub values: Vec<Value>,
     pub entry: Block,
     pub blocks: Vec<Block>,

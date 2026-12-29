@@ -84,19 +84,27 @@ fn class_id(a: &mut Assembler, obj: Reg) {
 
 fn guard_object(a: &mut Assembler, obj: Reg, ce: Option<crate::class::ClassId>, miss: Label) {
     let abi = ZvalAbi::get();
+    // At function entry the incoming ABI words are still live. Inside
+    // a block only the shared scratch bank is free on both targets.
+    let (tmp, mask) = if obj == X {
+        (Y, Z)
+    } else {
+        (FUNC_SCR3, FUNC_SCR4)
+    };
     if let Some(ce) = ce {
-        class_id(a, obj);
-        a.cmp_u32(FUNC_SCR3, ce, FUNC_SCR4);
+        a.ldr(tmp, obj, abi.zobj_ce_off);
+        a.ldr_w(tmp, tmp, abi.ce_rc_id_off);
+        a.cmp_u32(tmp, ce, mask);
         a.b_cond(Cond::Ne, miss);
     }
     let blocked =
         oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
-    a.ldr_w(FUNC_SCR3, obj, abi.zobj_flags_off);
-    a.mov_imm64(FUNC_SCR4, blocked.into());
-    a.tst_w(FUNC_SCR3, FUNC_SCR4);
+    a.ldr_w(tmp, obj, abi.zobj_flags_off);
+    a.mov_imm64(mask, blocked.into());
+    a.tst_w(tmp, mask);
     a.b_cond(Cond::Ne, miss);
-    a.ldr_w(FUNC_SCR3, obj, abi.zobj_props_borrow_off);
-    a.cbnz_w(FUNC_SCR3, miss);
+    a.ldr_w(tmp, obj, abi.zobj_props_borrow_off);
+    a.cbnz_w(tmp, miss);
 }
 
 // X holds a guarded receiver. Produce the address of its declared property.
@@ -122,12 +130,12 @@ fn unbox(a: &mut Assembler, tag: u8, miss: Label) {
 }
 
 impl Emitter<'_> {
-    pub(super) fn function_instruction(&mut self, id: ValueId) {
+    pub(super) fn function_instruction(&mut self, id: ValueId, slow: Option<Label>) {
         let a = &mut self.a;
         let abi = ZvalAbi::get();
         let loc = &self.plan.loc;
         let dst = loc[id.0];
-        let miss = self.miss;
+        let miss = slow.unwrap_or(self.miss);
         match self.g.values[id.0].kind {
             Kind::FuncArg(i) => write(a, dst, ARGS[i as usize]),
             Kind::CallSelf(args, cleanup) => {

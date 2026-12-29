@@ -56,8 +56,15 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut pos = 0;
     let mut scratch_bytes = 16;
     let mut note = |s: &Snapshot| {
-        scratch_bytes =
-            scratch_bytes.max(16 * s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
+        scratch_bytes = scratch_bytes.max(
+            16 * s
+                .slots
+                .iter()
+                .filter(|(slot, v)| {
+                    g.ty(*v).is_string() || matches!(slot, Slot::Cursor(..) | Slot::Prefix(..))
+                })
+                .count(),
+        );
     };
     note(&g.poll);
     for (index, b) in
@@ -147,6 +154,8 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
             | Kind::InitChild(..)
             | Kind::Store { .. }
             | Kind::VerifyCall(..)
+            | Kind::VerifyClosure(..)
+            | Kind::CheckCounter(_)
             | Kind::GuardTag(..)
             | Kind::GuardWritable(_)
             | Kind::GuardSubstring(_) => continue,
@@ -159,7 +168,14 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 next += std::mem::size_of::<super::emit::Slice>() as u32;
                 slice_params += usize::from(v.kind == Kind::Param);
             }
-            Kind::Property(_, 1..) | Kind::PackedData(_) | Kind::WritableData(_) => {
+            Kind::CursorData(..) => {
+                area[id.0] = next;
+                next += 24;
+            }
+            Kind::Property(_, 1..)
+            | Kind::PackedData(_)
+            | Kind::WritableData(_)
+            | Kind::BindRow { column: None, .. } => {
                 area[id.0] = next;
                 next += 8;
             }

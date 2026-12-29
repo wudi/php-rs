@@ -769,7 +769,7 @@ fn ssa_osr_keeps_hot_framed_and_frameless_entries_available() {
     );
     let entry = jit.ir_loop_entry(header).unwrap();
     assert!(jit.ir_loop_entry(header + 1).is_none());
-    assert!(!jit.has_compiled_loop.get());
+    assert!(!jit.method_unsupported.get());
     for _ in 0..method_hot_threshold(&vm) {
         vm.frames[fi].slots[0] = Zval::Long(10);
         jit.try_method_jit(&mut vm, fi, &oa, 1, true, &mut 100);
@@ -1456,7 +1456,7 @@ fn short_scan_publishes_before_the_first_framed_compile() {
     assert!(matches!(loops[0].state, LoopState::Ir(_)));
     assert!(loops[0].hits < crate::jit::LOOP_HOT_THRESHOLD);
     assert_ne!(jit.method_entry.get(), 0);
-    assert!(!jit.has_compiled_loop.get());
+    assert!(!jit.method_unsupported.get());
 }
 
 #[test]
@@ -2127,7 +2127,7 @@ fn early_probe_publishes_property_and_literal_scans_alongside_methods() {
     assert!(matches!(slot.state, LoopState::Ir(_)));
     assert!(slot.hits < crate::jit::LOOP_HOT_THRESHOLD);
     assert_ne!(jit.method_entry.get(), 0);
-    assert!(!jit.has_compiled_loop.get());
+    assert!(!jit.method_unsupported.get());
 }
 
 #[test]
@@ -3028,4 +3028,169 @@ fn calls_preserve_four_arguments_and_live_temporaries_across_spills() {
         let ret = unsafe { entry(100, 100, n, 0, 0, 0) };
         assert_eq!((ret.status, ret.value), (0, expected));
     }
+}
+
+#[test]
+fn packed_foreach_poll_and_type_miss_commit_only_consumed_elements() {
+    use crate::array::ZArray;
+    use crate::vm::iter::FeIter;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($a,$k,$v,$sum) { foreach ($a as $k => $v) { $sum += $v; } }",
+        vec![
+            Zval::arr(ZArray::from_list(vec![
+                Zval::Long(3),
+                Zval::Long(5),
+                text(b"7"),
+            ])),
+            Zval::Long(9),
+            Zval::Long(8),
+            Zval::Long(0),
+        ],
+    );
+    vm.op_fe_reset(fi, &oa.ops[header - 1]);
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for (budget, pos, key, value, sum) in [(1, 1, 0, 3, 3), (10, 2, 1, 5, 8)] {
+        let exit = enter(&mut vm, fi, &oa, entry, budget);
+        assert_eq!(exit.next_ip, header);
+        assert!(
+            matches!(vm.frames[fi].slots[1..4],[Zval::Long(k),Zval::Long(v),Zval::Long(s)] if (k,v,s)==(key,value,sum))
+        );
+        assert!(
+            matches!(vm.frames[fi].cold.as_ref().unwrap().iters.last(),Some((_,FeIter::Arr{pos:p,..})) if *p==pos)
+        );
+    }
+}
+
+#[test]
+fn nested_foreach_poll_restores_the_elided_iterator() {
+    use crate::array::ZArray;
+    use crate::vm::iter::FeIter;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert_eq!(vm.run_direct("function probe($a,$v,$sum,$i) { do { foreach ($a as $v) { $sum = $sum + $v; } } while (++$i < 2); }"),0);
+    let func = vm.find_function(b"probe").unwrap();
+    let oa = func.op_array().unwrap().clone();
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.slots[..4].clone_from_slice(&[
+        Zval::arr(ZArray::from_list(vec![Zval::Long(4), Zval::Long(5)])),
+        Zval::Long(0),
+        Zval::Long(0),
+        Zval::Long(0),
+    ]);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let (header, end) = oa
+        .jit()
+        .loops
+        .borrow()
+        .iter()
+        .map(|s| (s.header_ip as usize, s.backedge_ip as usize))
+        .min()
+        .unwrap();
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap_or_else(|| panic!("{:#?}", oa.ops));
+    let exit = enter(&mut vm, fi, &oa, entry, 2);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header + 1, 0));
+    assert!(matches!(
+        vm.frames[fi].slots[1..4],
+        [Zval::Long(4), Zval::Long(4), Zval::Long(0)]
+    ));
+    assert!(matches!(
+        vm.frames[fi].cold.as_ref().unwrap().iters.last(),
+        Some((_, FeIter::Arr { pos: 1, .. }))
+    ));
+}
+
+#[test]
+fn prefix_counter_poll_preserves_the_previous_key_and_committed_table() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($map,$k,$i){ do { $k='p'.$i; $map[$k]=($map[$k] ?? 2)+3; } while (++$i<4); }",
+        vec![Zval::new_arr(), text(b"original"), Zval::Long(0)],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for (budget, key, count) in [(0, "original", 0), (2, "p1", 2), (6, "p3", 4)] {
+        let exit = enter(&mut vm, fi, &oa, entry, budget);
+        assert_eq!(exit.next_ip, if count == 4 { end + 1 } else { header });
+        assert!(
+            matches!(&vm.frames[fi].slots[..3],[Zval::Arr(a),Zval::Str(k),Zval::Long(i)] if a.len()==count && k.as_bytes()==key.as_bytes() && *i==count as i64)
+        );
+    }
+}
+
+#[test]
+fn capture_guards_and_nested_calls_rebind_without_replaying_updates() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function add_value(int $v,int $k):int {return $v+$k;}
+        function probe($action) {
+            $s=0;
+            for($i=0;$i<100;++$i) $s += $action($i);
+            echo $s, ',';
+        }
+        function make_value($k) { return static fn(int $x):int => add_value($x,$k); }
+        probe(make_value(7)); probe(make_value(11));
+    "#,
+        b"5650,6050,",
+    );
+    let func = vm.find_function(b"probe").unwrap();
+    assert_ir(func.op_array().unwrap());
+}
+
+#[test]
+fn loop_promotes_distinct_static_cells_and_plain_dynamic_buckets() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Values { public static int $a = 0, $b = 0; }
+        #[AllowDynamicProperties] class Box {}
+        function probe($box) {
+            for ($i = 0; $i < 80; ++$i) {
+                Values::$a = $i;
+                Values::$b = Values::$a + 3;
+                $box->result = Values::$b;
+            }
+        }
+        $box = new Box;
+        $box->result = -1;
+        probe($box);
+        echo Values::$a, ',', Values::$b, ',', $box->result;
+        "#,
+        b"79,82,82",
+    );
+    let func = vm.find_function(b"probe").unwrap();
+    assert_ir(func.op_array().unwrap());
+}
+
+#[test]
+fn object_foreach_class_miss_restores_value_and_replays_fetch_once() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class First { public int $n = 2; }
+        class Last { public int $pad = 0, $n = 9; }
+        function probe($list) {
+            $sum = 0;
+            foreach ($list as $row) $sum += $row->n;
+            echo $sum, ',', $row->n;
+        }
+        $list = array_fill(0, 60, new First);
+        $list[] = new Last;
+        probe($list);
+        "#,
+        b"129,9",
+    );
+    let func = vm.find_function(b"probe").unwrap();
+    assert_ir(func.op_array().unwrap());
 }

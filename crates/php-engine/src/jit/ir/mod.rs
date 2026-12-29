@@ -16,10 +16,21 @@ mod regalloc;
 #[cfg(test)]
 mod tests;
 
-use super::{abi::ZvalAbi, loop_jit::LoopEntryFn};
+use super::abi::{LoopExit, ZvalAbi};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::vm::Vm;
+use crate::zval::Zval;
 pub(super) use func::{CompiledFunc, ObjMethodEntry, call_packed, compile_func};
+
+/// Signature of a JIT-compiled OSR loop entry point.
+pub(crate) type LoopEntryFn = unsafe extern "C" fn(
+    vm: *mut Vm<'_>,
+    slots: *mut Zval,
+    literals: *const Zval,
+    oa: *const OpArray,
+    fi: usize,
+    timeout: u64,
+) -> LoopExit;
 
 /// A short positional call with a literal pattern, offset or length, or a
 /// unary call on an indexed byte. Only the builder has the resolved callee
@@ -121,5 +132,5 @@ pub(super) fn compile_loop(
     let mut graph = build::build(vm, fi, oa, header, backedge)?;
     opt::optimize(&mut graph);
     let plan = regalloc::allocate(&graph)?;
-    emit::emit(&graph, &plan)
+    emit::emit_loop(&graph, &plan, Some((&vm.frames[fi].func, oa)))
 }

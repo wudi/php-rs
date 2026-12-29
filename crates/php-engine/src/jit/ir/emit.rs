@@ -4,13 +4,16 @@
 use std::mem::MaybeUninit;
 #[path = "emit_func.rs"]
 mod function;
+#[path = "emit_loop.rs"]
+mod osr;
 pub(super) use function::emit_function;
 
+use super::LoopEntryFn;
 use super::graph::*;
 use super::regalloc::*;
 use crate::jit::abi::{self, ZvalAbi};
 use crate::jit::arch::{LOOP_SCR0 as A, LOOP_SCR1 as B, LOOP_SCR2 as C, LOOP_SCR3 as D, *};
-use crate::jit::{loop_jit::LoopEntryFn, memory::emit_code};
+use crate::jit::memory::emit_code;
 use crate::kernel::string::PhpStringHeader;
 use crate::opcode::Opcode;
 use crate::zval::{ZStr, Zval};
@@ -333,7 +336,16 @@ fn emitter<'a>(g: &'a Graph, plan: &'a Plan) -> Emitter<'a> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
+    emit_loop(g, plan, None)
+}
+
+pub(super) fn emit_loop(
+    g: &Graph,
+    plan: &Plan,
+    _origin: Option<(&crate::func::Func, &crate::opcode::OpArray)>,
+) -> Option<LoopEntryFn> {
     let mut e = emitter(g, plan);
     let (done, miss) = (e.done, e.miss);
     let a = &mut e.a;
@@ -351,6 +363,8 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
     e.block(&g.entry, Some(BlockId(0)));
     for (i, block) in g.blocks.iter().enumerate() {
         e.a.bind(e.labels[i]);
+        #[cfg(feature = "jit-profile")]
+        e.a.region("body", g.starts.get(i).copied());
         if i == 0 {
             let poll = e.exit(&g.poll);
             e.a.cbz(LOOP_TIMEOUT, poll);
@@ -360,6 +374,8 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
     }
     for (label, state) in std::mem::take(&mut e.exits) {
         e.a.bind(label);
+        #[cfg(feature = "jit-profile")]
+        e.a.region("slow", Some(state.ip));
         e.materialize(state);
         e.a.mov_imm64(RET0, state.ip as u64);
         e.a.b(done);
@@ -367,9 +383,17 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
     e.a.bind(miss);
     e.a.mov_imm64(RET0, g.poll.ip as u64);
     e.a.bind(done);
+    #[cfg(feature = "jit-profile")]
+    e.a.region("return", None);
     e.a.mov(RET1, LOOP_TIMEOUT);
     e.a.emit_loop_epilogue(plan.frame);
-    let (ptr, _) = emit_code(e.a.finish()?)?;
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut e.a.profile);
+    let (ptr, _size) = emit_code(e.a.finish()?)?;
+    #[cfg(feature = "jit-profile")]
+    if let Some((func, oa)) = _origin {
+        map.publish(ptr, _size, "loop", func, oa);
+    }
     // SAFETY: the emitted entry implements the six-argument loop ABI and
     // returns the two-word LoopExit. RequestCode owns the executable range.
     Some(unsafe { std::mem::transmute::<*const u8, LoopEntryFn>(ptr) })
@@ -520,6 +544,13 @@ impl<'a> Emitter<'a> {
         let dst = loc[id.0];
         let a = &mut self.a;
         match v.kind {
+            Kind::CursorData(..)
+            | Kind::CursorPos(_)
+            | Kind::VerifyClosure(..)
+            | Kind::Receiver(..)
+            | Kind::BindRow { .. }
+            | Kind::Counter { .. }
+            | Kind::CheckCounter(_) => self.loop_instruction(id, slow),
             Kind::FuncArg(_)
             | Kind::CallSelf(..)
             | Kind::CallMethod(..)
@@ -528,7 +559,7 @@ impl<'a> Emitter<'a> {
             | Kind::SlotNull(_)
             | Kind::PackedObject(..)
             | Kind::InitChild(..)
-            | Kind::NewPair(..) => self.function_instruction(id),
+            | Kind::NewPair(..) => self.function_instruction(id, slow),
             Kind::Param | Kind::Copy(_) => unreachable!(),
             Kind::Const(_) => {}
             Kind::Poll => {
@@ -766,9 +797,6 @@ impl<'a> Emitter<'a> {
             Kind::WritableData(source) => {
                 match source {
                     ArraySource::Local(slot) => {
-                        a.ldrb_slot(A, LOOP_SLOTS, slot, C);
-                        a.cmp_w_imm(A, u16::from(abi.tag_arr));
-                        a.b_cond(Cond::Ne, self.miss);
                         a.slot_addr(ARG0, LOOP_SLOTS, slot);
                         a.call_abs(CALL_TMP, abi::jit_packed_write_view as *const () as usize);
                     }
@@ -850,7 +878,12 @@ impl<'a> Emitter<'a> {
                 write(a, dst, RET0);
             }
             Kind::PackedLen(data) => {
-                a.ldr(A, SP, self.plan.area[data.0]);
+                let extra = if matches!(self.g.values[data.0].kind, Kind::CursorData(..)) {
+                    8
+                } else {
+                    0
+                };
+                a.ldr(A, SP, self.plan.area[data.0] + extra);
                 write(a, dst, A);
             }
             Kind::IssetOffset { len, index } => {
@@ -1099,19 +1132,37 @@ impl<'a> Emitter<'a> {
         let a = &mut self.a;
         let abi = ZvalAbi::get();
         let mut strings = Vec::new();
+        let mut deferred = Vec::new();
         for &(slot, id) in &s.slots {
             if first && self.g.previous.contains(&id) {
                 continue;
             }
             let ty = self.g.ty(id);
+            let off = self.plan.scratch + 16 * (strings.len() + deferred.len()) as u32;
             read(a, A, self.plan.loc[id.0]);
+            if matches!(slot, Slot::Cursor(..) | Slot::Prefix(..)) {
+                a.str(A, SP, off);
+                if let Slot::Prefix(cv, _) = slot {
+                    let written = s
+                        .slots
+                        .iter()
+                        .find(|(k, _)| *k == Slot::PrefixWritten(cv))
+                        .unwrap()
+                        .1;
+                    read(a, A, self.plan.loc[written.0]);
+                    a.str(A, SP, off + 8);
+                }
+                deferred.push((slot, off));
+                continue;
+            }
             if ty.is_string() {
-                let off = self.plan.scratch + strings.len() as u32 * 16;
                 a.str(A, SP, off);
                 strings.push((slot, ty, off));
                 continue;
             }
             let slot = match slot {
+                Slot::BorrowedObject(_) | Slot::PrefixWritten(_) => continue,
+                Slot::Prefix(..) | Slot::Cursor(..) => unreachable!(),
                 Slot::Local(slot) => slot,
                 Slot::Property(initial) => {
                     // The preheader verified the exact tag. Commit only
@@ -1163,9 +1214,13 @@ impl<'a> Emitter<'a> {
             match slot {
                 Slot::Local(slot) => a.slot_addr(ARG0, LOOP_SLOTS, slot),
                 Slot::Property(initial) => a.ldr(ARG0, SP, self.plan.area[initial.0]),
+                _ => unreachable!(),
             }
             a.add_imm(ARG1, SP, off as u16);
             a.call_abs(CALL_TMP, commit_string as *const () as usize);
+        }
+        for (slot, off) in deferred {
+            self.commit_loop_state(slot, off);
         }
     }
 }

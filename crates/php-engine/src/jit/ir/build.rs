@@ -13,6 +13,11 @@ use crate::types::mask;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+#[path = "inline.rs"]
+mod inline;
+#[path = "regions.rs"]
+mod regions;
+
 type Slots = BTreeMap<Slot, ValueId>;
 
 // Only interned one-byte strings can be freely replaced on an exit, even
@@ -64,6 +69,9 @@ pub(super) extern "C" fn resolve(
 ) -> *const Zval {
     let op = &oa.ops[ip];
     let frame = &vm.frames[fi];
+    if matches!(op.code, Opcode::AssignStaticProp | Opcode::FetchStaticPropR) {
+        return static_cell(vm, fi, oa, ip, write).unwrap_or(std::ptr::null());
+    }
     let (receiver, site) = if write != 0 {
         (op.op1, op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE)
     } else if op.code == Opcode::IssetIsEmptyPropObj {
@@ -85,6 +93,14 @@ pub(super) extern "C" fn resolve(
         return std::ptr::null();
     };
     let scope = frame.scope;
+    if op.code == Opcode::AssignObj && write != 0 {
+        // A dynamic bucket is stable only for an existing plain property.
+        // A held read must not be silently separated by a speculative write.
+        let bucket = unsafe { abi::jit_resolve_dynamic_prop(vm, fi, oa, ip) };
+        if let Some(bucket) = unsafe { bucket.as_mut() } {
+            return bucket.unshared_mut().map_or(std::ptr::null(), |z| z);
+        }
+    }
     if write != 0 {
         // The cache includes class, live scope, setter access and the type
         // proof. A carried bool must be valid for both true and false.
@@ -146,6 +162,8 @@ struct Builder<'a, 'vm> {
     fi: usize,
     oa: &'a OpArray,
     graph: Graph,
+    regions: regions::Regions,
+    statics: BTreeMap<StaticKey<'a>, Slot>,
     starts: BTreeMap<usize, BlockId>,
     incoming: Vec<Option<Slots>>,
     slots: Slots,
@@ -179,7 +197,10 @@ fn overwritten_before_read(ops: &[Op], header: usize, cv: u32) -> bool {
                         && (header + 1..=header + i).contains(&(op.jmp as usize))
                 });
         }
-        if matches!(op.code, Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx) {
+        if matches!(
+            op.code,
+            Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | FeResetR | FeFetchR | FusedFeFetchAdd
+        ) {
             let target = op.jmp as usize;
             if target == header {
                 return false;
@@ -209,6 +230,22 @@ pub(super) fn build(
     let mut polls = BTreeSet::new();
     for (index, op) in ops.iter().enumerate() {
         match op.code {
+            FeFetchR | FusedFeFetchAdd => {
+                let Operand::Cv(cv) = op.op2 else { return None };
+                written.insert(cv);
+                if let Operand::Cv(key) = op.result {
+                    if key == cv {
+                        return None;
+                    }
+                    written.insert(key);
+                } else if !matches!(op.result, Operand::Unused | Operand::Tmp(_)) {
+                    return None;
+                }
+                let dest = op.jmp as usize;
+                if (header..=end).contains(&dest) {
+                    leaders.insert(dest);
+                }
+            }
             Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx => {
                 let dest = op.jmp as usize;
                 let ip = header + index;
@@ -244,6 +281,8 @@ pub(super) fn build(
             .map(|(i, &ip)| (ip, BlockId(i)))
             .collect(),
         graph: Graph::default(),
+        regions: regions::Regions::default(),
+        statics: BTreeMap::new(),
         block: BlockId(0),
         incoming: vec![None; leaders.len()],
         slots: Slots::new(),
@@ -253,6 +292,7 @@ pub(super) fn build(
         pending: BTreeMap::new(),
     };
     b.graph.blocks.resize_with(leaders.len(), Block::default);
+    b.regions(ops, &mut written)?;
     for cv in written {
         let z = vm.frames[fi].slots.get(cv as usize)?;
         // A plain assignment before any read defines the representation.
@@ -274,10 +314,35 @@ pub(super) fn build(
     // Seed loop-carried properties before creating the header parameters.
     // Uncached writes on cold arms will end those arms at the write opcode.
     for (i, op) in ops.iter().enumerate() {
+        if op.code == AssignStaticProp {
+            let key = static_key(oa, op)?;
+            if !b.statics.contains_key(&key) {
+                // Inherited or aliased class names may share the same cell.
+                if b.statics.keys().any(|k| k.2 == key.2) {
+                    return None;
+                }
+                let ip = header + i;
+                let sample = unsafe { resolve(vm, fi, oa, ip, 0).as_ref()? };
+                let ty = specialize(sample)?;
+                let mask = match ty {
+                    Type::Int => mask::LONG,
+                    Type::Float => mask::DOUBLE,
+                    Type::Bool => mask::BOOL,
+                    _ => return None,
+                };
+                if resolve(vm, fi, oa, ip, mask).is_null() {
+                    return None;
+                }
+                let initial = b.entry_guard(Kind::Property(ip, mask), ty);
+                let slot = Slot::Property(initial);
+                b.statics.insert(key, slot);
+                b.slots.insert(slot, initial);
+            }
+        }
         if matches!(
             op.code,
             AssignObj | AssignObjOp | PreIncObj | PreDecObj | PostIncObj | PostDecObj
-        ) && op.jmp != 0
+        ) && (op.jmp != 0 || op.code == AssignObj)
             && let Some(receiver) = receiver_key(op.op1)
             && !receiver.is_some_and(|cv| b.slots.contains_key(&Slot::Local(cv)))
             && let Some(name) = property_name(oa, op)
@@ -320,6 +385,10 @@ pub(super) fn build(
     b.graph.entry.next = Some(b.edge(header)?);
     b.has_backedge = false;
     let leaders: Vec<_> = leaders.into_iter().collect();
+    #[cfg(feature = "jit-profile")]
+    {
+        b.graph.starts = leaders.clone();
+    }
     let mut done = vec![false; leaders.len()];
     // A pre-tested inner loop enters its condition first. Process a block
     // once its first incoming edge fixes the types of its parameters.
@@ -336,6 +405,56 @@ pub(super) fn build(
         b.lower(start, leaders.get(i + 1).copied().unwrap_or(end + 1))?;
     }
     (b.has_backedge && b.pending.is_empty()).then_some(b.graph)
+}
+
+type StaticKey<'a> = (u32, Option<&'a [u8]>, &'a [u8]);
+
+fn static_key<'a>(oa: &'a OpArray, op: &Op) -> Option<StaticKey<'a>> {
+    let class = match op.op1 {
+        Operand::Const(c) => {
+            let Zval::Str(name) = oa.literals.get(c as usize)? else {
+                return None;
+            };
+            Some(name.as_bytes())
+        }
+        Operand::Unused => None,
+        _ => return None,
+    };
+    Some((op.ext & 0xff, class, property_name(oa, op)?))
+}
+
+// Require the interpreter's proof of visibility, setter access and type.
+// Relative names are rebound against the current frame on every entry.
+fn static_cell(vm: &Vm<'_>, fi: usize, oa: &OpArray, ip: usize, write: u32) -> Option<*const Zval> {
+    use crate::opcode::fetch_class;
+    let op = &oa.ops[ip];
+    if op.jmp == 0 {
+        return None;
+    }
+    let frame = &vm.frames[fi];
+    let scope = frame.scope;
+    if matches!(op.op1, Operand::Const(_)) {
+        let (_, _, mask) = oa.property_cache.named_static(op.jmp, scope)?;
+        if mask & write != write {
+            return None;
+        }
+        // SAFETY: the op and current frame belong to this activation.
+        return Some(unsafe { abi::jit_resolve_static_prop(vm, fi, oa, ip, write) });
+    }
+    let ce = match op.ext & 0xff {
+        fetch_class::SELF => frame.scope_entry()?,
+        fetch_class::PARENT => frame.scope_entry()?.parent.clone()?,
+        fetch_class::STATIC => frame.called_scope_entry()?,
+        _ => return None,
+    };
+    let (index, accepted) = oa.property_cache.get_write(op.jmp, ce.id, scope)?;
+    if !ce.statics_ready.get() || accepted.mask & write != write {
+        return None;
+    }
+    let cell = ce.statics.get(index)?;
+    let mut slot = cell.try_borrow_mut().ok()?;
+    // The request owns the cell. No opcode in the region can replace it.
+    Some(&mut *slot as *mut Zval)
 }
 
 fn receiver_key(op: Operand) -> Option<Option<u32>> {
@@ -495,7 +614,10 @@ impl Builder<'_, '_> {
         } else {
             read_site(self.oa, ip)?.0
         })?;
-        if receiver.is_some_and(|cv| self.slots.contains_key(&Slot::Local(cv))) {
+        if receiver.is_some_and(|cv| {
+            self.slots.contains_key(&Slot::Local(cv))
+                || self.slots.contains_key(&Slot::BorrowedObject(cv))
+        }) {
             return None;
         }
         if let Some(slot) = self.properties.get(&(receiver, name)) {
@@ -584,13 +706,17 @@ impl Builder<'_, '_> {
     }
 
     fn type_check(&mut self, op: &Op) -> Option<ValueId> {
-        let x = self.operand(op.op1)?;
+        self.predicate(op.op1, op.ext)
+    }
+
+    fn predicate(&mut self, src: Operand, mask_bits: u32) -> Option<ValueId> {
+        let x = self.operand(src)?;
         let bits = match self.graph.ty(x) {
             Type::Int => mask::LONG,
             Type::Float => mask::DOUBLE,
             Type::Bool => {
-                if op.ext & mask::MIXED == 0 {
-                    match op.ext & mask::BOOL {
+                if mask_bits & mask::MIXED == 0 {
+                    match mask_bits & mask::BOOL {
                         mask::TRUE => return Some(x),
                         mask::FALSE => return self.unary(Opcode::BoolNot, x, None),
                         _ => {}
@@ -601,7 +727,7 @@ impl Builder<'_, '_> {
             Type::Byte | Type::StrPtr | Type::Slice => mask::STRING,
             Type::Any => return None,
         };
-        Some(self.constant(u64::from(op.ext & (bits | mask::MIXED) != 0), Type::Bool))
+        Some(self.constant(u64::from(mask_bits & (bits | mask::MIXED) != 0), Type::Bool))
     }
 
     fn byte_literal(&self, x: ValueId) -> Option<u8> {
@@ -806,10 +932,7 @@ impl Builder<'_, '_> {
     fn array_count(&mut self, src: Operand) -> Option<ValueId> {
         let Operand::Cv(cv) = src else { return None };
         if self.slots.contains_key(&Slot::Local(cv))
-            || !matches!(
-                self.vm.frames[self.fi].slots.get(cv as usize)?,
-                Zval::Arr(_)
-            )
+            || abi::jit_array_count(self.vm.frames[self.fi].slots.get(cv as usize)?) < 0
         {
             return None;
         }
@@ -818,15 +941,33 @@ impl Builder<'_, '_> {
     }
 
     fn dimension(&mut self, base: Operand, key: Operand, state: Snapshot) -> Option<ValueId> {
+        // Argument paths must use the current binding too. A packed view
+        // loaded from the frame at entry would still point to the prior row.
+        if self
+            .regions
+            .row
+            .is_some_and(|(_, cv, _)| base == Operand::Cv(cv))
+        {
+            return self.row_read(key, state);
+        }
         let index = self.operand(key)?;
         if self.graph.ty(index) != Type::Int {
             return None;
         }
         if let Operand::Cv(cv) = base
             && !self.slots.contains_key(&Slot::Local(cv))
-            && let Zval::Arr(arr) = self.vm.frames[self.fi].slots.get(cv as usize)?
         {
-            return self.packed_fetch(ArraySource::Local(cv), arr, index, state);
+            let inner;
+            let sample = match self.vm.frames[self.fi].slots.get(cv as usize)? {
+                Zval::Ref(r) => {
+                    inner = r.0.val.try_borrow().ok()?;
+                    &*inner
+                }
+                value => value,
+            };
+            if let Zval::Arr(arr) = sample {
+                return self.packed_fetch(ArraySource::Local(cv), arr, index, state);
+            }
         }
         let s = self.operand(base)?;
         self.string_byte(s, index, state)
@@ -887,9 +1028,12 @@ impl Builder<'_, '_> {
             (AssignDim | AssignDimOp, Operand::Cv(cv))
                 if !self.slots.contains_key(&Slot::Local(cv)) =>
             {
-                let Zval::Arr(_) = self.vm.frames[self.fi].slots.get(cv as usize)? else {
+                if !matches!(
+                    self.vm.frames[self.fi].slots.get(cv as usize)?,
+                    Zval::Arr(_) | Zval::Ref(_)
+                ) {
                     return None;
-                };
+                }
                 (0, ArraySource::Local(cv))
             }
             (PathBegin, base)
@@ -981,12 +1125,68 @@ impl Builder<'_, '_> {
 
     fn lower(&mut self, mut ip: usize, end: usize) -> Option<()> {
         use Opcode::*;
-        let block = self.block.0;
         while ip < end {
+            let block = self.block.0;
             let op = &self.oa.ops[ip];
             let state = self.snapshot(ip);
             let mut result = op.result;
             let v = match op.code {
+                FeResetR | FeFetchR | FusedFeFetchAdd | FeFree => {
+                    self.foreach(op, state)?;
+                    ip += 1;
+                    continue;
+                }
+                Concat => {
+                    ip = self.concat(ip, end, state)?;
+                    continue;
+                }
+                FetchDimR if self.row_at(ip) && ip + 1 < end => {
+                    self.bind_row(op, state)?;
+                    ip += 2;
+                    continue;
+                }
+                FetchObjR
+                    if self
+                        .regions
+                        .object
+                        .is_some_and(|(cv, _)| op.op1 == Operand::Cv(cv)) =>
+                {
+                    self.object_read(op, state)?
+                }
+                AssignStaticProp | FetchStaticPropR => {
+                    let key = static_key(self.oa, op)?;
+                    if let Some(&slot) = self.statics.get(&key) {
+                        let old = self.slots[&slot];
+                        if op.code == AssignStaticProp {
+                            ip += 1;
+                            let rhs = self.oa.ops.get(ip)?;
+                            if ip >= end || rhs.code != OpData {
+                                return None;
+                            }
+                            let value = self.operand(rhs.op1)?;
+                            if self.graph.ty(value) != self.graph.ty(old) {
+                                return None;
+                            }
+                            self.slots.insert(slot, value);
+                            value
+                        } else {
+                            old
+                        }
+                    } else if op.code == FetchStaticPropR
+                        && !self.statics.keys().any(|k| k.2 == key.2)
+                    {
+                        let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
+                        let ty = specialize(unsafe { ptr.as_ref()? })?;
+                        self.entry_guard(Kind::Property(ip, 0), ty)
+                    } else {
+                        return None;
+                    }
+                }
+                FusedBitAndFetchDim | FusedBitAndFetchDimAdd => {
+                    let x = self.operand(op.op1)?;
+                    let y = self.operand(op.op2)?;
+                    self.binary(BwAnd, x, y, state)?
+                }
                 Nop => {
                     ip += 1;
                     continue;
@@ -1202,9 +1402,19 @@ impl Builder<'_, '_> {
                 }
                 Count => self.array_count(op.op1)?,
                 FetchDimR => self.dimension(op.op1, op.op2, state)?,
-                InitFcallByName | InitNsFcallByName => {
+                InitFcallByName | InitNsFcallByName | InitMethodCall | InitDynamicCall => {
                     let checkpoint = self.graph.blocks[block].body.len();
-                    let Some((last, v)) = self.call(ip, end, &state, 0) else {
+                    let call = if matches!(op.code, InitFcallByName | InitNsFcallByName)
+                        && self
+                            .oa
+                            .cached_function(ip)
+                            .is_some_and(|f| f.fast_builtin().is_some())
+                    {
+                        self.call(ip, end, &state, 0)
+                    } else {
+                        self.inline_call(ip, end, &state)
+                    };
+                    let Some((last, v)) = call else {
                         // An unknown call on a cold arm need not prevent the
                         // other arm from reaching the native backedge.
                         self.graph.blocks[block].body.truncate(checkpoint);
@@ -1224,7 +1434,7 @@ impl Builder<'_, '_> {
             self.result(result, v)?;
             ip += 1;
         }
-        self.graph.blocks[block].next = Some(self.edge(end)?);
+        self.graph.blocks[self.block.0].next = Some(self.edge(end)?);
         Some(())
     }
 
@@ -1279,6 +1489,25 @@ impl Builder<'_, '_> {
             return None;
         }
         let builtin = func.fast_builtin()?;
+        if init + 2 < end
+            && self.oa.ops[init + 2].code == DoFcall
+            && func.accepts_positional_values(1)
+        {
+            let send = &self.oa.ops[init + 1];
+            if matches!(send.code, SendVal | SendVar | SendVarEx) && send.op2.is_unused() {
+                let result = if matches!(builtin, FastBuiltin::Count | FastBuiltin::Sizeof) {
+                    Some(self.array_count(send.op1)?)
+                } else if let Some(mask) = builtin.typecheck_mask() {
+                    Some(self.predicate(send.op1, mask)?)
+                } else {
+                    None
+                };
+                if let Some(value) = result {
+                    self.entry_guard(Kind::VerifyCall(init, func.as_ptr() as usize), Type::Any);
+                    return Some((init + 2, value));
+                }
+            }
+        }
         let mut args = Vec::new();
         let mut ip = init + 1;
         while ip < end {

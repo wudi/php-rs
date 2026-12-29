@@ -246,6 +246,9 @@ fn numberable(v: &Value) -> bool {
         | Kind::InitChild(..)
         | Kind::NewPair(..)
         | Kind::Poll
+        | Kind::Counter { .. }
+        | Kind::CheckCounter(_)
+        | Kind::BindRow { .. }
         | Kind::Store { .. }
         | Kind::PackedTest { .. } => false,
         // A fixed view survives writes, but a packed element can change
@@ -337,6 +340,8 @@ fn licm(g: &mut Graph, cfg: &Cfg) {
                             | Kind::LoadByte(_)
                             | Kind::IssetLocal(..)
                             | Kind::VerifyCall(..)
+                            | Kind::Receiver(..)
+                            | Kind::VerifyClosure(..)
                             | Kind::CheckedOffset { .. }
                             | Kind::Scan(Search::Span { .. }, ..)
                     ));
