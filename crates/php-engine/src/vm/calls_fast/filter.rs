@@ -1,6 +1,7 @@
 //! Borrow scalar values and row fields while evaluating a side-effect-free filter.
 //! A miss releases all borrows before invoking the original callback.
 
+use super::fast_spec::{Other, Query, VmDispatch};
 use super::{Call, Op, OpArray, Opcode, Operand, Vm, ZArray, ZStr, Zval, acc};
 use super::{FastBuiltin, FuncRef, split};
 use crate::types::mask;
@@ -351,8 +352,7 @@ impl ValueTest<'_> {
                     Zval::Str(s) => contains_bytes(array, s),
                     Zval::Long(n) => contains_integer(array, *n),
                     Zval::Null | Zval::Bool(_) | Zval::Double(_) => {
-                        let Zval::Bool(found) =
-                            super::strict_search(FastBuiltin::InArray, value, array)?
+                        let Zval::Bool(found) = super::query::strict_search(false, value, array)?
                         else {
                             return None;
                         };
@@ -465,18 +465,23 @@ impl<'a> ValuePredicate<'a> {
             ValueExpr::Length => vm.run_filter_prefix(input, out, |value| {
                 test.scalar(&Zval::Long(value.as_zstr()?.len() as i64))
             }),
-            ValueExpr::Split(delimiter, FastBuiltin::Strlen) => {
+            ValueExpr::Split(delimiter, consumer)
+                if matches!(consumer.spec().dispatch, VmDispatch::Query(Query::Length)) =>
+            {
                 vm.run_filter_prefix(input, out, |value| {
                     let part = split::bounded_prefix(value.as_zstr()?, delimiter)?;
                     test.scalar(&Zval::Long(part.len() as i64))
                 })
             }
             ValueExpr::Split(delimiter, consumer) => {
-                let decode = consumer != FastBuiltin::Explode;
-                let plus = consumer == FastBuiltin::Urldecode;
+                let decode = match consumer.spec().dispatch {
+                    VmDispatch::Other(Other::Explode) => None,
+                    VmDispatch::Other(Other::UrlDecode { plus }) => Some(plus),
+                    _ => return None,
+                };
                 vm.run_filter_prefix(input, out, |value| {
                     let part = split::bounded_prefix(value.as_zstr()?, delimiter)?;
-                    if decode
+                    if let Some(plus) = decode
                         && let Some(start) = crate::builtins::string::decode_marker(part, plus)
                     {
                         // URL decoding can only shrink the bounded prefix.

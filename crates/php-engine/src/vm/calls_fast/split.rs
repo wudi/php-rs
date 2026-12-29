@@ -1,7 +1,8 @@
 //! Project the first field of a temporary split. The original calls remain
 //! available for coercion, diagnostics and non-builtin namespace resolutions.
 
-use super::{FastBuiltin, FuncRef, OpArray, Opcode, Operand, Vm, ZStr, Zval, acc};
+use super::fast_spec::{FastBuiltinSpec, Other, Query, VmDispatch};
+use super::{FastBuiltin, FuncRef, OpArray, Opcode, Operand, Vm, ZStr, Zval};
 
 pub(crate) struct SplitFirst {
     pub(crate) delimiter: u8,
@@ -13,13 +14,7 @@ pub(crate) struct SplitFirst {
 }
 
 pub(super) fn checked_builtin(vm: &Vm<'_>, func: &FuncRef, nargs: usize) -> Option<FastBuiltin> {
-    if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-        || !vm.bundled_function_semantics(func)
-        || !func.accepts_positional_values(nargs)
-    {
-        return None;
-    }
-    func.fast_builtin()
+    FastBuiltinSpec::checked_id(vm, func, nargs)
 }
 
 impl SplitFirst {
@@ -53,10 +48,7 @@ impl SplitFirst {
             )
         {
             let consumer = builtin(ip, 1)?;
-            if !matches!(
-                consumer,
-                FastBuiltin::Rawurldecode | FastBuiltin::Urldecode | FastBuiltin::Strlen
-            ) {
+            if !consumer.spec().split_consumer() {
                 return None;
             }
             (ip + 1, consumer)
@@ -123,17 +115,19 @@ pub(crate) fn evaluate(
         return None;
     }
     let part = bounded_prefix(s, delimiter)?;
-    Some(match consumer {
+    Some(match consumer.spec().dispatch {
         // Match explode_parts' ownership for a nonempty unsplit input.
-        FastBuiltin::Explode => Zval::Str(if part.len() == s.len() && !part.is_empty() {
-            s.clone()
-        } else {
-            ZStr::from_slice_fast(part)
-        }),
-        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => Zval::Str(
-            crate::builtins::string::url_decode_string(part, consumer == FastBuiltin::Urldecode),
-        ),
-        FastBuiltin::Strlen => Zval::Long(part.len() as i64),
+        VmDispatch::Other(Other::Explode) => {
+            Zval::Str(if part.len() == s.len() && !part.is_empty() {
+                s.clone()
+            } else {
+                ZStr::from_slice_fast(part)
+            })
+        }
+        VmDispatch::Other(Other::UrlDecode { plus }) => {
+            Zval::Str(crate::builtins::string::url_decode_string(part, plus))
+        }
+        VmDispatch::Query(Query::Length) => Zval::Long(part.len() as i64),
         _ => return None,
     })
 }
