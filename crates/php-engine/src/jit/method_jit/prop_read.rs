@@ -1,8 +1,6 @@
 //! Property reads, existence checks and plain object clones.
 
-use super::properties::{
-    emit_cached_property_read, emit_property_comparison, resolve_static_prop_cell,
-};
+use super::properties::{emit_property_comparison, resolve_static_prop_cell};
 use super::property_dim::emit_property_offset;
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, BLOCKED_OBJ_FLAGS, CALL_TMP, Cond, EmitMode, MJ_SCR0,
@@ -135,11 +133,15 @@ impl Reads<'_, '_> {
                             entries: std::array::from_fn(|_| std::cell::Cell::new([usize::MAX, 0])),
                         });
                         let loaded = a.label();
-                        // Cold frameless sites still sample reads to trigger
-                        // recompilation with a fixed receiver guard.
-                        if temporary || cached.is_some() || !mode.is_frameless() {
-                            emit_cached_property_read(a, abi, obj_idx, temporary, site, loaded);
-                        }
+                        super::pic::emit_prop_read_pic(
+                            a,
+                            pinned_tables,
+                            op.op1,
+                            scope_id,
+                            name,
+                            !temporary && cached.is_none() && mode.is_frameless(),
+                            loaded,
+                        );
                         a.mov(ARG0, MJ_VM);
                         a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
                         a.mov_imm64(ARG2, site as u64);

@@ -8,7 +8,7 @@ use super::{
     VirtualInterOp, VirtualUserCall, Vm, Zval, acc, array_predicate,
     calls::temporary_send_mask,
     cflags, declared_this_prop_slot,
-    dispatch::{InstanceTargets, method_name},
+    dispatch::{InstanceTargets, direct_instance, method_name},
     fetch_class, initializer_plan, is_frameless_eligible, is_inline_literal_copyable,
     is_readable_op, nested_builtin, packed_argument, path_base, positional_cast,
     resolve_folded_class_const, resolve_folded_global_const, resolve_this_prop_slot,
@@ -146,14 +146,17 @@ pub(super) fn analyze_virtual_user_calls(
                 let mut resolved = Vec::with_capacity(count);
                 for (ce, method) in targets.arms {
                     if let FuncBody::User(body) = &method.body
-                        && !method.is_static()
+                        && !ce.has_internal_handlers
+                        && direct_instance(&method)
                         && mode.accepts_target(&method, body)
                     {
                         resolved.push((Some(ce.id), method.clone(), body.clone()));
                     }
                 }
-                // A cold zero-argument traversal can resolve its next
-                // receiver at runtime. Other sends need a known signature.
+                // A framed caller can let the VM try its specialized
+                // function and loop tiers before linking positional calls.
+                // Frameless callers link cold adjacent sends after nested
+                // promotion, once all remaining arguments are replayable.
                 if targets.cold
                     && resolved.is_empty()
                     && (recv == UserCallReceiver::This
@@ -375,7 +378,8 @@ pub(super) fn analyze_virtual_user_calls(
                 .all(|(_, func, _)| args.len() <= func.num_params());
         for (ce_id, callee_func, callee_oa) in arms {
             let num_params = callee_func.num_params();
-            if num_params <= callee_oa.num_slots as usize
+            if (op.code != Opcode::InitMethodCall || args.len() >= callee_func.required as usize)
+                && num_params <= callee_oa.num_slots as usize
                 && callee_func.accepts_positional_values(args.len().min(num_params))
             {
                 // Publish the native entry before a caller tries its first direct send.

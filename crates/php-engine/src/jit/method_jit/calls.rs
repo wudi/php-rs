@@ -677,66 +677,52 @@ pub(super) fn emit_virtual_user_call(
         }
     };
     let mut late_lookup = None;
-    let emit_method_miss =
-        |a: &mut Assembler, pinned_tables: &mut PinnedTables, lbl_mega_or_slow| {
-            let Some(miss) = &ucall.megamorphic_method else {
-                return;
-            };
-            a.bind(lbl_mega_or_slow);
-            if ucall.receiver == UserCallReceiver::This {
-                // Only a secondary resolver needs the implicit receiver in memory.
-                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
-            } else if live_receiver {
-                a.str(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
+    let emit_method_pic = |a: &mut Assembler, pinned_tables: &mut PinnedTables, pic_label| {
+        a.bind(pic_label);
+        if ucall.receiver == UserCallReceiver::This {
+            // Only a secondary resolver needs the implicit receiver in memory.
+            a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+        } else if live_receiver {
+            a.str(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
+        }
+        let stubs = method_stubs(vm, mode.is_frameless()).expect("published method stubs");
+        super::pic::emit_call_pic(
+            a,
+            pinned_tables,
+            ucall,
+            lbl_framed_direct,
+            slow_init,
+            stubs.method_lookup,
+        );
+        if let Some(framed) = lbl_framed_direct {
+            let native = a.label();
+            a.cbnz(MJ_SCR1, native);
+            a.cbnz(MJ_SCR2, framed);
+            a.b(slow_init);
+            a.bind(native);
+        } else {
+            a.cbz(MJ_SCR1, slow_init);
+        }
+        if live_receiver {
+            a.ldr(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
+        }
+        if register_call {
+            a.mov(entry, MJ_SCR1);
+        } else {
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        }
+        if !may_have_extra {
+            // Keep the cached arms' compact argument layout. A
+            // different target with fewer parameters needs the VM's
+            // extra-argument storage before any sends are consumed.
+            if !ucall.args.is_empty() {
+                a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
+                a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
+                a.b_cond(Cond::Lo, slow_init);
             }
-            let framed: Option<Box<abi::FramedLinks>> = lbl_framed_direct.map(|_| Box::default());
-            let site = pinned_tables.pin(abi::MethodSite {
-                name: miss.name.clone(),
-                scope: miss.scope,
-                cold_cache: miss.cold_cache,
-                nargs: ucall.args.len(),
-                framed,
-                entries: Default::default(),
-            });
-            // Failed compiled arms leave the receiver class in SCR0.
-            if ucall.arms.is_empty() {
-                a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
-                a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
-                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            }
-            a.mov_imm64(ARG0, site as u64);
-            // A null entry distinguishes a framed fallback or an unresolved miss.
-            let stubs = method_stubs(vm, mode.is_frameless()).expect("published method stubs");
-            a.call_abs(CALL_TMP, stubs.method_lookup);
-            if let Some(framed) = lbl_framed_direct {
-                let native = a.label();
-                a.cbnz(MJ_SCR1, native);
-                a.cbnz(MJ_SCR2, framed);
-                a.b(slow_init);
-                a.bind(native);
-            } else {
-                a.cbz(MJ_SCR1, slow_init);
-            }
-            if live_receiver {
-                a.ldr(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
-            }
-            if register_call {
-                a.mov(entry, MJ_SCR1);
-            } else {
-                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            }
-            if !may_have_extra {
-                // Keep the cached arms' compact argument layout. A
-                // different target with fewer parameters needs the VM's
-                // extra-argument storage before any sends are consumed.
-                if !ucall.args.is_empty() {
-                    a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
-                    a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
-                    a.b_cond(Cond::Lo, slow_init);
-                }
-                a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
-            }
-        };
+            a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
+        }
+    };
 
     // A miss before the child runs can replay INIT. Once it returns,
     // resume a frameless caller at SEND or use the framed committed packet.
@@ -938,24 +924,19 @@ pub(super) fn emit_virtual_user_call(
             if !live_receiver && receiver != MJ_THIS {
                 a.str(receiver, SP, OFF_CALLEE_THIS);
             }
+            a.ldr(MJ_SCR0, receiver, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
             let miss = ucall.megamorphic_method.as_ref().map(|_| a.label());
-            if ucall.arms.is_empty() {
-                emit_method_miss(a, pinned_tables, miss.unwrap_or(slow_init));
-            } else {
-                a.ldr(MJ_SCR0, receiver, abi.zobj_ce_off);
-                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                for (idx, arm) in ucall.arms.iter().enumerate() {
-                    let next = (idx + 1 < ucall.arms.len()).then(|| a.label());
-                    a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
-                    a.b_cond(Cond::Ne, next.or(miss).unwrap_or(slow_init));
-                    select_arm(a, *arm);
-                    if let Some(next) = next {
-                        a.b(lbl_arm_ready);
-                        a.bind(next);
-                    }
-                }
-                // Let the last (usually only) arm fall into the sends.
+            if let [arm] = ucall.arms.as_slice() {
+                // A single fixed target still falls straight into its sends.
+                a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
+                a.b_cond(Cond::Ne, miss.unwrap_or(slow_init));
+                select_arm(a, *arm);
                 late_lookup = miss;
+            } else if let Some(miss) = miss {
+                emit_method_pic(a, pinned_tables, miss);
+            } else {
+                a.b(slow_init);
             }
         }
         UserCallReceiver::DynamicClosureCv(cl_slot)
@@ -1455,7 +1436,7 @@ pub(super) fn emit_virtual_user_call(
     }
 
     if let Some(label) = late_lookup {
-        emit_method_miss(a, pinned_tables, label);
+        emit_method_pic(a, pinned_tables, label);
         a.b(lbl_arm_ready);
     }
     if is_dynamic_closure

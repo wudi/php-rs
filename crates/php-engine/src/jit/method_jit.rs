@@ -44,6 +44,7 @@ mod leaf;
 mod nested_calls;
 mod packed_list;
 mod params;
+mod pic;
 mod projection;
 mod prologue;
 mod prop_read;
@@ -811,6 +812,13 @@ fn emit_method_code(
             &mut virtual_user_calls,
         );
     }
+    // A linked method site learns new receivers in place. A failed leaf
+    // analysis or an initially empty method cache no longer needs a rebuild.
+    cold_sites.retain(|ip| {
+        !virtual_user_calls
+            .get(&(*ip as usize))
+            .is_some_and(|call| call.megamorphic_method.is_some())
+    });
     let mut pinned_consts: Vec<Zval> = Vec::new();
     let mut a = Assembler::new();
 

@@ -22,6 +22,40 @@ pub(super) fn method_name(oa: &OpArray, op: &Op) -> Option<ZStr> {
     })
 }
 
+/// Only ordinary instance bodies can use the positional native call ABI.
+/// Constructor failure, reference returns and observable call diagnostics
+/// need the VM's full method dispatch.
+pub(super) fn direct_instance(method: &FuncRef) -> bool {
+    method.flags
+        & (acc::STATIC
+            | acc::ABSTRACT
+            | acc::DEPRECATED
+            | acc::NODISCARD
+            | acc::CTOR
+            | acc::CLOSURE
+            | acc::RETURN_REFERENCE)
+        == 0
+        && method.hook.is_none()
+}
+
+/// Check the lexical target before letting the ABI resolver validate
+/// visibility and publish its method-table link. A private ancestor may
+/// have a different signature from the receiver's public override.
+pub(super) fn accepts_pic_call(
+    ce: &ClassEntry,
+    name: &ZStr,
+    scope: Option<ClassId>,
+    nargs: usize,
+) -> bool {
+    let Some(method) = ce.methods.get(name) else {
+        return false;
+    };
+    let target = scoped_method(ce, name, method, scope);
+    direct_instance(&target)
+        && nargs >= target.required as usize
+        && target.accepts_positional_values(nargs.min(target.num_params()))
+}
+
 pub(super) struct InstanceTargets {
     pub(super) cold: bool,
     pub(super) arms: Vec<(Rc<ClassEntry>, FuncRef)>,

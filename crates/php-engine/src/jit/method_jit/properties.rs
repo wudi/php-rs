@@ -3,9 +3,8 @@
 use super::{
     ARG0, ARG1, Assembler, BLOCKED_OBJ_FLAGS, CALL_TMP, ClassId, Cond, FUSE_NEXT_BRANCH, InMask,
     Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS,
-    OFF_CV_OBJ, OFF_CV_PROPS, OFF_SCRATCH_ZVAL, Op, OpArray, Opcode, Operand, OutsideMask,
-    PinnedTables, RET0, RET1, Rc, Reg, SP, Vm, Zval, ZvalAbi, acc, emit_load_operand_tag,
-    emit_retain_plain, emit_subtype_check, fetch_class, mask, oflags, plain_tag_mask,
+    OFF_CV_OBJ, OFF_CV_PROPS, Op, OpArray, Opcode, Operand, PinnedTables, RET0, RET1, Rc, Reg, SP,
+    Vm, Zval, ZvalAbi, acc, emit_load_operand_tag, emit_subtype_check, fetch_class, mask, oflags,
     type_decl_fast_tag_mask, type_mask_to_tag_mask,
 };
 use crate::opcode::PropertyWrite;
@@ -443,60 +442,6 @@ pub(super) fn emit_property_comparison(
     a.b_cond(taken, labels[branch.jmp as usize]);
     a.b(labels[ip + 4]);
     a.bind(fallback);
-}
-
-/// The resolver populates a line only after a declared, visible, unhooked
-/// lookup. An exact class hit can reuse the offset, but the object, backing
-/// store, borrow state and value must all be checked on every read.
-pub(super) fn emit_cached_property_read(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    receiver: u32,
-    temporary: bool,
-    site: *const crate::jit::abi::PropertyReadSite,
-    loaded: Label,
-) {
-    use crate::jit::abi::{PROPERTY_READ_LINES, PropertyReadSite};
-    const { assert!(PROPERTY_READ_LINES.is_power_of_two() && size_of::<[usize; 2]>() == 16) };
-    let miss = a.label();
-    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
-    if temporary {
-        a.ldr(MJ_SCR1, MJ_SCR0, 0);
-        a.cmp_imm(MJ_SCR1, 1);
-        a.b_cond(Cond::Ls, miss);
-    }
-    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
-    a.and_mask(MJ_SCR2, MJ_SCR1, (PROPERTY_READ_LINES - 1) as u64, MJ_SCR3);
-    let lines = site as usize + std::mem::offset_of!(PropertyReadSite, entries);
-    a.mov_imm64(MJ_SCR5, lines as u64);
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR2, 4);
-    a.ldp_slot(MJ_SCR2, MJ_SCR3, MJ_SCR5, 0, MJ_SCR4);
-    a.cmp(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
-    a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
-    a.tst_w(MJ_SCR1, MJ_SCR2);
-    a.b_cond(Cond::Ne, miss);
-    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
-    a.cbnz_w(MJ_SCR1, miss);
-    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
-    a.cmp(MJ_SCR3, MJ_SCR1);
-    a.b_cond(Cond::Hs, miss);
-    a.add_imm(MJ_SCR5, MJ_SCR0, abi.zobj_props_tail_off as u16);
-    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
-    a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR4);
-    a.uxtb(MJ_SCR3, RET0);
-    a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(miss));
-    emit_retain_plain(a, abi, plain_tag_mask(abi));
-    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-    a.b(loaded);
-    a.bind(miss);
 }
 
 pub(super) fn emit_resolve_cv_obj_props(

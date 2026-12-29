@@ -3,9 +3,9 @@
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, ClassId, Cond, FuncRef,
     INTEGER_PROPERTY_UPDATE, InMask, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
-    MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, MJ_VM, OFF_CV_OBJ, OFF_CV_PROPS, OFF_SCRATCH_ZVAL, Opcode,
-    Operand, PinnedTables, RET0, RET1, SP, ScalarOps, SlowSite, Vm, Zval, ZvalAbi,
-    bind_fused_interior, concat_property_slot, declared_write, emit_drop_slot_already_guarded,
+    MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, MJ_VM, OFF_CV_OBJ, OFF_CV_PROPS, Opcode, Operand,
+    PinnedTables, RET0, RET1, SP, ScalarOps, SlowSite, Vm, Zval, ZvalAbi, bind_fused_interior,
+    concat_property_slot, declared_write, emit_drop_slot_already_guarded,
     emit_guard_obj_slot_writable, emit_guard_prop_write_type, emit_guard_scalar_slot,
     emit_load_long_or_slow, emit_op_slow, emit_operand_ptr, emit_overwrite_slot_and_drop,
     emit_quiet_release, emit_read_owned_value, emit_resolve_cv_obj_props, emit_store_undef,
@@ -147,6 +147,10 @@ impl Writes<'_, '_> {
                 if ip + 1 < ops.len()
                     && op.ext == 0
                     && (op.jmp != 0
+                        || (matches!(op.op1, Operand::Tmp(_))
+                            && matches!(op.op2, Operand::Const(_))
+                            && op.result.is_unused()
+                            && ops[ip + 1].code == Opcode::OpData)
                         || (op.op1.is_unused() && matches!(op.result, Operand::Tmp(_)))) =>
             {
                 let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
@@ -233,63 +237,58 @@ impl Writes<'_, '_> {
                     );
                     a.bind(op_labels[ip + 1]);
                     Some(ip + 2)
-                } else if let Operand::Cv(obj_cv) = op.op1
+                } else if matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
                     && op.result.is_unused()
-                    && let Some((cached_ce, prop_slot, accepted)) =
-                        oa.property_cache.recent_write_for_scope(site, scope_id)
                     && is_readable_op(rhs_op)
-                    && let Some((rhs_tag_mask, target_class)) =
-                        property_write_type_guard(abi, accepted, None)
+                    && let Operand::Const(name_ci) = op.op2
+                    && let Some(Zval::Str(prop_name)) = literals.get(name_ci as usize)
                 {
                     let slow = make_slow(a, slow_sites, ip, ip + 2);
                     let dtor_exit = make_dtor_exit(a, slow_sites, ip + 2);
-                    let poly_fallback = if op.result.is_unused()
-                        && let Operand::Const(name_ci) = op.op2
-                        && let Some(Zval::Str(_)) = literals.get(name_ci as usize)
+                    let done = a.label();
+                    if let Operand::Cv(obj_cv) = op.op1
+                        && let Some((cached_ce, prop_slot, accepted)) =
+                            oa.property_cache.recent_write_for_scope(site, scope_id)
+                        && let Some((rhs_tag_mask, target_class)) =
+                            property_write_type_guard(abi, accepted, None)
                     {
-                        Some(a.label())
-                    } else {
-                        None
-                    };
-                    let lbl_miss = poly_fallback.unwrap_or(slow);
-                    emit_resolve_cv_obj_props(a, abi, obj_cv, cached_ce, lbl_miss);
-                    a.ldr(MJ_SCR5, SP, OFF_CV_OBJ);
-                    emit_guard_obj_slot_writable(a, abi, MJ_SCR5, prop_slot, slow);
-                    emit_guard_prop_write_type(
-                        a,
-                        abi,
-                        literals,
-                        rhs_op,
-                        (rhs_tag_mask, target_class),
-                        slow,
-                        pinned_tables,
-                    );
-                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-                    a.ldrb_slot(MJ_SCR0, MJ_SCR5, prop_slot as u32, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    emit_read_owned_value(
-                        a,
-                        abi,
-                        literals,
-                        rhs_op,
-                        RET0,
-                        RET1,
-                        self.control.clone_slot,
-                    );
-                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-                    emit_overwrite_slot_and_drop(
-                        a,
-                        abi,
-                        MJ_SCR5,
-                        prop_slot as u32,
-                        self.control.drop_slot,
-                        dtor_exit,
-                    );
-                    if let Some(lbl_poly) = poly_fallback {
-                        let lbl_done = a.label();
-                        a.b(lbl_done);
-                        a.bind(lbl_poly);
+                        let miss = a.label();
+                        emit_resolve_cv_obj_props(a, abi, obj_cv, cached_ce, miss);
+                        a.ldr(MJ_SCR5, SP, OFF_CV_OBJ);
+                        emit_guard_obj_slot_writable(a, abi, MJ_SCR5, prop_slot, slow);
+                        emit_guard_prop_write_type(
+                            a,
+                            abi,
+                            literals,
+                            rhs_op,
+                            (rhs_tag_mask, target_class),
+                            slow,
+                            pinned_tables,
+                        );
+                        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                        a.ldrb_slot(MJ_SCR0, MJ_SCR5, prop_slot as u32, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                        a.b_cond(Cond::Eq, slow);
+                        emit_read_owned_value(
+                            a,
+                            abi,
+                            literals,
+                            rhs_op,
+                            RET0,
+                            RET1,
+                            self.control.clone_slot,
+                        );
+                        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                        emit_overwrite_slot_and_drop(
+                            a,
+                            abi,
+                            MJ_SCR5,
+                            prop_slot as u32,
+                            self.control.drop_slot,
+                            dtor_exit,
+                        );
+                        a.b(done);
+                        a.bind(miss);
                         declared_write::emit_inherited(
                             a,
                             pinned_tables,
@@ -297,14 +296,35 @@ impl Writes<'_, '_> {
                             literals,
                             op,
                             rhs_op,
-                            lbl_done,
+                            done,
                         );
-                        let Operand::Const(name_ci) = op.op2 else {
-                            unreachable!()
-                        };
-                        let Zval::Str(prop_name) = &literals[name_ci as usize] else {
-                            unreachable!()
-                        };
+                    }
+                    super::pic::emit_prop_write_pic(
+                        a,
+                        pinned_tables,
+                        op.op1,
+                        scope_id,
+                        prop_name,
+                        rhs_op,
+                        self.control,
+                        done,
+                        dtor_exit,
+                    );
+                    if let Operand::Tmp(obj_t) = op.op1 {
+                        // The PIC requires a second owner and a scalar old
+                        // property. Replay all other cases before the store.
+                        a.b(slow);
+                        a.bind(done);
+                        emit_drop_slot_already_guarded(
+                            a,
+                            abi,
+                            MJ_SLOTS,
+                            obj_t,
+                            self.control.drop_slot,
+                        );
+                        emit_store_undef(a, abi, MJ_SLOTS, obj_t);
+                    } else {
+                        // The immutable literal pool outlives the generated code.
                         let name_ptr = prop_name as *const crate::zval::ZStr as usize;
                         let flags = u64::from(matches!(rhs_op, Operand::Tmp(_)))
                             | (u64::from(mode.is_frameless()) << 1);
@@ -319,46 +339,8 @@ impl Writes<'_, '_> {
                         a.cbz(RET0, slow);
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, dtor_exit);
-                        a.bind(lbl_done);
+                        a.bind(done);
                     }
-                    a.bind(op_labels[ip + 1]);
-                    Some(ip + 2)
-                } else if matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                    && op.result.is_unused()
-                    && is_readable_op(rhs_op)
-                    && let Operand::Const(name_ci) = op.op2
-                    && let Some(Zval::Str(prop_name)) = literals.get(name_ci as usize)
-                {
-                    // A temporary receiver can come from a chained write.
-                    let slow = make_slow(a, slow_sites, ip, ip + 2);
-                    let dtor_exit = make_dtor_exit(a, slow_sites, ip + 2);
-                    // The immutable literal pool outlives the generated code.
-                    let name_ptr = prop_name as *const crate::zval::ZStr as usize;
-                    let flags = u64::from(matches!(rhs_op, Operand::Tmp(_)))
-                        | (u64::from(mode.is_frameless()) << 1);
-                    let scope_plus_1 = scope_id.map_or(0u64, |id| id as u64 + 1);
-                    a.mov(ARG0, MJ_VM);
-                    emit_operand_ptr(a, op.op1, ARG1);
-                    a.mov_imm64(ARG2, name_ptr as u64);
-                    a.mov_imm64(ARG3, scope_plus_1);
-                    emit_operand_ptr(a, rhs_op, ARG4);
-                    a.mov_imm64(ARG5, flags);
-                    a.call_abs(CALL_TMP, jit_assign_obj_poly as *const () as usize);
-                    a.cbz(RET0, slow);
-                    if let Operand::Tmp(obj_t) = op.op1 {
-                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                        emit_drop_slot_already_guarded(
-                            a,
-                            abi,
-                            MJ_SLOTS,
-                            obj_t,
-                            self.control.drop_slot,
-                        );
-                        emit_store_undef(a, abi, MJ_SLOTS, obj_t);
-                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-                    }
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Eq, dtor_exit);
                     a.bind(op_labels[ip + 1]);
                     Some(ip + 2)
                 } else {
