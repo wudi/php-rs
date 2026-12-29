@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::paths::{FetchMode, Keep, Loc};
 use super::{Frame, Vm};
-use crate::array::{Key, ZArray};
+use crate::array::{DeclaredKeyLayout, Key, ZArray};
 use crate::class::{ClassEntry, ClassId, DeclaredCastKeys, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
@@ -4370,39 +4370,23 @@ pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArr
 impl DeclaredCastKeys {
     #[inline]
     fn for_class(ce: &ClassEntry) -> &Self {
-        ce.declared_cast_keys.get_or_init(|| Self::new(&ce.slots))
+        ce.declared_cast_keys
+            .get_or_init(|| Box::new(Self::new(&ce.slots)))
     }
 
     #[cold]
     fn new(slots: &[PropInfoRef]) -> Self {
-        let key = |info: &PropInfoRef| {
-            let name = mangle_prop_name(info);
-            // Public names are normally hashed at declaration, others on mangling.
-            let _ = name.array_hash();
-            name
-        };
+        let layout =
+            DeclaredKeyLayout::new(slots.iter().map(|info| mangle_prop_name(info)).collect());
         if slots
             .iter()
             .enumerate()
             .all(|(i, info)| info.slot as usize == i)
         {
-            Self::Dense(slots.iter().map(key).collect())
+            Self::Dense(layout)
         } else {
-            Self::Indexed(slots.iter().map(|info| (info.slot, key(info))).collect())
+            Self::Indexed(layout, slots.iter().map(|info| info.slot).collect())
         }
-    }
-
-    // Slot flags cannot prove initialization. The separated copier handles
-    // strings, scalars and arrays inline. Retain object handles directly too.
-    #[inline(always)]
-    fn entry<const SEPARATE: bool>(key: &ZStr, value: &Zval) -> Option<(ZStr, Zval)> {
-        let value = match value {
-            Zval::Undef => return None,
-            Zval::Obj(o) => Zval::Obj(o.clone()),
-            v if SEPARATE => Vm::separate_clone_prop(v),
-            v => v.clone(),
-        };
-        Some((key.clone(), value))
     }
 
     // A dynamic property builds the properties hash, which preserves even
@@ -4428,30 +4412,29 @@ impl DeclaredCastKeys {
     #[inline]
     fn to_array<const SEPARATE: bool>(&self, props: &[Zval], extra: usize) -> ZArray {
         match self {
-            Self::Dense(keys) => {
-                let values = &props[..keys.len()];
-                let entries = keys
-                    .iter()
-                    .zip(values)
-                    .filter_map(|(key, value)| Self::entry::<SEPARATE>(key, value));
-                ZArray::from_unique_str_keys(keys.len() + extra, entries)
+            Self::Dense(layout) => ZArray::from_declared_unique_str_keys::<SEPARATE>(
+                layout,
+                props[..layout.keys().len()].iter(),
+                extra,
+            ),
+            Self::Indexed(layout, slots) => {
+                Self::indexed_array::<SEPARATE>(layout, slots, props, extra)
             }
-            Self::Indexed(keys) => Self::indexed_array::<SEPARATE>(keys, props, extra),
         }
     }
 
-    // Keep the second table builder and its per-slot bounds checks out of
-    // the contiguous copy loop.
+    // Keep the indexed slot bounds checks out of the contiguous copy loop.
     #[inline(never)]
     fn indexed_array<const SEPARATE: bool>(
-        keys: &[(u32, ZStr)],
+        layout: &DeclaredKeyLayout,
+        slots: &[u32],
         props: &[Zval],
         extra: usize,
     ) -> ZArray {
-        ZArray::from_unique_str_keys(
-            keys.len() + extra,
-            keys.iter()
-                .filter_map(|(slot, key)| Self::entry::<SEPARATE>(key, &props[*slot as usize])),
+        ZArray::from_declared_unique_str_keys::<SEPARATE>(
+            layout,
+            slots.iter().map(|&slot| &props[slot as usize]),
+            extra,
         )
     }
 }
@@ -4619,9 +4602,10 @@ mod tests {
         );
         assert_eq!(status, 0);
         let ce = &vm.classes[b"record".as_slice()];
-        let DeclaredCastKeys::Dense(keys) = ce.declared_cast_keys.get().unwrap() else {
+        let DeclaredCastKeys::Dense(layout) = ce.declared_cast_keys.get().unwrap().as_ref() else {
             panic!("expected contiguous instance slots");
         };
+        let keys = layout.keys();
         assert_eq!(keys.len(), ce.slots.len());
         assert!(keys.iter().all(|key| key.cached_array_hash() != 0));
         assert_eq!(keys[0].as_bytes(), b"\0BaseRecord\0key");
@@ -4661,6 +4645,33 @@ mod tests {
     }
 
     #[test]
+    fn complete_declared_casts_keep_shadowed_keys_and_independent_indexes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class ParentRow { private $id = 1; protected $name = 'x'; }
+            class ChildRow extends ParentRow { private $id = 2; public int $n = 3; }
+            $row = new ChildRow;
+            $alias =& $row->n;
+            unset($alias);
+            $a = (array) $row;
+            unset($a["\0ParentRow\0id"]);
+            $a['n']++;
+            $b = (array) $row;
+            echo str_replace("\0", "/", implode(",", array_keys($b))), ":",
+                implode(",", $b), ":", $a['n'], ":", (int) array_is_list($b);
+            "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(
+            vm.take_output(),
+            b"/ParentRow/id,/*/name,/ChildRow/id,n:1,x,2,3:4:0"
+        );
+    }
+
+    #[test]
     fn indexed_cast_uses_declared_offsets_and_skips_uninitialized_slots() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -4670,9 +4681,9 @@ mod tests {
         );
         let slots = &vm.classes[b"sample".as_slice()].slots;
         let keys = DeclaredCastKeys::new(&[slots[3].clone(), slots[0].clone(), slots[2].clone()]);
-        assert!(matches!(keys, DeclaredCastKeys::Indexed(_)));
+        assert!(matches!(keys, DeclaredCastKeys::Indexed(..)));
         let shared = ZRef::new(Zval::Long(42));
-        let props = [
+        let mut props = [
             Zval::Ref(ZRef::new(Zval::Long(1))),
             Zval::Long(2),
             Zval::Undef,
@@ -4687,5 +4698,13 @@ mod tests {
         let retained = keys.to_array::<false>(&props, 2);
         assert!(matches!(&*retained.get_str(b"a").unwrap(), Zval::Ref(_)));
         assert_eq!(shared.refcount(), 4);
+        drop((result, retained));
+        props[2] = Zval::Long(9);
+        let complete = keys.to_array::<true>(&props, 0);
+        for (i, name) in ["d", "a", "c"].iter().enumerate() {
+            assert_eq!(complete.find_pos(&Key::from(*name)), Some(i));
+        }
+        assert!(matches!(&*complete.get_str(b"c").unwrap(), Zval::Long(9)));
+        assert!(matches!(&*complete.get_str(b"a").unwrap(), Zval::Long(1)));
     }
 }

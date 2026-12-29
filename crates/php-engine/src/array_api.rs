@@ -728,6 +728,18 @@ impl ZArray {
         Self::from_body(ArrayBody::from_unique_str_keys(capacity, entries))
     }
 
+    /// Values must follow the layout's declaration order, including unset slots.
+    #[inline]
+    pub(crate) fn from_declared_unique_str_keys<'a, const SEPARATE: bool>(
+        layout: &super::DeclaredKeyLayout,
+        values: impl ExactSizeIterator<Item = &'a Zval> + Clone,
+        extra: usize,
+    ) -> Self {
+        Self::from_body(ArrayBody::from_declared_unique_str_keys::<SEPARATE>(
+            layout, values, extra,
+        ))
+    }
+
     pub fn from_list(values: Vec<Zval>) -> Self {
         Self::from_body(ArrayBody::from_list(values))
     }

@@ -392,12 +392,37 @@ impl Bucket {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyPurpose {
     PreserveKeys,
+    /// A cast owns a private bulk copy even at the probe load limit.
+    DeclaredCast,
     Insert,
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     Remove,
+}
+
+/// The index describes declaration order, independent of any one object's
+/// values. Keeping the names private prevents the two from drifting apart.
+pub(crate) struct DeclaredKeyLayout {
+    keys: Box<[ZStr]>,
+    index: HashIndex,
+}
+
+impl DeclaredKeyLayout {
+    pub(crate) fn new(keys: Box<[ZStr]>) -> Self {
+        // Only the instantiated array owns a PHP table allocation.
+        let _metadata = crate::mem::pause();
+        let mut index = HashIndex::with_capacity(keys.len());
+        for (pos, key) in keys.iter().enumerate() {
+            index.insert_unique(key.array_hash(), pos as u32);
+        }
+        Self { keys, index }
+    }
+
+    pub(crate) fn keys(&self) -> &[ZStr] {
+        &self.keys
+    }
 }
 
 enum ArrayData {
@@ -692,15 +717,11 @@ impl ArrayBody {
         let mut copy = OwnedVec::with_capacity(capacity);
         let mut index = HashIndex::with_capacity(live + 1);
         let skip = remove.unwrap_or(buckets.len());
-        let mut ip = 0;
-        let survivors = buckets.iter().enumerate().filter_map(|(pos, bucket)| {
-            // Undef can still be an addressable slot during an owning update.
-            if pos == skip || bucket.val.is_hole() {
-                return None;
-            }
-            ip += u32::from(pos < self.ip as usize);
-            Some(bucket)
-        });
+        // Exclude the removed bucket once, outside the retain and probe loops.
+        // A temporarily extracted Undef is still addressable, unlike a hole.
+        let (before, rest) = buckets.split_at(skip);
+        let after = rest.get(1..).unwrap_or_default();
+        let survivors = before.iter().chain(after).filter(|b| !b.val.is_hole());
         let mut flags = 0;
         if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
             index.fill_unique(
@@ -727,7 +748,17 @@ impl ArrayBody {
         debug_assert_eq!(copy.len(), live);
         let mut body = self.copy_with_data::<false>(source, ArrayData::Hash(copy, index), flags);
         body.n_live = live as u32;
-        body.ip = ip;
+        // The usual cursor is at the start. Only an interior cursor needs
+        // to count survivors, including when it points into a deleted run.
+        let at = self.ip as usize;
+        body.ip = if at == 0 || live == 0 {
+            0
+        } else if at >= buckets.len() {
+            live as u32
+        } else {
+            let prefix = buckets[..at].iter().filter(|b| !b.val.is_hole()).count();
+            (prefix - usize::from(skip < at)) as u32
+        };
         body.generation = self.generation.wrapping_add(1);
         if skip + 1 == buckets.len() {
             body.record_shrink();
@@ -767,7 +798,18 @@ impl ArrayBody {
         let flags = self.flags.get();
         let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
         let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
-            buckets.clone_hash_scalars_removing(capacity, pos)
+            if pos + 1 == buckets.len() {
+                // A final removal needs neither a copied tail nor a replacement
+                // hole. Retain each key as its scalar bucket is copied.
+                OwnedVec::from_exact_iter_with_capacity(
+                    capacity,
+                    buckets[..pos]
+                        .iter()
+                        .map(|b| crate::kernel::vec::clone_scalar_bucket(ScalarBucket(b))),
+                )
+            } else {
+                buckets.clone_hash_scalars_removing(capacity, pos)
+            }
         } else if Self::can_copy_inline(flags) {
             buckets.clone_hash_inline_removing(capacity, pos)
         } else {
@@ -990,12 +1032,12 @@ impl Drop for ArrayBody {
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
             ArrayData::Hash(buckets, _) if plain => {
-                // Clear counted values in place. Until the last release
-                // succeeds the vector still guards every key and live slot.
-                for bucket in &mut *buckets {
-                    bucket.val.clear_plain_string();
+                // Release both owners in one pass without writing holes.
+                // The iterator guards the unvisited suffix on unwind.
+                for Bucket { key, val } in std::mem::take(buckets) {
+                    val.release_plain();
+                    key.release_inline_key();
                 }
-                buckets.clear_keys_only_no_val_drop();
             }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
@@ -1315,6 +1357,62 @@ impl ArrayBody {
         );
         let count = buckets.len();
         Self::initialized(ArrayData::Hash(buckets, index), count, shift, flags)
+    }
+
+    /// A tag check lets the complete layout write directly into exact-size
+    /// storage. Neither path acquires any key or value owner more than once.
+    #[inline]
+    fn from_declared_unique_str_keys<'a, const SEPARATE: bool>(
+        layout: &DeclaredKeyLayout,
+        values: impl ExactSizeIterator<Item = &'a Zval> + Clone,
+        extra: usize,
+    ) -> Self {
+        let keys = layout.keys();
+        assert_eq!(keys.len(), values.len());
+        let capacity = keys.len() + extra;
+        let mut flags = 0;
+        let mut bucket = |key: &ZStr, value: &Zval| {
+            let value = match value {
+                Zval::Obj(o) => Zval::Obj(o.clone()),
+                v if SEPARATE => crate::kernel::vec::clone_separated_slot(v),
+                v => crate::kernel::vec::clone_slot(v),
+            };
+            flags |= Self::value_flags(&value);
+            Bucket {
+                key: ArraySlot::new(Key::Str(key.clone())),
+                val: ArraySlot::new(value),
+            }
+        };
+        let (buckets, index) = if extra == 0 && values.clone().all(|v| !v.is_undef()) {
+            let buckets = OwnedVec::from_exact_iter(
+                keys.iter()
+                    .zip(values)
+                    .map(|(key, value)| bucket(key, value)),
+            );
+            (buckets, layout.index.duplicate(CopyPurpose::DeclaredCast))
+        } else {
+            // Omissions change bucket offsets. Dynamic names can also change
+            // the probe mask, so size both buffers from the original bound.
+            let mut buckets = OwnedVec::with_capacity(capacity);
+            let mut index = HashIndex::with_capacity(capacity);
+            index.fill_unique(
+                &mut buckets,
+                keys.iter().zip(values).filter_map(|(key, value)| {
+                    if value.is_undef() {
+                        return None;
+                    }
+                    Some((key.cached_array_hash(), bucket(key, value)))
+                }),
+            );
+            (buckets, index)
+        };
+        let count = buckets.len();
+        Self::initialized(
+            ArrayData::Hash(buckets, index),
+            count,
+            Self::capacity_shift(capacity),
+            flags,
+        )
     }
 
     /// Build only the tested prefix. Keep the unpublished buffers local so
@@ -2896,6 +2994,34 @@ mod removal_tests {
     use crate::zval::ZRef;
 
     #[test]
+    fn sparse_duplicate_removal_keeps_the_previous_owner_and_cursor() {
+        let _request = crate::RequestGuard::begin();
+        let (table, keys) = sparse_hash_fixture();
+        let text = ZStr::from_slice(b"shared value");
+        {
+            let mut body = table.body.borrow_mut();
+            body.note_layout(ArrayBody::DUPLICATE_KEYS);
+            body.hash_insert_new(Key::Str(keys[3].clone()), Zval::Str(text.clone()));
+            body.hash_insert_new(Key::Str(keys[1].clone()), Zval::Str(text.clone()));
+            body.set_ip(24);
+        }
+        let source = ArrayHandle::new(table);
+        let mut copy = source.clone();
+        assert!(copy.try_remove_zstr_releasable(&keys[3], |v| matches!(v, Zval::Str(_))));
+        assert_eq!((copy.len(), copy.used(), copy.ip()), (13, 13, 12));
+        assert_eq!(copy.find_zstr_pos(&keys[3]), Some(1));
+        assert_eq!(copy.find_zstr_pos(&keys[1]), Some(12));
+        assert_eq!(source.find_zstr_pos(&keys[3]), Some(24));
+        assert!(copy.body.borrow().has_duplicate_keys());
+        assert_eq!(text.rc_count(), 4);
+        drop(source);
+        assert_eq!(text.rc_count(), 2);
+        drop(copy);
+        assert_eq!(text.rc_count(), 1);
+        assert!(keys.iter().all(|k| k.rc_count() == 1));
+    }
+
+    #[test]
     fn sparse_unset_maps_current_key_next_and_end_across_holes() {
         use crate::builtins::array::pointer_element;
 
@@ -3639,6 +3765,83 @@ mod entry_read_tests {
         }
         assert_eq!(alias.refcount(), 2);
         assert_eq!(text.rc_count(), 2);
+    }
+
+    #[test]
+    fn declared_layout_reuses_wrapped_probes_and_reserves_for_omitted_slots() {
+        let _request = crate::RequestGuard::begin();
+        let layout = DeclaredKeyLayout::new(
+            (0..)
+                .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+                .filter(|key| key.array_hash() & 15 == 15)
+                .take(12)
+                .collect(),
+        );
+        let keys = layout.keys();
+        let values: Vec<_> = (0..12).map(Zval::Long).collect();
+        let cast = |props: &[Zval], extra| {
+            ZArray::from_declared_unique_str_keys::<true>(&layout, props.iter(), extra)
+        };
+        let mut first = cast(&values, 0);
+        first.remove(&Key::Str(keys[0].clone()));
+        first.set(Key::from("new"), Zval::Null);
+        let mut partial = values.clone();
+        partial[0] = Zval::Undef;
+        partial[7] = Zval::Undef;
+        let empty = vec![Zval::Undef; 12];
+        for (props, extra) in [(&values, 0), (&partial, 0), (&empty, 0), (&partial, 5)] {
+            let out = cast(props, extra);
+            let body = out.body.borrow();
+            let ArrayData::Hash(buckets, index) = &body.data else {
+                unreachable!()
+            };
+            assert_eq!(buckets.capacity(), 12 + extra);
+            assert_eq!(body.bucket_capacity(), if extra == 0 { 16 } else { 32 });
+            assert_eq!(index.slot_count(), if extra == 0 { 16 } else { 32 });
+            assert_eq!(body.flags.get(), 0);
+            let mut next = 0;
+            for (key, value) in keys.iter().zip(props) {
+                assert_eq!(body.find_zstr_pos(key), (!value.is_undef()).then_some(next));
+                next += usize::from(!value.is_undef());
+            }
+            assert_eq!(
+                (body.len(), body.used(), body.is_list()),
+                (next, next, next == 0)
+            );
+        }
+        assert_eq!(first.find_zstr_pos(&keys[0]), None);
+        assert_eq!(first.find_zstr_pos(&keys[11]), Some(11));
+    }
+
+    #[test]
+    fn declared_layout_flags_follow_separation_and_dynamic_reserve() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"payload");
+        let layout = DeclaredKeyLayout::new(Box::new(["a".into(), "b".into()]));
+        let props = [Zval::Ref(ZRef::new(Zval::Str(text.clone()))), Zval::Null];
+        let separated = ZArray::from_declared_unique_str_keys::<true>(&layout, props.iter(), 0);
+        assert_eq!(
+            separated.body.borrow().flags.get(),
+            ArrayBody::MAY_HAVE_OWNED_VAL
+        );
+        assert!(matches!(
+            separated.query_zstr(&layout.keys()[0], Zval::clone),
+            Some(Zval::Str(_))
+        ));
+        let mut retained = ZArray::from_declared_unique_str_keys::<false>(&layout, props.iter(), 7);
+        assert_eq!(retained.body.borrow().flags.get(), ArrayBody::VALUE_FLAGS);
+        assert_eq!(retained.body.borrow().bucket_capacity(), 16);
+        assert!(matches!(
+            retained.query_zstr(&layout.keys()[0], Zval::clone),
+            Some(Zval::Ref(_))
+        ));
+        for i in 0..7 {
+            retained.set(Key::Int(i), Zval::Null);
+        }
+        assert_eq!(retained.find_pos(&Key::Int(6)), Some(8));
+        assert_eq!(retained.next_index(), 7);
+        drop((separated, retained, props));
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
-use crate::array::FastIndexMap as IndexMap;
+use crate::array::{DeclaredKeyLayout, FastIndexMap as IndexMap};
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, FuncRef};
@@ -242,12 +242,12 @@ pub struct ClassEntry {
     interface_slots: [u8; INTERFACE_BUCKETS],
     pub(crate) default_kind: DefaultKind,
     /// Instance slots in declaration order, including shadowed private names.
-    pub(crate) declared_cast_keys: OnceCell<DeclaredCastKeys>,
+    pub(crate) declared_cast_keys: OnceCell<Box<DeclaredCastKeys>>,
 }
 
 pub(crate) enum DeclaredCastKeys {
-    Dense(Box<[ZStr]>),
-    Indexed(Box<[(u32, ZStr)]>),
+    Dense(DeclaredKeyLayout),
+    Indexed(DeclaredKeyLayout, Box<[u32]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
