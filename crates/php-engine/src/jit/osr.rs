@@ -5,7 +5,7 @@ impl OpArrayJit {
     pub(super) fn can_probe_ir(slot: &LoopSlot, oa: &OpArray) -> bool {
         matches!(slot.state, LoopState::Cold)
             && slot.hits >= LOOP_HOT_THRESHOLD / 2
-            && slot.backedge_ip - slot.header_ip < 64
+            && slot.backedge_ip - slot.header_ip < ir::MAX_LOOP_OPS as u32
             && slot.last_failed_closure == 0
             && slot.recompiles == 0
             && ir::probe_candidate(&oa.ops[slot.header_ip as usize..=slot.backedge_ip as usize])
@@ -40,22 +40,15 @@ impl OpArrayJit {
         false
     }
 
-    /// Attempt to enter (or compile & enter) a JIT loop at `ip`.
-    /// Returns `Some(next_ip)` when the JIT ran and made progress (updating
-    /// `*timeout_countdown` if a timer is armed), or `None` to fall through to
-    /// the interpreter at `ip`.
-    #[inline]
-    pub(crate) fn try_osr(
+    /// Both interpreter backedges and framed headers can reach the hot
+    /// threshold. Share specialization, retry and publication accounting.
+    pub(super) fn osr_entry(
         &self,
-        vm: &mut Vm<'_>,
+        vm: &Vm<'_>,
         fi: usize,
         oa: &crate::opcode::OpArrayRef,
         ip: usize,
-        timeout_countdown: &mut u32,
-    ) -> Option<usize> {
-        if !self.has_loops || vm.timer.armed() || vm.sandbox.is_some() {
-            return None;
-        }
+    ) -> Option<(usize, ir::LoopEntryFn)> {
         let mut probe_only = false;
         let (slot_idx, backedge_ip, entry_fn, last_failed_closure) = {
             let mut loops = self.loops.borrow_mut();
@@ -133,6 +126,27 @@ impl OpArrayJit {
                 }
             }
         };
+
+        Some((slot_idx, entry))
+    }
+
+    /// Attempt to enter (or compile & enter) a JIT loop at `ip`.
+    /// Returns `Some(next_ip)` when the JIT ran and made progress (updating
+    /// `*timeout_countdown` if a timer is armed), or `None` to fall through to
+    /// the interpreter at `ip`.
+    #[inline]
+    pub(crate) fn try_osr(
+        &self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        oa: &crate::opcode::OpArrayRef,
+        ip: usize,
+        timeout_countdown: &mut u32,
+    ) -> Option<usize> {
+        if !self.has_loops || vm.timer.armed() || vm.sandbox.is_some() {
+            return None;
+        }
+        let (slot_idx, entry) = self.osr_entry(vm, fi, oa, ip)?;
 
         #[cfg(feature = "ext-parallel")]
         let parallel = vm.parallel_interrupt.is_some();

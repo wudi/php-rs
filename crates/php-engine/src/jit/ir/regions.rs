@@ -104,56 +104,9 @@ impl Builder<'_, '_> {
                     written.remove(&cv);
                 }
                 Concat => {
-                    let (Operand::Const(prefix), Operand::Tmp(tmp)) = (op.op1, op.result) else {
-                        return None;
-                    };
-                    let Zval::Str(s) = self.oa.literals.get(prefix as usize)? else {
-                        return None;
-                    };
-                    let assign = ops.get(i + 1)?;
-                    let Operand::Cv(cv) = assign.op1 else {
-                        return None;
-                    };
-                    if assign.code != Assign
-                        || assign.op2 != op.result
-                        || !assign.result.is_unused()
-                    {
-                        return None;
-                    }
-                    let counter = counter(self.oa, ip, s);
-                    let span = if counter.is_some() { 8 } else { 2 };
-                    if counter.is_some_and(|(array, ..)| array == cv) {
-                        return None;
-                    }
-                    if i + span > ops.len() {
-                        return None;
-                    }
-                    // Neither a deferred key nor a resizable table can also be
-                    // an ordinary SSA operand or an invariant packed view.
-                    for (j, other) in ops.iter().enumerate() {
-                        if (i + 1..i + span).contains(&j) {
-                            continue;
-                        }
-                        for arg in [other.op1, other.op2, other.result] {
-                            if arg == assign.op1
-                                || counter.is_some_and(|(map, ..)| arg == Operand::Cv(map))
-                            {
-                                return None;
-                            }
-                        }
-                    }
-                    self.entry_guard(Kind::GuardWritable(cv), Type::Any);
-                    self.entry_guard(Kind::GuardTag(tmp, Type::Any), Type::Any);
-                    for fused in &ops[i + 2..i + span] {
-                        if let Operand::Tmp(t) = fused.result {
-                            self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
-                        }
-                    }
-                    let zero = self.constant(0, Type::Int);
-                    self.slots.insert(Slot::Prefix(cv, prefix), zero);
-                    self.slots.insert(Slot::PrefixWritten(cv), zero);
-                    self.regions.prefixes.insert(ip, (cv, prefix, counter));
-                    written.remove(&cv);
+                    // Ordinary concatenation can end a cold arm. Only seed
+                    // recovery slots for a fully validated prefix region.
+                    self.try_prefix(ops, i, written);
                 }
                 FeResetR => {
                     let (Operand::Cv(cv), Operand::Tmp(iter)) = (op.op1, op.result) else {
@@ -221,6 +174,57 @@ impl Builder<'_, '_> {
                 _ => {}
             }
         }
+        Some(())
+    }
+
+    fn try_prefix(&mut self, ops: &[Op], i: usize, written: &mut BTreeSet<u32>) -> Option<()> {
+        let op = &ops[i];
+        let ip = self.header + i;
+        let (Operand::Const(prefix), Operand::Tmp(tmp)) = (op.op1, op.result) else {
+            return None;
+        };
+        let Zval::Str(s) = self.oa.literals.get(prefix as usize)? else {
+            return None;
+        };
+        let assign = ops.get(i + 1)?;
+        let Operand::Cv(cv) = assign.op1 else {
+            return None;
+        };
+        if assign.code != Assign || assign.op2 != op.result || !assign.result.is_unused() {
+            return None;
+        }
+        let counter = counter(self.oa, ip, s);
+        let span = if counter.is_some() { 8 } else { 2 };
+        if counter.is_some_and(|(array, ..)| array == cv) {
+            return None;
+        }
+        if i + span > ops.len() {
+            return None;
+        }
+        // Neither a deferred key nor a resizable table can also be
+        // an ordinary SSA operand or an invariant packed view.
+        for (j, other) in ops.iter().enumerate() {
+            if (i + 1..i + span).contains(&j) {
+                continue;
+            }
+            for arg in [other.op1, other.op2, other.result] {
+                if arg == assign.op1 || counter.is_some_and(|(map, ..)| arg == Operand::Cv(map)) {
+                    return None;
+                }
+            }
+        }
+        self.entry_guard(Kind::GuardWritable(cv), Type::Any);
+        self.entry_guard(Kind::GuardTag(tmp, Type::Any), Type::Any);
+        for fused in &ops[i + 2..i + span] {
+            if let Operand::Tmp(t) = fused.result {
+                self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
+            }
+        }
+        let zero = self.constant(0, Type::Int);
+        self.slots.insert(Slot::Prefix(cv, prefix), zero);
+        self.slots.insert(Slot::PrefixWritten(cv), zero);
+        self.regions.prefixes.insert(ip, (cv, prefix, counter));
+        written.remove(&cv);
         Some(())
     }
 

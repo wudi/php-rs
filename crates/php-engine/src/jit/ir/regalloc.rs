@@ -53,6 +53,18 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut ranges = vec![Interval::default(); g.values.len()];
     let mut order = vec![];
     let mut calls = vec![];
+    // A dynamic span mask shares the lifetime of its invariant string.
+    // Building it calls a leaf at the definition, before assigning its GPR.
+    let mut masks = vec![false; g.values.len()];
+    for b in std::iter::once(&g.entry).chain(&g.blocks) {
+        for &id in &b.body {
+            if let Kind::Scan(Search::Span { .. }, _, pattern, ..) = g.values[id.0].kind
+                && g.ty(pattern) == Type::StrPtr
+            {
+                masks[pattern.0] = true;
+            }
+        }
+    }
     let mut pos = 0;
     let mut scratch_bytes = 16;
     let mut note = |s: &Snapshot| {
@@ -89,7 +101,7 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
         pos += 1;
         for &id in &b.body {
             let v = &g.values[id.0];
-            if v.kind.calls() {
+            if v.kind.calls() || masks[id.0] {
                 calls.push(pos);
             }
             if let Some(s) = &v.exit {
@@ -98,7 +110,16 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
             order.push(id);
             ranges[id.0].start = pos;
             ranges[id.0].touch(pos, weight);
-            v.uses(|x| ranges[x.0].touch(pos, weight));
+            // A recovery value must survive the guard, but does not cost a
+            // load on the success path. Favor addresses and cursors actually
+            // used by the loop over values only needed on a cold exit.
+            if let Some(s) = &v.exit {
+                for &(_, x) in &s.slots {
+                    ranges[x.0].touch(pos, 0);
+                }
+            }
+            let mut kind = v.kind;
+            kind.operands(|x| ranges[x.0].touch(pos, weight));
             pos += 1;
         }
         for edge in b.edges() {
@@ -160,6 +181,13 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
             | Kind::GuardWritable(_)
             | Kind::GuardSubstring(_) => continue,
             Kind::Mask(_) => {
+                // Its only use is an ABI argument. Rematerialize SP + area
+                // there instead of carrying a pointer around the backedge.
+                area[id.0] = next;
+                next += 32;
+                continue;
+            }
+            _ if masks[id.0] => {
                 area[id.0] = next;
                 next += 32;
             }

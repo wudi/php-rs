@@ -3194,3 +3194,274 @@ fn object_foreach_class_miss_restores_value_and_replays_fetch_once() {
     let func = vm.find_function(b"probe").unwrap();
     assert_ir(func.op_array().unwrap());
 }
+
+#[test]
+fn dynamic_span_masks_rebind_across_calls_and_preserve_live_values() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"class Stops { public string $mask = "z"; }
+        function probe($s, $mask, $o, $i, $a, $b, $c, $d) {
+            do {
+                $a += strspn($s, $mask, $i);
+                $b += strcspn($s, $o->mask, $i);
+                $c += strcspn($s, $mask, $i, 2);
+                $d += (int)(strpos($s, "ab", $i) !== false);
+                ++$i;
+            } while ($i < strlen($s));
+        }
+        probe("abc", "a", new Stops, 0, 0, 0, 0, 0);"#,
+        vec![text(b"ab\0a"), text(b"a"), Zval::Null],
+    );
+    let obj = ZObj::new(
+        vm.classes[b"stops".as_slice()].clone(),
+        vec![text(b"b")],
+        Extra::None,
+    );
+    vm.frames[fi].slots[2] = Zval::Obj(obj.clone());
+    vm.frames[fi].slots[3..8].fill(Zval::Long(0));
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    let plan = regalloc::allocate(&g).unwrap();
+    let mut masks = std::collections::BTreeSet::new();
+    for id in g.blocks.iter().flat_map(|b| &b.body) {
+        if let Kind::Scan(Search::Span { .. }, _, mask, ..) = g.values[id.0].kind {
+            assert!(g.entry.body.contains(&mask));
+            masks.insert(plan.area[mask.0]);
+        }
+    }
+    assert_eq!(masks.len(), 2);
+    let entry = emit::emit(&g, &plan).unwrap();
+    for (mask, stops) in [
+        (b"aa".as_slice(), b"b".as_slice()),
+        (b"\0ba", b""),
+        (b"", b"a"),
+    ] {
+        vm.frames[fi].slots[1] = text(mask);
+        obj.props.borrow_mut()[0] = text(stops);
+        vm.frames[fi].slots[3..8].fill(Zval::Long(0));
+        let exit = enter(&mut vm, fi, &oa, entry, 10);
+        assert_eq!(exit.next_ip, end + 1, "{:?}", oa.ops[exit.next_ip]);
+        let sum = |set: &[u8], len, accept| {
+            (0..4)
+                .map(|i| crate::builtins::string::byte_span(b"ab\0a", set, i, len, accept) as i64)
+                .sum::<i64>()
+        };
+        let expected = [
+            4,
+            sum(mask, None, true),
+            sum(stops, None, false),
+            sum(mask, Some(2), false),
+            1,
+        ];
+        for (z, n) in vm.frames[fi].slots[3..8].iter().zip(expected) {
+            assert!(matches!(z, Zval::Long(v) if *v == n), "{z:?} != {n}");
+        }
+    }
+}
+
+#[test]
+fn cold_property_switch_exits_with_live_cursor_byte_and_scalars() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"class Reader {
+            public string $s = "aaaaaaaaaaaaaaaa";
+            public int $i = 0;
+            public bool $odd = false;
+            public int $cold = 7;
+            function scan($n) {
+                while ($this->i < strlen($this->s)) {
+                    $ch = $this->s[$this->i];
+                    ++$this->i;
+                    $this->odd = !$this->odd;
+                    $n += ord($ch);
+                    switch ($ch) {
+                        case '0': ++$n; break;
+                        case '<': $n += 2; return $this->cold + $n;
+                        case '!': return $n;
+                        case '?': break 2;
+                    }
+                }
+                return -1;
+            }
+        }
+        echo (new Reader)->scan(0);"#,
+        b"-1",
+    );
+    let class = vm.classes[b"reader".as_slice()].clone();
+    let func = class.methods[b"scan".as_slice()].clone();
+    let oa = func.op_array().unwrap().clone();
+    let (header, end) = {
+        let loops = oa.jit().loops.borrow();
+        (loops[0].header_ip as usize, loops[0].backedge_ip as usize)
+    };
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let obj = ZObj::new(
+        class.clone(),
+        vec![text(b""), Zval::Long(0), Zval::Bool(false), Zval::Long(7)],
+        Extra::None,
+    );
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.this = Some(obj.clone());
+    frame.set_scope(Some(class.id));
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    for (byte, target) in [
+        (b'<', Opcode::FetchObjR),
+        (b'!', Opcode::Return),
+        (b'?', oa.ops[end + 1].code),
+    ] {
+        obj.props.borrow_mut()[0] = text(&[b'a', b'0', byte, b'b']);
+        obj.props.borrow_mut()[1] = Zval::Long(0);
+        obj.props.borrow_mut()[2] = Zval::Bool(false);
+        vm.frames[fi].slots[0] = Zval::Long(0);
+        let exit = enter(&mut vm, fi, &oa, entry, 20);
+        assert_eq!(
+            oa.ops[exit.next_ip].code, target,
+            "{:?}",
+            oa.ops[exit.next_ip]
+        );
+        assert_eq!(exit.timeout_remaining, 17);
+        assert!(matches!(
+            &obj.props.borrow()[1..],
+            [Zval::Long(3), Zval::Bool(true), Zval::Long(7)]
+        ));
+        let expected = 97 + 49 + i64::from(byte) + if byte == b'<' { 2 } else { 0 };
+        assert!(
+            matches!(&vm.frames[fi].slots[..2], [Zval::Long(n), Zval::Str(s)] if *n == expected && s.as_bytes() == [byte])
+        );
+    }
+}
+
+#[test]
+fn scan_deopts_before_negative_or_past_end_fetch_and_empty_needle() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $i, $n, $needle) {
+            do {
+                ++$n;
+                if ($s[$i] !== ' ') $n += ord($s[$i]);
+                if (strpos($s, $needle, $i++) === false) ++$n;
+            } while ($i < strlen($s));
+        }
+        probe("abc", 0, 0, "a");"#,
+        vec![text(b"abc"), Zval::Long(0), Zval::Long(0), text(b"a")],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for i in [-1, 3, i64::MIN, i64::MAX] {
+        vm.frames[fi].slots[1] = Zval::Long(i);
+        vm.frames[fi].slots[2] = Zval::Long(0);
+        let exit = enter(&mut vm, fi, &oa, entry, 5);
+        assert_eq!(oa.ops[exit.next_ip].code, Opcode::FetchDimR);
+        assert!(matches!(vm.frames[fi].slots[1..3], [Zval::Long(v), Zval::Long(1)] if v == i));
+    }
+    vm.frames[fi].slots[1..3].fill(Zval::Long(0));
+    vm.frames[fi].slots[3] = text(b"");
+    let exit = enter(&mut vm, fi, &oa, entry, 5);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+    assert!(matches!(
+        vm.frames[fi].slots[1..3],
+        [Zval::Long(0), Zval::Long(98)]
+    ));
+}
+
+#[test]
+fn cold_concat_and_conditional_assignment_do_not_block_scan() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $i, $n) {
+            while ($i < strlen($s)) {
+                ++$n;
+                if ($s[$i++] === '<') {
+                    $message = $n . '!';
+                    return $message;
+                }
+            }
+        }"#,
+        vec![text(b"aa<a"), Zval::Long(0), Zval::Long(0)],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 9);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::Concat);
+    assert!(matches!(
+        vm.frames[fi].slots[1..4],
+        [Zval::Long(3), Zval::Long(3), Zval::Undef]
+    ));
+}
+
+#[test]
+fn framed_method_picks_up_a_scan_after_cold_calls() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"function probe($s) {
+            static $calls = 0;
+            ++$calls;
+            $i = 0;
+            while ($i < strlen($s)) {
+                if ($s[$i] === '<') return $i;
+                ++$i;
+            }
+            return $i;
+        }
+        for ($k = 0; $k < 12; ++$k) probe('');
+        echo probe(str_repeat('a', 128) . '<');"#,
+        b"128",
+    );
+    let f = vm.find_function(b"probe").unwrap();
+    let oa = f.op_array().unwrap();
+    assert_ne!(oa.jit().method_entry.get(), 0);
+    assert_ir(oa);
+}
+
+#[test]
+fn scan_argument_property_increment_replays_from_init_only_on_failure() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"class Scanner {
+            public int $i = 0;
+            public string $s = "abcdefghijklmnop";
+            function probe($n, $limit) {
+                do {
+                    if (strpos($this->s, 'a', $this->i++) !== false) ++$n;
+                } while ($this->i < $limit);
+                return $n;
+            }
+        }
+        $o = new Scanner;
+        echo $o->probe(0, 16), '/', $o->i;"#,
+        b"1/16",
+    );
+    let class = vm.classes[b"scanner".as_slice()].clone();
+    let func = class.methods[b"probe".as_slice()].clone();
+    let oa = func.op_array().unwrap().clone();
+    let header = oa.jit().loops.borrow()[0].header_ip as usize;
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let obj = ZObj::new(class.clone(), vec![Zval::Long(0), text(b"ab")], Extra::None);
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.set_scope(Some(class.id));
+    frame.this = Some(obj.clone());
+    frame.slots[0] = Zval::Long(0);
+    frame.slots[1] = Zval::Long(10);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+    assert_eq!(exit.timeout_remaining, 6);
+    assert!(matches!(obj.props.borrow()[0], Zval::Long(3)));
+    assert!(matches!(vm.frames[fi].slots[0], Zval::Long(1)));
+}

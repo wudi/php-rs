@@ -2,38 +2,44 @@
 //! several headers. Only the original entry accepts another budget slice.
 
 use super::{
-    ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, CALL_TMP, Cond, EmitMode, HashMap, MJ_SCR0, MJ_SCR3,
-    MJ_TIMEOUT, MJ_VM, OFF_FL_LINK, OpArrayRef, Opcode, RET0, RET1, SP, ScalarOps, Vm, foreach,
-    load_fi_or_depth,
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, EmitMode, HashMap, MJ_SCR0,
+    MJ_SCR3, MJ_TIMEOUT, MJ_VM, OFF_FL_LINK, OpArrayRef, Opcode, RET0, RET1, SP, ScalarOps, Vm,
+    foreach, load_fi_or_depth,
 };
 use crate::jit::{abi::LoopExit, ir::LoopEntryFn};
 use crate::vm::fflags;
 
 // Framed code can use the last word of the materialization packet after
-// the cursor. A failed specialization skips further calls on this backedge
-// for the current activation. Zero means no miss, otherwise store IP + 1.
+// the cursor. The low word counts boxed trips remaining, the high word
+// identifies the header. A subsequent outer iteration can rebind the view.
 pub(super) const MISSED_HEADER: u32 = OFF_FL_LINK - 8;
 
 pub(super) fn entries(
     oa: &OpArrayRef,
     mode: EmitMode,
     targets: &[bool],
-) -> HashMap<usize, LoopEntryFn> {
+) -> HashMap<usize, Option<LoopEntryFn>> {
     let jit = oa.jit();
     if mode.is_frameless() || !jit.has_loops() {
         return HashMap::new();
     }
-    // OpArrayJit indexes exactly the backward JMP and conditional targets.
-    // A cold or unsupported target emits no instructions. Both native tiers
-    // share the request arena, even if a specialization is later retired.
-    targets
+    jit.loops
+        .borrow()
         .iter()
-        .enumerate()
-        .filter_map(|(ip, &target)| {
-            if !target || matches!(oa.ops[ip].code, Opcode::FeFetchR | Opcode::FeFetchRw) {
+        .filter_map(|slot| {
+            let ip = slot.header_ip as usize;
+            if !targets[ip] || matches!(oa.ops[ip].code, Opcode::FeFetchR | Opcode::FeFetchRw) {
                 return None;
             }
-            jit.ir_loop_entry(ip).map(|entry| (ip, entry))
+            match slot.state {
+                crate::jit::LoopState::Ir(entry) => Some((ip, Some(entry))),
+                crate::jit::LoopState::Cold
+                    if crate::jit::ir::scan_candidate(&oa.ops[ip..=slot.backedge_ip as usize]) =>
+                {
+                    Some((ip, None))
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -43,29 +49,35 @@ impl ScalarOps<'_> {
         &self,
         a: &mut Assembler,
         ip: usize,
-        entry: LoopEntryFn,
+        entry: Option<LoopEntryFn>,
         cache_cursor: bool,
     ) {
         let boxed = a.label();
-        a.ldr(MJ_SCR0, SP, MISSED_HEADER);
+        let probe = a.label();
+        a.ldr_w(MJ_SCR0, SP, MISSED_HEADER + 4);
         a.cmp_u32(MJ_SCR0, ip as u32 + 1, MJ_SCR3);
-        a.b_cond(Cond::Eq, boxed);
+        a.b_cond(Cond::Ne, probe);
+        a.ldr_w(MJ_SCR0, SP, MISSED_HEADER);
+        a.cbz(MJ_SCR0, probe);
+        a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
+        a.str_w(MJ_SCR0, SP, MISSED_HEADER);
+        a.b(boxed);
+        a.bind(probe);
         if cache_cursor {
             foreach::invalidate_cursor(a);
         }
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
-        a.mov_imm64(ARG2, entry as usize as u64);
+        a.mov_imm64(ARG2, entry.map_or(0, |f| f as usize as u64));
         a.mov_imm64(ARG3, ip as u64);
         a.mov(ARG4, MJ_TIMEOUT);
+        a.add_imm(ARG5, SP, MISSED_HEADER as u16);
         a.call_abs(CALL_TMP, run_ir_loop as *const () as usize);
         a.mov(MJ_TIMEOUT, RET1);
         a.cbz(MJ_TIMEOUT, self.exit_interp);
         a.cmp_u32(RET0, ip as u32, MJ_SCR3);
         a.b_cond(Cond::Ne, self.dispatch);
         // Re-dispatching a guard miss to this label would retry forever.
-        a.mov_imm64(MJ_SCR0, ip as u64 + 1);
-        a.str(MJ_SCR0, SP, MISSED_HEADER);
         a.bind(boxed);
     }
 }
@@ -73,9 +85,10 @@ impl ScalarOps<'_> {
 unsafe extern "C" fn run_ir_loop(
     vm: &mut Vm<'_>,
     fi: usize,
-    entry: LoopEntryFn,
+    entry: Option<LoopEntryFn>,
     header: usize,
     mut remaining: u64,
+    missed: &mut u64,
 ) -> LoopExit {
     let fallback = LoopExit {
         next_ip: header,
@@ -91,13 +104,35 @@ unsafe extern "C" fn run_ir_loop(
     {
         return fallback;
     }
-    let frame = &mut vm.frames[fi];
-    let Some(oa) = frame.oa() else {
+    let Some(oa) = vm.frames[fi].oa() else {
+        return fallback;
+    };
+    // The method may have been compiled before this loop got hot, or
+    // before a new specialization replaced its embedded request-local entry.
+    let jit = oa.jit();
+    let entry = if jit.loops.try_borrow_mut().is_err() {
+        entry
+    } else if let Some(active) = jit.ir_loop_entry(header) {
+        Some(active)
+    } else {
+        jit.osr_entry(vm, fi, oa, header).map(|(_, f)| f)
+    };
+    let Some(entry) = entry else {
+        // Count every cold trip. A rejected loop stays boxed for this
+        // activation without calling the bridge on each backedge.
+        if jit.loops.try_borrow().is_ok_and(|loops| {
+            loops.iter().any(|slot| {
+                slot.header_ip as usize == header
+                    && matches!(slot.state, crate::jit::LoopState::Unsupported)
+            })
+        }) {
+            *missed = ((header as u64 + 1) << 32) | u64::from(u32::MAX);
+        }
         return fallback;
     };
     let literals = oa.literals.as_ptr();
     let oa = oa.as_ptr();
-    let slots = frame.slots.as_mut_ptr();
+    let slots = vm.frames[fi].slots.as_mut_ptr();
     let interrupted = |vm: &Vm<'_>| {
         vm.jit_has_pending_events() || crate::builtins::pcntl::asynchronous_interrupts_enabled()
     };
@@ -125,6 +160,10 @@ unsafe extern "C" fn run_ir_loop(
             remaining = 0;
         }
         if ip != header || exit.timeout_remaining != 0 {
+            if ip == header {
+                *missed =
+                    ((header as u64 + 1) << 32) | u64::from(crate::jit::LOOP_HOT_THRESHOLD - 1);
+            }
             break;
         }
     }
@@ -222,7 +261,14 @@ mod tests {
         vm.frames.push(frame);
         let entry = crate::jit::ir::compile_loop(&vm, fi, &oa, header, end).unwrap();
         // SAFETY: this entry was just compiled for the same live frame.
-        let exit = unsafe { run_ir_loop(&mut vm, fi, entry, header, poll + 5) };
+        oa.jit()
+            .loops
+            .borrow_mut()
+            .iter_mut()
+            .find(|slot| slot.header_ip as usize == header)
+            .unwrap()
+            .state = crate::jit::LoopState::Ir(entry);
+        let exit = unsafe { run_ir_loop(&mut vm, fi, Some(entry), header, poll + 5, &mut 0) };
         assert_eq!((exit.next_ip, exit.timeout_remaining), (ranges[1].0, 5));
         assert!(
             matches!(vm.frames[fi].slots[..2], [Zval::Long(0), Zval::Long(j)] if j == poll as i64 - 1)

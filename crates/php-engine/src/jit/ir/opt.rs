@@ -343,7 +343,7 @@ fn licm(g: &mut Graph, cfg: &Cfg) {
                             | Kind::Receiver(..)
                             | Kind::VerifyClosure(..)
                             | Kind::CheckedOffset { .. }
-                            | Kind::Scan(Search::Span { .. }, ..)
+                            | Kind::Scan(Search::Span { .. } | Search::StopBytes, ..)
                     ));
             v.kind.operands(|x| safe &= invariant[x.0]);
             if safe {

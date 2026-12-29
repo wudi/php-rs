@@ -222,7 +222,7 @@ pub(super) fn build(
 ) -> Option<Graph> {
     use Opcode::*;
     let ops = oa.ops.get(header..=end)?;
-    if ops.is_empty() || ops.len() > 256 {
+    if ops.is_empty() || ops.len() > super::MAX_LOOP_OPS {
         return None;
     }
     let mut leaders = BTreeSet::from([header]);
@@ -303,7 +303,10 @@ pub(super) fn build(
             b.slots.insert(Slot::Local(cv), initial);
             continue;
         }
-        let ty = specialize(z)?;
+        // A conditional assignment to an undefined CV (or one holding a
+        // reference or object) need not poison the other paths. With no
+        // promoted slot, result() exits before replacing its owner.
+        let Some(ty) = specialize(z) else { continue };
         let value = if ty == Type::StrPtr && interned_byte(z) <= 255 {
             b.entry_guard(Kind::LoadByte(cv), Type::Byte)
         } else {
@@ -314,25 +317,24 @@ pub(super) fn build(
     // Seed loop-carried properties before creating the header parameters.
     // Uncached writes on cold arms will end those arms at the write opcode.
     for (i, op) in ops.iter().enumerate() {
-        if op.code == AssignStaticProp {
-            let key = static_key(oa, op)?;
-            if !b.statics.contains_key(&key) {
-                // Inherited or aliased class names may share the same cell.
-                if b.statics.keys().any(|k| k.2 == key.2) {
-                    return None;
-                }
-                let ip = header + i;
-                let sample = unsafe { resolve(vm, fi, oa, ip, 0).as_ref()? };
-                let ty = specialize(sample)?;
-                let mask = match ty {
-                    Type::Int => mask::LONG,
-                    Type::Float => mask::DOUBLE,
-                    Type::Bool => mask::BOOL,
-                    _ => return None,
-                };
-                if resolve(vm, fi, oa, ip, mask).is_null() {
-                    return None;
-                }
+        if op.code == AssignStaticProp
+            && let Some(key) = static_key(oa, op)
+            // Inherited names can share one cell. Leave the second access
+            // to the interpreter after committing the first.
+            && !b.statics.keys().any(|k| k.2 == key.2)
+        {
+            let ip = header + i;
+            let Some(ty) = (unsafe { resolve(vm, fi, oa, ip, 0).as_ref() }).and_then(specialize)
+            else {
+                continue;
+            };
+            let mask = match ty {
+                Type::Int => mask::LONG,
+                Type::Float => mask::DOUBLE,
+                Type::Bool => mask::BOOL,
+                _ => continue,
+            };
+            if !resolve(vm, fi, oa, ip, mask).is_null() {
                 let initial = b.entry_guard(Kind::Property(ip, mask), ty);
                 let slot = Slot::Property(initial);
                 b.statics.insert(key, slot);
@@ -366,7 +368,7 @@ pub(super) fn build(
             // Distinct operands can refer to the same receiver on a later
             // activation. Never promote the same name twice independently.
             if b.properties.keys().any(|&(_, n)| n == name) {
-                return None;
+                continue;
             }
             let initial = b.entry_guard(Kind::Property(ip, mask), ty);
             let slot = Slot::Property(initial);
@@ -504,17 +506,17 @@ impl Builder<'_, '_> {
         let Some(&dest) = self.starts.get(&ip) else {
             return Some(Edge::Exit(self.snapshot(ip)));
         };
-        if ip == self.header {
-            self.has_backedge = true;
-        }
         if let Some(params) = &self.incoming[dest.0] {
-            if params.len() != self.slots.len() {
-                return None;
-            }
-            for (&slot, &id) in params {
-                if self.graph.ty(*self.slots.get(&slot)?) != self.graph.ty(id) {
-                    return None;
-                }
+            // A different representation at a join cannot use this block's
+            // parameters. Resume at the target with this edge's own values.
+            if params.len() != self.slots.len()
+                || params.iter().any(|(slot, &id)| {
+                    self.slots
+                        .get(slot)
+                        .is_none_or(|&v| self.graph.ty(v) != self.graph.ty(id))
+                })
+            {
+                return Some(Edge::Exit(self.snapshot(ip)));
             }
         } else {
             let mut params = Slots::new();
@@ -525,6 +527,7 @@ impl Builder<'_, '_> {
             }
             self.incoming[dest.0] = Some(params);
         }
+        self.has_backedge |= ip == self.header;
         Some(Edge::Jump(dest, self.slots.values().copied().collect()))
     }
 
@@ -784,13 +787,16 @@ impl Builder<'_, '_> {
     ) -> Option<ValueId> {
         use Opcode::*;
         // Loose string comparison is numeric only if both strings are
-        // numeric. A single byte can be numeric only for an ASCII digit.
+        // numeric. Among single bytes only identical digits compare equal.
         let code = if matches!(code, IsEqual | IsNotEqual)
             && self.graph.ty(x).is_string()
             && self.graph.ty(y).is_string()
-            && [x, y]
+            && ([x, y]
                 .into_iter()
-                .any(|v| self.byte_literal(v).is_some_and(|b| !b.is_ascii_digit()))
+                .all(|v| self.graph.ty(v) == Type::Byte || self.byte_literal(v).is_some())
+                || [x, y]
+                    .into_iter()
+                    .any(|v| self.byte_literal(v).is_some_and(|b| !b.is_ascii_digit())))
         {
             if code == IsEqual {
                 IsIdentical
@@ -1123,319 +1129,324 @@ impl Builder<'_, '_> {
         })
     }
 
-    fn lower(&mut self, mut ip: usize, end: usize) -> Option<()> {
+    fn update_property(&mut self, ip: &mut usize, end: usize, state: Snapshot) -> Option<ValueId> {
         use Opcode::*;
+        let op = &self.oa.ops[*ip];
+        let slot = *self
+            .properties
+            .get(&(receiver_key(op.op1)?, property_name(self.oa, op)?))?;
+        let old = self.slots[&slot];
+        let new = if matches!(op.code, AssignObj | AssignObjOp) {
+            *ip += 1;
+            let data = self.oa.ops.get(*ip)?;
+            if *ip >= end || data.code != OpData {
+                return None;
+            }
+            let rhs = self.operand(data.op1)?;
+            if op.code == AssignObj {
+                rhs
+            } else {
+                self.binary(crate::vm::paths::opcode_from_ext(op.ext), old, rhs, state)?
+            }
+        } else {
+            let one = self.constant(1, Type::Int);
+            let code = if matches!(op.code, PreIncObj | PostIncObj) {
+                Add
+            } else {
+                Sub
+            };
+            self.binary(code, old, one, state)?
+        };
+        let stored = if self.graph.ty(old) == Type::Slice && self.graph.ty(new).is_string() {
+            self.string_view(new)
+        } else if self.graph.ty(old) == self.graph.ty(new) {
+            new
+        } else {
+            return None;
+        };
+        self.slots.insert(slot, stored);
+        Some(if matches!(op.code, PostIncObj | PostDecObj) {
+            old
+        } else {
+            new
+        })
+    }
+
+    fn lower(&mut self, mut ip: usize, end: usize) -> Option<()> {
         while ip < end {
             let block = self.block.0;
-            let op = &self.oa.ops[ip];
             let state = self.snapshot(ip);
-            let mut result = op.result;
-            let v = match op.code {
-                FeResetR | FeFetchR | FusedFeFetchAdd | FeFree => {
-                    self.foreach(op, state)?;
-                    ip += 1;
-                    continue;
-                }
-                Concat => {
-                    ip = self.concat(ip, end, state)?;
-                    continue;
-                }
-                FetchDimR if self.row_at(ip) && ip + 1 < end => {
-                    self.bind_row(op, state)?;
-                    ip += 2;
-                    continue;
-                }
-                FetchObjR
-                    if self
-                        .regions
-                        .object
-                        .is_some_and(|(cv, _)| op.op1 == Operand::Cv(cv)) =>
+            let checkpoint = self.graph.blocks[block].body.len();
+            let pending = self.pending.len();
+            let Some(next) = self.lower_step(ip, end, state.clone()) else {
+                // The entire operation (including an argument list or path)
+                // is speculative. Discard only its instructions. Earlier
+                // stores have committed and must never be replayed.
+                if self.block.0 != block
+                    || self.pending.len() != pending
+                    || self.graph.blocks[block].branch.is_some()
                 {
-                    self.object_read(op, state)?
+                    return None;
                 }
-                AssignStaticProp | FetchStaticPropR => {
-                    let key = static_key(self.oa, op)?;
-                    if let Some(&slot) = self.statics.get(&key) {
-                        let old = self.slots[&slot];
-                        if op.code == AssignStaticProp {
-                            ip += 1;
-                            let rhs = self.oa.ops.get(ip)?;
-                            if ip >= end || rhs.code != OpData {
-                                return None;
-                            }
-                            let value = self.operand(rhs.op1)?;
-                            if self.graph.ty(value) != self.graph.ty(old) {
-                                return None;
-                            }
-                            self.slots.insert(slot, value);
-                            value
-                        } else {
-                            old
-                        }
-                    } else if op.code == FetchStaticPropR
-                        && !self.statics.keys().any(|k| k.2 == key.2)
-                    {
-                        let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
-                        let ty = specialize(unsafe { ptr.as_ref()? })?;
-                        self.entry_guard(Kind::Property(ip, 0), ty)
-                    } else {
-                        return None;
-                    }
-                }
-                FusedBitAndFetchDim | FusedBitAndFetchDimAdd => {
-                    let x = self.operand(op.op1)?;
-                    let y = self.operand(op.op2)?;
-                    self.binary(BwAnd, x, y, state)?
-                }
-                Nop => {
-                    ip += 1;
-                    continue;
-                }
-                Free => {
-                    self.operand(op.op1)?;
-                    ip += 1;
-                    continue;
-                }
-                Jmp => {
-                    self.graph.blocks[block].next = Some(self.edge(op.jmp as usize)?);
-                    return Some(());
-                }
-                JmpZ | JmpNz | JmpZEx | JmpNzEx => {
-                    let x = self.operand(op.op1)?;
-                    let test = if self.graph.ty(x) == Type::Bool {
-                        x
-                    } else {
-                        self.unary(Bool, x, Some(state))?
-                    };
-                    let extended = matches!(op.code, JmpZEx | JmpNzEx);
-                    if extended {
-                        self.result(result, test)?;
-                    }
-                    let sense = matches!(op.code, JmpNz | JmpNzEx);
-                    if let Kind::Const(bits) = self.graph.values[test.0].kind {
-                        let taken = (bits != 0) == sense;
-                        if !taken
-                            && extended
-                            && let Operand::Tmp(t) = result
-                        {
-                            self.slots.remove(&Slot::Local(t));
-                        }
-                        let target = if taken { op.jmp as usize } else { ip + 1 };
-                        self.graph.blocks[block].next = Some(self.edge(target)?);
-                        return Some(());
-                    }
-                    let taken = self.edge(op.jmp as usize)?;
-                    if extended && let Operand::Tmp(t) = result {
-                        self.slots.remove(&Slot::Local(t));
-                    }
-                    self.graph.blocks[block].branch = Some((test, sense, taken));
-                    self.graph.blocks[block].next = Some(self.edge(ip + 1)?);
-                    return Some(());
-                }
-                PreInc | PostInc | PreDec | PostDec => self.increment(op, state)?,
-                AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj | PostDecObj
-                    if op.code != AssignObj || op.ext == 0 =>
-                {
-                    let Some(&slot) = property_name(self.oa, op)
-                        .and_then(|n| self.properties.get(&(receiver_key(op.op1)?, n)))
-                    else {
-                        self.graph.blocks[block].next = Some(Edge::Exit(state));
-                        return Some(());
-                    };
-                    let old = self.slots[&slot];
-                    let new = if matches!(op.code, AssignObj | AssignObjOp) {
-                        ip += 1;
-                        let data = self.oa.ops.get(ip)?;
-                        if ip >= end || data.code != OpData {
-                            return None;
-                        }
-                        let rhs = self.operand(data.op1)?;
-                        if op.code == AssignObj {
-                            rhs
-                        } else {
-                            self.binary(crate::vm::paths::opcode_from_ext(op.ext), old, rhs, state)?
-                        }
-                    } else {
-                        let one = self.constant(1, Type::Int);
-                        let code = if matches!(op.code, PreIncObj | PostIncObj) {
-                            Add
-                        } else {
-                            Sub
-                        };
-                        self.binary(code, old, one, state)?
-                    };
-                    let stored =
-                        if self.graph.ty(old) == Type::Slice && self.graph.ty(new).is_string() {
-                            self.string_view(new)
-                        } else if self.graph.ty(old) == self.graph.ty(new) {
-                            new
-                        } else {
-                            return None;
-                        };
-                    self.slots.insert(slot, stored);
-                    if matches!(op.code, PostIncObj | PostDecObj) {
-                        old
-                    } else {
-                        new
-                    }
-                }
-                PathBegin | AssignDim | AssignDimOp => {
-                    let (last, v) = self.store_dimension(ip, end, state)?;
-                    result = self.oa.ops[last - 1].result;
-                    ip = last;
-                    v
-                }
-                Assign | AssignOp => {
-                    let rhs = self.operand(op.op2)?;
-                    let v = if op.code == Assign {
-                        self.push(Kind::Copy(rhs), self.graph.ty(rhs), None)
-                    } else {
-                        let lhs = self.operand(op.op1)?;
-                        self.binary(crate::vm::paths::opcode_from_ext(op.ext), lhs, rhs, state)?
-                    };
-                    self.result(op.op1, v)?;
-                    v
-                }
-                QmAssign | CopyTmp => {
-                    let x = if op.code == CopyTmp {
-                        self.borrow_operand(op.op1)?
-                    } else {
-                        self.operand(op.op1)?
-                    };
-                    self.push(Kind::Copy(x), self.graph.ty(x), None)
-                }
-                Case | CaseStrict => {
-                    // Each label borrows the same subject until the final FREE.
-                    let x = self.borrow_operand(op.op1)?;
-                    let y = self.operand(op.op2)?;
-                    let cmp = if op.code == CaseStrict {
-                        IsIdentical
-                    } else {
-                        IsEqual
-                    };
-                    self.binary(cmp, x, y, state)?
-                }
-                Cast => self.cast(op, state)?,
-                TypeCheck => self.type_check(op)?,
-                Bool | BoolNot | BwNot => {
-                    let x = self.operand(op.op1)?;
-                    self.unary(op.code, x, Some(state))?
-                }
-                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | BoolXor
-                | IsEqual | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller
-                | IsSmallerOrEqual => {
-                    let x = self.operand(op.op1)?;
-                    let y = self.operand(op.op2)?;
-                    self.binary(op.code, x, y, state)?
-                }
-                FetchObjR if op.ext != 0 => {
-                    let v = self.property(&mut ip, end, &state)?;
-                    result = self.oa.ops[ip].result;
-                    v
-                }
-                Strlen => {
-                    let x = self.operand(op.op1)?;
-                    self.length(x)?
-                }
-                IssetIsEmptyCv | IssetIsEmptyPropObj => {
-                    let empty = op.ext & 1 != 0;
-                    if let Operand::Cv(cv) = op.op1
-                        && op.code == IssetIsEmptyCv
-                        && !self.slots.contains_key(&Slot::Local(cv))
-                    {
-                        self.entry_guard(Kind::IssetLocal(cv, empty), Type::Bool)
-                    } else {
-                        let x = if op.code == IssetIsEmptyCv {
-                            self.operand(op.op1)?
-                        } else {
-                            self.property(&mut ip, end, &state)?
-                        };
-                        if empty {
-                            self.unary(BoolNot, x, Some(state))?
-                        } else {
-                            self.constant(1, Type::Bool)
-                        }
-                    }
-                }
-                IssetIsEmptyDimObj if op.ext & !(1 | FUSE_NEXT_BRANCH) == 0 => {
-                    let empty = op.ext & 1 != 0;
-                    let index = self.operand(op.op2)?;
-                    if self.graph.ty(index) != Type::Int {
-                        return None;
-                    }
-                    if let Operand::Cv(cv) = op.op1
-                        && !self.slots.contains_key(&Slot::Local(cv))
-                        && matches!(
-                            self.vm.frames[self.fi].slots.get(cv as usize)?,
-                            Zval::Arr(_)
-                        )
-                    {
-                        self.packed_test(ArraySource::Local(cv), index, empty, state)?
-                    } else {
-                        let s = self.operand(op.op1)?;
-                        let len = self.length(s)?;
-                        if empty {
-                            let checked = self.push(
-                                Kind::CheckedOffset { len, index },
-                                Type::Int,
-                                Some(state),
-                            );
-                            let byte = if self.graph.ty(s) == Type::Byte {
-                                s
-                            } else {
-                                let data = self.push(Kind::Data(s), Type::Any, None);
-                                self.push(
-                                    Kind::Fetch {
-                                        data,
-                                        len,
-                                        index: checked,
-                                    },
-                                    Type::Byte,
-                                    None,
-                                )
-                            };
-                            self.unary(BoolNot, byte, None)?
-                        } else {
-                            self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
-                        }
-                    }
-                }
-                Count => self.array_count(op.op1)?,
-                FetchDimR => self.dimension(op.op1, op.op2, state)?,
-                InitFcallByName | InitNsFcallByName | InitMethodCall | InitDynamicCall => {
-                    let checkpoint = self.graph.blocks[block].body.len();
-                    let call = if matches!(op.code, InitFcallByName | InitNsFcallByName)
-                        && self
-                            .oa
-                            .cached_function(ip)
-                            .is_some_and(|f| f.fast_builtin().is_some())
-                    {
-                        self.call(ip, end, &state, 0)
-                    } else {
-                        self.inline_call(ip, end, &state)
-                    };
-                    let Some((last, v)) = call else {
-                        // An unknown call on a cold arm need not prevent the
-                        // other arm from reaching the native backedge.
-                        self.graph.blocks[block].body.truncate(checkpoint);
-                        self.graph.blocks[block].next = Some(Edge::Exit(state));
-                        return Some(());
-                    };
-                    ip = last;
-                    result = self.oa.ops[ip].result;
-                    v
-                }
-                _ => {
-                    // A cold branch may leave the region before an effect.
-                    self.graph.blocks[block].next = Some(Edge::Exit(state));
-                    return Some(());
-                }
+                self.graph.blocks[block].body.truncate(checkpoint);
+                self.graph.blocks[block].next = Some(Edge::Exit(state));
+                return Some(());
             };
-            self.result(result, v)?;
-            ip += 1;
+            if self.graph.blocks[block].next.is_some() && self.block.0 == block {
+                return Some(());
+            }
+            ip = next;
         }
         self.graph.blocks[self.block.0].next = Some(self.edge(end)?);
         Some(())
+    }
+
+    fn lower_step(&mut self, mut ip: usize, end: usize, state: Snapshot) -> Option<usize> {
+        use Opcode::*;
+        let block = self.block.0;
+        let op = &self.oa.ops[ip];
+        let mut result = op.result;
+        let v = match op.code {
+            FeResetR | FeFetchR | FusedFeFetchAdd | FeFree => {
+                self.foreach(op, state)?;
+                return Some(ip + 1);
+            }
+            Concat => {
+                return self.concat(ip, end, state);
+            }
+            FetchDimR if self.row_at(ip) && ip + 1 < end => {
+                self.bind_row(op, state)?;
+                return Some(ip + 2);
+            }
+            FetchObjR
+                if self
+                    .regions
+                    .object
+                    .is_some_and(|(cv, _)| op.op1 == Operand::Cv(cv)) =>
+            {
+                self.object_read(op, state)?
+            }
+            AssignStaticProp | FetchStaticPropR => {
+                let key = static_key(self.oa, op)?;
+                if let Some(&slot) = self.statics.get(&key) {
+                    let old = self.slots[&slot];
+                    if op.code == AssignStaticProp {
+                        ip += 1;
+                        let rhs = self.oa.ops.get(ip)?;
+                        if ip >= end || rhs.code != OpData {
+                            return None;
+                        }
+                        let value = self.operand(rhs.op1)?;
+                        if self.graph.ty(value) != self.graph.ty(old) {
+                            return None;
+                        }
+                        self.slots.insert(slot, value);
+                        value
+                    } else {
+                        old
+                    }
+                } else if op.code == FetchStaticPropR && !self.statics.keys().any(|k| k.2 == key.2)
+                {
+                    let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
+                    let ty = specialize(unsafe { ptr.as_ref()? })?;
+                    self.entry_guard(Kind::Property(ip, 0), ty)
+                } else {
+                    return None;
+                }
+            }
+            FusedBitAndFetchDim | FusedBitAndFetchDimAdd => {
+                let x = self.operand(op.op1)?;
+                let y = self.operand(op.op2)?;
+                self.binary(BwAnd, x, y, state)?
+            }
+            Nop => {
+                return Some(ip + 1);
+            }
+            Free => {
+                self.operand(op.op1)?;
+                return Some(ip + 1);
+            }
+            Jmp => {
+                self.graph.blocks[block].next = Some(self.edge(op.jmp as usize)?);
+                return Some(end);
+            }
+            JmpZ | JmpNz | JmpZEx | JmpNzEx => {
+                let x = self.operand(op.op1)?;
+                let test = if self.graph.ty(x) == Type::Bool {
+                    x
+                } else {
+                    self.unary(Bool, x, Some(state))?
+                };
+                let extended = matches!(op.code, JmpZEx | JmpNzEx);
+                if extended {
+                    self.result(result, test)?;
+                }
+                let sense = matches!(op.code, JmpNz | JmpNzEx);
+                if let Kind::Const(bits) = self.graph.values[test.0].kind {
+                    let taken = (bits != 0) == sense;
+                    if !taken
+                        && extended
+                        && let Operand::Tmp(t) = result
+                    {
+                        self.slots.remove(&Slot::Local(t));
+                    }
+                    let target = if taken { op.jmp as usize } else { ip + 1 };
+                    self.graph.blocks[block].next = Some(self.edge(target)?);
+                    return Some(end);
+                }
+                let taken = self.edge(op.jmp as usize)?;
+                if extended && let Operand::Tmp(t) = result {
+                    self.slots.remove(&Slot::Local(t));
+                }
+                self.graph.blocks[block].branch = Some((test, sense, taken));
+                self.graph.blocks[block].next = Some(self.edge(ip + 1)?);
+                return Some(end);
+            }
+            PreInc | PostInc | PreDec | PostDec => self.increment(op, state)?,
+            AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj | PostDecObj
+                if op.code != AssignObj || op.ext == 0 =>
+            {
+                self.update_property(&mut ip, end, state)?
+            }
+            PathBegin | AssignDim | AssignDimOp => {
+                let (last, v) = self.store_dimension(ip, end, state)?;
+                result = self.oa.ops[last - 1].result;
+                ip = last;
+                v
+            }
+            Assign | AssignOp => {
+                let rhs = self.operand(op.op2)?;
+                let v = if op.code == Assign {
+                    self.push(Kind::Copy(rhs), self.graph.ty(rhs), None)
+                } else {
+                    let lhs = self.operand(op.op1)?;
+                    self.binary(crate::vm::paths::opcode_from_ext(op.ext), lhs, rhs, state)?
+                };
+                self.result(op.op1, v)?;
+                v
+            }
+            QmAssign | CopyTmp => {
+                let x = if op.code == CopyTmp {
+                    self.borrow_operand(op.op1)?
+                } else {
+                    self.operand(op.op1)?
+                };
+                self.push(Kind::Copy(x), self.graph.ty(x), None)
+            }
+            Case | CaseStrict => {
+                // Each label borrows the same subject until the final FREE.
+                let x = self.borrow_operand(op.op1)?;
+                let y = self.operand(op.op2)?;
+                let cmp = if op.code == CaseStrict {
+                    IsIdentical
+                } else {
+                    IsEqual
+                };
+                self.binary(cmp, x, y, state)?
+            }
+            Cast => self.cast(op, state)?,
+            TypeCheck => self.type_check(op)?,
+            Bool | BoolNot | BwNot => {
+                let x = self.operand(op.op1)?;
+                self.unary(op.code, x, Some(state))?
+            }
+            Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | BoolXor | IsEqual
+            | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual => {
+                let x = self.operand(op.op1)?;
+                let y = self.operand(op.op2)?;
+                self.binary(op.code, x, y, state)?
+            }
+            FetchObjR if op.ext != 0 => {
+                let v = self.property(&mut ip, end, &state)?;
+                result = self.oa.ops[ip].result;
+                v
+            }
+            Strlen => {
+                let x = self.operand(op.op1)?;
+                self.length(x)?
+            }
+            IssetIsEmptyCv | IssetIsEmptyPropObj => {
+                let empty = op.ext & 1 != 0;
+                if let Operand::Cv(cv) = op.op1
+                    && op.code == IssetIsEmptyCv
+                    && !self.slots.contains_key(&Slot::Local(cv))
+                {
+                    self.entry_guard(Kind::IssetLocal(cv, empty), Type::Bool)
+                } else {
+                    let x = if op.code == IssetIsEmptyCv {
+                        self.operand(op.op1)?
+                    } else {
+                        self.property(&mut ip, end, &state)?
+                    };
+                    if empty {
+                        self.unary(BoolNot, x, Some(state))?
+                    } else {
+                        self.constant(1, Type::Bool)
+                    }
+                }
+            }
+            IssetIsEmptyDimObj if op.ext & !(1 | FUSE_NEXT_BRANCH) == 0 => {
+                let empty = op.ext & 1 != 0;
+                let index = self.operand(op.op2)?;
+                if self.graph.ty(index) != Type::Int {
+                    return None;
+                }
+                if let Operand::Cv(cv) = op.op1
+                    && !self.slots.contains_key(&Slot::Local(cv))
+                    && matches!(
+                        self.vm.frames[self.fi].slots.get(cv as usize)?,
+                        Zval::Arr(_)
+                    )
+                {
+                    self.packed_test(ArraySource::Local(cv), index, empty, state)?
+                } else {
+                    let s = self.operand(op.op1)?;
+                    let len = self.length(s)?;
+                    if empty {
+                        let checked =
+                            self.push(Kind::CheckedOffset { len, index }, Type::Int, Some(state));
+                        let byte = if self.graph.ty(s) == Type::Byte {
+                            s
+                        } else {
+                            let data = self.push(Kind::Data(s), Type::Any, None);
+                            self.push(
+                                Kind::Fetch {
+                                    data,
+                                    len,
+                                    index: checked,
+                                },
+                                Type::Byte,
+                                None,
+                            )
+                        };
+                        self.unary(BoolNot, byte, None)?
+                    } else {
+                        self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
+                    }
+                }
+            }
+            Count => self.array_count(op.op1)?,
+            FetchDimR => self.dimension(op.op1, op.op2, state)?,
+            InitFcallByName | InitNsFcallByName | InitMethodCall | InitDynamicCall => {
+                let call = if matches!(op.code, InitFcallByName | InitNsFcallByName)
+                    && self
+                        .oa
+                        .cached_function(ip)
+                        .is_some_and(|f| f.fast_builtin().is_some())
+                {
+                    self.call(ip, end, &state, 0)
+                } else {
+                    self.inline_call(ip, end, &state)
+                };
+                let (last, v) = call?;
+                ip = last;
+                result = self.oa.ops[ip].result;
+                v
+            }
+            _ => return None,
+        };
+        self.result(result, v)?;
+        Some(ip + 1)
     }
 
     // A positional send can carry a path even for a by-value builtin.
@@ -1544,6 +1555,10 @@ impl Builder<'_, '_> {
                 // values. Any miss replays INIT with its pre-increment state.
                 PreInc | PostInc | PreDec | PostDec => {
                     let v = self.increment(op, state.clone())?;
+                    self.result(op.result, v)?;
+                }
+                PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
+                    let v = self.update_property(&mut ip, end, state.clone())?;
                     self.result(op.result, v)?;
                 }
                 Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor => {
@@ -1668,6 +1683,23 @@ impl Builder<'_, '_> {
                 };
                 (Search::Position, needle)
             }
+            FastBuiltin::Strspn | FastBuiltin::Strcspn
+                if numeric.len() <= 2
+                    && self.graph.ty(*pattern) == Type::StrPtr
+                    && matches!(
+                        self.graph.values[pattern.0].kind,
+                        Kind::LoadSlot(_) | Kind::Property(_, 0)
+                    ) =>
+            {
+                // Only an unmodified CV or guarded read-only property may
+                // supply a mask prepared once per native activation.
+                (
+                    Search::Span {
+                        accept: builtin == FastBuiltin::Strspn,
+                    },
+                    *pattern,
+                )
+            }
             FastBuiltin::Strspn | FastBuiltin::Strcspn if numeric.len() <= 2 => {
                 let Kind::Literal(c) = self.graph.values[pattern.0].kind else {
                     return None;
@@ -1739,10 +1771,10 @@ impl Builder<'_, '_> {
             numeric.first().copied(),
             numeric.get(1).copied(),
         );
-        // The packed span helpers take unboxed integers and clamp every
-        // offset and length. Only the entry guards can fail for these scans.
-        let exit =
-            (!matches!(search, Search::AcceptBytes | Search::StopBytes)).then(|| state.clone());
+        // The short scans with unboxed offsets clamp every signed range.
+        let infallible =
+            search == Search::AcceptBytes || (search == Search::StopBytes && !numeric.is_empty());
+        let exit = (!infallible).then(|| state.clone());
         Some((ip, self.push(kind, Type::Int, exit)))
     }
 }

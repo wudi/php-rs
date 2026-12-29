@@ -24,6 +24,18 @@ extern "C" fn string_data(s: &Zval) -> *const u8 {
     s.as_bytes().as_ptr()
 }
 
+// The mask lives in the native frame, so a later activation can use a
+// different string without recompiling or retaining a request-local owner.
+extern "C" fn span_mask(src: &Zval, out: &mut MaybeUninit<[u64; 4]>) -> *const Zval {
+    let Zval::Str(s) = src else { unreachable!() };
+    let mut words = [0; 4];
+    for &byte in s.as_bytes() {
+        words[usize::from(byte >> 6)] |= 1 << (byte & 63);
+    }
+    out.write(words);
+    src
+}
+
 // A substring borrows its owner for the activation. Only an exit with a
 // live slice needs to allocate the PHP string.
 #[repr(C)]
@@ -614,7 +626,7 @@ impl<'a> Emitter<'a> {
             }
             Kind::LoadSlot(slot) => {
                 a.slot_addr(A, LOOP_SLOTS, slot);
-                load_payload(a, v.ty, dst);
+                load_invariant(a, v.ty, dst, self.plan.area[id.0]);
             }
             Kind::LoadByte(slot) => {
                 a.slot_addr(ARG0, LOOP_SLOTS, slot);
@@ -644,7 +656,11 @@ impl<'a> Emitter<'a> {
                 a.ldrb(A, C, 0);
                 guard(a, v.ty, self.miss);
                 a.mov(A, C);
-                load_payload(a, v.ty, dst);
+                if mask == 0 {
+                    load_invariant(a, v.ty, dst, self.plan.area[id.0]);
+                } else {
+                    load_payload(a, v.ty, dst);
+                }
             }
             Kind::Len(s) => {
                 read(a, A, loc[s.0]);
@@ -785,8 +801,6 @@ impl<'a> Emitter<'a> {
                     a.mov_imm64(A, bits);
                     a.str(A, SP, off + 8 * i as u32);
                 }
-                a.add_imm(A, SP, off as u16);
-                write(a, dst, A);
             }
             Kind::ArrayCount(source) => {
                 array_argument(a, source, self.miss);
@@ -1032,8 +1046,21 @@ impl<'a> Emitter<'a> {
                 // Inputs and the deopt snapshot occupy preserved registers
                 // or spills. No argument register can destroy a later input.
                 read(a, ARG0, loc[s.0]);
-                read(a, ARG1, loc[pattern.0]);
+                if matches!(search, Search::Span { .. }) {
+                    a.add_imm(ARG1, SP, self.plan.area[pattern.0] as u16);
+                } else {
+                    read(a, ARG1, loc[pattern.0]);
+                }
                 match search {
+                    Search::StopBytes if offset.is_none() => {
+                        // The full-range bridge needs no boxed numeric inputs.
+                        // Suffix scans below pass their cursor in a register.
+                        a.mov_imm64(ARG2, 0);
+                        a.mov_imm64(ARG3, 0);
+                        a.add_imm(ARG4, SP, OUTPUT as u16);
+                        a.call_abs(CALL_TMP, abi::jit_strcspn_memchr as *const () as usize);
+                        a.cbz(RET0, slow.unwrap());
+                    }
                     Search::AcceptBytes | Search::StopBytes => {
                         read(a, ARG2, offset.map_or(Loc::Imm(0), |x| loc[x.0]));
                         read(
@@ -1063,6 +1090,10 @@ impl<'a> Emitter<'a> {
                         return;
                     }
                     Search::Position | Search::Found => {
+                        // Replay empty needles through PHP's general call path.
+                        a.ldr(A, ARG1, 8);
+                        a.ldr_w(A, A, std::mem::offset_of!(PhpStringHeader, len) as u32);
+                        a.cbz(A, slow.unwrap());
                         numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                         a.add_imm(ARG3, SP, OUTPUT as u16);
                         a.call_abs(CALL_TMP, abi::jit_strpos as *const () as usize);
@@ -1272,6 +1303,18 @@ fn guard(a: &mut Assembler, ty: Type, miss: Label) {
     };
     a.cmp_w_imm(A, u16::from(tag));
     a.b_cond(Cond::Ne, miss);
+}
+
+fn load_invariant(a: &mut Assembler, ty: Type, dst: Loc, mask: u32) {
+    if mask != 0 {
+        debug_assert_eq!(ty, Type::StrPtr);
+        a.mov(ARG0, A);
+        a.add_imm(ARG1, SP, mask as u16);
+        a.call_abs(CALL_TMP, span_mask as *const () as usize);
+        write(a, dst, RET0);
+    } else {
+        load_payload(a, ty, dst);
+    }
 }
 
 fn load_payload(a: &mut Assembler, ty: Type, dst: Loc) {

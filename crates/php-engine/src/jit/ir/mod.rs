@@ -69,18 +69,46 @@ fn probe_call(ops: &[Op]) -> Option<usize> {
         [.., dim, send] if dim.code == PathDim => {
             send.code == SendVarEx && send.op1 == Operand::Path && send.op2.is_unused()
         }
-        _ => args
-            .iter()
-            .skip(1)
-            .any(|op| op.code == SendVal && matches!(op.op1, Operand::Const(_))),
+        _ => args.iter().skip(1).any(|op| {
+            matches!(op.code, SendVal | SendVar | SendVarEx)
+                && matches!(op.op1, Operand::Const(_) | Operand::Cv(_))
+                && op.op2.is_unused()
+        }),
     };
     scan.then_some(end + 1)
+}
+
+pub(super) const MAX_LOOP_OPS: usize = 256;
+
+/// Framed code can be published before the first trip through a scanner.
+/// Limit late probes to byte, property and positional scan candidates.
+pub(super) fn scan_candidate(ops: &[Op]) -> bool {
+    use Opcode::*;
+    ops.len() <= MAX_LOOP_OPS
+        && ops.iter().enumerate().any(|(i, op)| match op.code {
+            Strlen | FetchDimR | IssetIsEmptyDimObj => true,
+            FetchObjR | AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj
+            | PostDecObj => op.op1.is_unused() && matches!(op.op2, Operand::Const(_)),
+            InitFcallByName | InitNsFcallByName => probe_call(&ops[i..]).is_some(),
+            _ => false,
+        })
 }
 
 /// A structural filter only. The builder checks owners and cache proofs.
 pub(super) fn probe_candidate(mut ops: &[Op]) -> bool {
     use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
     use crate::opcode::{FUSE_NEXT_BRANCH, Opcode::*};
+    // A scan with an internal branch can have an unsupported arm. Let the
+    // builder prove that a native path actually reaches the backedge.
+    if scan_candidate(ops)
+        && ops
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|op| matches!(op.code, JmpZ | JmpNz | JmpZEx | JmpNzEx))
+    {
+        return true;
+    }
     while let Some((op, rest)) = ops.split_first() {
         match op.code {
             Nop | Free | Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | PreInc | PostInc | PreDec
