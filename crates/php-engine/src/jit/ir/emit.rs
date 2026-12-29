@@ -33,6 +33,13 @@ extern "C" fn substring(src: &Zval, start: i64, length: i64, out: *mut Slice) ->
     slice_range(src, s.as_bytes(), 0, start, length, out)
 }
 
+extern "C" fn byte_slice(byte: u64, start: i64, length: i64, out: *mut Slice) -> *mut Slice {
+    // The one-byte table has permanent storage. A null owner identifies
+    // these views when restoring a byte or an empty suffix.
+    let s = ZStr::one_byte(byte as u8);
+    slice_range(std::ptr::null(), s.as_bytes(), 0, start, length, out)
+}
+
 extern "C" fn subslice(src: &Slice, start: i64, length: i64, out: *mut Slice) -> *mut Slice {
     // SAFETY: the source descriptor borrows the same owner for this activation.
     let bytes = unsafe { std::slice::from_raw_parts(src.data, src.len) };
@@ -134,6 +141,12 @@ extern "C" fn byte_position<const FOUND: bool>(src: &Zval, byte: u64, offset: i6
 }
 
 extern "C" fn restore_slice(dst: &mut MaybeUninit<Zval>, view: &Slice) {
+    if view.source.is_null() {
+        // SAFETY: byte_slice points into the permanent single-byte table.
+        let bytes = unsafe { std::slice::from_raw_parts(view.data, view.len) };
+        dst.write(Zval::Str(ZStr::from_slice_fast(bytes)));
+        return;
+    }
     // SAFETY: the borrowed source slot remains intact until all strings are staged.
     let Zval::Str(s) = (unsafe { &*view.source }) else {
         unreachable!()
@@ -156,7 +169,13 @@ extern "C" fn equal_bytes(x: *const u8, y: *const u8, len: usize) -> u64 {
     u64::from(x == y)
 }
 
-extern "C" fn string_test(h: *const u8, nh: usize, n: *const u8, nn: usize, prefix: u64) -> u64 {
+extern "C" fn string_test(
+    h: *const u8,
+    nh: usize,
+    n: *const u8,
+    nn: usize,
+    predicate: StringPredicate,
+) -> u64 {
     // SAFETY: both views borrow a guarded string or one byte in the call packet.
     let (hay, needle) = unsafe {
         (
@@ -164,10 +183,14 @@ extern "C" fn string_test(h: *const u8, nh: usize, n: *const u8, nn: usize, pref
             std::slice::from_raw_parts(n, nn),
         )
     };
-    u64::from(if prefix != 0 {
-        hay.starts_with(needle)
-    } else {
-        memchr::memmem::find(hay, needle).is_some()
+    use crate::vm::ops::smart_strcmp;
+    u64::from(match predicate {
+        StringPredicate::Prefix => hay.starts_with(needle),
+        StringPredicate::Contains => memchr::memmem::find(hay, needle).is_some(),
+        StringPredicate::Equal => smart_strcmp(hay, needle) == 0,
+        StringPredicate::NotEqual => smart_strcmp(hay, needle) != 0,
+        StringPredicate::Less => smart_strcmp(hay, needle) < 0,
+        StringPredicate::LessEqual => smart_strcmp(hay, needle) <= 0,
     })
 }
 
@@ -180,6 +203,32 @@ extern "C" fn restore_byte(dst: &mut MaybeUninit<Zval>, byte: u64) {
 extern "C" fn commit_string(dst: &mut Zval, staged: &mut MaybeUninit<Zval>) {
     // SAFETY: the matching restore helper initialized this slot exactly once.
     *dst = unsafe { staged.assume_init_read() };
+}
+
+// A third result replays the operation for references, object handlers,
+// and PHP 8.5's NaN conversion warning.
+extern "C" fn test_value(v: &Zval, empty: u64) -> u64 {
+    match v {
+        Zval::Ref(_) | Zval::Indirect(_) => 2,
+        Zval::Undef | Zval::Null => empty,
+        _ if empty == 0 => 1,
+        _ => crate::vm::ops::pure_truthy(v).map_or(2, |truth| u64::from(!truth)),
+    }
+}
+
+extern "C" fn test_packed(
+    data: *const crate::array_storage::ArraySlot<Zval>,
+    len: usize,
+    index: usize,
+    empty: u64,
+) -> u64 {
+    if index >= len {
+        return empty;
+    }
+    // SAFETY: this is an in-bounds position in a fixed packed view.
+    unsafe { &*data.add(index) }
+        .live_value()
+        .map_or(empty, |v| test_value(v, empty))
 }
 
 fn read(a: &mut Assembler, dst: Reg, src: Loc) {
@@ -250,6 +299,7 @@ struct Emitter<'a> {
     labels: Vec<Label>,
     exits: Vec<(Label, &'a Snapshot)>,
     miss: Label,
+    uses: Vec<usize>,
 }
 
 pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
@@ -264,9 +314,18 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
     a.str(ARG4, SP, FI);
     a.mov(LOOP_TIMEOUT, ARG5);
     if !g.previous.is_empty() {
-        a.str(LOOP_TIMEOUT, SP, ENTRY_BUDGET);
+        a.mov_imm64(A, 1);
+        a.str(A, SP, FIRST_TRIP);
+    }
+    let mut uses = vec![0; g.values.len()];
+    for b in &g.blocks {
+        for &id in &b.body {
+            g.values[id.0].uses(|x| uses[x.0] += 1);
+        }
+        b.terminator_uses(|x| uses[x.0] += 1);
     }
     let mut e = Emitter {
+        uses,
         a,
         g,
         plan,
@@ -327,21 +386,41 @@ impl<'a> Emitter<'a> {
                     .map(|(d, s)| (loc[d.0], loc[s.0]))
                     .collect();
                 parallel_moves(&mut self.a, moves, self.plan.scratch);
-                if dest.0 == 0 && fallthrough != Some(BlockId(0)) {
+                if fallthrough != Some(BlockId(0)) {
                     let a = &mut self.a;
-                    // A slice definition reuses its descriptor on the next trip.
-                    // Header-only recovery values cannot feed a slice expression.
-                    for &p in params {
-                        if self.g.ty(p) == Type::Slice {
-                            let area = self.plan.area[p.0];
-                            read(a, A, loc[p.0]);
-                            for off in (0..std::mem::size_of::<Slice>() as u32).step_by(8) {
-                                a.ldr(B, A, off);
-                                a.str(B, SP, area + off);
-                            }
-                            a.add_imm(A, SP, area as u16);
-                            write(a, loc[p.0], A);
+                    if dest.0 == 0 && !self.g.previous.is_empty() {
+                        a.mov_imm64(A, 0);
+                        a.str(A, SP, FIRST_TRIP);
+                    }
+                    // A descriptor is reused on the next execution of its
+                    // definition. Stage all sources first to support swaps.
+                    let size = std::mem::size_of::<Slice>() as u32;
+                    let slices = params
+                        .iter()
+                        .filter(|&&p| self.g.ty(p) == Type::Slice)
+                        .enumerate();
+                    for (i, &p) in slices.clone() {
+                        let skip = a.label();
+                        read(a, A, loc[p.0]);
+                        a.cbz(A, skip);
+                        for off in (0..size).step_by(8) {
+                            a.ldr(B, A, off);
+                            a.str(B, SP, self.plan.scratch + i as u32 * size + off);
                         }
+                        a.bind(skip);
+                    }
+                    for (i, &p) in slices {
+                        let skip = a.label();
+                        read(a, A, loc[p.0]);
+                        a.cbz(A, skip);
+                        let area = self.plan.area[p.0];
+                        for off in (0..size).step_by(8) {
+                            a.ldr(B, SP, self.plan.scratch + i as u32 * size + off);
+                            a.str(B, SP, area + off);
+                        }
+                        a.add_imm(A, SP, area as u16);
+                        write(a, loc[p.0], A);
+                        a.bind(skip);
                     }
                 }
                 if Some(*dest) != fallthrough {
@@ -359,12 +438,11 @@ impl<'a> Emitter<'a> {
             if b.body.last() != Some(test) {
                 return None;
             }
-            let mut uses = 0;
-            b.terminator_uses(|v| uses += usize::from(v == *test));
+
             let Kind::Binary(op, x, y) = self.g.values[test.0].kind else {
                 return None;
             };
-            (uses == 1)
+            (self.uses[test.0] == 1)
                 .then_some((op, x, y))
                 .filter(|_| comparison(op).is_some())
         });
@@ -375,8 +453,8 @@ impl<'a> Emitter<'a> {
             let direct = match edge {
                 Edge::Exit(s) => Some(self.exit(s)),
                 Edge::Jump(dest, _)
-                    if dest.0 == 0
-                        && self.g.blocks[0]
+                    if (dest.0 == 0 && !self.g.previous.is_empty())
+                        || self.g.blocks[dest.0]
                             .params
                             .iter()
                             .any(|&p| self.g.ty(p) == Type::Slice) =>
@@ -424,6 +502,34 @@ impl<'a> Emitter<'a> {
         match v.kind {
             Kind::Param | Kind::Copy(_) => unreachable!(),
             Kind::Const(_) => {}
+            Kind::Poll => {
+                a.cbz(LOOP_TIMEOUT, slow.unwrap());
+                a.sub_imm(LOOP_TIMEOUT, LOOP_TIMEOUT, 1);
+            }
+            Kind::IssetLocal(slot, empty) => {
+                a.slot_addr(ARG0, LOOP_SLOTS, slot);
+                a.mov_imm64(ARG1, u64::from(empty));
+                a.call_abs(CALL_TMP, test_value as *const () as usize);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, slow.unwrap());
+                write(a, dst, RET0);
+            }
+            Kind::StringBool(bytes) => {
+                let Bytes::View { data, len } = bytes else {
+                    unreachable!()
+                };
+                let done = a.label();
+                read(a, A, loc[len.0]);
+                a.cmp_imm(A, 1);
+                a.cset(B, Cond::Hs);
+                a.b_cond(Cond::Ne, done);
+                read(a, A, loc[data.0]);
+                a.ldrb(A, A, 0);
+                a.cmp_imm(A, u16::from(b'0'));
+                a.cset(B, Cond::Ne);
+                a.bind(done);
+                write(a, dst, B);
+            }
             Kind::GuardTag(slot, ty) => {
                 a.ldrb_slot(A, LOOP_SLOTS, slot, C);
                 guard(a, ty, self.miss);
@@ -514,10 +620,11 @@ impl<'a> Emitter<'a> {
                     length.map_or(Loc::Imm(i64::MAX as u64), |v| loc[v.0]),
                 );
                 a.add_imm(ARG3, SP, self.plan.area[id.0] as u16);
-                let helper = if self.g.ty(s) == Type::Slice {
-                    subslice as *const ()
-                } else {
-                    substring as *const ()
+                let helper = match self.g.ty(s) {
+                    Type::Slice => subslice as *const (),
+                    Type::Byte => byte_slice as *const (),
+                    Type::StrPtr => substring as *const (),
+                    _ => unreachable!(),
                 };
                 a.call_abs(CALL_TMP, helper as usize);
                 write(a, dst, RET0);
@@ -550,7 +657,7 @@ impl<'a> Emitter<'a> {
             Kind::StringTest {
                 haystack,
                 needle,
-                prefix,
+                predicate,
             } => {
                 for (view, ptr, len, off) in
                     [(haystack, ARG0, ARG1, OFFSET), (needle, ARG2, ARG3, LENGTH)]
@@ -568,7 +675,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                a.mov_imm64(ARG4, u64::from(prefix));
+                a.mov_imm64(ARG4, predicate as u64);
                 a.call_abs(CALL_TMP, string_test as *const () as usize);
                 write(a, dst, RET0);
             }
@@ -622,6 +729,85 @@ impl<'a> Emitter<'a> {
                 a.tbnz(RET0, 63, self.miss);
                 write(a, dst, RET0);
             }
+            Kind::WritableData(source) => {
+                match source {
+                    ArraySource::Local(slot) => {
+                        a.ldrb_slot(A, LOOP_SLOTS, slot, C);
+                        a.cmp_w_imm(A, u16::from(abi.tag_arr));
+                        a.b_cond(Cond::Ne, self.miss);
+                        a.slot_addr(ARG0, LOOP_SLOTS, slot);
+                        a.call_abs(CALL_TMP, abi::jit_packed_write_view as *const () as usize);
+                    }
+                    ArraySource::Property(ip) => {
+                        a.ldr(ARG0, SP, VM);
+                        a.ldr(ARG1, SP, FI);
+                        a.ldr(ARG2, SP, OA);
+                        a.mov_imm64(ARG3, ip as u64);
+                        a.call_abs(
+                            CALL_TMP,
+                            super::build::writable_property_array as *const () as usize,
+                        );
+                    }
+                }
+                a.cbz(RET0, self.miss);
+                a.str(RET1, SP, self.plan.area[id.0]);
+                write(a, dst, RET0);
+            }
+            Kind::PackedTest {
+                data,
+                len,
+                index,
+                empty,
+            } => {
+                read(a, ARG0, loc[data.0]);
+                read(a, ARG1, loc[len.0]);
+                read(a, ARG2, loc[index.0]);
+                a.mov_imm64(ARG3, u64::from(empty));
+                a.call_abs(CALL_TMP, test_packed as *const () as usize);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, slow.unwrap());
+                write(a, dst, RET0);
+            }
+            Kind::Store {
+                data,
+                len,
+                index,
+                value,
+            } => {
+                let miss = slow.unwrap();
+                read(a, A, loc[index.0]);
+                read(a, B, loc[len.0]);
+                a.cmp(A, B);
+                a.b_cond(Cond::Hs, miss);
+                read(a, B, loc[data.0]);
+                a.add_lsl(C, B, A, 4);
+                a.ldrb(A, C, 0);
+                a.cmp_w_imm(A, 32);
+                a.b_cond(Cond::Hs, miss);
+                a.mov_imm64(B, u64::from(abi.slot_scalar_tag_mask));
+                a.test_bit_zero(B, A, miss);
+                read(a, A, loc[value.0]);
+                match self.g.ty(value) {
+                    Type::Bool => {
+                        a.mov_imm64(B, abi.slot_raw_bool_false[0]);
+                        a.mov_imm64(D, abi.slot_raw_bool_false[1]);
+                        a.stp(B, D, C, 0);
+                        a.strb(A, C, abi.slot_bool_byte_offset);
+                    }
+                    Type::Int | Type::Float => {
+                        a.mov_imm64(
+                            B,
+                            if self.g.ty(value) == Type::Int {
+                                abi.slot_raw_long_tag_word
+                            } else {
+                                abi.slot_raw_double_tag_word
+                            },
+                        );
+                        a.stp(B, A, C, 0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
             Kind::PackedData(source) => {
                 array_argument(a, source, self.miss);
                 a.call_abs(CALL_TMP, abi::jit_packed_read_view as *const () as usize);
@@ -670,11 +856,9 @@ impl<'a> Emitter<'a> {
                     a.add_lsl(B, base, offset, 4);
                     a.ldrb(A, B, 0);
                     guard(a, v.ty, slow.unwrap());
-                    if v.ty == Type::StrPtr {
-                        write(a, dst, B);
-                        return;
-                    }
-                    a.ldr(A, B, 8);
+                    a.mov(A, B);
+                    load_payload(a, v.ty, dst);
+                    return;
                 }
                 write(a, dst, A);
             }
@@ -863,14 +1047,10 @@ impl<'a> Emitter<'a> {
         if s.slots.iter().any(|(_, id)| self.g.previous.contains(id)) {
             let started = self.a.label();
             let done = self.a.label();
-            // The poll runs before decrementing the budget. All instruction
-            // exits run afterwards. No per-iteration flag store is needed.
-            self.a.ldr(A, SP, ENTRY_BUDGET);
-            if !std::ptr::eq(s, &self.g.poll) {
-                self.a.sub_imm(A, A, 1);
-            }
-            self.a.cmp(A, LOOP_TIMEOUT);
-            self.a.b_cond(Cond::Ne, started);
+            // Inner polls also consume budget. Track the first outer
+            // iteration independently of the number of inner cycles.
+            self.a.ldr(A, SP, FIRST_TRIP);
+            self.a.cbz(A, started);
             self.materialize_slots(s, true);
             self.a.b(done);
             self.a.bind(started);
@@ -891,6 +1071,12 @@ impl<'a> Emitter<'a> {
             }
             let ty = self.g.ty(id);
             read(a, A, self.plan.loc[id.0]);
+            if ty.is_string() {
+                let off = self.plan.scratch + strings.len() as u32 * 16;
+                a.str(A, SP, off);
+                strings.push((slot, ty, off));
+                continue;
+            }
             let slot = match slot {
                 Slot::Local(slot) => slot,
                 Slot::Property(initial) => {
@@ -898,7 +1084,7 @@ impl<'a> Emitter<'a> {
                     // the payload before calling any string helpers.
                     a.ldr(C, SP, self.plan.area[initial.0]);
                     match ty {
-                        Type::Int => a.str(A, C, 8),
+                        Type::Int | Type::Float => a.str(A, C, 8),
                         Type::Bool => a.strb(A, C, abi.bool_byte_offset),
                         _ => unreachable!(),
                     }
@@ -924,12 +1110,7 @@ impl<'a> Emitter<'a> {
                     a.stp(B, D, C, 0);
                     a.strb(A, C, abi.bool_byte_offset);
                 }
-                Type::Byte | Type::StrPtr | Type::Slice => {
-                    let off = self.plan.scratch + strings.len() as u32 * 16;
-                    a.str(A, SP, off);
-                    strings.push((slot, ty, off));
-                }
-                Type::Any => unreachable!(),
+                Type::Byte | Type::StrPtr | Type::Slice | Type::Any => unreachable!(),
             }
         }
         // Stage owned results before replacing any borrowed source slot.
@@ -945,7 +1126,10 @@ impl<'a> Emitter<'a> {
             a.call_abs(CALL_TMP, helper as usize);
         }
         for (slot, _, off) in strings {
-            a.slot_addr(ARG0, LOOP_SLOTS, slot);
+            match slot {
+                Slot::Local(slot) => a.slot_addr(ARG0, LOOP_SLOTS, slot),
+                Slot::Property(initial) => a.ldr(ARG0, SP, self.plan.area[initial.0]),
+            }
             a.add_imm(ARG1, SP, off as u16);
             a.call_abs(CALL_TMP, commit_string as *const () as usize);
         }
@@ -1088,11 +1272,21 @@ fn binary(a: &mut Assembler, op: Opcode, x: Loc, y: Loc, dst: Loc, slow: Option<
             let r = input(a, y, B);
             a.mul_checked(out, lhs, r, C, D, A, slow.unwrap());
         }
-        Mod => {
+        Mod | Div => {
             read(a, A, x);
             read(a, B, y);
-            a.smod_checked(A, A, B, C, slow.unwrap());
-            write(a, dst, A);
+            let miss = slow.unwrap();
+            a.smod_checked(A, A, B, C, miss);
+            if op == Div {
+                // PHP promotes fractional quotients and MIN / -1 to double.
+                // The checked remainder already excluded overflow and zero.
+                a.cbnz(A, miss);
+                read(a, A, x);
+                a.sdiv(C, A, B);
+                write(a, dst, C);
+            } else {
+                write(a, dst, A);
+            }
             return;
         }
         Sl | Sr if slow.is_none() => {

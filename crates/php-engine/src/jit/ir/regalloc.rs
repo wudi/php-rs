@@ -1,6 +1,5 @@
-//! Linear scan over block-local SSA intervals and loop-wide invariants.
-//! Edges transfer values in parallel. No value is implicitly live through
-//! a join, so a successor's parameters may reuse its predecessor's registers.
+//! Linear scan over conservative CFG intervals. Eviction changes the whole
+//! interval location before emission, so no split-point shuffles are required.
 
 use super::graph::*;
 use crate::jit::arch::*;
@@ -31,71 +30,117 @@ pub(super) const OFFSET: u32 = VM + 32;
 pub(super) const LENGTH: u32 = OFFSET + 16;
 pub(super) const OUTPUT: u32 = LENGTH + 16;
 pub(super) const CASE_FLAG: u32 = OUTPUT + 16;
-pub(super) const ENTRY_BUDGET: u32 = CASE_FLAG + 16;
+pub(super) const FIRST_TRIP: u32 = CASE_FLAG + 16;
+
+#[derive(Clone, Default)]
+struct Interval {
+    start: usize,
+    end: usize,
+    weight: usize,
+    hints: Vec<(usize, ValueId)>,
+}
+
+impl Interval {
+    fn touch(&mut self, at: usize, weight: usize) {
+        self.end = self.end.max(at);
+        self.weight += weight;
+    }
+}
 
 pub(super) fn allocate(g: &Graph) -> Option<Plan> {
-    let mut order = Vec::new();
-    let mut calls = Vec::new();
-    let mut last = vec![0; g.values.len()];
+    let cfg = super::cfg::Cfg::new(g);
+    let live = super::liveness::Liveness::compute(g, &cfg);
+    let mut ranges = vec![Interval::default(); g.values.len()];
+    let mut order = vec![];
+    let mut calls = vec![];
     let mut pos = 0;
-    let mut scratch_slots = 1;
+    let mut scratch_bytes = 16;
     let mut note = |s: &Snapshot| {
-        scratch_slots =
-            scratch_slots.max(s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
+        scratch_bytes =
+            scratch_bytes.max(16 * s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
     };
     note(&g.poll);
-    for block in std::iter::once(&g.entry).chain(&g.blocks) {
-        for &id in block.params.iter().chain(&block.body) {
-            let value = &g.values[id.0];
-            if value.kind.calls() {
+    for (index, b) in
+        std::iter::once((None, &g.entry)).chain(cfg.order.iter().map(|&i| (Some(i), &g.blocks[i])))
+    {
+        let weight = 1 << index.map_or(0, |i| cfg.depth[i].min(8) * 2);
+        if let Some(i) = index {
+            for &v in &live.live_in[i] {
+                ranges[v.0].touch(pos, 0);
+            }
+        }
+        for &p in &b.params {
+            order.push(p);
+            ranges[p.0].start = pos;
+            ranges[p.0].touch(pos, weight);
+        }
+        if index == Some(0) {
+            for &(_, v) in &g.poll.slots {
+                ranges[v.0].touch(pos, 1);
+            }
+        }
+        pos += 1;
+        for &id in &b.body {
+            let v = &g.values[id.0];
+            if v.kind.calls() {
                 calls.push(pos);
             }
-            if let Some(s) = &value.exit {
+            if let Some(s) = &v.exit {
                 note(s);
             }
-            order.push((id, pos));
-            last[id.0] = pos;
-            value.uses(|v| last[v.0] = pos);
-            if matches!(value.kind, Kind::Param) {
-                // All parameters are defined simultaneously, including
-                // values used only by the header's timeout snapshot.
-                last[id.0] = pos + block.params.len();
-            }
+            order.push(id);
+            ranges[id.0].start = pos;
+            ranges[id.0].touch(pos, weight);
+            v.uses(|x| ranges[x.0].touch(pos, weight));
             pos += 1;
         }
-        for edge in block.edges() {
-            if let Edge::Exit(s) = edge {
-                note(s);
+        for edge in b.edges() {
+            match edge {
+                Edge::Exit(s) => note(s),
+                Edge::Jump(dest, args) => {
+                    let hot = if index.is_some_and(|i| cfg.dominates(dest.0, i)) {
+                        weight * 4
+                    } else {
+                        weight
+                    };
+                    for (&p, &v) in g.blocks[dest.0].params.iter().zip(args) {
+                        ranges[p.0].hints.push((hot, v));
+                        ranges[v.0].hints.push((hot, p));
+                    }
+                }
             }
         }
-        block.terminator_uses(|v| last[v.0] = pos);
+        b.terminator_uses(|v| ranges[v.0].touch(pos, weight));
+        if let Some(i) = index {
+            for &v in &live.live_out[i] {
+                ranges[v.0].touch(pos, 0);
+            }
+        }
         pos += 1;
     }
-    // A byte is already zero-extended. Keep its location live through
-    // every use of ord(), including after calls and in exit snapshots.
-    for &(id, _) in &order {
+    // ord(byte) is a representation alias, including across calls and joins.
+    for &id in order.iter().rev() {
         if let Kind::Ord(Bytes::Byte(src)) = g.values[id.0].kind {
-            last[src.0] = last[src.0].max(last[id.0]);
+            let (end, weight) = (ranges[id.0].end, ranges[id.0].weight);
+            ranges[src.0].touch(end, weight);
         }
     }
-    let entry_end = g.entry.body.len();
     let mut loc = vec![Loc::Imm(0); g.values.len()];
-    let mut active = Vec::<(usize, Loc)>::new();
-    let mut free = Vec::new();
+    let mut active = Vec::<ValueId>::new();
     let mut area = vec![0; g.values.len()];
-    let mut next = ENTRY_BUDGET + 8;
-    for (id, start) in order {
+    let mut next = FIRST_TRIP + 8;
+    let mut slice_params = 0;
+    for &id in &order {
         let v = &g.values[id.0];
         match v.kind {
-            Kind::Ord(Bytes::Byte(src)) => {
-                loc[id.0] = loc[src.0];
-                continue;
-            }
+            Kind::Ord(Bytes::Byte(_)) => continue,
             Kind::Const(bits) => {
                 loc[id.0] = Loc::Imm(bits);
                 continue;
             }
-            Kind::VerifyCall(..)
+            Kind::Poll
+            | Kind::Store { .. }
+            | Kind::VerifyCall(..)
             | Kind::GuardTag(..)
             | Kind::GuardWritable(_)
             | Kind::GuardSubstring(_) => continue,
@@ -103,61 +148,103 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 area[id.0] = next;
                 next += 32;
             }
-            _ if v.ty == Type::Slice
-                && (matches!(v.kind, Kind::Slice(..)) || g.blocks[0].params.contains(&id)) =>
-            {
+            Kind::Slice(..) | Kind::Param if v.ty == Type::Slice => {
                 area[id.0] = next;
                 next += std::mem::size_of::<super::emit::Slice>() as u32;
+                slice_params += usize::from(v.kind == Kind::Param);
             }
-            Kind::Property(_, 1..) | Kind::PackedData(_) => {
+            Kind::Property(_, 1..) | Kind::PackedData(_) | Kind::WritableData(_) => {
                 area[id.0] = next;
                 next += 8;
             }
             _ => {}
         }
-        let mut end = last[id.0];
-        if start < entry_end && end > entry_end {
-            end = pos;
-        }
-        active.retain(|&(until, place)| {
-            if until < start
-                && let Loc::Stack(off) = place
-            {
-                free.push(off);
-            }
-            until >= start
-        });
-        // Call operands must also survive argument setup. A helper result
-        // starts after the clobber, so it may use a volatile register.
-        let crosses = calls.iter().any(|&p| start < p && p <= end);
-        let available = |r: &Loc| !active.iter().any(|&(_, l)| l == *r);
-        let reg = if v.ty == Type::Float {
+        let r = &ranges[id.0];
+        active.retain(|old| ranges[old.0].end >= r.start);
+        // Inputs must survive ABI argument setup too. Results start after
+        // the call, so a result dying before the next call may be volatile.
+        let crosses = calls
+            .get(calls.partition_point(|&p| p <= r.start))
+            .is_some_and(|&p| p <= r.end);
+        let regs: Vec<_> = if v.ty == Type::Float {
             LOOP_CV_FPRS
                 .iter()
                 .filter(|_| !crosses || LOOP_FPRS_PRESERVED)
                 .chain(LOOP_TMP_FPRS.iter().filter(|_| !crosses))
                 .copied()
                 .map(Loc::Fpr)
-                .find(available)
+                .collect()
         } else {
             LOOP_CV_GPRS
                 .iter()
                 .chain(LOOP_TMP_GPRS.iter().filter(|_| !crosses))
                 .copied()
                 .map(Loc::Gpr)
-                .find(available)
+                .collect()
         };
-        let place = reg.unwrap_or_else(|| {
-            Loc::Stack(free.pop().unwrap_or_else(|| {
-                let off = next;
-                next += 8;
-                off
-            }))
+        let available = regs
+            .iter()
+            .copied()
+            .filter(|&reg| !active.iter().any(|x| loc[x.0] == reg))
+            .max_by_key(|&reg| {
+                r.hints
+                    .iter()
+                    .filter(|(_, p)| loc[p.0] == reg)
+                    .map(|x| x.0)
+                    .sum::<usize>()
+            });
+        let place = available.unwrap_or_else(|| {
+            // Prefer keeping frequently used inner-loop values. Break ties
+            // by evicting the interval with the most distant end.
+            let priority = |x: ValueId| (ranges[x.0].weight, std::cmp::Reverse(ranges[x.0].end));
+            let victim = active
+                .iter()
+                .copied()
+                .filter(|x| regs.contains(&loc[x.0]))
+                .min_by_key(|&x| priority(x));
+            if let Some(old) = victim
+                && priority(old) < priority(id)
+            {
+                active.retain(|&x| x != old);
+                std::mem::replace(&mut loc[old.0], Loc::Stack(0))
+            } else {
+                Loc::Stack(0)
+            }
         });
         loc[id.0] = place;
-        active.push((end, place));
+        if !matches!(place, Loc::Stack(_)) {
+            active.push(id);
+        }
     }
-    let frame = align_frame_size(next + 16 * scratch_slots as u32);
+    // An evicted interval starts before the eviction point. Color spill
+    // slots in definition order only after all victims have been chosen.
+    let mut spills = Vec::new();
+    for id in order {
+        if let Kind::Ord(Bytes::Byte(src)) = g.values[id.0].kind {
+            loc[id.0] = loc[src.0];
+        } else if let Loc::Stack(_) = loc[id.0] {
+            let r = &ranges[id.0];
+            let i = spills
+                .iter()
+                .position(|&end| end < r.start)
+                .unwrap_or_else(|| {
+                    spills.push(0);
+                    spills.len() - 1
+                });
+            spills[i] = r.end;
+            loc[id.0] = Loc::Stack(next + 8 * i as u32);
+        }
+    }
+    next += 8 * spills.len() as u32;
+    if slice_params != 0 {
+        for b in &g.blocks {
+            scratch_bytes = scratch_bytes.max(
+                b.params.iter().filter(|&&p| g.ty(p) == Type::Slice).count()
+                    * std::mem::size_of::<super::emit::Slice>(),
+            );
+        }
+    }
+    let frame = align_frame_size(next.checked_add(u32::try_from(scratch_bytes).ok()?)?);
     (frame < 4080).then_some(Plan {
         loc,
         frame,

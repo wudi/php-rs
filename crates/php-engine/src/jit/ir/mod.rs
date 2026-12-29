@@ -1,11 +1,14 @@
 //! Speculative OSR for scalar control flow, byte strings and declared properties.
-//! Owners are borrowed for one native activation. Scalar writes stay in SSA
-//! until exit. Calls into PHP and operations that can move an owner end the region.
+//! CV and property writes stay in SSA until exit. Packed stores commit in
+//! order after proving exclusive ownership and scalar replacement. Calls into
+//! PHP and operations that can move an owner end the region.
 
 mod build;
+mod cfg;
 mod emit;
 #[path = "ir.rs"]
 mod graph;
+mod liveness;
 mod opt;
 mod regalloc;
 #[cfg(test)]
@@ -60,8 +63,7 @@ fn probe_call(ops: &[Op]) -> Option<usize> {
     scan.then_some(end + 1)
 }
 
-/// Early OSR has less evidence than a hot backedge. Avoid cursor state and
-/// effectful arms that would immediately return to the interpreter.
+/// A structural filter only. The builder checks owners and cache proofs.
 pub(super) fn probe_candidate(mut ops: &[Op]) -> bool {
     use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
     use crate::opcode::{FUSE_NEXT_BRANCH, Opcode::*};
@@ -69,16 +71,22 @@ pub(super) fn probe_candidate(mut ops: &[Op]) -> bool {
         match op.code {
             Nop | Free | Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | PreInc | PostInc | PreDec
             | PostDec | Assign | QmAssign | CopyTmp | Case | CaseStrict | TypeCheck | Bool
-            | BoolNot | BwNot | Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor
-            | IsEqual | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller
+            | BoolNot | BoolXor | BwNot | Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr
+            | BwXor | IsEqual | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller
             | IsSmallerOrEqual | Strlen | Count | FetchDimR => {}
+            AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj | PostDecObj
+                if op.jmp != 0
+                    && matches!(op.op1, Operand::Unused | Operand::Cv(_))
+                    && matches!(op.op2, Operand::Const(_)) => {}
+            OpData | AssignDim | AssignDimOp | PathBegin | PathObj | IssetIsEmptyCv
+            | IssetIsEmptyPropObj => {}
             AssignOp
                 if matches!(
                     crate::vm::paths::opcode_from_ext(op.ext),
                     Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor
                 ) => {}
             Cast if matches!(op.ext, CAST_BOOL | CAST_DOUBLE | CAST_LONG) => {}
-            IssetIsEmptyDimObj if matches!(op.ext, 0 | FUSE_NEXT_BRANCH) => {}
+            IssetIsEmptyDimObj if op.ext & !(1 | FUSE_NEXT_BRANCH) == 0 => {}
             FetchObjR
                 if op.ext != 0
                     && matches!(op.op1, Operand::Unused | Operand::Cv(_))

@@ -1,4 +1,5 @@
-//! Enter an already compiled SSA loop from a frame-resident method.
+//! Enter an SSA region from a frame-resident method. The region can poll at
+//! several headers. Only the original entry accepts another budget slice.
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, CALL_TMP, Cond, EmitMode, HashMap, MJ_SCR0, MJ_SCR3,
@@ -95,15 +96,14 @@ unsafe extern "C" fn run_ir_loop(
     let literals = oa.literals.as_ptr();
     let oa = oa.as_ptr();
     let slots = frame.slots.as_mut_ptr();
+    let interrupted = |vm: &Vm<'_>| {
+        vm.jit_has_pending_events() || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+    };
+    if interrupted(vm) {
+        remaining = 0;
+    }
     let mut ip = header;
-    loop {
-        if vm.jit_has_pending_events() || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        {
-            remaining = 0;
-        }
-        if remaining == 0 || ip != header {
-            break;
-        }
+    while remaining != 0 {
         let budget = remaining.min(u64::from(crate::timer::POLL_INTERVAL));
         // SAFETY: the framed method supplies its own request-local entry and
         // active frame. SSA cannot call PHP or relocate slots or properties.
@@ -117,7 +117,12 @@ unsafe extern "C" fn run_ir_loop(
                 log.push(exit);
             }
         });
-        if ip == header && exit.timeout_remaining != 0 {
+        // A nested poll materialized the inner header's parameters. Return
+        // that IP to method dispatch even if the method still has budget.
+        if interrupted(vm) {
+            remaining = 0;
+        }
+        if ip != header || exit.timeout_remaining != 0 {
             break;
         }
     }
@@ -173,6 +178,53 @@ mod tests {
         assert_eq!(vm.take_output(), b"65");
         let exits = EXITS.take().unwrap();
         assert!(exits.len() > 100, "expected repeated native scans");
+    }
+
+    #[test]
+    fn inner_poll_returns_its_own_snapshot_to_method_dispatch() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function probe($i, $j, $n) {
+                while ($i < 2) {
+                    $j = 0;
+                    while ($j < $n) ++$j;
+                    ++$i;
+                }
+            }
+        "#
+            ),
+            0
+        );
+        let func = vm.find_function(b"probe").unwrap();
+        let oa = func.op_array().unwrap().clone();
+        let mut ranges: Vec<_> = oa
+            .jit()
+            .loops
+            .borrow()
+            .iter()
+            .map(|s| (s.header_ip as usize, s.backedge_ip as usize))
+            .collect();
+        ranges.sort();
+        let (header, end) = ranges[0];
+        let poll = u64::from(crate::timer::POLL_INTERVAL);
+        let mut frame = Frame::new(func, Some(oa.clone()));
+        frame.slots[..3].clone_from_slice(&[
+            Zval::Long(0),
+            Zval::Long(0),
+            Zval::Long(2 * poll as i64),
+        ]);
+        let fi = vm.frames.len();
+        vm.frames.push(frame);
+        let entry = crate::jit::ir::compile_loop(&vm, fi, &oa, header, end).unwrap();
+        // SAFETY: this entry was just compiled for the same live frame.
+        let exit = unsafe { run_ir_loop(&mut vm, fi, entry, header, poll + 5) };
+        assert_eq!((exit.next_ip, exit.timeout_remaining), (ranges[1].0, 5));
+        assert!(
+            matches!(vm.frames[fi].slots[..2], [Zval::Long(0), Zval::Long(j)] if j == poll as i64 - 1)
+        );
     }
 
     #[test]

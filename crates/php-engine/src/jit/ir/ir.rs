@@ -1,5 +1,5 @@
 //! Block parameters are simultaneous assignments on incoming edges. Every
-//! ordinary definition dominates its uses within a block or in the preheader.
+//! ordinary definition dominates its uses, including recovery snapshots.
 
 use crate::opcode::Opcode;
 
@@ -59,6 +59,17 @@ pub(super) enum Search {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub(super) enum StringPredicate {
+    Contains,
+    Prefix,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Bytes {
     Byte(ValueId),
     View { data: ValueId, len: ValueId },
@@ -85,6 +96,24 @@ pub(super) enum ArraySource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Param,
+    /// Budget check at an inner cycle entry. The outer poll precedes block 0.
+    Poll,
+    /// Unique, fixed-size packed storage. Stores cannot resize or release owners.
+    WritableData(ArraySource),
+    Store {
+        data: ValueId,
+        len: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    StringBool(Bytes),
+    IssetLocal(u32, bool),
+    PackedTest {
+        data: ValueId,
+        len: ValueId,
+        index: ValueId,
+        empty: bool,
+    },
     Const(u64),
     Copy(ValueId),
     GuardTag(u32, Type),
@@ -105,7 +134,7 @@ pub(super) enum Kind {
     StringTest {
         haystack: Bytes,
         needle: Bytes,
-        prefix: bool,
+        predicate: StringPredicate,
     },
     Ord(Bytes),
     Slice(ValueId, ValueId, Option<ValueId>),
@@ -162,7 +191,7 @@ impl Kind {
                     visit(len);
                 }
             }
-            Self::Ord(x) => x.operands(&mut visit),
+            Self::Ord(x) | Self::StringBool(x) => x.operands(&mut visit),
             Self::StringTest {
                 haystack: x,
                 needle: y,
@@ -182,7 +211,21 @@ impl Kind {
                 visit(data);
                 visit(len);
             }
-            Self::Fetch { data, len, index } => {
+            Self::Store {
+                data,
+                len,
+                index,
+                value,
+            } => {
+                visit(data);
+                visit(len);
+                visit(index);
+                visit(value);
+            }
+            Self::Fetch { data, len, index }
+            | Self::PackedTest {
+                data, len, index, ..
+            } => {
                 visit(data);
                 visit(len);
                 visit(index);
@@ -201,6 +244,9 @@ impl Kind {
                 }
             }
             Self::Param
+            | Self::Poll
+            | Self::IssetLocal(..)
+            | Self::WritableData(_)
             | Self::Const(_)
             | Self::GuardTag(..)
             | Self::GuardWritable(_)
@@ -219,6 +265,9 @@ impl Kind {
         matches!(
             self,
             Self::Scan(..)
+                | Self::WritableData(_)
+                | Self::IssetLocal(..)
+                | Self::PackedTest { .. }
                 | Self::ArrayCount(_)
                 | Self::PackedData(_)
                 | Self::LoadByte(_)

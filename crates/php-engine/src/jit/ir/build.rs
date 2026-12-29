@@ -1,5 +1,6 @@
 //! Form basic blocks, specialize entry arguments from the current activation
-//! and rename slots into SSA. Only CVs can be live around the loop backedge.
+//! and rename slots into SSA. Incoming edges agree on the representation of
+//! every live slot, even when a condition precedes its body in traversal.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,24 +64,13 @@ pub(super) extern "C" fn resolve(
 ) -> *const Zval {
     let op = &oa.ops[ip];
     let frame = &vm.frames[fi];
-    if write != 0 {
-        // The ABI tests intersection. A bool carried around the loop may
-        // take either value, so a literal true/false declaration is too narrow.
-        if write == mask::BOOL {
-            let site = op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE;
-            let scope = frame.scope.as_ref().map(|s| s.id);
-            if !frame.this.as_ref().is_some_and(|o| {
-                oa.property_cache
-                    .get_write(site, o.ce().id, scope)
-                    .is_some_and(|(_, t)| t.mask & write == write)
-            }) {
-                return std::ptr::null();
-            }
-        }
-        // SAFETY: only literal properties of the active $this are eligible.
-        return unsafe { abi::jit_resolve_declared_prop(vm, fi, oa, ip, write) };
-    }
-    let Some((receiver, site)) = read_site(oa, ip) else {
+    let (receiver, site) = if write != 0 {
+        (op.op1, op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE)
+    } else if op.code == Opcode::IssetIsEmptyPropObj {
+        (op.op1, 0)
+    } else if let Some(pair) = read_site(oa, ip) {
+        pair
+    } else {
         return std::ptr::null();
     };
     let obj = match receiver {
@@ -95,7 +85,51 @@ pub(super) extern "C" fn resolve(
         return std::ptr::null();
     };
     let scope = frame.scope.as_ref().map(|s| s.id);
-    let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) else {
+    if write != 0 {
+        // The cache includes class, live scope, setter access and the type
+        // proof. A carried bool must be valid for both true and false.
+        if site == 0
+            || !oa
+                .property_cache
+                .get_write(site, obj.ce().id, scope)
+                .is_some_and(|(slot, accepted)| {
+                    let info = &obj.ce().slots[slot];
+                    !info.is_readonly()
+                        && !info.has_hooks()
+                        && !info.is_virtual()
+                        && accepted.mask & write == write
+                })
+        {
+            return std::ptr::null();
+        }
+        // SAFETY: only a guarded literal receiver of this frame is eligible.
+        return unsafe { abi::jit_resolve_declared_prop(vm, fi, oa, ip, write) };
+    }
+    let slot = if site == 0 {
+        // ISSET has no read cache. Only an ordinary, public declaration
+        // can bypass visibility resolution and magic access here.
+        let Operand::Const(c) = op.op2 else {
+            return std::ptr::null();
+        };
+        let Zval::Str(name) = &oa.literals[c as usize] else {
+            return std::ptr::null();
+        };
+        let ce = obj.ce();
+        let Some(info) = ce.props.get(name) else {
+            return std::ptr::null();
+        };
+        if ce.is_internal()
+            || ce.has_internal_property_handlers
+            || info.has_hooks()
+            || info.is_virtual()
+            || info.flags & (acc::STATIC | acc::CHANGED | acc::PUBLIC) != acc::PUBLIC
+        {
+            return std::ptr::null();
+        }
+        info.slot as usize
+    } else if let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) {
+        slot
+    } else {
         return std::ptr::null();
     };
     if obj.flags() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
@@ -117,7 +151,7 @@ struct Builder<'a, 'vm> {
     slots: Slots,
     // A validated write cache authorizes plain reads of the same literal
     // on this receiver and scope. No hook or reference can run in the region.
-    properties: BTreeMap<&'a [u8], Slot>,
+    properties: BTreeMap<(Option<u32>, &'a [u8]), Slot>,
     reads: BTreeMap<(Option<u32>, &'a [u8]), usize>,
     block: BlockId,
     header: usize,
@@ -134,7 +168,16 @@ fn overwritten_before_read(ops: &[Op], header: usize, cv: u32) -> bool {
     let mut furthest = header;
     for (i, op) in ops.iter().enumerate() {
         if op.op1 == dst || op.op2 == dst {
-            return op.code == Assign && op.op1 == dst && op.op2 != dst && furthest <= header + i;
+            // A definition inside an inner cycle can be reached repeatedly
+            // during the first outer trip. Use a real incoming value there.
+            return op.code == Assign
+                && op.op1 == dst
+                && op.op2 != dst
+                && furthest <= header + i
+                && !ops[i..].iter().any(|op| {
+                    matches!(op.code, Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx)
+                        && (header + 1..=header + i).contains(&(op.jmp as usize))
+                });
         }
         if matches!(op.code, Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx) {
             let target = op.jmp as usize;
@@ -163,15 +206,14 @@ pub(super) fn build(
     }
     let mut leaders = BTreeSet::from([header]);
     let mut written = BTreeSet::new();
+    let mut polls = BTreeSet::new();
     for (index, op) in ops.iter().enumerate() {
         match op.code {
             Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx => {
                 let dest = op.jmp as usize;
                 let ip = header + index;
-                // Each activation has a single polling header. Nested cycles
-                // belong to the existing nested-loop compiler.
-                if (header..=ip).contains(&dest) && dest != header {
-                    return None;
+                if dest > header && dest <= ip {
+                    polls.insert(dest);
                 }
                 if (header..=end).contains(&dest) {
                     leaders.insert(dest);
@@ -235,44 +277,73 @@ pub(super) fn build(
         if matches!(
             op.code,
             AssignObj | AssignObjOp | PreIncObj | PreDecObj | PostIncObj | PostDecObj
-        ) && op.op1.is_unused()
-            && op.jmp != 0
+        ) && op.jmp != 0
+            && let Some(receiver) = receiver_key(op.op1)
+            && !receiver.is_some_and(|cv| b.slots.contains_key(&Slot::Local(cv)))
             && let Some(name) = property_name(oa, op)
-            && !b.properties.contains_key(name)
+            && !b.properties.contains_key(&(receiver, name))
         {
             let ip = header + i;
-            let ptr = resolve(vm, fi, oa, ip, mask::LONG | mask::BOOL);
-            // SAFETY: the frame holds the object and there are no intervening effects.
-            let (ty, mask) = match unsafe { ptr.as_ref() } {
-                Some(Zval::Long(_)) => (Type::Int, mask::LONG),
-                Some(Zval::Bool(_)) => (Type::Bool, mask::BOOL),
-                _ => continue,
-            };
-            if resolve(vm, fi, oa, ip, mask).is_null() {
+            let Some((ty, mask)) = [
+                (Type::Int, mask::LONG),
+                (Type::Bool, mask::BOOL),
+                (Type::Float, mask::DOUBLE),
+                (Type::StrPtr, mask::STRING),
+            ]
+            .into_iter()
+            .find(|&(ty, mask)| {
+                let ptr = resolve(vm, fi, oa, ip, mask);
+                // SAFETY: the frame holds the object throughout inspection.
+                unsafe { ptr.as_ref() }.and_then(specialize) == Some(ty)
+            }) else {
                 continue;
+            };
+            // Distinct operands can refer to the same receiver on a later
+            // activation. Never promote the same name twice independently.
+            if b.properties.keys().any(|&(_, n)| n == name) {
+                return None;
             }
             let initial = b.entry_guard(Kind::Property(ip, mask), ty);
             let slot = Slot::Property(initial);
-            b.properties.insert(name, slot);
-            b.slots.insert(slot, initial);
+            b.properties.insert((receiver, name), slot);
+            // A string property can alternate between full strings, slices
+            // and individual bytes. Carry one borrowed view across joins.
+            let value = if ty.is_string() {
+                b.string_view(initial)
+            } else {
+                initial
+            };
+            b.slots.insert(slot, value);
         }
     }
     b.graph.entry.body = std::mem::take(&mut b.graph.blocks[0].body);
     b.graph.entry.next = Some(b.edge(header)?);
     b.has_backedge = false;
-    let mut leaders = leaders.into_iter().peekable();
-    while let Some(start) = leaders.next() {
-        b.block = b.starts[&start];
-        let Some(slots) = b.incoming[b.block.0].clone() else {
-            continue;
-        };
-        b.slots = slots;
+    let leaders: Vec<_> = leaders.into_iter().collect();
+    let mut done = vec![false; leaders.len()];
+    // A pre-tested inner loop enters its condition first. Process a block
+    // once its first incoming edge fixes the types of its parameters.
+    while let Some(i) = (0..leaders.len()).find(|&i| !done[i] && b.incoming[i].is_some()) {
+        done[i] = true;
+        let start = leaders[i];
+        b.block = BlockId(i);
+        b.slots = b.incoming[i].clone()?;
         if start == header {
             b.graph.poll = b.snapshot(header);
+        } else if polls.contains(&start) {
+            b.push(Kind::Poll, Type::Any, Some(b.snapshot(start)));
         }
-        b.lower(start, leaders.peek().copied().unwrap_or(end + 1))?;
+        b.lower(start, leaders.get(i + 1).copied().unwrap_or(end + 1))?;
     }
     (b.has_backedge && b.pending.is_empty()).then_some(b.graph)
+}
+
+fn receiver_key(op: Operand) -> Option<Option<u32>> {
+    match op {
+        Operand::Unused => Some(None),
+        Operand::Cv(cv) => Some(Some(cv)),
+        _ => None,
+    }
 }
 
 fn property_name<'a>(oa: &'a OpArray, op: &Op) -> Option<&'a [u8]> {
@@ -419,22 +490,20 @@ impl Builder<'_, '_> {
         let ip = *at;
         let op = &self.oa.ops[ip];
         let name = property_name(self.oa, op)?;
-        let receiver = match read_site(self.oa, ip)?.0 {
-            Operand::Unused => {
-                if let Some(slot) = self.properties.get(name) {
-                    return self.slots.get(slot).copied();
-                }
-                None
-            }
-            // A CV could alias $this on any entry. Do not hoist a read
-            // across a promoted write, even if today's receivers differ.
-            Operand::Cv(cv)
-                if self.properties.is_empty() && !self.slots.contains_key(&Slot::Local(cv)) =>
-            {
-                Some(cv)
-            }
-            _ => return None,
-        };
+        let receiver = receiver_key(if op.code == Opcode::IssetIsEmptyPropObj {
+            op.op1
+        } else {
+            read_site(self.oa, ip)?.0
+        })?;
+        if receiver.is_some_and(|cv| self.slots.contains_key(&Slot::Local(cv))) {
+            return None;
+        }
+        if let Some(slot) = self.properties.get(&(receiver, name)) {
+            return self.slots.get(slot).copied();
+        }
+        if self.properties.keys().any(|&(_, n)| n == name) {
+            return None;
+        }
         // FetchObjR and argument paths have different cache sites but borrow
         // the same declared slot for this receiver, literal name and scope.
         let ip = self.reads.get(&(receiver, name)).copied().unwrap_or(ip);
@@ -447,9 +516,11 @@ impl Builder<'_, '_> {
             // array temporary. On a miss replay the fetch or the outer INIT.
             let next = self.oa.ops.get(*at + 1).filter(|_| *at + 1 < end)?;
             match (op.code, op.result, next.code) {
-                (Opcode::FetchObjR, Operand::Tmp(t), Opcode::FetchDimR | Opcode::Count)
-                    if next.op1 == op.result =>
-                {
+                (
+                    Opcode::FetchObjR,
+                    Operand::Tmp(t),
+                    Opcode::FetchDimR | Opcode::Count | Opcode::IssetIsEmptyDimObj,
+                ) if next.op1 == op.result => {
                     self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
                 }
                 (Opcode::PathObj, _, Opcode::PathDim) => {}
@@ -461,6 +532,9 @@ impl Builder<'_, '_> {
                 return Some(self.entry_guard(Kind::ArrayCount(source), Type::Int));
             }
             let index = self.operand(next.op2)?;
+            if next.code == Opcode::IssetIsEmptyDimObj {
+                return self.packed_test(source, index, next.ext & 1 != 0, state.clone());
+            }
             return self.packed_fetch(source, arr, index, state.clone());
         }
         Some(self.entry_guard(Kind::Property(ip, 0), specialize(sample)?))
@@ -469,6 +543,15 @@ impl Builder<'_, '_> {
     fn unary(&mut self, code: Opcode, x: ValueId, state: Option<Snapshot>) -> Option<ValueId> {
         use Opcode::*;
         let (ty, guard) = match (code, self.graph.ty(x)) {
+            (Bool | BoolNot, Type::StrPtr | Type::Slice) => {
+                let bytes = self.bytes(x)?;
+                let truth = self.push(Kind::StringBool(bytes), Type::Bool, None);
+                return if code == Bool {
+                    Some(truth)
+                } else {
+                    self.unary(BoolNot, truth, None)
+                };
+            }
             (BwNot, Type::Int) => (Type::Int, None),
             (Bool | BoolNot, Type::Int | Type::Bool | Type::Byte) => (Type::Bool, None),
             // PHP 8.5 emits a warning when coercing NAN to bool.
@@ -591,6 +674,38 @@ impl Builder<'_, '_> {
         } else {
             code
         };
+        if self.graph.ty(x).is_string()
+            && self.graph.ty(y).is_string()
+            && matches!(code, IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual)
+        {
+            let predicate = match code {
+                IsEqual => StringPredicate::Equal,
+                IsNotEqual => StringPredicate::NotEqual,
+                IsSmaller => StringPredicate::Less,
+                _ => StringPredicate::LessEqual,
+            };
+            let kind = Kind::StringTest {
+                haystack: self.bytes(x)?,
+                needle: self.bytes(y)?,
+                predicate,
+            };
+            return Some(self.push(kind, Type::Bool, None));
+        }
+        if code == BoolXor {
+            let x = self.unary(Bool, x, Some(state.clone()))?;
+            let y = self.unary(Bool, y, Some(state))?;
+            return Some(self.push(Kind::Binary(IsNotIdentical, x, y), Type::Bool, None));
+        }
+        if matches!(
+            code,
+            Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor
+        ) {
+            for operand in [&mut x, &mut y] {
+                if self.graph.ty(*operand) == Type::Bool {
+                    *operand = self.push(Kind::ToInt(*operand), Type::Int, None);
+                }
+            }
+        }
         let strict = matches!(code, IsIdentical | IsNotIdentical);
         if strict
             && self.graph.ty(x) == Type::Byte
@@ -650,7 +765,7 @@ impl Builder<'_, '_> {
             return None;
         }
         let (out, guard) = match (code, ty) {
-            (Add | Sub | Mul | Mod | Sl | Sr, Type::Int) => (ty, Some(state)),
+            (Add | Sub | Mul | Div | Mod | Sl | Sr, Type::Int) => (ty, Some(state)),
             (Add | Sub | Mul, Type::Float) | (BwAnd | BwOr | BwXor, Type::Int) => (ty, None),
             (Div, Type::Float) => (ty, Some(state)),
             (IsSmaller | IsSmallerOrEqual, Type::Int | Type::Float | Type::Bool)
@@ -661,6 +776,14 @@ impl Builder<'_, '_> {
             _ => return None,
         };
         Some(self.push(Kind::Binary(code, x, y), out, guard))
+    }
+
+    fn string_view(&mut self, value: ValueId) -> ValueId {
+        if self.graph.ty(value) == Type::Slice {
+            return value;
+        }
+        let zero = self.constant(0, Type::Int);
+        self.push(Kind::Slice(value, zero, None), Type::Slice, None)
     }
 
     fn length(&mut self, s: ValueId) -> Option<ValueId> {
@@ -720,12 +843,109 @@ impl Builder<'_, '_> {
         // view and each read checks the actual slot before borrowing it.
         arr.jit_packed_slice_ptr()?;
         let ty = arr.query(&crate::array::Key::Int(0), specialize)??;
-        if self.graph.ty(index) != Type::Int || !matches!(ty, Type::Int | Type::StrPtr) {
+        if self.graph.ty(index) != Type::Int {
             return None;
         }
         let data = self.entry_guard(Kind::PackedData(source), Type::Any);
         let len = self.push(Kind::PackedLen(data), Type::Int, None);
         Some(self.push(Kind::Fetch { data, len, index }, ty, Some(state)))
+    }
+
+    fn packed_test(
+        &mut self,
+        source: ArraySource,
+        index: ValueId,
+        empty: bool,
+        state: Snapshot,
+    ) -> Option<ValueId> {
+        if self.graph.ty(index) != Type::Int {
+            return None;
+        }
+        let data = self.entry_guard(Kind::PackedData(source), Type::Any);
+        let len = self.push(Kind::PackedLen(data), Type::Int, None);
+        Some(self.push(
+            Kind::PackedTest {
+                data,
+                len,
+                index,
+                empty,
+            },
+            Type::Bool,
+            Some(state),
+        ))
+    }
+
+    fn store_dimension(
+        &mut self,
+        start: usize,
+        end: usize,
+        state: Snapshot,
+    ) -> Option<(usize, ValueId)> {
+        use Opcode::*;
+        let ops = &self.oa.ops[start..end];
+        let (offset, source) = match (ops[0].code, ops[0].op1) {
+            (AssignDim | AssignDimOp, Operand::Cv(cv))
+                if !self.slots.contains_key(&Slot::Local(cv)) =>
+            {
+                let Zval::Arr(_) = self.vm.frames[self.fi].slots.get(cv as usize)? else {
+                    return None;
+                };
+                (0, ArraySource::Local(cv))
+            }
+            (PathBegin, base)
+                if ops.get(1)?.code == PathObj && ops.get(2)?.op1 == Operand::Path =>
+            {
+                let (receiver, _) = read_site(self.oa, start + 1)?;
+                if receiver != base
+                    || receiver_key(base)?
+                        .is_some_and(|cv| self.slots.contains_key(&Slot::Local(cv)))
+                {
+                    return None;
+                }
+                property_name(self.oa, &ops[1])?;
+                (2, ArraySource::Property(start + 1))
+            }
+            _ => return None,
+        };
+        let op = &ops[offset];
+        let rhs = ops.get(offset + 1)?;
+        if !matches!(op.code, AssignDim | AssignDimOp) || rhs.code != OpData {
+            return None;
+        }
+        let index = self.operand(op.op2)?;
+        let mut value = self.operand(rhs.op1)?;
+        if self.graph.ty(index) != Type::Int {
+            return None;
+        }
+        let data = self.entry_guard(Kind::WritableData(source), Type::Any);
+        let len = self.push(Kind::PackedLen(data), Type::Int, None);
+        if op.code == AssignDimOp {
+            let old = self.push(
+                Kind::Fetch { data, len, index },
+                Type::Int,
+                Some(state.clone()),
+            );
+            value = self.binary(
+                crate::vm::paths::opcode_from_ext(op.ext),
+                old,
+                value,
+                state.clone(),
+            )?;
+        }
+        if !matches!(self.graph.ty(value), Type::Int | Type::Bool | Type::Float) {
+            return None;
+        }
+        self.push(
+            Kind::Store {
+                data,
+                len,
+                index,
+                value,
+            },
+            Type::Any,
+            Some(state),
+        );
+        Some((start + offset + 1, value))
     }
 
     fn string_byte(&mut self, s: ValueId, index: ValueId, state: Snapshot) -> Option<ValueId> {
@@ -741,7 +961,7 @@ impl Builder<'_, '_> {
     fn increment(&mut self, op: &Op, state: Snapshot) -> Option<ValueId> {
         use Opcode::*;
         let old = self.operand(op.op1)?;
-        if self.graph.ty(old) != Type::Int {
+        if !matches!(self.graph.ty(old), Type::Int | Type::Float) {
             return None;
         }
         let one = self.constant(1, Type::Int);
@@ -814,10 +1034,10 @@ impl Builder<'_, '_> {
                 }
                 PreInc | PostInc | PreDec | PostDec => self.increment(op, state)?,
                 AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj | PostDecObj
-                    if op.op1.is_unused() && (op.code != AssignObj || op.ext == 0) =>
+                    if op.code != AssignObj || op.ext == 0 =>
                 {
-                    let Some(&slot) =
-                        property_name(self.oa, op).and_then(|n| self.properties.get(n))
+                    let Some(&slot) = property_name(self.oa, op)
+                        .and_then(|n| self.properties.get(&(receiver_key(op.op1)?, n)))
                     else {
                         self.graph.blocks[block].next = Some(Edge::Exit(state));
                         return Some(());
@@ -844,15 +1064,26 @@ impl Builder<'_, '_> {
                         };
                         self.binary(code, old, one, state)?
                     };
-                    if self.graph.ty(old) != self.graph.ty(new) {
-                        return None;
-                    }
-                    self.slots.insert(slot, new);
+                    let stored =
+                        if self.graph.ty(old) == Type::Slice && self.graph.ty(new).is_string() {
+                            self.string_view(new)
+                        } else if self.graph.ty(old) == self.graph.ty(new) {
+                            new
+                        } else {
+                            return None;
+                        };
+                    self.slots.insert(slot, stored);
                     if matches!(op.code, PostIncObj | PostDecObj) {
                         old
                     } else {
                         new
                     }
+                }
+                PathBegin | AssignDim | AssignDimOp => {
+                    let (last, v) = self.store_dimension(ip, end, state)?;
+                    result = self.oa.ops[last - 1].result;
+                    ip = last;
+                    v
                 }
                 Assign | AssignOp => {
                     let rhs = self.operand(op.op2)?;
@@ -873,7 +1104,7 @@ impl Builder<'_, '_> {
                     };
                     self.push(Kind::Copy(x), self.graph.ty(x), None)
                 }
-                Case | CaseStrict if matches!(op.op2, Operand::Const(_)) => {
+                Case | CaseStrict => {
                     // Each label borrows the same subject until the final FREE.
                     let x = self.borrow_operand(op.op1)?;
                     let y = self.operand(op.op2)?;
@@ -890,8 +1121,9 @@ impl Builder<'_, '_> {
                     let x = self.operand(op.op1)?;
                     self.unary(op.code, x, Some(state))?
                 }
-                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual
-                | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual => {
+                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | BoolXor
+                | IsEqual | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller
+                | IsSmallerOrEqual => {
                     let x = self.operand(op.op1)?;
                     let y = self.operand(op.op2)?;
                     self.binary(op.code, x, y, state)?
@@ -905,14 +1137,68 @@ impl Builder<'_, '_> {
                     let x = self.operand(op.op1)?;
                     self.length(x)?
                 }
-                IssetIsEmptyDimObj if matches!(op.ext, 0 | FUSE_NEXT_BRANCH) => {
-                    let s = self.operand(op.op1)?;
+                IssetIsEmptyCv | IssetIsEmptyPropObj => {
+                    let empty = op.ext & 1 != 0;
+                    if let Operand::Cv(cv) = op.op1
+                        && op.code == IssetIsEmptyCv
+                        && !self.slots.contains_key(&Slot::Local(cv))
+                    {
+                        self.entry_guard(Kind::IssetLocal(cv, empty), Type::Bool)
+                    } else {
+                        let x = if op.code == IssetIsEmptyCv {
+                            self.operand(op.op1)?
+                        } else {
+                            self.property(&mut ip, end, &state)?
+                        };
+                        if empty {
+                            self.unary(BoolNot, x, Some(state))?
+                        } else {
+                            self.constant(1, Type::Bool)
+                        }
+                    }
+                }
+                IssetIsEmptyDimObj if op.ext & !(1 | FUSE_NEXT_BRANCH) == 0 => {
+                    let empty = op.ext & 1 != 0;
                     let index = self.operand(op.op2)?;
                     if self.graph.ty(index) != Type::Int {
                         return None;
                     }
-                    let len = self.length(s)?;
-                    self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
+                    if let Operand::Cv(cv) = op.op1
+                        && !self.slots.contains_key(&Slot::Local(cv))
+                        && matches!(
+                            self.vm.frames[self.fi].slots.get(cv as usize)?,
+                            Zval::Arr(_)
+                        )
+                    {
+                        self.packed_test(ArraySource::Local(cv), index, empty, state)?
+                    } else {
+                        let s = self.operand(op.op1)?;
+                        let len = self.length(s)?;
+                        if empty {
+                            let checked = self.push(
+                                Kind::CheckedOffset { len, index },
+                                Type::Int,
+                                Some(state),
+                            );
+                            let byte = if self.graph.ty(s) == Type::Byte {
+                                s
+                            } else {
+                                let data = self.push(Kind::Data(s), Type::Any, None);
+                                self.push(
+                                    Kind::Fetch {
+                                        data,
+                                        len,
+                                        index: checked,
+                                    },
+                                    Type::Byte,
+                                    None,
+                                )
+                            };
+                            self.unary(BoolNot, byte, None)?
+                        } else {
+                            self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
+                        }
+                    }
                 }
                 Count => self.array_count(op.op1)?,
                 FetchDimR => self.dimension(op.op1, op.op2, state)?,
@@ -1090,7 +1376,11 @@ impl Builder<'_, '_> {
             let kind = Kind::StringTest {
                 haystack: self.bytes(*s)?,
                 needle: self.bytes(*pattern)?,
-                prefix: builtin == FastBuiltin::StrStartsWith,
+                predicate: if builtin == FastBuiltin::StrStartsWith {
+                    StringPredicate::Prefix
+                } else {
+                    StringPredicate::Contains
+                },
             };
             return Some((ip, self.push(kind, Type::Bool, None)));
         }
@@ -1226,4 +1516,47 @@ impl Builder<'_, '_> {
             (!matches!(search, Search::AcceptBytes | Search::StopBytes)).then(|| state.clone());
         Some((ip, self.push(kind, Type::Int, exit)))
     }
+}
+
+// A path cache records an offset, not the scalar write type proof. Check
+// the declaration before asking the ABI for the unique packed view.
+pub(super) extern "C" fn writable_property_array(
+    vm: &Vm<'_>,
+    fi: usize,
+    oa: &OpArray,
+    ip: usize,
+) -> abi::PackedView {
+    let miss = abi::PackedView {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    let Some((receiver, site)) = read_site(oa, ip) else {
+        return miss;
+    };
+    let frame = &vm.frames[fi];
+    let obj = match receiver {
+        Operand::Unused => frame.this.as_ref(),
+        Operand::Cv(cv) => match frame.slots.get(cv as usize) {
+            Some(Zval::Obj(obj)) => Some(obj),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(obj) = obj else { return miss };
+    let scope = frame.scope.as_ref().map(|s| s.id);
+    let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) else {
+        return miss;
+    };
+    let ce = obj.ce();
+    let info = &ce.slots[slot];
+    if info.is_readonly()
+        || info.has_hooks()
+        || info.is_virtual()
+        || ce.is_internal()
+        || info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) != 0
+    {
+        return miss;
+    }
+    // SAFETY: read_site checked the PathBegin/PathObj pair in the live frame.
+    unsafe { abi::jit_resolve_prop_packed_write(vm, fi, oa, ip - 1) }
 }

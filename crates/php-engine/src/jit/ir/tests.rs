@@ -529,7 +529,9 @@ fn folds_scalars_without_hiding_checked_failures_or_float_signs() {
     assert_eq!(g.values[two.0].kind, Kind::Const(2));
     assert!(g.values[two.0].exit.is_none());
     assert_eq!(g.values[yes.0].kind, Kind::Const(1));
-    assert_eq!(g.blocks[0].body, [overflow, modulo, float]);
+    assert_eq!(g.blocks[0].body, [overflow, modulo]);
+    assert!(g.entry.body.contains(&float));
+    assert_eq!(g.values[float.0].kind, Kind::Binary(Add, f, pos));
 }
 
 #[test]
@@ -1383,18 +1385,17 @@ fn loose_literal_tests_preserve_numeric_comparison_and_empty_zero() {
             [Zval::Bool(a), Zval::Bool(b), Zval::Bool(c)]
             if (a,b,c) == (s == b" ", s == b"\0", s != b"\xff")));
     }
-    for expr in [
-        "$s == '0'",
-        "'0' != $s",
-        "$s == ' 0 '",
-        "$s[0] == '0'",
-        "empty($s[0])",
-    ] {
+    for expr in ["$s == '0'", "'0' != $s", "$s == ' 0 '", "$s[0] == '0'"] {
         let mut vm = Vm::new();
         let src =
             format!("function probe($s, $i) {{ do {{ $b = {expr}; ++$i; }} while ($i < 1); }}");
         let (oa, fi, header, end) = fixture(&mut vm, &src, vec![text(b"0e2"), Zval::Long(0)]);
-        assert!(build::build(&vm, fi, &oa, header, end).is_none(), "{expr}");
+        let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+        assert_eq!(enter(&mut vm, fi, &oa, entry, 2).next_ip, end + 1);
+        assert!(
+            matches!(vm.frames[fi].slots[2], Zval::Bool(v) if v == !expr.contains("!=")),
+            "{expr}"
+        );
     }
 }
 
@@ -2162,4 +2163,545 @@ fn early_probe_requires_simple_positional_scans_and_rechecks_callees() {
     );
     assert!(probe_candidate(&oa.ops[header..=end]));
     assert!(build::build(&vm, fi, &oa, header, end).is_none());
+}
+
+#[test]
+fn nested_switch_polls_restore_the_inner_header_and_outer_values() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        function probe($i, $j, $sum, $limit) {
+            while ($i < 3) {
+                $j = 0;
+                while ($j < $limit) {
+                    switch ($j & 3) {
+                        case 1: $sum += 7; break;
+                        case 2: $sum -= 4; break;
+                        default: $sum += $i;
+                    }
+                    ++$j;
+                }
+                ++$i;
+            }
+        }
+    "#
+        ),
+        0
+    );
+    let func = vm.find_function(b"probe").unwrap();
+    let oa = func.op_array().unwrap().clone();
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.slots[..4].clone_from_slice(&[
+        Zval::Long(0),
+        Zval::Long(9),
+        Zval::Long(0),
+        Zval::Long(4),
+    ]);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let mut loops: Vec<_> = oa
+        .jit()
+        .loops
+        .borrow()
+        .iter()
+        .map(|s| (s.header_ip as usize, s.backedge_ip as usize))
+        .collect();
+    loops.sort();
+    assert_eq!(loops.len(), 2);
+    let (header, end) = loops[0];
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    let cfg = cfg::Cfg::new(&g);
+    assert_eq!(cfg.depth.iter().max(), Some(&2));
+    let entry = emit::emit(&g, &regalloc::allocate(&g).unwrap()).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 3);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (loops[1].0, 0));
+    assert!(matches!(
+        vm.frames[fi].slots[..3],
+        [Zval::Long(0), Zval::Long(2), Zval::Long(7)]
+    ));
+    vm.frames[fi].slots[2] = Zval::Long(0);
+    let exit = enter(&mut vm, fi, &oa, entry, 50);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (end + 1, 35));
+    assert!(matches!(
+        vm.frames[fi].slots[..3],
+        [Zval::Long(3), Zval::Long(4), Zval::Long(15)]
+    ));
+}
+
+#[test]
+fn live_through_nested_latches_spills_and_preserves_call_inputs() {
+    use crate::jit::arch::{LOOP_CV_FPRS, LOOP_FPRS_PRESERVED};
+    let mut g = Graph::default();
+    let mut carried = vec![];
+    for slot in 0..32 {
+        let id = g.value(Kind::LoadSlot(slot), Type::Float, None);
+        carried.push(id);
+        g.entry.body.push(id);
+    }
+    let test = g.value(Kind::Const(1), Type::Bool, None);
+    g.entry.body.push(test);
+    let call = g.value(Kind::VerifyCall(1, 1), Type::Any, Some(Snapshot::default()));
+    let jump = |i| Edge::Jump(BlockId(i), vec![]);
+    g.entry.next = Some(jump(0));
+    g.blocks = vec![
+        Block {
+            next: Some(jump(1)),
+            ..Default::default()
+        },
+        Block {
+            next: Some(jump(2)),
+            ..Default::default()
+        },
+        Block {
+            body: vec![call],
+            branch: Some((test, true, jump(1))),
+            next: Some(jump(3)),
+            ..Default::default()
+        },
+        Block {
+            branch: Some((test, true, jump(0))),
+            next: Some(Edge::Exit(Snapshot {
+                ip: 10,
+                slots: carried
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (Slot::Local(i as u32), v))
+                    .collect(),
+            })),
+            ..Default::default()
+        },
+    ];
+    let cfg = cfg::Cfg::new(&g);
+    assert_eq!(cfg.depth, [1, 2, 2, 1]);
+    let live = liveness::Liveness::compute(&g, &cfg);
+    for set in live.live_in.iter().chain(&live.live_out) {
+        assert!(carried.iter().all(|x| set.contains(x)));
+    }
+    let plan = regalloc::allocate(&g).unwrap();
+    assert!(plan.frame < 4080);
+    for (i, &id) in carried.iter().enumerate() {
+        let place = plan.loc[id.0];
+        assert!(!carried[..i].iter().any(|x| plan.loc[x.0] == place));
+        match place {
+            Loc::Stack(_) => {}
+            Loc::Fpr(r) => assert!(LOOP_FPRS_PRESERVED && LOOP_CV_FPRS.contains(&r)),
+            _ => panic!("unexpected float location {place:?}"),
+        }
+    }
+    for _ in 0..128 {
+        let id = g.value(Kind::Mask([0; 4]), Type::Any, None);
+        g.entry.body.push(id);
+    }
+    assert!(regalloc::allocate(&g).is_none());
+}
+
+#[test]
+fn dominance_eliminates_repeated_guards_and_expressions_but_keeps_siblings_distinct() {
+    let mut g = Graph::default();
+    let x = g.value(Kind::Param, Type::Int, None);
+    let mut add = |kind, ty, exit: bool| g.value(kind, ty, exit.then(Snapshot::default));
+    let guard = add(Kind::GuardTag(0, Type::StrPtr), Type::Any, true);
+    let s = add(Kind::LoadSlot(0), Type::StrPtr, false);
+    let len = add(Kind::Len(s), Type::Int, false);
+    let checked = add(Kind::CheckedOffset { len, index: x }, Type::Int, true);
+    let cmp = add(Kind::Binary(Opcode::IsSmaller, x, len), Type::Bool, false);
+    let guard2 = add(Kind::GuardTag(0, Type::StrPtr), Type::Any, true);
+    let guard3 = add(Kind::GuardWritable(1), Type::Any, true);
+    let guard4 = add(Kind::GuardWritable(1), Type::Any, true);
+    let len2 = add(Kind::Len(s), Type::Int, false);
+    let checked2 = add(
+        Kind::CheckedOffset {
+            len: len2,
+            index: x,
+        },
+        Type::Int,
+        true,
+    );
+    let a = add(Kind::Unary(Opcode::BwNot, checked2), Type::Int, false);
+    let b = add(Kind::Unary(Opcode::BwNot, checked), Type::Int, false);
+    let exit = |v| {
+        Some(Edge::Exit(Snapshot {
+            ip: 5,
+            slots: vec![(Slot::Local(2), v)],
+        }))
+    };
+    g.blocks = vec![
+        Block {
+            params: vec![x],
+            body: vec![guard, s, len, checked, cmp, guard3],
+            branch: Some((cmp, true, Edge::Jump(BlockId(1), vec![]))),
+            next: Some(Edge::Jump(BlockId(2), vec![])),
+        },
+        Block {
+            body: vec![guard2, guard4, len2, checked2, a],
+            next: exit(a),
+            ..Default::default()
+        },
+        Block {
+            body: vec![b],
+            next: exit(b),
+            ..Default::default()
+        },
+    ];
+    let before: usize = g.blocks.iter().map(|b| b.body.len()).sum();
+    opt::optimize(&mut g);
+    assert_eq!(g.entry.body.len(), 4);
+    assert_eq!(g.blocks[0].body, [checked, cmp]);
+    assert_eq!(g.blocks[1].body, [a]);
+    assert_eq!(g.blocks[2].body, [b]);
+    assert_eq!(g.values[a.0].kind, g.values[b.0].kind);
+    assert_eq!(
+        before - g.entry.body.len() - g.blocks.iter().map(|b| b.body.len()).sum::<usize>(),
+        4
+    );
+}
+
+#[test]
+fn packed_store_reloads_elements_and_exits_before_cow_or_overflow() {
+    use crate::array::ZArray;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let array = |items| Zval::arr(ZArray::from_list(items));
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($a, $i, $sum) {
+            do {
+                $sum += $a[$i];
+                $a[$i] = $a[$i] + 2;
+                $sum += $a[$i];
+                ++$i;
+            } while ($i < 3);
+        }
+    "#,
+        vec![
+            array(vec![Zval::Long(3), Zval::Long(4), Zval::Long(5)]),
+            Zval::Long(0),
+            Zval::Long(0),
+        ],
+    );
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    let mut graph = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut graph);
+    assert_eq!(
+        graph
+            .entry
+            .body
+            .iter()
+            .filter(|id| matches!(graph.values[id.0].kind, Kind::WritableData(_)))
+            .count(),
+        1
+    );
+    let entry = emit::emit(&graph, &regalloc::allocate(&graph).unwrap()).unwrap();
+    let alias = vm.frames[fi].slots[0].clone();
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!((miss.next_ip, miss.timeout_remaining), (header, 10));
+    assert!(
+        matches!(&alias, Zval::Arr(a) if a.query_int(0, |v| matches!(v, Zval::Long(3))) == Some(true))
+    );
+    drop(alias);
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(exit.next_ip, end + 1);
+    assert!(
+        matches!(&vm.frames[fi].slots[..3], [Zval::Arr(a), Zval::Long(3), Zval::Long(30)]
+        if a.query_int(2, |v| matches!(v, Zval::Long(7))) == Some(true))
+    );
+    vm.frames[fi].slots[..3].clone_from_slice(&[
+        array(vec![Zval::Long(i64::MAX)]),
+        Zval::Long(0),
+        Zval::Long(0),
+    ]);
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::Add);
+    assert!(matches!(vm.frames[fi].slots[2], Zval::Long(i64::MAX)));
+}
+
+#[test]
+fn packed_property_mutation_guards_cow_and_replays_the_entire_path() {
+    use crate::array::ZArray;
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        class Row { public array $items = [1,2,3]; }
+        function probe($obj, $i, $sum) {
+            do {
+                $obj->items[$i] = $i + 10;
+                $sum += $obj->items[$i];
+                ++$i;
+            } while ($i < 3);
+        }
+        probe(new Row, 0, 0);
+    "#,
+        vec![Zval::Null, Zval::Long(0), Zval::Long(0)],
+    );
+    let obj = ZObj::new(
+        vm.classes[b"row".as_slice()].clone(),
+        vec![Zval::arr(ZArray::from_list(vec![
+            Zval::Long(5),
+            text(b"owner"),
+            Zval::Long(6),
+        ]))],
+        Extra::None,
+    );
+    vm.frames[fi].slots[0] = Zval::Obj(obj.clone());
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let alias = obj.props.borrow()[0].clone();
+    let exit = enter(&mut vm, fi, &oa, entry, 8);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 8));
+    drop(alias);
+    let exit = enter(&mut vm, fi, &oa, entry, 8);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::PathBegin);
+    assert!(matches!(
+        vm.frames[fi].slots[1..3],
+        [Zval::Long(1), Zval::Long(10)]
+    ));
+    let Operand::Tmp(t) = oa.ops[exit.next_ip + 3].op1 else {
+        panic!()
+    };
+    assert!(matches!(vm.frames[fi].slots[t as usize], Zval::Long(11)));
+    let props = obj.props.borrow();
+    let Zval::Arr(a) = &props[0] else { panic!() };
+    assert_eq!(a.query_int(0, |v| matches!(v, Zval::Long(10))), Some(true));
+    assert_eq!(
+        a.query_int(1, |v| matches!(v, Zval::Str(s) if s.as_bytes() == b"owner")),
+        Some(true)
+    );
+}
+
+#[test]
+fn guarded_receiver_commits_strings_floats_and_bools_and_rejects_incompatible_slots() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        class State { public string $s = ""; public float $x = 0.5; public bool $b = false; }
+        class Frozen { public readonly string $s; }
+        class Hook { public string $s { set { throw new Exception; } } }
+        class Wrong { public int $s = 0; }
+        function probe($o, $i, $src) {
+            do {
+                $o->s = $src;
+                $o->x += 1.25;
+                $o->b = !$o->b;
+                ++$i;
+            } while ($i < 3);
+        }
+        probe(new State, 0, "warm");
+    "#,
+        vec![Zval::Null, Zval::Long(0), text(b"fresh")],
+    );
+    let obj = ZObj::new(
+        vm.classes[b"state".as_slice()].clone(),
+        vec![text(b"old"), Zval::Double(0.5), Zval::Bool(false)],
+        Extra::None,
+    );
+    vm.frames[fi].slots[0] = Zval::Obj(obj.clone());
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 1);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 0));
+    assert!(
+        matches!(&obj.props.borrow()[..], [Zval::Str(s), Zval::Double(1.75), Zval::Bool(true)] if s.as_bytes() == b"fresh")
+    );
+    vm.frames[fi].slots[2] = text(b"other");
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 8).next_ip, end + 1);
+    assert!(
+        matches!(&obj.props.borrow()[..], [Zval::Str(s), Zval::Double(4.25), Zval::Bool(true)] if s.as_bytes() == b"other")
+    );
+    for (key, old) in [
+        (b"frozen".as_slice(), text(b"old")),
+        (b"hook", text(b"old")),
+        (b"wrong", Zval::Long(0)),
+    ] {
+        let other = ZObj::new(vm.classes[key].clone(), vec![old], Extra::None);
+        vm.frames[fi].slots[0] = Zval::Obj(other.clone());
+        let exit = enter(&mut vm, fi, &oa, entry, 8);
+        assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 8));
+        assert!(
+            matches!(&other.props.borrow()[0], Zval::Long(0))
+                || matches!(&other.props.borrow()[0], Zval::Str(s) if s.as_bytes() == b"old")
+        );
+    }
+}
+
+#[test]
+fn isset_and_empty_distinguish_zero_bytes_nulls_and_nan() {
+    use crate::array::ZArray;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $a, $i, $sum) {
+            do {
+                if (isset($s) && empty($s[$i])) $sum += 1;
+                if (isset($a[$i])) $sum += 2;
+                if (empty($a[$i])) $sum += 4;
+                ++$i;
+            } while ($i < 3);
+        }
+    "#,
+        vec![
+            text(b"0\0a"),
+            Zval::arr(ZArray::from_list(vec![
+                Zval::Null,
+                Zval::Long(0),
+                Zval::Double(f64::NAN),
+            ])),
+            Zval::Long(0),
+            Zval::Long(0),
+        ],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::IssetIsEmptyDimObj);
+    assert_eq!(oa.ops[exit.next_ip].ext & 1, 1);
+    assert!(matches!(
+        vm.frames[fi].slots[2..4],
+        [Zval::Long(2), Zval::Long(13)]
+    ));
+}
+
+#[test]
+fn promoted_string_views_survive_swaps_byte_writes_and_zero_tests() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        class Pair { public string $first = ""; public string $second = "0"; }
+        function probe($obj, $s, $i, $n) {
+            do {
+                $obj->first = $obj->second;
+                $obj->second = $s[$i];
+                if ($obj->first) $n += 10;
+                if (empty($obj->second)) ++$n;
+                ++$i;
+            } while ($i < 3);
+        }
+        probe(new Pair, "abc", 0, 0);
+    "#,
+        vec![Zval::Null, text(b"0a\0"), Zval::Long(0), Zval::Long(0)],
+    );
+    let obj = ZObj::new(
+        vm.classes[b"pair".as_slice()].clone(),
+        vec![text(b"old"), text(b"00")],
+        Extra::None,
+    );
+    vm.frames[fi].slots[0] = Zval::Obj(obj.clone());
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 1);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 0));
+    assert!(
+        matches!(&obj.props.borrow()[..], [Zval::Str(a), Zval::Str(b)] if a.as_bytes() == b"00" && b.as_bytes() == b"0")
+    );
+    assert!(matches!(vm.frames[fi].slots[3], Zval::Long(11)));
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 8).next_ip, end + 1);
+    assert!(
+        matches!(&obj.props.borrow()[..], [Zval::Str(a), Zval::Str(b)] if a.as_bytes() == b"a" && b.as_bytes() == b"\0")
+    );
+    assert!(matches!(vm.frames[fi].slots[3], Zval::Long(21)));
+}
+
+#[test]
+fn packed_scalar_stores_preserve_tags_and_replay_bounds_before_the_write() {
+    use crate::array::ZArray;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    for (value, expected) in [("true", Zval::Bool(true)), ("2.5", Zval::Double(2.5))] {
+        let mut vm = Vm::new();
+        let source = format!(
+            "function probe($a, $i) {{ do {{ $a[$i] = {value}; ++$i; }} while ($i < 3); }}"
+        );
+        let (oa, fi, header, end) = fixture(
+            &mut vm,
+            &source,
+            vec![
+                Zval::arr(ZArray::from_list(vec![Zval::Long(0), Zval::Null])),
+                Zval::Long(0),
+            ],
+        );
+        let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+        let exit = enter(&mut vm, fi, &oa, entry, 10);
+        assert_eq!(oa.ops[exit.next_ip].code, Opcode::AssignDim);
+        assert!(matches!(vm.frames[fi].slots[1], Zval::Long(2)));
+        let Zval::Arr(a) = &vm.frames[fi].slots[0] else {
+            panic!()
+        };
+        assert_eq!(a.len(), 2);
+        for i in 0..2 {
+            assert_eq!(
+                a.query_int(i, |v| matches!(
+                    (v, &expected),
+                    (Zval::Bool(true), Zval::Bool(true)) | (Zval::Double(2.5), Zval::Double(2.5))
+                )),
+                Some(true)
+            );
+        }
+    }
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($a, $i) { do { $a[$i] += 1; ++$i; } while ($i < 2); }",
+        vec![
+            Zval::arr(ZArray::from_list(vec![Zval::Long(3), Zval::Long(i64::MAX)])),
+            Zval::Long(0),
+        ],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::AssignDimOp);
+    let Zval::Arr(a) = &vm.frames[fi].slots[0] else {
+        panic!()
+    };
+    assert_eq!(a.query_int(0, |v| matches!(v, Zval::Long(4))), Some(true));
+    assert_eq!(
+        a.query_int(1, |v| matches!(v, Zval::Long(i64::MAX))),
+        Some(true)
+    );
+}
+
+#[test]
+fn exact_integer_division_and_boolean_arithmetic_preserve_failed_operands() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($i, $x, $d, $flag) {
+            do {
+                $i += ($flag xor false);
+                $x /= $d;
+            } while ($i < 3);
+        }
+    "#,
+        vec![
+            Zval::Long(0),
+            Zval::Long(24),
+            Zval::Long(2),
+            Zval::Bool(true),
+        ],
+    );
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 5).next_ip, end + 1);
+    assert!(matches!(
+        vm.frames[fi].slots[..2],
+        [Zval::Long(3), Zval::Long(3)]
+    ));
+    for (x, d) in [(7, 2), (i64::MIN, -1), (4, 0)] {
+        vm.frames[fi].slots[1] = Zval::Long(x);
+        vm.frames[fi].slots[2] = Zval::Long(d);
+        let exit = enter(&mut vm, fi, &oa, entry, 5);
+        assert_eq!(oa.ops[exit.next_ip].code, Opcode::AssignOp);
+        assert!(matches!(vm.frames[fi].slots[1], Zval::Long(v) if v == x));
+    }
 }
