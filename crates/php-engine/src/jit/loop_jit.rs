@@ -2266,7 +2266,7 @@ pub(crate) fn compile_loop(
                         | oflags::LAZY_UNINIT
                         | oflags::PROPS_FROZEN;
                     load_gpr(&mut a, SCR1, obj_loc);
-                    // Guard receiver class, flags, and unborrowed ObjectProps.
+                    // Guard receiver class, flags, and unborrowed declared slots.
                     a.ldr(SCR2, SCR1, abi.zobj_ce_off);
                     a.ldr_w(SCR2, SCR2, abi.ce_rc_id_off);
                     a.mov_imm64(SCR3, expected_ce_id as u64);
@@ -2276,45 +2276,16 @@ pub(crate) fn compile_loop(
                     a.mov_imm64(SCR3, BLOCKED as u64);
                     a.tst_w(SCR2, SCR3);
                     a.b_cond(Cond::Ne, deopt);
-                    a.ldr(SCR2, SCR1, abi.zobj_props_borrow_off);
-                    a.cbnz(SCR2, deopt);
-                    if prop_slot < 4 {
-                        let heap_lbl = a.label();
-                        let done_lbl = a.label();
-                        a.ldrb(SCR2, SCR1, abi.zobj_props_tag_off);
-                        a.cmp_w_imm(SCR2, 5);
-                        a.b_cond(Cond::Eq, heap_lbl);
-                        a.cmp_w_imm(SCR2, (prop_slot + 1) as u16);
-                        a.b_cond(Cond::Lo, deopt);
-                        let off = abi.zobj_props_inline_off + (prop_slot as u32) * 16;
-                        a.ldrb(SCR2, SCR1, off);
-                        a.cmp_w_imm(SCR2, abi.tag_long as u16);
-                        a.b_cond(Cond::Ne, deopt);
-                        a.ldr(SCR0, SCR1, off + 8);
-                        a.b(done_lbl);
-                        a.bind(heap_lbl);
-                        a.ldr(SCR2, SCR1, abi.zobj_props_len_off);
-                        a.cmp_imm(SCR2, (prop_slot + 1) as u16);
-                        a.b_cond(Cond::Lo, deopt);
-                        a.ldr(SCR2, SCR1, abi.zobj_props_ptr_off);
-                        a.ldrb_slot(SCR3, SCR2, prop_slot as u32, SCR0);
-                        a.cmp_w_imm(SCR3, abi.tag_long as u16);
-                        a.b_cond(Cond::Ne, deopt);
-                        a.ldr_slot_payload(SCR0, SCR2, prop_slot as u32, SCR3);
-                        a.bind(done_lbl);
-                    } else {
-                        a.ldrb(SCR2, SCR1, abi.zobj_props_tag_off);
-                        a.cmp_w_imm(SCR2, 5);
-                        a.b_cond(Cond::Ne, deopt);
-                        a.ldr(SCR2, SCR1, abi.zobj_props_len_off);
-                        a.cmp_imm(SCR2, (prop_slot + 1) as u16);
-                        a.b_cond(Cond::Lo, deopt);
-                        a.ldr(SCR2, SCR1, abi.zobj_props_ptr_off);
-                        a.ldrb_slot(SCR3, SCR2, prop_slot as u32, SCR0);
-                        a.cmp_w_imm(SCR3, abi.tag_long as u16);
-                        a.b_cond(Cond::Ne, deopt);
-                        a.ldr_slot_payload(SCR0, SCR2, prop_slot as u32, SCR3);
-                    }
+                    a.ldr_w(SCR2, SCR1, abi.zobj_props_borrow_off);
+                    a.cbnz_w(SCR2, deopt);
+                    a.ldr_w(SCR2, SCR1, abi.zobj_props_len_off);
+                    a.cmp_u32(SCR2, prop_slot as u32, SCR3);
+                    a.b_cond(Cond::Ls, deopt);
+                    a.add_imm(SCR2, SCR1, abi.zobj_props_tail_off as u16);
+                    a.ldrb_slot(SCR3, SCR2, prop_slot as u32, SCR0);
+                    a.cmp_w_imm(SCR3, abi.tag_long as u16);
+                    a.b_cond(Cond::Ne, deopt);
+                    a.ldr_slot_payload(SCR0, SCR2, prop_slot as u32, SCR3);
                     let dst_loc = tmps.alloc(dst, ValType::Int);
                     store_gpr(&mut a, dst_loc, SCR0);
                     ip += 1;

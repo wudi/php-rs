@@ -10,7 +10,7 @@
 
 use crate::array::ZArray;
 use crate::array::{ArrayHandle, BoxArray, FastHashMap, FastHashSet, WeakArray};
-use crate::kernel::rc::{KernelRc, KernelWeak};
+use crate::kernel::rc::{FlexRc, KernelRc, KernelWeak};
 use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags, try_with_roots, with_roots};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
@@ -71,10 +71,10 @@ impl FastGcNode {
 pub(crate) struct GcScratch {
     // Indexed by dense root key. References leave a hole and use refs.
     // A dead object's trial hold moves directly into the destruction batch.
-    roots: Vec<Option<KernelRc<ZObject>>>,
+    roots: Vec<Option<FlexRc<ZObject, Zval>>>,
     refs: Vec<KernelRc<Reference>>,
     slots: Vec<Option<Key>>,
-    fast_objs: Vec<Option<KernelRc<ZObject>>>,
+    fast_objs: Vec<Option<FlexRc<ZObject, Zval>>>,
     fast_nodes: Vec<FastGcNode>,
     fast_edges: Vec<u32>,
     fast_stack: Vec<u32>,
@@ -106,7 +106,7 @@ impl GcScratch {
         entries.reserve(count);
         for child in self.fast_objs.drain(count..).flatten() {
             // The unchanged parent edge still owns the child.
-            debug_assert!(KernelRc::strong_count(&child) > 1);
+            debug_assert!(FlexRc::strong_count(&child) > 1);
             child.gc_mark.set(u32::MAX);
         }
         std::mem::swap(&mut self.fast_objs, &mut self.roots);
@@ -118,7 +118,7 @@ impl GcScratch {
             owner.gc_idx.set(0);
             nodes.push(Some(Node::new(
                 NodeKind::Obj,
-                KernelRc::strong_count(owner) as isize - 1,
+                FlexRc::strong_count(owner) as isize - 1,
             )));
             entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(owner))));
         }
@@ -240,7 +240,7 @@ impl RootBuffer {
     /// A true result leaves the release to the overflow handler, which
     /// may acquire another strong owner after this borrow ends.
     #[inline(always)]
-    pub(crate) fn buffer_object(&mut self, object: &KernelRc<ZObject>) -> bool {
+    pub(crate) fn buffer_object(&mut self, object: &FlexRc<ZObject, Zval>) -> bool {
         debug_assert_eq!(object.gc_idx.get(), 0);
         if self.flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
             return false;
@@ -396,7 +396,7 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 #[inline]
-pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
+pub(crate) fn possible_root(o: &FlexRc<ZObject, Zval>) {
     if o.gc_idx.get() != 0 {
         return;
     }
@@ -408,7 +408,7 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
 
 // Keep the overflow queue's TLS lookup out of ordinary object releases.
 #[cold]
-pub(crate) fn defer_object_root(o: &KernelRc<ZObject>) {
+pub(crate) fn defer_object_root(o: &FlexRc<ZObject, Zval>) {
     if OVERFLOW.try_with(|_| ()).is_ok() {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
     }
@@ -463,7 +463,7 @@ fn drain_overflow() {
     for item in items {
         match item {
             Overflow::Obj(o) => {
-                if o.rc().gc_idx.get() == 0 && KernelRc::strong_count(o.rc()) > 1 {
+                if o.rc().gc_idx.get() == 0 && FlexRc::strong_count(o.rc()) > 1 {
                     let idx = push_root(Root::Obj(o.downgrade()));
                     o.rc().gc_idx.set(idx);
                 }
@@ -732,7 +732,7 @@ enum WeakNode {
 }
 
 enum StrongNode {
-    Obj(KernelRc<ZObject>),
+    Obj(FlexRc<ZObject, Zval>),
     Arr(ArrayHandle),
     Ref(KernelRc<Reference>),
 }
@@ -823,7 +823,7 @@ impl Graph {
     }
 
     #[inline(always)]
-    fn object(&self, value: &KernelRc<ZObject>) -> Key {
+    fn object(&self, value: &FlexRc<ZObject, Zval>) -> Key {
         match value.gc_mark.get() {
             u32::MAX => self.register_object(value),
             mark => mark as Key,
@@ -833,12 +833,12 @@ impl Graph {
     // Most edges revisit a root or a previously discovered child. Keep the
     // registry borrow and post-callback identity lookup off that path.
     #[inline(never)]
-    fn register_object(&self, value: &KernelRc<ZObject>) -> Key {
+    fn register_object(&self, value: &FlexRc<ZObject, Zval>) -> Key {
         let mut registry = self.registry.borrow_mut();
         let key = registry.entries.len();
         if registry.after_callbacks || key >= u32::MAX as usize {
             drop(registry);
-            return self.remember(Identity::Obj(KernelRc::as_ptr(value)), || {
+            return self.remember(Identity::Obj(FlexRc::as_ptr(value)), || {
                 WeakNode::Obj(WeakZObj::from_rc(value))
             });
         }
@@ -1262,7 +1262,7 @@ impl WeakLinks {
             Err(_) => true,
         };
         ((key || map) && crate::builtins::classobj::has_registered_maps()).then_some(Self {
-            ptr: KernelRc::as_ptr(object),
+            ptr: FlexRc::as_ptr(object),
             key,
             map,
         })
@@ -1471,7 +1471,7 @@ impl Collector {
         }
     }
 
-    fn mark_greys(&mut self, roots: &[Option<KernelRc<ZObject>>], work: &mut Traversal) {
+    fn mark_greys(&mut self, roots: &[Option<FlexRc<ZObject, Zval>>], work: &mut Traversal) {
         let stack = &mut work.stack;
         // Drain each DFS before advancing through the dense root prefix.
         // A root needs neither a stack entry nor a second color check.
@@ -2052,7 +2052,7 @@ impl GcScratch {
                         if seed {
                             nodes.push(Some(Node::new(
                                 NodeKind::Obj,
-                                KernelRc::strong_count(&rc) as isize - 1,
+                                FlexRc::strong_count(&rc) as isize - 1,
                             )));
                         }
                         root_count += 1;
@@ -2252,7 +2252,7 @@ impl Vm<'_> {
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots.drain(..).flatten() {
-            if KernelRc::strong_count(&rc) == 1 {
+            if FlexRc::strong_count(&rc) == 1 {
                 work.strong = None;
             }
             let o = ZObj::from_rc(rc);
@@ -2370,7 +2370,7 @@ impl Vm<'_> {
             // (bug #76427).
             let mut keep = Vec::new();
             for o in next {
-                if KernelRc::strong_count(o.rc()) == 1 {
+                if FlexRc::strong_count(o.rc()) == 1 {
                     keep.push(o);
                 } else {
                     drop(o);
@@ -2431,7 +2431,7 @@ impl Vm<'_> {
             match node.kind {
                 NodeKind::Obj => {
                     let o = held_objs[index].as_ref().unwrap();
-                    let props = std::mem::take(&mut *o.props.borrow_mut());
+                    let props = o.props.take_all();
                     o.release_declared_properties(props);
                     let dynamic = o.dyn_props.borrow_mut().take();
                     if let Some(d) = dynamic {
@@ -2588,7 +2588,7 @@ impl Vm<'_> {
         // The graph is stable until dismantling. Discount one trial hold
         // for each node, then propagate liveness from the external owners.
         for (key, (node, obj)) in nodes.iter_mut().zip(objs.iter()).enumerate() {
-            if KernelRc::strong_count(obj.as_ref().unwrap()) > node.incoming + 1 {
+            if FlexRc::strong_count(obj.as_ref().unwrap()) > node.incoming + 1 {
                 node.color = Color::Black;
                 stack.push(key as u32);
             }
@@ -2706,7 +2706,7 @@ impl Vm<'_> {
         // surviving children must be allowed to become roots again.
         for &ku in garbage.iter() {
             let o = objs[ku as usize].as_ref().unwrap();
-            let props = std::mem::take(&mut *o.props.borrow_mut());
+            let props = o.props.take_all();
             drop(props);
         }
 
@@ -2715,7 +2715,7 @@ impl Vm<'_> {
         let can_batch = !any_weak_or_lazy
             && release_order.iter().all(|&ku| {
                 let rc = objs[ku as usize].as_ref().unwrap();
-                KernelRc::strong_count(rc) == 1 && rc.gc_idx.get() == 0
+                FlexRc::strong_count(rc) == 1 && rc.gc_idx.get() == 0
             });
         if can_batch {
             crate::object::batch_release_gc_handles(
@@ -3045,8 +3045,8 @@ mod request_reset_tests {
         );
         assert!(scratch.fast_objs.is_empty());
         assert_eq!(scratch.roots.len(), 2);
-        assert!(KernelRc::ptr_eq(scratch.roots[0].as_ref().unwrap(), a.rc()));
-        assert!(KernelRc::ptr_eq(scratch.roots[1].as_ref().unwrap(), b.rc()));
+        assert!(FlexRc::ptr_eq(scratch.roots[0].as_ref().unwrap(), a.rc()));
+        assert!(FlexRc::ptr_eq(scratch.roots[1].as_ref().unwrap(), b.rc()));
         assert_eq!((a.gc_idx.get(), b.gc_idx.get()), (0, 0));
         assert_eq!(graph.len(), 2);
         assert_eq!((graph.object(a.rc()), graph.object(b.rc())), (0, 1));
@@ -3059,14 +3059,14 @@ mod request_reset_tests {
 
     #[test]
     fn rooted_allocation_respects_suppression_and_defers_overflow() {
-        use crate::object::{ObjectProps, object_by_handle};
+        use crate::object::object_by_handle;
         let mut vm = Vm::new();
         reset();
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
         let allocate = || {
-            ZObj::new_owned_with_root(
+            ZObj::new_with_root_from_iter(
                 ce.clone(),
-                ObjectProps::from_two(Zval::Null, Zval::Long(8)),
+                [Zval::Null, Zval::Long(8)].into_iter(),
                 Extra::None,
             )
         };

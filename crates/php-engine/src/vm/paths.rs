@@ -2947,14 +2947,8 @@ mod declared_location_tests {
         assert!(slot.pending_object().is_some());
         assert_eq!(object.refcount(), 1);
         assert_eq!(keep.capacity(), 0);
-        // A callback may replace/grow the property vector before the fetch's
-        // original caller adds its keeper. The descriptor stores no address.
-        let previous = std::mem::take(&mut *object.props.borrow_mut());
-        let mut values = Vec::with_capacity(previous.capacity() + 128);
-        values.push(Zval::Long(2));
-        *object.props.borrow_mut() =
-            crate::object::ObjectProps::from_exact_iter(values.into_iter());
-        drop(previous);
+        // A callback may replace the slot before the caller adds its keeper.
+        object.props.borrow_mut()[0] = Zval::Long(2);
         keep.push(Keep::obj(object.clone()));
         bind_property_slot(&mut slot, &mut keep);
         assert!(slot.pending_object().is_none());

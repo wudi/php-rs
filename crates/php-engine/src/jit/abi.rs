@@ -68,7 +68,7 @@ pub(crate) struct ZvalAbi {
     pub(crate) bucket_key_minus_val: isize,
     // `ZObject` direct-access layout for zero-C-call OOP & PIC dispatch!
     pub(crate) zobj_fast_layout: bool,
-    /// Byte delta from `Zval::Obj` raw payload (`*const RcInner<ZObject>`) to `*const ZObject`.
+    /// Byte delta from `Zval::Obj` raw payload (`*const FlexRcInner<ZObject, Zval>`) to `*const ZObject`.
     pub(crate) zobj_rc_delta: u32,
     pub(crate) zobj_ce_off: u32,
     pub(crate) zobj_flags_off: u32,
@@ -76,16 +76,11 @@ pub(crate) struct ZvalAbi {
     pub(crate) ce_rc_id_off: u32,
     /// Byte offset from the raw `Rc<ClassEntry>` pointer to `ClassEntryData::flags: u32`.
     pub(crate) ce_rc_flags_off: u32,
-    /// Byte offset inside `ZObject` of `props` RefCell borrow flag (`isize`, 0 = unborrowed).
+    /// TailCell metadata relative to ZObject. Both fields are 32 bits.
     pub(crate) zobj_props_borrow_off: u32,
-    /// Byte offset inside `ZObject` of `ObjectProps` discriminant (`0=Empty, 1=One, 2=Two, 3=Heap`).
-    pub(crate) zobj_props_tag_off: u32,
-    /// Byte offset inside `ZObject` of `ObjectProps::One`/`Two` inline `Zval` base.
-    pub(crate) zobj_props_inline_off: u32,
-    /// Byte offset inside `ZObject` of `ObjectProps::Heap` data pointer (`*mut Zval`).
-    pub(crate) zobj_props_ptr_off: u32,
-    /// Byte offset inside `ZObject` of `ObjectProps::Heap` len (`usize`).
     pub(crate) zobj_props_len_off: u32,
+    /// Constant displacement to the first declared slot in this slab.
+    pub(crate) zobj_props_tail_off: u32,
     /// Byte offset inside `ZObject` of `slot_flags_inline: Cell<u32>`.
     pub(crate) zobj_slot_flags_off: u32,
     /// Byte offset inside `ZObject` of `gc_idx: Cell<u32>`.
@@ -230,7 +225,7 @@ impl ZvalAbi {
         let mut raw_bool_true = raw_bool_false;
         raw_bool_true[bool_byte_offset / 8] |= 1 << (8 * (bool_byte_offset % 8));
 
-        // Probe Zval::Obj + ZObject direct offsets (both Inline and Heap ObjectProps).
+        // Verify the same tail displacement for short and wide objects.
         let (
             tag_obj,
             zobj_fast_layout,
@@ -240,9 +235,7 @@ impl ZvalAbi {
             ce_rc_id_off,
             ce_rc_flags_off,
             zobj_props_borrow_off,
-            zobj_props_tag_off,
-            zobj_props_inline_off,
-            zobj_props_ptr_off,
+            zobj_props_tail_off,
             zobj_props_len_off,
         ) = {
             const PROBE_CE_ID: u32 = 0x5A3C_7E91;
@@ -250,7 +243,7 @@ impl ZvalAbi {
             let mut dummy_data = crate::class::ClassEntry::placeholder(PROBE_CE_ID, ZStr::empty());
             dummy_data.flags = PROBE_CE_FLAGS;
             let dummy_ce = crate::class::ClassEntry::shared(dummy_data);
-            let obj_heap = ZObj::new_unregistered_for_probe(
+            let obj_five = ZObj::new_unregistered_for_probe(
                 dummy_ce.clone(),
                 vec![
                     Zval::Long(0x0102_0304),
@@ -260,16 +253,9 @@ impl ZvalAbi {
                     Zval::Long(0x1112_1314),
                 ],
             );
-            let obj_one =
-                ZObj::new_unregistered_for_probe(dummy_ce.clone(), vec![Zval::Long(0x2233_4455)]);
-            let obj_two = ZObj::new_unregistered_for_probe(
-                dummy_ce,
-                vec![Zval::Long(0x1122_3344), Zval::Long(0x5566_7788)],
-            );
-            let obj_ptr = obj_heap.as_ptr() as *const u8;
-            let one_ptr = obj_one.as_ptr() as *const u8;
-            let two_ptr = obj_two.as_ptr() as *const u8;
-            let obj_val = Zval::Obj(obj_heap.clone());
+            let obj_one = ZObj::new_unregistered_for_probe(dummy_ce, vec![Zval::Long(0x2233_4455)]);
+            let obj_ptr = obj_five.as_ptr() as *const u8;
+            let obj_val = Zval::Obj(obj_five.clone());
             let tag_obj = tag_byte(&obj_val);
             let rc_delta = (obj_ptr as usize).checked_sub(owner_ptr(&obj_val).addr());
             let ce_off = std::mem::offset_of!(ZObject, ce) as u32;
@@ -288,93 +274,35 @@ impl ZvalAbi {
                 .find(|&off| unsafe { *(ce_raw.add(off) as *const u32) == PROBE_CE_FLAGS })
                 .map(|o| o as u32);
 
-            let props_size = std::mem::size_of::<std::cell::RefCell<crate::object::ObjectProps>>();
-            let (expected_ptr, expected_len) = {
-                let p = obj_heap.props.borrow();
-                (p.as_ptr() as usize, p.len())
-            };
-            let mut ptr_off = None;
-            let mut len_off = None;
-            let mut borrow_off = None;
-            for off in (0..props_size).step_by(8) {
-                let w = unsafe { *(obj_ptr.add(props_off as usize + off) as *const usize) };
-                if w == expected_ptr && ptr_off.is_none() {
-                    ptr_off = Some(props_off + off as u32);
-                } else if w == expected_len && len_off.is_none() {
-                    len_off = Some(props_off + off as u32);
-                }
-            }
-            {
-                let _guard = obj_heap.props.borrow();
-                for off in (0..props_size).step_by(8) {
-                    let w = unsafe { *(obj_ptr.add(props_off as usize + off) as *const isize) };
-                    if w == 1 && borrow_off.is_none() {
-                        borrow_off = Some(props_off + off as u32);
-                    }
-                }
-            }
-            let borrow_verified = borrow_off
-                .is_some_and(|off| unsafe { *(obj_ptr.add(off as usize) as *const isize) == 0 });
-
-            // Probe `ObjectProps` discriminant (`1` on One, `2` on Two, `3` on Heap)
-            // and verify One and Two share the exact same inline Zval base offset!
-            let one_base = obj_one.props.borrow().as_ptr() as usize;
-            let two_base = obj_two.props.borrow().as_ptr() as usize;
-            let one_off = one_base.checked_sub(one_ptr as usize);
-            let two_off = two_base.checked_sub(two_ptr as usize);
-            let inline_off = one_off
-                .filter(|&o| Some(o) == two_off && o < std::mem::size_of::<ZObject>())
-                .map(|o| o as u32);
-            let tag_off = (0..props_size)
-                .find(|&off| {
-                    let b_one = unsafe { *one_ptr.add(props_off as usize + off) };
-                    let b_two = unsafe { *two_ptr.add(props_off as usize + off) };
-                    let b_heap = unsafe { *obj_ptr.add(props_off as usize + off) };
-                    let abs = props_off + off as u32;
-                    b_one == 1
-                        && b_two == 2
-                        && b_heap == 5
-                        && borrow_off.is_none_or(|bo| abs < bo || abs >= bo + 8)
-                })
-                .map(|o| props_off + o as u32);
-            let inline_verified = inline_off.is_some_and(|io| unsafe {
-                *(one_ptr.add(io as usize + 8) as *const i64) == 0x2233_4455
-                    && *(two_ptr.add(io as usize + 8) as *const i64) == 0x1122_3344
-                    && *(two_ptr.add(io as usize + 24) as *const i64) == 0x5566_7788
-            });
-
-            drop(obj_val);
-            drop(obj_one);
-            drop(obj_two);
-            drop(obj_heap);
-
-            if let (
-                Some(rd),
-                Some(cid),
-                Some(cfl),
-                Some(po),
-                Some(lo),
-                Some(bo),
-                Some(to),
-                Some(io),
-            ) = (
-                rc_delta,
-                ce_id_off,
-                ce_flags_off,
-                ptr_off,
-                len_off,
-                borrow_off,
-                tag_off,
-                inline_off,
-            ) && borrow_verified
-                && inline_verified
-                && rd <= 64
+            let (borrow, len) = obj_five.props.jit_offsets();
+            let borrow_off = props_off + borrow as u32;
+            let len_off = props_off + len as u32;
+            let tail_off = size_of::<ZObject>();
+            let verified = [(&obj_one, 1), (&obj_five, 5)]
+                .into_iter()
+                .all(|(obj, count)| {
+                    let props = obj.props.borrow();
+                    obj.props.jit_offsets() == (borrow, len)
+                        && props.len() == count
+                        && props.as_ptr().addr() == obj.as_ptr().addr() + tail_off
+                });
+            if let (Some(16), Some(cid), Some(cfl)) = (rc_delta, ce_id_off, ce_flags_off)
+                && verified
             {
                 (
-                    tag_obj, true, rd as u32, ce_off, flags_off, cid, cfl, bo, to, io, po, lo,
+                    tag_obj,
+                    true,
+                    16,
+                    ce_off,
+                    flags_off,
+                    cid,
+                    cfl,
+                    borrow_off,
+                    tail_off as u32,
+                    len_off,
                 )
             } else {
-                (tag_obj, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                (tag_obj, false, 0, 0, 0, 0, 0, 0, 0, 0)
             }
         };
 
@@ -593,9 +521,7 @@ impl ZvalAbi {
             ce_rc_id_off,
             ce_rc_flags_off,
             zobj_props_borrow_off,
-            zobj_props_tag_off,
-            zobj_props_inline_off,
-            zobj_props_ptr_off,
+            zobj_props_tail_off,
             zobj_props_len_off,
             zobj_slot_flags_off,
             zobj_gc_idx_off,
@@ -3285,10 +3211,8 @@ pub(crate) unsafe extern "C" fn jit_clone_this_obj(
     let Ok(props) = o.props.try_borrow() else {
         return 0;
     };
-    let cloned_props =
-        crate::object::ObjectProps::from_exact_iter(props.iter().map(Vm::separate_clone_prop));
-    drop(props);
-    let n = ZObj::new_owned(o.ce.clone(), cloned_props, crate::object::Extra::None);
+    let slots = (0..props.len()).map(move |i| Vm::separate_clone_prop(&props[i]));
+    let n = ZObj::new_exact_iter(o.ce.clone(), slots, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 0;
     }
@@ -6257,96 +6181,19 @@ fn initializer_accepts(arg: &Zval, expected: u8) -> bool {
     expected == 0 || expected == kind
 }
 
-/// The planner admits only scalars and strings. Keep the default-slot
-/// copy for reevaluated defaults, which can acquire a new owner.
+/// Validate even overwritten arguments before allocating. The iterator owns
+/// any defaults borrow and copies only the last writer of each slot.
 #[inline(always)]
-fn initialized_props(
-    class: &crate::class::ClassEntry,
+fn initialized_props<'a>(
+    class: &'a crate::class::ClassEntry,
     plan: &InitPropsPlan,
-    args: &[&Zval],
-) -> Option<crate::object::ObjectProps> {
-    use crate::kernel::vec::clone_default_slot;
-    use crate::object::ObjectProps;
-
-    let count = class.slots.len();
-    debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
-    if count <= 2 {
-        if !initializer_accepts(args[0], plan.kinds[0]) {
-            return None;
-        }
-        if count == 1 {
-            return Some(ObjectProps::from_one(clone_default_slot(args[0])));
-        }
-        // The last argument always supplies one property. The other
-        // keeps its default for a single write or a repeated destination.
-        if args.len() == 2 && !initializer_accepts(args[1], plan.kinds[1]) {
-            return None;
-        }
-        let last = args.len() - 1;
-        let dst = plan.slots[last] as usize;
-        let other = if plan.slots[0] as usize != dst {
-            clone_default_slot(args[0])
-        } else {
-            clone_default_slot(&class.defaults.try_borrow().ok()?[1 - dst])
-        };
-        let value = clone_default_slot(args[last]);
-        return Some(if dst == 0 {
-            ObjectProps::from_two(value, other)
-        } else {
-            ObjectProps::from_two(other, value)
-        });
-    }
-
-    // Preserve constant extents through validation and allocation for
-    // short tables. Only the live prefix of the plan describes writes.
-    if args.len() == count {
-        match count {
-            3 if plan.slots[..3] == [0, 1, 2] => return ordered_props(plan, &args[..3]),
-            4 if plan.slots[..4] == [0, 1, 2, 3] => return ordered_props(plan, &args[..4]),
-            5..=8 if plan.slots[..count] == [0, 1, 2, 3, 4, 5, 6, 7][..count] => {
-                return ordered_props(plan, args);
-            }
-            _ => {}
-        }
-    }
-    mapped_props(class, plan, args)
-}
-
-/// Validate every assignment before allocating. The default copy helper
-/// handles scalars and strings inline without marking reference sources.
-#[inline(always)]
-fn ordered_props(plan: &InitPropsPlan, args: &[&Zval]) -> Option<crate::object::ObjectProps> {
-    if !args
-        .iter()
-        .enumerate()
-        .all(|(i, arg)| initializer_accepts(arg, plan.kinds[i]))
-    {
-        return None;
-    }
-    Some(crate::object::ObjectProps::Heap(
-        crate::owned_vec::OwnedVec::from_exact_iter(
-            args.iter()
-                .copied()
-                .map(crate::kernel::vec::clone_default_slot),
-        ),
-    ))
-}
-
-#[inline(never)]
-fn mapped_props(
-    class: &crate::class::ClassEntry,
-    plan: &InitPropsPlan,
-    args: &[&Zval],
-) -> Option<crate::object::ObjectProps> {
+    args: &'a [&'a Zval],
+) -> Option<impl ExactSizeIterator<Item = Zval> + 'a> {
     use crate::class::DefaultKind;
     use crate::kernel::vec::clone_default_slot;
-    use crate::object::ObjectProps;
-    use crate::owned_vec::OwnedVec;
-
-    let count = class.slots.len();
-    // Check even overwritten arguments, but retain only the last writer.
-    // A byte per slot covers the entire plan without packing indices.
     const DEFAULT: u8 = u8::MAX;
+    let count = class.slots.len();
+    debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
     let mut sources = [DEFAULT; 16];
     for (i, &arg) in args.iter().enumerate() {
         if !initializer_accepts(arg, plan.kinds[i]) {
@@ -6354,26 +6201,20 @@ fn mapped_props(
         }
         sources[plan.slots[i] as usize] = i as u8;
     }
-    // A complete permutation needs no borrow, even for general defaults.
-    let sources = &sources[..count];
-    if args.len() == count && !sources.contains(&DEFAULT) {
-        return Some(ObjectProps::Heap(OwnedVec::from_exact_iter(
-            sources
-                .iter()
-                .map(|&i| clone_default_slot(args[i as usize])),
-        )));
-    }
     let kind = if class.defaults_ready.get() {
         class.default_kind
     } else {
         DefaultKind::General
     };
-    let defaults = if matches!(kind, DefaultKind::General | DefaultKind::Scalar) {
+    let defaults = if matches!(kind, DefaultKind::General | DefaultKind::Scalar)
+        && sources[..count].contains(&DEFAULT)
+    {
         Some(class.defaults.try_borrow().ok()?)
     } else {
         None
     };
-    let values = OwnedVec::from_exact_iter(sources.iter().enumerate().map(|(slot, &source)| {
+    Some((0..count).map(move |slot| {
+        let source = sources[slot];
         if source != DEFAULT {
             clone_default_slot(args[source as usize])
         } else if let Some(values) = &defaults {
@@ -6383,8 +6224,7 @@ fn mapped_props(
         } else {
             Zval::Undef
         }
-    }));
-    Some(ObjectProps::Heap(values))
+    }))
 }
 
 /// Build the final property table directly for a proven positional initializer.
@@ -6420,7 +6260,7 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     };
     // Register the handle and buffer the GC root under one store lookup.
     // On allocation overflow, skip rooting and bail back to the interpreter.
-    let obj = ZObj::new_owned_with_root(ce, props, crate::object::Extra::None);
+    let obj = ZObj::new_with_root_from_iter(ce, props, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 0;
     }
@@ -8020,3 +7860,12 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
 /// Silence unused import warnings for items used by loop_jit / func_jit.
 #[allow(dead_code)]
 fn _keep_imports(_: (&Op, &Key, &PropertyWrite, ClassId)) {}
+
+#[test]
+fn object_tail_abi_is_direct_and_counted_at_zero() {
+    let abi = ZvalAbi::get();
+    assert!(abi.fast_rc_at_zero && abi.zobj_fast_layout);
+    assert_eq!(abi.zobj_rc_delta, 16);
+    assert_eq!(abi.zobj_props_tail_off as usize, size_of::<ZObject>());
+    assert_eq!(abi.zobj_props_borrow_off, abi.zobj_props_len_off + 4);
+}

@@ -171,7 +171,6 @@ impl Entry<'_> {
             })
         {
             let lbl_no_this_props = a.label();
-            let lbl_this_props_done = a.label();
             a.mov_imm64(MJ_THIS_PROPS, 0);
             a.cbz(MJ_THIS, lbl_no_this_props);
             a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
@@ -234,18 +233,11 @@ impl Entry<'_> {
             a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
             a.tst_w(MJ_SCR0, MJ_SCR1);
             a.b_cond(Cond::Ne, lbl_no_this_props);
-            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_props_borrow_off);
-            a.cbnz(MJ_SCR0, lbl_no_this_props);
-            a.ldrb(MJ_SCR0, MJ_THIS, abi.zobj_props_tag_off);
-            let lbl_heap_props = a.label();
-            a.cmp_w_imm(MJ_SCR0, 5);
-            a.b_cond(Cond::Eq, lbl_heap_props);
+            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_props_borrow_off);
+            a.cbnz_w(MJ_SCR0, lbl_no_this_props);
+            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_props_len_off);
             a.cbz_w(MJ_SCR0, lbl_no_this_props);
-            a.add_imm(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_inline_off as u16);
-            a.b(lbl_this_props_done);
-            a.bind(lbl_heap_props);
-            a.ldr(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_ptr_off);
-            a.bind(lbl_this_props_done);
+            a.add_imm(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_tail_off as u16);
             a.bind(lbl_no_this_props);
         } else {
             a.mov_imm64(MJ_THIS_PROPS, 0);

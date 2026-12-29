@@ -1484,42 +1484,14 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                 let slot = prop_slots[&ip];
                 let (tag_loc, pay_loc) = tmp_prop_locs[&dst];
                 load(&mut a, SCR0, this_loc);
-                // Verify RefCell unborrowed (`borrow == 0`), then read Inline (1/2) or Heap (3) ObjectProps!
-                a.ldr(SCR1, SCR0, abi.zobj_props_borrow_off);
-                a.cbnz(SCR1, deopt_lbl);
-                if slot < 4 {
-                    let heap_lbl = a.label();
-                    let done_lbl = a.label();
-                    a.ldrb(SCR1, SCR0, abi.zobj_props_tag_off);
-                    a.cmp_w_imm(SCR1, 5);
-                    a.b_cond(Cond::Eq, heap_lbl);
-                    // Inline ObjectProps (`tag` is 0..=4 = inline len): zero pointer chase!
-                    a.cmp_w_imm(SCR1, (slot + 1) as u16);
-                    a.b_cond(Cond::Lo, deopt_lbl);
-                    let off = abi.zobj_props_inline_off + (slot as u32) * 16;
-                    a.ldrb(SCR2, SCR0, off);
-                    a.ldr(SCR3, SCR0, off + 8);
-                    a.b(done_lbl);
-                    // Heap ObjectProps fallback (for classes with >2 props):
-                    a.bind(heap_lbl);
-                    a.ldr(SCR1, SCR0, abi.zobj_props_len_off);
-                    a.cmp_imm(SCR1, (slot + 1) as u16);
-                    a.b_cond(Cond::Lo, deopt_lbl);
-                    a.ldr(SCR1, SCR0, abi.zobj_props_ptr_off);
-                    a.ldrb_slot(SCR2, SCR1, slot as u32, SCR3);
-                    a.ldr_slot_payload(SCR3, SCR1, slot as u32, SCR4);
-                    a.bind(done_lbl);
-                } else {
-                    a.ldrb(SCR1, SCR0, abi.zobj_props_tag_off);
-                    a.cmp_w_imm(SCR1, 5);
-                    a.b_cond(Cond::Ne, deopt_lbl);
-                    a.ldr(SCR1, SCR0, abi.zobj_props_len_off);
-                    a.cmp_imm(SCR1, (slot + 1) as u16);
-                    a.b_cond(Cond::Lo, deopt_lbl);
-                    a.ldr(SCR1, SCR0, abi.zobj_props_ptr_off);
-                    a.ldrb_slot(SCR2, SCR1, slot as u32, SCR3);
-                    a.ldr_slot_payload(SCR3, SCR1, slot as u32, SCR4);
-                }
+                a.ldr_w(SCR1, SCR0, abi.zobj_props_borrow_off);
+                a.cbnz_w(SCR1, deopt_lbl);
+                a.ldr_w(SCR1, SCR0, abi.zobj_props_len_off);
+                a.cmp_u32(SCR1, slot as u32, SCR2);
+                a.b_cond(Cond::Ls, deopt_lbl);
+                a.add_imm(SCR1, SCR0, abi.zobj_props_tail_off as u16);
+                a.ldrb_slot(SCR2, SCR1, slot as u32, SCR3);
+                a.ldr_slot_payload(SCR3, SCR1, slot as u32, SCR4);
                 store(&mut a, tag_loc, SCR2);
                 store(&mut a, pay_loc, SCR3);
                 ip += 1;
@@ -1776,45 +1748,11 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                             a.mov_imm64(SCR4, BLOCKED as u64);
                             a.tst_w(SCR3, SCR4);
                             a.b_cond(Cond::Ne, deopt_lbl);
-                            a.ldr(SCR3, SCR1, abi.zobj_props_borrow_off);
-                            a.cbnz(SCR3, deopt_lbl);
-                            if prop_slot < 4 {
-                                let heap_lbl = a.label();
-                                let loaded_lbl = a.label();
-                                a.ldrb(SCR3, SCR1, abi.zobj_props_tag_off);
-                                a.cmp_w_imm(SCR3, 5);
-                                a.b_cond(Cond::Eq, heap_lbl);
-                                a.cmp_w_imm(SCR3, (prop_slot + 1) as u16);
-                                a.b_cond(Cond::Lo, deopt_lbl);
-                                let off = abi.zobj_props_inline_off + (prop_slot as u32) * 16;
-                                a.ldrb(SCR4, SCR1, off);
-                                a.cmp_w_imm(SCR4, abi.tag_long as u16);
-                                a.b_cond(Cond::Ne, deopt_lbl);
-                                a.ldr(SCR0, SCR1, off + 8);
-                                a.b(loaded_lbl);
-                                a.bind(heap_lbl);
-                                a.ldr(SCR3, SCR1, abi.zobj_props_len_off);
-                                a.cmp_imm(SCR3, (prop_slot + 1) as u16);
-                                a.b_cond(Cond::Lo, deopt_lbl);
-                                a.ldr(SCR3, SCR1, abi.zobj_props_ptr_off);
-                                a.ldrb_slot(SCR4, SCR3, prop_slot as u32, SCR5);
-                                a.cmp_w_imm(SCR4, abi.tag_long as u16);
-                                a.b_cond(Cond::Ne, deopt_lbl);
-                                a.ldr_slot_payload(SCR0, SCR3, prop_slot as u32, SCR5);
-                                a.bind(loaded_lbl);
-                            } else {
-                                a.ldrb(SCR3, SCR1, abi.zobj_props_tag_off);
-                                a.cmp_w_imm(SCR3, 5);
-                                a.b_cond(Cond::Ne, deopt_lbl);
-                                a.ldr(SCR3, SCR1, abi.zobj_props_len_off);
-                                a.cmp_imm(SCR3, (prop_slot + 1) as u16);
-                                a.b_cond(Cond::Lo, deopt_lbl);
-                                a.ldr(SCR3, SCR1, abi.zobj_props_ptr_off);
-                                a.ldrb_slot(SCR4, SCR3, prop_slot as u32, SCR5);
-                                a.cmp_w_imm(SCR4, abi.tag_long as u16);
-                                a.b_cond(Cond::Ne, deopt_lbl);
-                                a.ldr_slot_payload(SCR0, SCR3, prop_slot as u32, SCR5);
-                            }
+                            a.ldr_w(SCR3, SCR1, abi.zobj_props_borrow_off);
+                            a.cbnz_w(SCR3, deopt_lbl);
+                            emit_load_zobj_long_prop(
+                                &mut a, abi, SCR1, prop_slot, SCR0, SCR3, SCR4, deopt_lbl,
+                            );
                             a.b(call_done);
                         }
                         PicArm::InlineConstReturn { ce_id, value } => {
@@ -2810,8 +2748,8 @@ fn compile_obj_method_array_int(
     a.mov_imm64(SCR1, BLOCKED as u64);
     a.tst_w(SCR0, SCR1);
     a.b_cond(Cond::Ne, deopt_lbl);
-    a.ldr(SCR0, ARG2, abi.zobj_props_borrow_off);
-    a.cbnz(SCR0, deopt_lbl);
+    a.ldr_w(SCR0, ARG2, abi.zobj_props_borrow_off);
+    a.cbnz_w(SCR0, deopt_lbl);
 
     let ip_labels: Vec<Label> = (0..ops.len()).map(|_| a.label()).collect();
     let mut ip = 0usize;
@@ -2855,8 +2793,8 @@ fn compile_obj_method_array_int(
                 a.mov_imm64(SCR4, BLOCKED as u64);
                 a.tst_w(SCR3, SCR4);
                 a.b_cond(Cond::Ne, deopt_lbl);
-                a.ldr(SCR3, SCR2, abi.zobj_props_borrow_off);
-                a.cbnz(SCR3, deopt_lbl);
+                a.ldr_w(SCR3, SCR2, abi.zobj_props_borrow_off);
+                a.cbnz_w(SCR3, deopt_lbl);
                 store(&mut a, row_ptr_loc, SCR2);
                 if let Operand::Cv(key_cv) = op.result {
                     store(&mut a, cv_locs[&key_cv], SCR0);
@@ -3086,43 +3024,14 @@ fn emit_load_zobj_long_prop(
     tmp2: Reg,
     deopt: Label,
 ) {
-    if slot < 4 {
-        let heap_lbl = a.label();
-        let done_lbl = a.label();
-        a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
-        a.cmp_w_imm(tmp1, 5);
-        a.b_cond(Cond::Eq, heap_lbl);
-        a.cmp_w_imm(tmp1, (slot + 1) as u16);
-        a.b_cond(Cond::Lo, deopt);
-        let off = abi.zobj_props_inline_off + (slot as u32) * 16;
-        a.ldrb(tmp2, obj_reg, off);
-        a.cmp_w_imm(tmp2, abi.tag_long as u16);
-        a.b_cond(Cond::Ne, deopt);
-        a.ldr(dst_reg, obj_reg, off + 8);
-        a.b(done_lbl);
-        a.bind(heap_lbl);
-        a.ldr(tmp1, obj_reg, abi.zobj_props_len_off);
-        a.cmp_imm(tmp1, (slot + 1) as u16);
-        a.b_cond(Cond::Lo, deopt);
-        a.ldr(tmp1, obj_reg, abi.zobj_props_ptr_off);
-        a.ldrb_slot(tmp2, tmp1, slot as u32, dst_reg);
-        a.cmp_w_imm(tmp2, abi.tag_long as u16);
-        a.b_cond(Cond::Ne, deopt);
-        a.ldr_slot_payload(dst_reg, tmp1, slot as u32, tmp2);
-        a.bind(done_lbl);
-    } else {
-        a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
-        a.cmp_w_imm(tmp1, 5);
-        a.b_cond(Cond::Ne, deopt);
-        a.ldr(tmp1, obj_reg, abi.zobj_props_len_off);
-        a.cmp_imm(tmp1, (slot + 1) as u16);
-        a.b_cond(Cond::Lo, deopt);
-        a.ldr(tmp1, obj_reg, abi.zobj_props_ptr_off);
-        a.ldrb_slot(tmp2, tmp1, slot as u32, dst_reg);
-        a.cmp_w_imm(tmp2, abi.tag_long as u16);
-        a.b_cond(Cond::Ne, deopt);
-        a.ldr_slot_payload(dst_reg, tmp1, slot as u32, tmp2);
-    }
+    a.ldr_w(tmp1, obj_reg, abi.zobj_props_len_off);
+    a.cmp_u32(tmp1, slot as u32, tmp2);
+    a.b_cond(Cond::Ls, deopt);
+    a.add_imm(tmp1, obj_reg, abi.zobj_props_tail_off as u16);
+    a.ldrb_slot(tmp2, tmp1, slot as u32, dst_reg);
+    a.cmp_w_imm(tmp2, abi.tag_long as u16);
+    a.b_cond(Cond::Ne, deopt);
+    a.ldr_slot_payload(dst_reg, tmp1, slot as u32, tmp2);
 }
 
 /// Classify a zero-argument leaf method (`return $this->prop;` or `return <int>;`)

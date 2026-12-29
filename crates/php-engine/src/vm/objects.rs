@@ -3568,7 +3568,6 @@ impl Vm<'_> {
         if !ce.defaults_ready.get() {
             self.init_class_defaults(ce);
         }
-        let props = crate::object::ObjectProps::from_defaults(ce);
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
             && ce.builtin.is_some_and(|handlers| {
@@ -3586,13 +3585,11 @@ impl Vm<'_> {
                 parent = class.parent.clone();
             }
         }
-        let extra = match create {
+        let o = ZObj::from_defaults_with(ce.clone(), || match create {
             Some(create) => create(self, ce),
             None => Extra::None,
-        };
-        let has_native_extra = !matches!(extra, Extra::None);
-        let o = ZObj::new_owned(ce.clone(), props, extra);
-        if has_native_extra {
+        });
+        if !matches!(*o.extra.borrow(), Extra::None) {
             let native_dtor = ce.builtin.is_some_and(|handlers| {
                 self.extension_registry()
                     .class_definition(handlers.name.as_bytes())
@@ -3721,8 +3718,7 @@ impl Vm<'_> {
         // the native state is not cloneable (a `CurlHandle` duphandles)
         #[cfg(feature = "ext-curl")]
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
-            let props = crate::object::ObjectProps::from_slice(&o.props.borrow());
-            let n = ZObj::new_owned(ce.clone(), props, e);
+            let n = ZObj::from_slice_owned(ce.clone(), o.props.borrow(), e);
             n.clone_slot_flags_from(o);
             if o.flags() & crate::object::oflags::HAS_UNSET_PROP != 0 {
                 n.set_flag(crate::object::oflags::HAS_UNSET_PROP);

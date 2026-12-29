@@ -459,8 +459,6 @@ pub(super) fn emit_cached_property_read(
     use crate::jit::abi::{PROPERTY_READ_LINES, PropertyReadSite};
     const { assert!(PROPERTY_READ_LINES.is_power_of_two() && size_of::<[usize; 2]>() == 16) };
     let miss = a.label();
-    let heap = a.label();
-    let bounds = a.label();
     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
     a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
     a.b_cond(Cond::Ne, miss);
@@ -484,19 +482,12 @@ pub(super) fn emit_cached_property_read(
     a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
     a.tst_w(MJ_SCR1, MJ_SCR2);
     a.b_cond(Cond::Ne, miss);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
-    a.cbnz(MJ_SCR1, miss);
-    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
-    a.cmp_w_imm(MJ_SCR1, 5);
-    a.b_cond(Cond::Eq, heap);
-    a.add_imm(MJ_SCR5, MJ_SCR0, abi.zobj_props_inline_off as u16);
-    a.b(bounds);
-    a.bind(heap);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
-    a.ldr(MJ_SCR5, MJ_SCR0, abi.zobj_props_ptr_off);
-    a.bind(bounds);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
+    a.cbnz_w(MJ_SCR1, miss);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
     a.cmp(MJ_SCR3, MJ_SCR1);
     a.b_cond(Cond::Hs, miss);
+    a.add_imm(MJ_SCR5, MJ_SCR0, abi.zobj_props_tail_off as u16);
     a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
     a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR4);
     a.uxtb(MJ_SCR3, RET0);
@@ -528,20 +519,12 @@ pub(super) fn emit_resolve_cv_obj_props(
     a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
     a.tst_w(MJ_SCR1, MJ_SCR2);
     a.b_cond(Cond::Ne, slow);
-    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
-    a.cbnz(MJ_SCR1, slow);
-    a.str(MJ_SCR0, SP, OFF_CV_OBJ);
-    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
-    let lbl_heap = a.label();
-    let lbl_done = a.label();
-    a.cmp_w_imm(MJ_SCR1, 5);
-    a.b_cond(Cond::Eq, lbl_heap);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
+    a.cbnz_w(MJ_SCR1, slow);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
     a.cbz_w(MJ_SCR1, slow);
-    a.add_imm(MJ_SCR2, MJ_SCR0, abi.zobj_props_inline_off as u16);
-    a.b(lbl_done);
-    a.bind(lbl_heap);
-    a.ldr(MJ_SCR2, MJ_SCR0, abi.zobj_props_ptr_off);
-    a.bind(lbl_done);
+    a.str(MJ_SCR0, SP, OFF_CV_OBJ);
+    a.add_imm(MJ_SCR2, MJ_SCR0, abi.zobj_props_tail_off as u16);
     a.str(MJ_SCR2, SP, OFF_CV_PROPS);
 }
 

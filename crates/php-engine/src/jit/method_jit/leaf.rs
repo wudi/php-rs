@@ -466,19 +466,11 @@ pub(super) fn emit_property_base(a: &mut Assembler, abi: &ZvalAbi, slow_init: La
     a.mov_imm64(MJ_SCR3, BLOCKED_OBJ_FLAGS as u64);
     a.tst_w(MJ_SCR2, MJ_SCR3);
     a.b_cond(Cond::Ne, slow_init);
-    a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_props_borrow_off);
-    a.cbnz(MJ_SCR2, slow_init);
-    a.ldrb(MJ_SCR2, MJ_SCR1, abi.zobj_props_tag_off);
-    let lbl_heap = a.label();
-    let lbl_got_props = a.label();
-    a.cmp_w_imm(MJ_SCR2, 5);
-    a.b_cond(Cond::Eq, lbl_heap);
+    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_props_borrow_off);
+    a.cbnz_w(MJ_SCR2, slow_init);
+    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_props_len_off);
     a.cbz_w(MJ_SCR2, slow_init);
-    a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_inline_off as u16);
-    a.b(lbl_got_props);
-    a.bind(lbl_heap);
-    a.ldr(MJ_SCR1, MJ_SCR1, abi.zobj_props_ptr_off);
-    a.bind(lbl_got_props);
+    a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_tail_off as u16);
 }
 
 /// The destination is already guarded by the caller. A miss in an argument

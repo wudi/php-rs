@@ -748,11 +748,7 @@ impl Vm<'_> {
             pending_throw: None,
             closure: f.closure.clone(),
         };
-        let o = ZObj::new_owned(
-            ce,
-            crate::object::ObjectProps::empty(),
-            Extra::Generator(Box::new(data)),
-        );
+        let o = ZObj::new_empty(ce, Extra::Generator(Box::new(data)));
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.cold_mut().generator = Some(o.downgrade());
         with_gen(&o, |g| g.frame = Some(f));
