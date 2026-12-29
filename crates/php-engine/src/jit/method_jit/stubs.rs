@@ -2,11 +2,11 @@
 //! Lookup borrows the caller's outgoing packet. Cleanup reuses the method
 //! frame and returns directly to the original native caller.
 
-use super::OutsideMask;
 use super::{
-    FE_ITER_STRIDE, FRAME_RAW_END, InMask, OFF_CALL_TARGET, OFF_CALLEE_ENTRY, OFF_CALLEE_THIS,
+    FE_ITER_STRIDE, FRAME_RAW_END, OFF_CALL_TARGET, OFF_CALLEE_ENTRY, OFF_CALLEE_THIS,
     OFF_FE_ITERS, OFF_SAVED_SP, emit_store_undef,
 };
+use super::{InMask, OutsideMask, type_guards::TagBranch};
 use crate::class::ClassEntryData;
 use crate::jit::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_arr_is_nonempty,
@@ -311,17 +311,38 @@ fn emit_short_cleanup(
     a.cbnz(RET0, failed);
     a.b(score);
 
-    for remaining in (1..steps.len()).rev() {
-        a.bind(steps[remaining]);
+    // Keep the scalar stores contiguous. An owning tag branches to its
+    // release code with the tag still live, then rejoins the same store.
+    let mut owners = [score; SHORT_SLOTS as usize + 1];
+    let mut stores = [score; SHORT_SLOTS as usize + 1];
+    for remaining in 1..steps.len() {
         let offset = (u32::from(SHORT_SLOTS) - remaining as u32) * 16;
-        emit_cleanup_slot(
+        owners[remaining] = a.label();
+        stores[remaining] = a.label();
+        a.bind(owners[remaining]);
+        emit_cleanup_owner(
             a,
             abi,
             offset,
             release,
             steps[remaining - 1],
             slow[remaining],
+            stores[remaining],
         );
+        a.b(stores[remaining]);
+    }
+    for remaining in (1..steps.len()).rev() {
+        a.bind(steps[remaining]);
+        let offset = (u32::from(SHORT_SLOTS) - remaining as u32) * 16;
+        emit_cleanup_guard(
+            a,
+            abi,
+            offset,
+            steps[remaining - 1],
+            OutsideMask(owners[remaining]),
+        );
+        a.bind(stores[remaining]);
+        emit_cleanup_store(a, abi, offset);
     }
     steps
 }
@@ -345,6 +366,39 @@ thread_local! {
     static SCALAR_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn emit_cleanup_guard(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    offset: u32,
+    next: Label,
+    branch: TagBranch,
+) {
+    #[cfg(feature = "jit-profile")]
+    let tag = a.byte_offset();
+    a.ldrb(MJ_SCR0, MJ_THIS, offset);
+    let start = abi.scalar_tag_mask.trailing_zeros();
+    let width = abi.scalar_tag_mask.count_ones();
+    if start == u32::from(abi.tag_undef)
+        && start + width == 32 - abi.scalar_tag_mask.leading_zeros()
+    {
+        // One subtraction tests Undef and biases the unsigned range check.
+        // Underflow takes the owner edge with the original string tag.
+        a.subs_imm(MJ_SCR1, MJ_SCR0, start as u16);
+        a.b_cond(Cond::Eq, next);
+        a.cmp_w_imm(MJ_SCR1, width as u16);
+        match branch {
+            InMask(store) => a.b_cond(Cond::Lo, store),
+            OutsideMask(owner) => a.b_cond(Cond::Hs, owner),
+        }
+    } else {
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+        a.b_cond(Cond::Eq, next);
+        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, branch);
+    }
+    #[cfg(feature = "jit-profile")]
+    a.span(tag, "guard");
+}
+
 fn emit_cleanup_slot(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -353,44 +407,46 @@ fn emit_cleanup_slot(
     lbl_next: Label,
     lbl_c_cleanup: Label,
 ) {
-    let lbl_write_undef = a.label();
+    let store = a.label();
+    emit_cleanup_guard(a, abi, offset, lbl_next, InMask(store));
+    emit_cleanup_owner(
+        a,
+        abi,
+        offset,
+        lbl_stub_drop,
+        lbl_next,
+        lbl_c_cleanup,
+        store,
+    );
+    a.bind(store);
+    emit_cleanup_store(a, abi, offset);
+}
+
+fn emit_cleanup_store(a: &mut Assembler, abi: &ZvalAbi, offset: u32) {
     #[cfg(feature = "jit-profile")]
-    let tag = a.byte_offset();
-    a.ldrb(MJ_SCR0, MJ_THIS, offset);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, lbl_next);
+    let start = a.byte_offset();
+    a.store_constant_pair(MJ_THIS, offset, abi.raw_undef);
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "store");
+}
+
+fn emit_cleanup_owner(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    offset: u32,
+    lbl_stub_drop: Label,
+    lbl_next: Label,
+    lbl_c_cleanup: Label,
+    lbl_write_undef: Label,
+) {
     // Shared strings and arrays need the same decrement. An object
     // can join them only if the collector already knows about it.
     let counted = a.label();
     let not_string = a.label();
     let final_owner = a.label();
-    // When the probed scalar range starts at Undef, reuse its flags
-    // to distinguish strings from the remaining non-string tags.
-    let scalar_start = abi.scalar_tag_mask.trailing_zeros();
-    let scalar_end = 32 - abi.scalar_tag_mask.leading_zeros();
-    if scalar_start == u32::from(abi.str_tag_limit)
-        && scalar_start == u32::from(abi.tag_undef)
-        && scalar_end - scalar_start == abi.scalar_tag_mask.count_ones()
-    {
-        let string = a.label();
-        a.b_cond(Cond::Lo, string);
-        a.cmp_w_imm(MJ_SCR0, scalar_end as u16);
-        a.b_cond(Cond::Lo, lbl_write_undef);
-        a.b(not_string);
-        a.bind(string);
-    } else {
-        a.branch_tag(
-            MJ_SCR0,
-            abi.scalar_tag_mask,
-            MJ_SCR1,
-            InMask(lbl_write_undef),
-        );
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        a.b_cond(Cond::Hs, not_string);
-    }
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, not_string);
     a.tbnz(MJ_SCR0, 2, lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(tag, "guard");
     a.bind(counted);
     #[cfg(feature = "jit-profile")]
     let release = a.byte_offset();
@@ -428,13 +484,6 @@ fn emit_cleanup_slot(
     a.bind(drop);
     a.ldp_slot(ARG0, ARG1, MJ_THIS, offset / 16, MJ_SCR3);
     a.bl(lbl_stub_drop);
-
-    a.bind(lbl_write_undef);
-    #[cfg(feature = "jit-profile")]
-    let store = a.byte_offset();
-    a.store_constant_pair(MJ_THIS, offset, abi.raw_undef);
-    #[cfg(feature = "jit-profile")]
-    a.span(store, "store");
 }
 
 /// Reset frameless slots in order. Leave any suffix requiring GC or

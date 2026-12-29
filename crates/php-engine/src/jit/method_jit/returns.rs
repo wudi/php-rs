@@ -2,6 +2,7 @@
 //! stubs still release that prefix in order and handle all destructor exits.
 
 use super::{Assembler, EmitMode, Label, MethodStubs, Op, OpArray, Opcode, Operand};
+use smallvec::SmallVec;
 
 pub(super) fn fused_verify(ops: &[Op], ip: usize) -> bool {
     let verify = &ops[ip];
@@ -17,7 +18,11 @@ pub(super) fn fused_verify(ops: &[Op], ip: usize) -> bool {
 /// if some other instruction uses that slot. An interpreted verification
 /// either proceeds straight to RETURN or throws, so a framed method with
 /// exception handlers must retain the ordinary cleanup on resumption.
-fn temporary_slots(ops: &[Op], frameless: bool) -> u128 {
+fn scan_slots(
+    ops: &[Op],
+    frameless: bool,
+    mut at_return: impl FnMut(usize, Operand, u128),
+) -> u128 {
     let mut slots = 0;
     let mut ip = 0;
     while ip < ops.len() {
@@ -46,19 +51,39 @@ fn temporary_slots(ops: &[Op], frameless: bool) -> u128 {
             op.result
         };
         for operand in [op.op1, op.op2, result] {
-            if let Operand::Tmp(slot) = operand {
+            if let Operand::Tmp(slot) | Operand::Cv(slot) = operand {
                 slots |= 1u128 << slot;
             }
+        }
+        if op.code == Opcode::Return {
+            at_return(ip, op.op1, slots);
+        } else if fused && op.code == Opcode::VerifyReturnType {
+            at_return(ip + 1, op.op1, slots);
         }
         ip += 1 + usize::from(fused);
     }
     slots
 }
 
+/// Before the first backedge target, no later instruction could have run.
+/// Include both inputs (some instructions mutate them), and every argument
+/// already installed by the caller. A native side exit never re-enters this
+/// activation. Once RESET is reachable the common exit owns the iterators.
+fn prefix_limit(ops: &[Op]) -> usize {
+    ops.iter()
+        .enumerate()
+        .filter_map(|(ip, op)| {
+            let target = super::jump_target(op)?;
+            (op.code == Opcode::FeResetR || target < ip).then_some(ip.min(target))
+        })
+        .min()
+        .unwrap_or(ops.len())
+}
+
 struct Cleanup {
     slots: u32,
     locals: u32,
-    temps: u128,
+    touched: u128,
 }
 
 impl Cleanup {
@@ -66,8 +91,8 @@ impl Cleanup {
         // A TMP is always moved and cleared. A CV may still own a value
         // after a clone, including on the reference return bridge.
         let mut remaining = match source {
-            Operand::Tmp(i) => self.temps & !(1u128 << i),
-            _ => self.temps,
+            Operand::Tmp(i) => self.touched & !(1u128 << i),
+            _ => self.touched,
         };
         // RETURN.jmp excludes the suffix that can only run on later paths.
         // A nonempty suffix also keeps the shift below the mask width.
@@ -82,26 +107,48 @@ pub(super) struct ReturnExits {
     full: Label,
     framed: bool,
     cleanup: Option<Cleanup>,
+    prefixes: SmallVec<[(usize, u32); 4]>,
     shorter: Vec<(u32, Label)>,
 }
 
 impl ReturnExits {
-    pub(super) fn new(a: &mut Assembler, mode: EmitMode, oa: &OpArray) -> Self {
+    pub(super) fn new(a: &mut Assembler, mode: EmitMode, oa: &OpArray, params: u32) -> Self {
         // Framed returns pass a suffix count to the VM. Frameless returns
         // branch to a cleanup stub and share a full exit for active iterators.
         let eligible = match mode {
             EmitMode::Framed => oa.try_catch.is_empty() && !oa.is_generator,
             EmitMode::Frameless { num_fe_iters, .. } => num_fe_iters == 0,
         };
-        let cleanup = (eligible && oa.num_slots <= u128::BITS).then(|| Cleanup {
-            slots: oa.num_slots,
-            locals: oa.vars.len() as u32,
-            temps: temporary_slots(&oa.ops, mode.is_frameless()),
-        });
+        let mut prefixes = SmallVec::new();
+        let cleanup = (oa.num_slots <= u128::BITS && (eligible || mode.is_frameless()))
+            .then(|| {
+                let limit = if mode.is_frameless() {
+                    prefix_limit(&oa.ops)
+                } else {
+                    0
+                };
+                let touched = scan_slots(&oa.ops, mode.is_frameless(), |ip, source, touched| {
+                    if ip < limit {
+                        let plan = Cleanup {
+                            slots: oa.num_slots,
+                            locals: params,
+                            touched,
+                        };
+                        prefixes.push((ip, plan.prefix(source, 0)));
+                    }
+                });
+                Cleanup {
+                    slots: oa.num_slots,
+                    locals: oa.vars.len() as u32,
+                    touched,
+                }
+            })
+            .filter(|_| eligible);
         Self {
             full: a.label(),
             framed: !mode.is_frameless(),
             cleanup,
+            prefixes,
             shorter: Vec::new(),
         }
     }
@@ -110,8 +157,10 @@ impl ReturnExits {
         &mut self,
         a: &mut Assembler,
         source: Operand,
-        ret: &Op,
+        ops: &[Op],
+        ip: usize,
     ) -> (Label, Option<u32>) {
+        let ret = &ops[ip];
         if self.framed {
             let tail = self
                 .cleanup
@@ -119,15 +168,28 @@ impl ReturnExits {
                 .map_or(ret.jmp, |plan| plan.slots - plan.prefix(source, ret.jmp));
             return (self.full, (tail != 0).then_some(tail));
         }
-        let Some(cleanup) = &self.cleanup else {
-            return (self.full, None);
+        let early = self
+            .prefixes
+            .binary_search_by_key(&ip, |&(ip, _)| ip)
+            .ok()
+            .map(|i| self.prefixes[i].1);
+        let count = match (&self.cleanup, early) {
+            (Some(plan), early) => {
+                let count = early.unwrap_or_else(|| plan.prefix(source, ret.jmp));
+                if count == plan.prefix(Operand::Unused, 0) {
+                    return (self.full, None);
+                }
+                count
+            }
+            (None, Some(count)) => count,
+            (None, None) => return (self.full, None),
         };
-        let count = cleanup.prefix(source, ret.jmp);
-        if count == cleanup.prefix(Operand::Unused, 0) {
-            return (self.full, None);
-        }
         if let Some(&(_, label)) = self.shorter.iter().find(|&&(n, _)| n == count) {
             return (label, None);
+        }
+        // Bound the per-method tail calls even in a large switch.
+        if self.shorter.len() >= 8 {
+            return (self.full, None);
         }
         let label = a.label();
         self.shorter.push((count, label));
@@ -165,6 +227,10 @@ mod tests {
     use super::*;
     use Operand::{Cv, Tmp, Unused};
 
+    fn touched_slots(ops: &[Op], frameless: bool) -> u128 {
+        scan_slots(ops, frameless, |_, _, _| {})
+    }
+
     #[test]
     fn fused_returns_keep_reused_slots_and_cv_owners() {
         let mut ops = vec![
@@ -174,7 +240,7 @@ mod tests {
         let plan = |ops: &[Op]| Cleanup {
             slots: 4,
             locals: 2,
-            temps: temporary_slots(ops, true),
+            touched: touched_slots(ops, true),
         };
         assert_eq!(plan(&ops).prefix(Tmp(2), 0), 2);
         assert_eq!(plan(&ops).prefix(Cv(1), 0), 3);
@@ -195,7 +261,7 @@ mod tests {
         let plan = Cleanup {
             slots: 4,
             locals: 1,
-            temps: temporary_slots(&ops, true),
+            touched: touched_slots(&ops, true),
         };
         assert_eq!(plan.prefix(Unused, 0), 2);
         assert_eq!(plan.prefix(Tmp(1), 0), 1);
@@ -211,10 +277,126 @@ mod tests {
         ];
         ops[0].ext = super::super::FUSE_NEXT_BRANCH;
         ops[1].jmp = 3;
-        assert_eq!(temporary_slots(&ops, true), 0);
-        assert_eq!(temporary_slots(&ops, false), 1 << 5);
+        assert_eq!(touched_slots(&ops, true), 3);
+        assert_eq!(touched_slots(&ops, false), 3 | (1 << 5));
         ops[0].op1 = Tmp(5);
-        assert_eq!(temporary_slots(&ops, true), 1 << 5);
+        assert_eq!(touched_slots(&ops, true), 3 | (1 << 5));
+    }
+
+    #[test]
+    fn early_prefix_includes_arguments_but_excludes_later_locals_and_moved_results() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function early($stop, $owner, $unused = null): int {
+                if ($stop) return $stop + 1;
+                $a=$b=$c=$d=$e=$f=$g=$h=$owner;
+                foreach ($a as $v) { if ($v) return 1; }
+                return 0;
+            }
+        "#
+            ),
+            0
+        );
+        let func = vm.find_function(b"early").unwrap();
+        let oa = func.op_array().unwrap();
+        assert!(oa.num_slots > 8);
+        let mode = EmitMode::Frameless {
+            meta_ptr: 0,
+            num_slots: oa.num_slots,
+            num_fe_iters: 1,
+        };
+        let exits = ReturnExits::new(&mut Assembler::new(), mode, oa, 3);
+        let first = oa
+            .ops
+            .iter()
+            .position(|op| op.code == Opcode::Return)
+            .unwrap();
+        assert_eq!(exits.prefixes.as_slice(), [(first, 3)]);
+        let method = super::super::compile_frameless_method(&vm, &func, oa, None, None).unwrap();
+        let mut slots = crate::kernel::vec::KernelVec::frame_slots_on_stack(oa.num_slots as usize);
+        use crate::zval::Zval;
+        for owner in [
+            Zval::Null,
+            Zval::Double(0.5),
+            Zval::str("text"),
+            Zval::new_arr(),
+        ] {
+            slots[0] = Zval::Long(2);
+            slots[1] = owner;
+            slots[2] = Zval::Bool(true);
+            let mut out = Zval::Undef;
+            // SAFETY: the method and VM stack reservation are live, with
+            // three positional arguments and a disjoint return slot.
+            let exit = unsafe {
+                (method.entry)(
+                    &mut vm,
+                    slots.as_mut_ptr(),
+                    std::ptr::null(),
+                    1024,
+                    crate::jit::abi::pack_frameless_call(0, 3, false, None),
+                    &mut out,
+                )
+            };
+            assert_eq!(exit.next_ip_or_status, super::super::METHOD_EXIT_RETURN);
+            assert!(matches!(out, Zval::Long(3)));
+            assert!(slots.iter().all(Zval::is_undef));
+        }
+        let framed = ReturnExits::new(&mut Assembler::new(), EmitMode::Framed, oa, 3);
+        assert!(framed.prefixes.is_empty());
+        assert_eq!(framed.cleanup.unwrap().locals as usize, oa.vars.len());
+    }
+
+    #[test]
+    fn a_backedge_can_carry_an_owner_to_an_earlier_return() {
+        let mut ops = [
+            Op::new(Opcode::Recv, Unused, Unused, Cv(0), 1),
+            Op::new(Opcode::JmpZ, Cv(0), Unused, Unused, 2),
+            Op::new(Opcode::Return, Cv(0), Unused, Unused, 2),
+            Op::new(Opcode::Assign, Cv(7), Cv(0), Unused, 3),
+            Op::new(Opcode::Jmp, Unused, Unused, Unused, 4),
+        ];
+        ops[1].jmp = 3;
+        ops[4].jmp = 1;
+        assert_eq!(prefix_limit(&ops), 1);
+        assert_eq!(touched_slots(&ops, true), 1 | (1 << 7));
+    }
+
+    #[test]
+    fn short_early_returns_release_owners_in_order_and_propagate_destructor_exceptions() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Ticket {
+                function __construct(public $id) {}
+                function __destruct() {
+                    echo $this->id;
+                    if ($this->id === 'b') throw new Exception('!');
+                }
+            }
+            function retireEarly($n, $first, $second, $last = null): int {
+                if ($n) return $n + 1;
+                $a=$b=$c=$d=$e=$f=$g=$h=$first;
+                return 0;
+            }
+            for ($i=0; $i<180; ++$i) $r=retireEarly(1, true, 1.5, null);
+            echo $r;
+            try { retireEarly(2, new Ticket('a'), [new Ticket('b')], new Ticket('c')); }
+            catch (Exception $e) { echo $e->getMessage(); }
+            echo retireEarly(3, 'text', [42]), retireEarly(0, 1, 2);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"2abc!40");
+        let oa = vm.functions[b"retireearly".as_slice()].op_array().unwrap();
+        assert!(oa.num_slots > 8);
+        assert_ne!(oa.jit().frameless_entry.get(), 0);
     }
 
     #[test]
@@ -222,7 +404,7 @@ mod tests {
         let cleanup = Cleanup {
             slots: 128,
             locals: 2,
-            temps: (1 << 127) | (1 << 7),
+            touched: (1 << 127) | (1 << 7),
         };
         assert_eq!(cleanup.prefix(Tmp(7), 0), 128);
         assert_eq!(cleanup.prefix(Tmp(127), 0), 8);

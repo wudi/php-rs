@@ -102,6 +102,27 @@ fn emit_query(
     let miss = a.label();
     let abi = ZvalAbi::get();
     emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, miss);
+    // Adjacent locals already have the slice layout used by the query.
+    // No SEND consumes a CV, and the result cannot overlap the borrow.
+    if func.flags & acc::FAST_STRING_QUERY != 0
+        && let Some(start) = contiguous_inputs(args, dst)
+    {
+        let query = match args.len() {
+            1 => contiguous_query::<1> as *const (),
+            2 => contiguous_query::<2> as *const (),
+            3 => contiguous_query::<3> as *const (),
+            4 => contiguous_query::<4> as *const (),
+            _ => unreachable!(),
+        };
+        a.mov(ARG0, MJ_VM);
+        a.mov_imm64(ARG1, tables.pin(func.clone()) as u64);
+        a.slot_addr(ARG2, MJ_SLOTS, start);
+        a.slot_addr(ARG3, MJ_SLOTS, dst);
+        a.call_abs(CALL_TMP, query as usize);
+        a.cbnz(RET0, done);
+        a.bind(miss);
+        return;
+    }
     // Four scratch values fit in the eight unused outgoing pointer slots.
     // Even when an input TMP aliases the result, a miss leaves it intact.
     const { assert!(OFF_ARG_PTRS + 4 * 16 <= super::OFF_CALLEE_THIS) };
@@ -136,6 +157,41 @@ fn emit_query(
     a.call_abs(CALL_TMP, helper as usize);
     a.cbnz(RET0, done);
     a.bind(miss);
+}
+
+fn contiguous_inputs(args: &[VirtualArg], dst: u32) -> Option<u32> {
+    let VirtualArg::Op(Operand::Cv(start)) = *args.first()? else {
+        return None;
+    };
+    args.iter()
+        .enumerate()
+        .all(|(i, arg)| {
+            let slot = start + i as u32;
+            slot != dst && *arg == VirtualArg::Op(Operand::Cv(slot))
+        })
+        .then_some(start)
+}
+
+extern "C" fn contiguous_query<const N: usize>(
+    vm: &Vm<'_>,
+    func: &FuncRef,
+    inputs: &[Zval; N],
+    out: &mut MaybeUninit<Zval>,
+) -> usize {
+    if !leaf_context_available(vm)
+        || !inputs
+            .iter()
+            .all(|v| matches!(v, Zval::Str(_) | Zval::Long(_) | Zval::Null))
+    {
+        return 0;
+    }
+    let Some(value) = crate::builtins::string::fast_string_query(func.name.as_bytes(), inputs)
+    else {
+        return 0;
+    };
+    #[cfg(test)]
+    CONTIGUOUS_HITS.set(CONTIGUOUS_HITS.get() + 1);
+    publish(value, out)
 }
 
 extern "C" fn string_query<const N: usize>(
@@ -385,6 +441,7 @@ fn literal_method_replacements_guard_receivers_and_replay_callbacks_once() {
 
 #[cfg(test)]
 thread_local! {
+    static CONTIGUOUS_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STRING_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PAIR_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -413,4 +470,40 @@ fn scalar_queries_and_array_overlays_preserve_inputs_and_fallbacks() {
     assert_eq!(vm.take_output(), b"a-de,1,2,ab-de,caught");
     assert!(STRING_HITS.get() > 100);
     assert!(PAIR_HITS.get() > 100);
+}
+
+#[test]
+fn adjacent_query_inputs_are_borrowed_in_both_tiers_and_misses_replay_once() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let before = CONTIGUOUS_HITS.get();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        function directPart($s, $n) { return parse_url($s, $n); }
+        function framedPart($s, $n) { static $calls=0; ++$calls; return parse_url($s, $n); }
+        for ($i=0; $i<180; ++$i) {
+            $a=directPart('https://example.org/ab', 5);
+            $b=framedPart('https://example.org/x', 1);
+        }
+        echo $a, $b, directPart('/z','5');
+        try { framedPart('x', 42); } catch (ValueError $e) { echo '!'; }
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"/abexample.org/z!");
+    assert!(
+        CONTIGUOUS_HITS.get() - before > 180,
+        "hits {}",
+        CONTIGUOUS_HITS.get() - before
+    );
+    let jit = |name: &[u8]| vm.functions[name].op_array().unwrap().jit();
+    assert_ne!(jit(b"directpart").frameless_entry.get(), 0);
+    assert_eq!(jit(b"framedpart").frameless_entry.get(), 0);
+    let cv = |i| VirtualArg::Op(Operand::Cv(i));
+    assert_eq!(contiguous_inputs(&[cv(2), cv(3)], 3), None);
+    assert_eq!(contiguous_inputs(&[cv(1), cv(1)], 2), None);
+    assert_eq!(contiguous_inputs(&[cv(2), cv(1)], 3), None);
 }

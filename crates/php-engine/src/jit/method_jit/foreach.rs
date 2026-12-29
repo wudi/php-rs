@@ -138,6 +138,24 @@ pub(super) struct ResetFetch {
     pub(super) pair: bool,
 }
 
+/// An exhausted singleton has no VM cursor. Check for a colliding ID
+/// only when the frame has allocated cold state for an enclosing loop.
+#[inline(always)]
+fn iterator_absent(frame: &crate::vm::Frame, iter: u32) -> bool {
+    frame
+        .cold
+        .as_deref()
+        .is_none_or(|cold| !cold.iters.iter().any(|(id, _)| *id == iter))
+}
+
+/// Unwinding enumerates VM iterators for collectable values. Only a
+/// scalar row can be retired like a string without running PHP.
+#[inline(always)]
+pub(super) fn singleton_value(value: &Zval) -> bool {
+    crate::vm::execute::slot_is_safe_overwrite(value)
+        || matches!(value, Zval::Arr(row) if row.has_only_scalars())
+}
+
 /// FirstFetch has already validated that these destinations and the
 /// iterator are distinct. The key assignment still runs after FETCH.
 pub(super) struct Singleton {
@@ -158,20 +176,20 @@ impl Singleton {
         Some(Self { dst, key })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn ready(&self, frame: &crate::vm::Frame, iter: u32) -> bool {
         use crate::vm::execute::slot_is_safe_overwrite;
         frame.slots[iter as usize].is_undef()
-            && slot_is_safe_overwrite(&frame.slots[self.dst as usize])
+            && singleton_value(&frame.slots[self.dst as usize])
             && self
                 .key
                 .is_none_or(|k| slot_is_safe_overwrite(&frame.slots[k as usize]))
-            && !frame.iters().iter().any(|(id, _)| *id == iter)
+            && iterator_absent(frame, iter)
     }
 
     /// No iterator means EOF to the VM on redispatch. Keep the snapshot
     /// in the loop TMP for COW and refcounts until either tier runs FREE.
-    #[inline]
+    #[inline(always)]
     pub(super) fn install(
         &self,
         frame: &mut crate::vm::Frame,
@@ -181,8 +199,15 @@ impl Singleton {
         view: &mut MaybeUninit<FramedCursor>,
     ) {
         let slots = &mut frame.slots;
-        slots[iter as usize] = snapshot;
-        crate::jit::abi::overwrite_scalar_slot(&mut slots[self.dst as usize], fetched);
+        // ready proved the iterator TMP was Undef and no PHP ran since.
+        debug_assert!(slots[iter as usize].is_undef());
+        std::mem::forget(std::mem::replace(&mut slots[iter as usize], snapshot));
+        let dst = &mut slots[self.dst as usize];
+        if matches!(dst, Zval::Arr(_)) {
+            *dst = fetched;
+        } else {
+            crate::jit::abi::overwrite_scalar_slot(dst, fetched);
+        }
         if let Some(k) = self.key {
             crate::jit::abi::overwrite_scalar_slot(&mut slots[k as usize], Zval::Long(0));
             #[cfg(test)]
@@ -220,10 +245,7 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
         // SAFETY: this is the only packed slot in a live snapshot. Its
         // storage stays pinned through the move to the iterator TMP.
         && let Some(value) = unsafe { &*data.cast::<crate::array_storage::ArraySlot<Zval>>() }.live_value()
-        // Unwinding enumerates VM iterators to release collectable values.
-        // Retain that path for references and possible destructors.
-        && (crate::vm::execute::slot_is_safe_overwrite(value)
-            || matches!(value, Zval::Arr(row) if row.has_only_scalars()))
+        && singleton_value(value)
         && !state.jit_has_pending_events()
         && !state.timer.armed()
         && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
@@ -282,11 +304,11 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
 }
 
 /// A by-value array cursor normally stores an integer in the loop TMP.
-/// An exhausted singleton owns the array or an elided literal's string.
+/// An exhausted singleton owns the array or the elided literal's owner.
 pub(super) extern "C" fn free_cached(vm: &mut Vm<'_>, fi: usize, iter: u32) -> usize {
     let frame = &mut vm.frames[fi];
     if matches!(frame.slots[iter as usize], Zval::Arr(_) | Zval::Str(_))
-        && !frame.iters().iter().any(|(id, _)| *id == iter)
+        && iterator_absent(frame, iter)
     {
         frame.slots[iter as usize] = Zval::Undef;
         return 1;

@@ -10,12 +10,12 @@ use super::{
 use crate::array::ZArray;
 use crate::jit::abi::jit_init_array;
 
-/// A private literal immediately consumed by RESET needs just the fetched
-/// value and the snapshot's string owner. Preserve all three original entry
-/// points for guard misses and for the loop backedge.
+/// An unobserved singleton needs only its fetched value and snapshot
+/// owner. Keep every original entry for guard misses and other branches.
 struct LiteralLoop {
     value: Operand,
     array: u32,
+    forwarded: Option<u32>,
     iter: u32,
     fetch: super::foreach::Singleton,
 }
@@ -26,10 +26,31 @@ pub(super) fn emit_literal_loop(
     ip: usize,
     tables: &mut super::PinnedTables,
 ) {
-    let [init, reset, fetch, _, ..] = &control.oa.ops[ip..] else {
+    let ops = &control.oa.ops;
+    let [init, next, ..] = &ops[ip..] else {
         return;
     };
-    let (Operand::Tmp(array), Operand::Tmp(iter)) = (init.result, reset.result) else {
+    // A ternary or coalesce can forward the literal through a second TMP.
+    // Follow only this arm's unconditional forward edge to the common RESET.
+    let mut reset_ip = ip + 1;
+    let mut source = init.result;
+    if next.code == Opcode::QmAssign && next.op1 == source && matches!(next.result, Operand::Tmp(_))
+    {
+        source = next.result;
+        reset_ip += 1;
+        if let Some(jump) = ops.get(reset_ip)
+            && jump.code == Opcode::Jmp
+            && jump.jmp as usize > reset_ip
+        {
+            reset_ip = jump.jmp as usize;
+        }
+    }
+    let Some([reset, fetch, _, ..]) = ops.get(reset_ip..) else {
+        return;
+    };
+    let (Operand::Tmp(array), Operand::Tmp(input), Operand::Tmp(iter)) =
+        (init.result, source, reset.result)
+    else {
         return;
     };
     if !control.oa.try_catch.is_empty()
@@ -37,10 +58,11 @@ pub(super) fn emit_literal_loop(
         || !init.op2.is_unused()
         || !matches!(init.op1, Operand::Cv(_) | Operand::Tmp(_))
         || reset.code != Opcode::FeResetR
-        || reset.op1 != init.result
+        || reset.op1 != source
         || fetch.code != Opcode::FeFetchR
         || fetch.op1 != reset.result
         || array == iter
+        || input == iter
         || init.op1 == reset.result
     {
         return;
@@ -51,6 +73,7 @@ pub(super) fn emit_literal_loop(
     let plan = tables.pin(LiteralLoop {
         value: init.op1,
         array,
+        forwarded: (input != array).then_some(input),
         iter,
         fetch,
     });
@@ -59,7 +82,7 @@ pub(super) fn emit_literal_loop(
     a.mov_imm64(ARG2, plan as u64);
     a.add_imm(ARG3, SP, super::foreach::VIEW as u16);
     a.call_abs(CALL_TMP, literal_loop as *const () as usize);
-    a.cbnz(RET0, control.labels[ip + 3]);
+    a.cbnz(RET0, control.labels[reset_ip + 2]);
 }
 
 extern "C" fn literal_loop(
@@ -74,19 +97,25 @@ extern "C" fn literal_loop(
     };
     let value = &frame.slots[src as usize];
     if value.is_undef()
-        || !crate::vm::execute::slot_is_safe_overwrite(value)
+        || !super::foreach::singleton_value(value)
         || (src != plan.array && !frame.slots[plan.array as usize].is_undef())
+        || plan
+            .forwarded
+            .is_some_and(|slot| !frame.slots[slot as usize].is_undef())
         || !plan.fetch.ready(frame, plan.iter)
         || !vm.can_inline_initializer()
         || !crate::mem::has_reference_headroom()
     {
         return 0;
     }
-    let value = vm.rd_raw(fi, plan.value);
-    let snapshot = match &value {
+    // Keep the original element owner alive until FREE, including when
+    // the loop writes into the row or overwrites its source CV.
+    let snapshot = match value {
         Zval::Str(s) => Zval::Str(s.clone()),
+        Zval::Arr(row) => Zval::Arr(row.clone()),
         _ => Zval::Undef,
     };
+    let value = vm.rd_raw(fi, plan.value);
     plan.fetch
         .install(&mut vm.frames[fi], plan.iter, snapshot, value, view);
     #[cfg(test)]
@@ -342,6 +371,65 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"A0a!0B0b!0b!");
         assert!(ELIDED.get() - before > 160);
+    }
+
+    #[test]
+    fn conditional_literal_arms_bypass_allocation_without_skipping_other_sources() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = ELIDED.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function choose($rows, $s) {
+                static $calls=0; ++$calls;
+                $out = '';
+                foreach ($rows === null ? [$s] : $rows as $v) $out .= $v;
+                foreach ($rows !== null ? $rows : [$s] as $k => $v) $out .= $k . $v;
+                foreach ($rows ?? [$s . '!'] as $v) $out .= $v;
+                return $out;
+            }
+            for ($i=0; $i<160; ++$i) $out = choose(null, 'x');
+            echo $out, '|', choose(['a','b'], 'z'), '|', choose([], 'w');
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"x0xx!|ab0a1bab|");
+        assert!(ELIDED.get() - before > 320);
+    }
+
+    #[test]
+    fn literal_rows_keep_a_snapshot_across_writes_and_decline_complex_owners() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = ELIDED.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function editRow($row) {
+                static $calls=0; ++$calls;
+                $v = [99];
+                foreach ([$row] as $k => $v) { $v[0] = 7; }
+                return $k . $row[0] . $v[0];
+            }
+            for ($i=0; $i<160; ++$i) $s = editRow([3]);
+            echo $s;
+            class Item {
+                function __toString() { return 'x'; }
+                function __destruct() { echo 'd'; }
+            }
+            echo editRow([new Item]);
+            $a = 4;
+            echo editRow([&$a]), $a;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"037d0x70777");
+        assert!(ELIDED.get() - before > 100);
     }
 
     #[test]

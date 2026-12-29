@@ -824,7 +824,7 @@ fn emit_method_code(
     let lbl_dispatch_ip = a.label();
     let lbl_exit_interp = a.label();
     let lbl_exit_frame_done = a.label();
-    let mut returns = returns::ReturnExits::new(&mut a, mode, oa);
+    let mut returns = returns::ReturnExits::new(&mut a, mode, oa, func.params.len() as u32);
     let lbl_resume_parent = a.label();
     let has_native_calls = !virtual_user_calls.is_empty()
         || virtual_builtins
@@ -1225,7 +1225,7 @@ fn emit_method_code(
             }
 
             Opcode::Return if can_inline_return => {
-                let (lbl_exit_return, tail) = returns.target(&mut a, op.op1, op);
+                let (lbl_exit_return, tail) = returns.target(&mut a, op.op1, ops, ip);
                 let ctor_null_ret = op.op1.is_unused()
                     || matches!(op.op1, Operand::Const(i) if matches!(literals[i as usize], Zval::Null));
                 if func.flags & acc::CTOR != 0 && ctor_null_ret {
@@ -1337,30 +1337,32 @@ fn emit_method_code(
 // Jump Target & Virtualized Builtin + User Call Analysis
 // ============================================================================
 
+fn jump_target(op: &Op) -> Option<usize> {
+    match op.code {
+        Opcode::Jmp
+        | Opcode::JmpZ
+        | Opcode::JmpNz
+        | Opcode::JmpZEx
+        | Opcode::JmpNzEx
+        | Opcode::JmpSet
+        | Opcode::JmpNull
+        | Opcode::Coalesce
+        | Opcode::FeResetR
+        | Opcode::FeResetRw
+        | Opcode::FeFetchR
+        | Opcode::FeFetchRw
+        | Opcode::New
+        | Opcode::FastCall => Some(op.jmp as usize),
+        _ => None,
+    }
+}
+
 fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
     let ops = &oa.ops;
     let mut jump_targets = vec![false; ops.len()];
     for op in ops {
-        match op.code {
-            Opcode::Jmp
-            | Opcode::JmpZ
-            | Opcode::JmpNz
-            | Opcode::JmpZEx
-            | Opcode::JmpNzEx
-            | Opcode::JmpSet
-            | Opcode::JmpNull
-            | Opcode::Coalesce
-            | Opcode::FeResetR
-            | Opcode::FeResetRw
-            | Opcode::FeFetchR
-            | Opcode::FeFetchRw
-            | Opcode::New
-            | Opcode::FastCall
-                if (op.jmp as usize) < ops.len() =>
-            {
-                jump_targets[op.jmp as usize] = true;
-            }
-            _ => {}
+        if let Some(target) = jump_target(op).and_then(|ip| jump_targets.get_mut(ip)) {
+            *target = true;
         }
     }
     for tc in &oa.try_catch {

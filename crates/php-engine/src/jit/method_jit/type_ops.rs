@@ -392,7 +392,7 @@ impl ScalarOps<'_> {
                 );
             }
             if fuse_ret {
-                let (lbl_exit_return, tail) = returns.target(a, op.op1, &ops[ip + 1]);
+                let (lbl_exit_return, tail) = returns.target(a, op.op1, ops, ip + 1);
                 emit_inline_return_operand(
                     a,
                     abi,
