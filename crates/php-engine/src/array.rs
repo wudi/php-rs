@@ -556,7 +556,7 @@ impl ArrayBody {
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         if self.n_live == 0 {
-            return self.copy_with_data(source, ArrayData::default());
+            return self.copy_with_data::<true>(source, ArrayData::default());
         }
         self.copy_nonempty(source, inserting)
     }
@@ -564,21 +564,20 @@ impl ArrayBody {
     // Keep the allocation and partial-copy unwind guards off the empty path.
     #[inline(never)]
     fn copy_nonempty(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
-        let no_refs = self.flags.get() & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
+        let flags = self.flags.get();
+        let no_refs = flags & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
             != Self::MAY_HAVE_DIRECT_REFS;
+        let inline = no_refs && flags & Self::HAS_PROMOTED_SLOT == 0;
+        let scalar = flags & Self::MAY_HAVE_OWNED_VAL == 0;
+        let capacity = self.bucket_capacity();
         let data = match &self.data {
             ArrayData::Packed(slots) => {
-                if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
-                    ArrayData::Packed(slots.clone_packed_scalars_memcpy(self.bucket_capacity()))
-                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
-                    ArrayData::Packed(slots.clone_packed_no_refs_memcpy(self.bucket_capacity()))
+                if scalar {
+                    ArrayData::Packed(slots.clone_packed_scalars_memcpy(capacity))
+                } else if inline {
+                    ArrayData::Packed(slots.clone_packed_no_refs_memcpy(capacity))
                 } else {
-                    ArrayData::Packed(Self::copy_shared_slots(
-                        slots,
-                        self.bucket_capacity(),
-                        source,
-                        no_refs,
-                    ))
+                    ArrayData::Packed(Self::copy_shared_slots(slots, capacity, source, no_refs))
                 }
             }
             ArrayData::Hash(buckets, ix) => {
@@ -588,15 +587,13 @@ impl ArrayBody {
                 let used = buckets.len();
                 let holes = used - self.n_live as usize;
                 let capacity = if holes == 0 {
-                    used + usize::from(inserting && used < self.bucket_capacity())
+                    used + usize::from(inserting && used < capacity)
                 } else {
-                    used + holes
-                        .min(8)
-                        .min(self.bucket_capacity().saturating_sub(used))
+                    used + holes.min(8).min(capacity.saturating_sub(used))
                 };
-                let copy = if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+                let copy = if scalar {
                     buckets.clone_hash_scalars(capacity)
-                } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                } else if inline {
                     // Reserve from the source slab for object leaves too.
                     buckets.clone_hash_no_refs_memcpy(capacity)
                 } else {
@@ -605,7 +602,7 @@ impl ArrayBody {
                 ArrayData::Hash(copy, ix.duplicate(inserting))
             }
         };
-        self.copy_with_data(source, data)
+        self.copy_with_data::<false>(source, data)
     }
 
     // Isolate the partial-copy guard for promoted slots and references
@@ -663,22 +660,26 @@ impl ArrayBody {
     }
 
     #[inline(always)]
-    fn copy_with_data(&self, source: *const ZArray, data: ArrayData) -> ArrayBody {
-        let empty = self.n_live == 0;
+    fn copy_with_data<const EMPTY: bool>(
+        &self,
+        source: *const ZArray,
+        data: ArrayData,
+    ) -> ArrayBody {
+        debug_assert_eq!(EMPTY, self.n_live == 0);
         ArrayBody {
             data,
             n_live: self.n_live,
             next_free: self.next_free,
             next_free_present: self.next_free_present,
-            has_duplicate_keys: self.has_duplicate_keys && !empty,
-            flags: Cell::new(if empty {
+            has_duplicate_keys: self.has_duplicate_keys && !EMPTY,
+            flags: Cell::new(if EMPTY {
                 0
             } else {
                 self.flags.get() & Self::VALUE_FLAGS
             }),
             // array_dup rewinds an exhausted mutable cursor before the
             // separating write can make the old end position live again.
-            ip: if empty
+            ip: if EMPTY
                 || (self.ip != 0
                     && self.ip as usize >= self.data.len()
                     && !self.has_flag(Self::IMMUTABLE))
@@ -694,7 +695,7 @@ impl ArrayBody {
             cursors: self.cursors.clone(),
             copy_src: NonZeroUsize::new(source as usize),
             bucket_storage: None,
-            storage_flags: Cell::new(if empty {
+            storage_flags: Cell::new(if EMPTY {
                 3 << 1
             } else {
                 self.storage_flags.get() & !1
@@ -3085,6 +3086,7 @@ mod bucket_token_tests {
                     }
                 }
                 body.set_ip(ip);
+                let snapshot = body.copy(std::ptr::null(), false);
                 body.compact();
                 assert_eq!(body.ip(), keep.iter().filter(|&&i| i < ip).count());
                 let ArrayData::Hash(_, index) = &body.data else {
@@ -3093,6 +3095,7 @@ mod bucket_token_tests {
                 assert_eq!(index.slot_count(), if capacity == 16 { 32 } else { 16 });
                 for (i, key) in keys.iter().enumerate() {
                     assert_eq!(body.find_zstr_pos(key), keep.iter().position(|&p| p == i));
+                    assert_eq!(snapshot.find_zstr_pos(key), keep.contains(&i).then_some(i));
                 }
                 body.set(Key::Int(-1), Zval::Bool(true));
                 assert_eq!(body.find_int_pos(-1), Some(keep.len()));

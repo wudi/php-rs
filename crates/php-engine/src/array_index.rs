@@ -88,10 +88,12 @@ impl HashIndex {
         self.slots.len()
     }
 
-    pub(super) fn clear(&mut self) {
-        self.slots.as_mut_slice().fill(EMPTY_ENTRY);
+    pub(super) fn clear(&mut self) -> &mut [u64] {
+        let slots = self.slots.as_mut_slice();
+        slots.fill(EMPTY_ENTRY);
         self.live = 0;
         self.used = 0;
+        slots
     }
 
     #[inline]
@@ -278,10 +280,9 @@ impl HashIndex {
         let mut kept = 0;
         let previous = self.live;
         let shrink = self.slot_count() > (previous as usize).max(8).saturating_mul(8);
-        if !shrink {
-            self.clear();
-        }
-        let slots = self.slots.as_mut_slice();
+        // Taking a mutable slice detaches a shared index. Only request
+        // one if we will reuse the allocation, and keep it through refill.
+        let mut slots = (!shrink).then(|| self.clear());
         buckets.retain(|bucket| {
             let before_cursor = old_pos < ip;
             old_pos += 1;
@@ -291,7 +292,7 @@ impl HashIndex {
             new_ip += u32::from(before_cursor);
             // Retention cannot increase the previous index load.
             debug_assert!(kept < previous);
-            if !shrink {
+            if let Some(slots) = slots.as_deref_mut() {
                 Self::place_entry(slots, pack(super::hash_key(&bucket.key), kept));
             }
             kept += 1;

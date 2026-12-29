@@ -260,20 +260,23 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
+    /// Check each occurrence separately. Only a non-final owner already
+    /// in the root buffer can skip the collector notification.
+    #[inline(always)]
+    fn release_object(object: crate::object::ZObj) {
+        if object.is_buffered_and_shared() {
+            object.drop_borrow();
+        } else {
+            drop(object);
+        }
+    }
+
     /// Keep the key alive through the value release, including on unwind.
     #[inline(always)]
     pub(crate) fn release_with_key(self, key: ArraySlot<crate::array::Key>) {
         use crate::zval::Zval;
         match self.0 {
-            Repr::Inline(Zval::Obj(object)) => {
-                // An unbuffered owner still has to notify the collector.
-                // Check each occurrence, since the last one can be final.
-                if object.is_buffered_and_shared() {
-                    object.drop_borrow();
-                } else {
-                    drop(object);
-                }
-            }
+            Repr::Inline(Zval::Obj(object)) => Self::release_object(object),
             Repr::Inline(Zval::Str(text)) => drop(text),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
@@ -303,6 +306,7 @@ impl ArraySlot<crate::zval::Zval> {
         match self.0 {
             Repr::Inline(Zval::Arr(child)) => return Some(child),
             Repr::Inline(Zval::Str(text)) => drop(text),
+            Repr::Inline(Zval::Obj(object)) => Self::release_object(object),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
             )

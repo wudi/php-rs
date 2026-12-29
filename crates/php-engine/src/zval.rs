@@ -234,14 +234,9 @@ impl ZStr {
     pub(crate) fn make_ascii_lowercase_mut(&mut self) {
         self.0.make_ascii_lowercase_mut();
     }
+    #[inline]
     pub(crate) fn append(&mut self, suffix: &Self) {
-        if self.is_empty() {
-            *self = suffix.clone();
-        } else if !suffix.is_empty() {
-            let valid = self.is_valid_utf8() & suffix.is_valid_utf8();
-            self.0.append_handle(&suffix.0);
-            self.0.set_metadata(u8::from(valid));
-        }
+        self.0.append_handle(&suffix.0);
     }
     pub fn into_buffer(self) -> ByteBuffer {
         self.0.into_buffer()
