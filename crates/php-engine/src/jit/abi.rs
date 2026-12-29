@@ -6318,7 +6318,7 @@ fn initialized_props(
     } else {
         DefaultKind::General
     };
-    let defaults = if kind == DefaultKind::General {
+    let defaults = if matches!(kind, DefaultKind::General | DefaultKind::Scalar) {
         Some(class.defaults.try_borrow().ok()?)
     } else {
         None
@@ -6368,23 +6368,18 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
         std::rc::Rc::increment_strong_count(ptr);
         std::rc::Rc::from_raw(ptr)
     };
-    let obj = match props {
-        // The combined helper buffers the root immediately. With a tight
-        // memory budget check allocation failure before notifying the GC.
-        crate::object::ObjectProps::Two([a, b])
-            if !a.is_ref() && !b.is_ref() && crate::mem::has_reference_headroom() =>
-        {
-            ZObj::new_two_plain_with_root(ce, a, b)
+    let obj = if crate::mem::has_reference_headroom() {
+        // Register the handle and buffer the root under one store lookup.
+        // Sufficient headroom ensures allocation cannot trigger OOM first.
+        ZObj::new_owned_with_root(ce, props, crate::object::Extra::None)
+    } else {
+        let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
+        if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            return 0;
         }
-        props => {
-            let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
-            if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-                return 0;
-            }
-            // The interpreter releases the constructor's extra $this owner here.
-            obj.note_possible_root();
-            obj
-        }
+        // The interpreter releases the constructor's extra $this owner here.
+        obj.note_possible_root();
+        obj
     };
     unsafe { *out = Zval::Obj(obj) };
     1 + usize::from(vm.safepoint.get() != 0)
