@@ -973,7 +973,11 @@ fn emit_method_code(
             {
                 ip = next;
             }
-            Opcode::PathBegin | Opcode::AssignDim | Opcode::AssignDimOp | Opcode::UnsetDim
+            Opcode::PathBegin
+            | Opcode::AssignDim
+            | Opcode::AssignDimOp
+            | Opcode::UnsetDim
+            | Opcode::IncDecDim
                 if let Some(next) =
                     writes.dimension(&mut a, ip, &mut slow_sites, &mut pinned_tables) =>
             {

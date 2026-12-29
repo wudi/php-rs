@@ -8,9 +8,9 @@ use super::foreach::{
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, ClassId, Cond, FE_ITER_STRIDE,
     HashMap, InlinedLeafCall, Label, MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SLOTS, MJ_VM, OFF_FE_ITERS,
-    OpArray, Opcode, Operand, PackedList, PinnedTables, RET0, SP, SlowSite, VirtualArg,
-    VirtualBuiltinCall, Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_load_operand_tag,
-    emit_operand_ptr, load_fi_or_depth, make_dtor_exit, make_slow,
+    OFF_SCRATCH_ZVAL, OpArray, Opcode, Operand, PackedList, PinnedTables, RET0, RET1, SP, SlowSite,
+    VirtualArg, VirtualBuiltinCall, Vm, Zval, ZvalAbi, emit_guard_scalar_slot,
+    emit_load_operand_tag, emit_operand_ptr, load_fi_or_depth, make_dtor_exit, make_slow,
 };
 use crate::jit::abi::{
     self, jit_explode_singleton, jit_fe_fetch_r, jit_fe_free_framed, jit_fe_reset_r_framed,
@@ -76,7 +76,19 @@ impl Iteration<'_, '_> {
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
             a.mov_imm64(ARG2, iter as u64);
-            a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
+            // RESET jumps to its matching FREE. Only a FREE inside an
+            // enclosing by-value loop can expose another array snapshot.
+            if self.cache_cursor
+                && ops[..ip].iter().any(|outer| {
+                    outer.code == Opcode::FeResetR
+                        && outer.result != slot
+                        && outer.jmp as usize > ip
+                })
+            {
+                super::foreach::emit_nested_free(a);
+            } else {
+                a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
+            }
             a.cbz(RET0, slow);
             return None;
         }
@@ -231,17 +243,33 @@ impl Iteration<'_, '_> {
         let ops = &self.oa.ops;
         let op = &ops[ip];
         let op_labels = self.op_labels;
-        if !matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_)) {
+        let literal = matches!(op.op1, Operand::Const(i)
+            if matches!(self.oa.literals.get(i as usize), Some(Zval::Arr(_))));
+        if !literal && !matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_)) {
             a.b(slow);
             return;
         }
+        let source = |a: &mut Assembler, ptr, temporary| {
+            if literal {
+                // RESET takes a mutable source. Give it an owned temporary
+                // after all guards. Both reset helpers consume even an empty
+                // array here because the literal pool retains another owner.
+                emit_operand_ptr(a, op.op1, MJ_SCR3);
+                a.ldp(RET0, RET1, MJ_SCR3, 0);
+                super::emit_retain_plain(a, abi, 1 << abi.tag_arr);
+                a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
+                a.add_imm(ptr, SP, OFF_SCRATCH_ZVAL as u16);
+            } else {
+                emit_operand_ptr(a, op.op1, ptr);
+            }
+            a.mov_imm64(temporary, u64::from(!matches!(op.op1, Operand::Cv(_))));
+        };
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, iter, slow);
         if let Some(fe_off) = offset {
             // A live snapshot must be retired by its original owner.
             a.ldr(MJ_SCR0, SP, fe_off);
             a.cbnz(MJ_SCR0, slow);
-            emit_operand_ptr(a, op.op1, ARG0);
-            a.mov_imm64(ARG1, u64::from(matches!(op.op1, Operand::Tmp(_))));
+            source(a, ARG0, ARG1);
             a.add_imm(ARG2, SP, fe_off as u16);
             a.call_abs(CALL_TMP, jit_fe_reset_r_inline as *const () as usize);
             a.cmp_imm(RET0, 2);
@@ -252,16 +280,15 @@ impl Iteration<'_, '_> {
             a.mov_imm64(MJ_SCR1, 0);
             a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, iter, MJ_SCR3);
         } else {
-            let literals = &self.oa.literals;
-            // Objects and references need the VM reset handler. Avoid
-            // entering the array bridge only to reject their tag.
-            emit_load_operand_tag(a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
-            a.b_cond(Cond::Ne, slow);
+            // Objects and references need the VM reset handler.
+            if !literal {
+                emit_load_operand_tag(a, &self.oa.literals, op.op1, MJ_SCR0, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
+                a.b_cond(Cond::Ne, slow);
+            }
+            source(a, ARG2, ARG3);
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
-            emit_operand_ptr(a, op.op1, ARG2);
-            a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
             let first = ops
                 .get(ip + 1)
                 .filter(|fetch| {

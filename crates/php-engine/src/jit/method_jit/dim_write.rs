@@ -1,5 +1,5 @@
-//! Array assignments and removals. Guard the entire path before consuming
-//! any temporary, and resume after OP_DATA once a write has committed.
+//! Array writes and removals. Guard the entire path before consuming
+//! any temporary, and resume after the committed write and any OP_DATA.
 
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, MJ_SCR3, MJ_SLOTS, MJ_THIS,
@@ -12,6 +12,7 @@ use super::{
     resolve_this_prop_write,
 };
 use crate::array::{ArrayHandle, Key};
+use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
 
 enum Container {
     Local(u32),
@@ -21,50 +22,96 @@ enum Container {
 
 #[cfg(test)]
 thread_local! {
+    static INCDECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A missing offset, reference or coercion can invoke PHP. Verify both
-/// integer operands before separating a shared array, even for an idempotent
-/// update. The caller keeps every operand live until a nonzero return.
+/// Probe shared arrays before separating them. Only a plain, existing
+/// integer can change, and a rejected operation must leave its owner intact.
+#[inline]
+fn update_long(
+    owner: &mut ArrayHandle,
+    key: &Key,
+    apply: impl FnOnce(i64) -> Option<i64>,
+) -> Option<(i64, i64)> {
+    if let Some(array) = ArrayHandle::get_mut(owner) {
+        return array.try_update_unshared(key, |slot| {
+            let Zval::Long(value) = slot else { return None };
+            let old = *value;
+            *value = apply(old)?;
+            Some((old, *value))
+        });
+    }
+    let old = owner.query(key, |slot| match slot {
+        Zval::Long(n) => Some(*n),
+        _ => None,
+    })??;
+    let new = apply(old)?;
+    owner
+        .try_set_shared_releasable(
+            key.clone(),
+            || Zval::Long(new),
+            |old| matches!(old, Zval::Long(_)),
+        )
+        .then_some((old, new))
+}
+
+extern "C" fn incdec(
+    container: &mut Zval,
+    key: &Zval,
+    result: Option<&mut Zval>,
+    kind: u32,
+) -> usize {
+    let Zval::Arr(owner) = container else {
+        return 0;
+    };
+    if result
+        .as_deref()
+        .is_some_and(|v| !crate::vm::execute::slot_is_safe_overwrite(v))
+    {
+        return 0;
+    }
+    let key = match key {
+        Zval::Long(i) => Key::Int(*i),
+        Zval::Str(s) => Key::from_zstr(s),
+        _ => return 0,
+    };
+    let delta = if matches!(kind, INC_PRE | INC_POST) {
+        1
+    } else {
+        -1
+    };
+    let Some((old, new)) = update_long(owner, &key, |n| n.checked_add(delta)) else {
+        return 0;
+    };
+    #[cfg(test)]
+    INCDECS.set(INCDECS.get() + 1);
+    if let Some(dst) = result {
+        let value = if matches!(kind, INC_PRE | DEC_PRE) {
+            new
+        } else {
+            old
+        };
+        crate::jit::abi::overwrite_scalar_slot(dst, Zval::Long(value));
+    }
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
 extern "C" fn bitwise<const OP: u32>(container: &mut Zval, key: &Key, rhs: i64) -> usize {
     let Zval::Arr(owner) = container else {
         return 0;
     };
     let apply = |old: i64| {
-        if OP == Opcode::BwOr as u32 {
+        Some(if OP == Opcode::BwOr as u32 {
             old | rhs
         } else if OP == Opcode::BwAnd as u32 {
             old & rhs
         } else {
             old ^ rhs
-        }
+        })
     };
-    if let Some(array) = ArrayHandle::get_mut(owner) {
-        if array
-            .try_update_unshared(key, |slot| {
-                let Zval::Long(value) = slot else { return None };
-                *value = apply(*value);
-                Some(())
-            })
-            .is_none()
-        {
-            return 0;
-        }
-    } else {
-        let Some(Some(value)) = owner.query(key, |slot| match slot {
-            Zval::Long(old) => Some(apply(*old)),
-            _ => None,
-        }) else {
-            return 0;
-        };
-        if !owner.try_set_shared_releasable(
-            key.clone(),
-            || Zval::Long(value),
-            |old| matches!(old, Zval::Long(_)),
-        ) {
-            return 0;
-        }
+    if update_long(owner, key, apply).is_none() {
+        return 0;
     }
     #[cfg(test)]
     UPDATES.set(UPDATES.get() + 1);
@@ -224,6 +271,35 @@ impl Writes<'_, '_> {
         let (container, at) = self.container(ip)?;
         let dim = &oa.ops[at];
         let key = dim.op2;
+        if dim.code == Opcode::IncDecDim {
+            let Container::Local(cv) = container else {
+                return None;
+            };
+            // All three ABI borrows must be disjoint, including for $a[$a].
+            if !is_readable_op(key)
+                || key == dim.op1
+                || key == dim.result
+                || !matches!(dim.result, Operand::Unused | Operand::Tmp(_))
+                || !matches!(dim.ext, INC_PRE | INC_POST | DEC_PRE | DEC_POST)
+            {
+                return None;
+            }
+            let slow = make_slow(a, slow_sites, ip, at + 1);
+            a.slot_addr(ARG0, MJ_SLOTS, cv);
+            emit_operand_ptr(a, key, ARG1);
+            if let Operand::Tmp(dst) = dim.result {
+                a.slot_addr(ARG2, MJ_SLOTS, dst);
+            } else {
+                a.mov_imm64(ARG2, 0);
+            }
+            a.mov_imm64(ARG3, dim.ext.into());
+            a.call_abs(CALL_TMP, incdec as *const () as usize);
+            a.cbz(RET0, slow);
+            // A hit proves the key was an integer or a string.
+            self.consume_key(a, key);
+            self.finish_dimension(a, slow_sites, ip, at, at + 1);
+            return Some(at + 1);
+        }
         let rhs = if dim.code == Opcode::UnsetDim {
             if !is_readable_op(key) || !dim.result.is_unused() {
                 return None;
@@ -329,12 +405,7 @@ impl Writes<'_, '_> {
             };
             a.call_abs(CALL_TMP, helper as usize);
             a.cbz(RET0, slow);
-            if let Operand::Tmp(t) = key {
-                a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, self.control.drop_slot);
-                emit_store_undef(a, abi, MJ_SLOTS, t);
-                a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-            }
+            self.consume_key(a, key);
             // The assignment helper rejected undefined and referenced RHS
             // values. For a used result it copied the RHS into the bucket.
             // Transfer a TMP to the result, or leave an aliased TMP in place.
@@ -357,6 +428,16 @@ impl Writes<'_, '_> {
         }
         self.finish_dimension(a, slow_sites, ip, at, next);
         Some(next)
+    }
+
+    fn consume_key(&self, a: &mut Assembler, key: Operand) {
+        if let Operand::Tmp(t) = key {
+            let abi = ZvalAbi::get();
+            a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, self.control.drop_slot);
+            emit_store_undef(a, abi, MJ_SLOTS, t);
+            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+        }
     }
 
     fn finish_dimension(
@@ -399,6 +480,153 @@ impl Writes<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incdec_keeps_both_method_tiers_and_separates_once() {
+        use crate::jit::{FramelessState, MethodState};
+
+        for framed in [false, true] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let before = INCDECS.get();
+            let source = r#"
+                function steps($a, $k, $numeric) {
+                    /* frame */
+                    $p = ++$a[$k];
+                    $q = --$a[$numeric];
+                    $r = $a['02']++;
+                    $s = $a[$k . '']--;
+                    ++$a[1];
+                    $a['02']--;
+                    $a[$k]++;
+                    --$a[1];
+                    return $p*1000000 + $q*100000 + $r*10000 + $s*1000
+                        + $a['name']*100 + $a[1]*10 + $a['02'];
+                }
+                $a = ['name' => 3, 1 => 7, '02' => 5];
+                for ($i = 0; $i < 160; ++$i) $n = steps($a, 'name', '1');
+                echo $n, ':', $a['name'], $a[1], $a['02'];
+            "#
+            .replace(
+                "/* frame */",
+                if framed {
+                    "static $calls = 0; ++$calls;"
+                } else {
+                    ""
+                },
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(vm.take_output(), b"4654465:375");
+            assert!(INCDECS.get() - before > 8 * 100);
+            let jit = vm.functions[b"steps".as_slice()].op_array().unwrap().jit();
+            if framed {
+                assert!(matches!(
+                    *jit.method_state.borrow(),
+                    MethodState::Compiled(_)
+                ));
+            } else {
+                let state = jit.frameless_state.borrow();
+                let FramelessState::Compiled(f) = &*state else {
+                    panic!()
+                };
+                assert_eq!(f.meta.exit_score.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn incdec_misses_preserve_handlers_overflow_and_references() {
+        for framed in [false, true] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let source = r#"
+                function up($a, $k) {
+                    /* frame */
+                    $old = $a[$k]++;
+                    return [$old, $a[$k]];
+                }
+                function down($a, $k) {
+                    /* frame */
+                    return --$a[$k];
+                }
+                for ($i = 0; $i < 160; ++$i) {
+                    up([1], 0);
+                    down([1], 0);
+                }
+                set_error_handler(function($level, $message) {
+                    echo $level, '-', $message, '|';
+                    return true;
+                });
+                [$old, $new] = up([], 'absent');
+                echo (int)is_null($old), $new, '|';
+                [$old, $new] = up([PHP_INT_MAX], 0);
+                echo (int)($old === PHP_INT_MAX), (int)is_float($new),
+                    (int)is_float(down([PHP_INT_MIN], 0)), '|';
+                foreach ([null, 'a', 1.5] as $v) {
+                    [$old, $new] = up([$v], 0);
+                    echo (int)($old === $v), $new, '|';
+                }
+                $a = [9];
+                $alias =& $a[0];
+                [$old, $new] = up($a, 0);
+                echo $old, '-', $new, '-', $alias, '-', down($a, 0), '-', $alias;
+            "#
+            .replace(
+                "/* frame */",
+                if framed {
+                    "static $calls = 0; ++$calls;"
+                } else {
+                    ""
+                },
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(
+                vm.take_output(),
+                concat!(
+                    r#"2-Undefined array key "absent"|11|111|11|"#,
+                    "8192-Increment on non-numeric string is deprecated, use str_increment() instead|",
+                    "1b|12.5|9-10-10-9-9"
+                ).as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn incdec_rejections_never_separate_or_consume_the_result() {
+        use crate::{array::ZArray, zval::ZRef};
+        let _request = crate::RequestGuard::begin();
+        let arr = ArrayHandle::new(ZArray::from_list(vec![
+            Zval::Long(i64::MAX),
+            Zval::Long(i64::MIN),
+            Zval::Null,
+            Zval::Ref(ZRef::new(Zval::Long(3))),
+            Zval::Long(4),
+        ]));
+        let mut container = Zval::Arr(arr.clone());
+        let mut dst = Zval::Long(17);
+        for (index, kind) in [
+            (0, INC_PRE),
+            (1, DEC_POST),
+            (2, INC_POST),
+            (3, INC_PRE),
+            (5, DEC_PRE),
+        ] {
+            assert_eq!(
+                incdec(&mut container, &Zval::Long(index), Some(&mut dst), kind),
+                0
+            );
+            assert!(matches!(dst, Zval::Long(17)));
+        }
+        dst = Zval::new_arr();
+        assert_eq!(
+            incdec(&mut container, &Zval::Long(4), Some(&mut dst), INC_PRE),
+            0
+        );
+        assert!(matches!(dst, Zval::Arr(_)));
+        assert!(matches!(container, Zval::Arr(ref a) if ArrayHandle::ptr_eq(a, &arr)));
+    }
 
     #[test]
     fn compiled_bitwise_updates_separate_and_preserve_references() {

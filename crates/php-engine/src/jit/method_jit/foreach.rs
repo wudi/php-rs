@@ -27,6 +27,21 @@ struct FramedCursor {
 const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::ir_loop::MISSED_HEADER);
 
 impl FramedCursor {
+    /// Reacquire both pointers from the current top, even when a nested
+    /// reset moved the entire iterator vector. The caller cleared VIEW
+    /// before the operation, so an absent or live SPL cursor stays uncached.
+    /// FETCH checks the published ID before dereferencing either pointer.
+    #[inline]
+    fn seed_top(view: &mut MaybeUninit<Self>, vm: &mut Vm<'_>, fi: usize) {
+        if let Some((id, crate::vm::iter::FeIter::Arr { arr, pos })) = vm.frames[fi]
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.iters.last_mut())
+        {
+            Self::seed(view, *id, arr, pos);
+        }
+    }
+
     #[inline]
     fn seed(
         view: &mut MaybeUninit<Self>,
@@ -77,23 +92,39 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
             plan.first.as_ref(),
         )
     };
-    if matches!(status, 0 | 3) {
+    // Status 4 skips FREE for an empty array. Restore the enclosing
+    // snapshot here since there will be no pop to restore it later.
+    if matches!(status, 0 | 3 | 4) {
         #[cfg(test)]
         if status == 3 && plan.pair {
             crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
         }
         // SAFETY: the array reset and optional first fetch cannot run PHP.
-        let vm = unsafe { &mut *vm };
-        if let Some((id, crate::vm::iter::FeIter::Arr { arr, pos })) = vm.frames[fi]
-            .cold
-            .as_deref_mut()
-            .and_then(|cold| cold.iters.last_mut())
-            && *id == plan.iter
-        {
-            FramedCursor::seed(view, *id, arr, pos);
-        }
+        FramedCursor::seed_top(view, unsafe { &mut *vm }, fi);
     }
     status
+}
+
+/// FREE is already a bridge. Restore the parent after the pop and
+/// any destructor work, without allocating a second native cursor.
+unsafe extern "C" fn free_and_seed(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    iter: u32,
+    view: &mut MaybeUninit<FramedCursor>,
+) -> usize {
+    // SAFETY: the caller passes a live frame as for ordinary framed FREE.
+    let status = unsafe { crate::jit::abi::jit_fe_free_framed(vm, fi, iter) };
+    if status != 0 {
+        // SAFETY: FREE has returned and the activation still owns this frame.
+        FramedCursor::seed_top(view, unsafe { &mut *vm }, fi);
+    }
+    status
+}
+
+pub(super) fn emit_nested_free(a: &mut Assembler) {
+    a.add_imm(ARG3, SP, VIEW as u16);
+    a.call_abs(CALL_TMP, free_and_seed as *const () as usize);
 }
 
 pub(super) fn emit_cached_reset(a: &mut Assembler, plan: *const ResetFetch, matching_free: bool) {
@@ -264,6 +295,9 @@ fn install_entry<const SPL: bool>(
     // arrays already dereference the bucket in next_valid_entry.
     match (dst, value) {
         (Zval::Obj(old), Zval::Obj(new)) => std::mem::replace(old, new).drop_borrow(),
+        // A shared row can be replaced directly, without dispatching
+        // through the generic release and reference checks again.
+        (Zval::Arr(old), Zval::Arr(new)) => *old = new,
         (old, new) => {
             let new = if SPL && new.is_ref() {
                 unwrap_reference(new)
@@ -277,6 +311,7 @@ fn install_entry<const SPL: bool>(
         return Step::Fetched;
     };
     match (cv, key) {
+        (Zval::Long(old), Zval::Long(new)) => *old = new,
         (Zval::Str(old), Zval::Str(new)) => *old = new,
         (old, new) if slot_is_safe_overwrite(old) => overwrite_scalar_slot(old, new),
         (_, key) => {
@@ -888,9 +923,107 @@ mod tests {
             b"0A1B2C3D4E|0A1B0X1Y2C3D4E|0A1B0Xcaught12C3D4E|0A1B0X1Y2C3D4E"
         );
         assert!(SEEDS.get() - seeds > 100);
-        // Only the nested cursors and the first outer fetch after an
-        // unwind or FREE need a bridge. Ordinary calls keep the view.
+        // SPL and the first outer fetch after an unwind can need a
+        // bridge. Ordinary calls and successful nested FREE keep the view.
         assert!(PAIR_BRIDGES.get() - pairs < 12);
+    }
+
+    #[test]
+    fn nested_array_pops_restore_live_positions_without_pair_bridges() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let seeds = SEEDS.get();
+        let pairs = PAIR_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function nested($outer, $inner, $one, $empty) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($outer as $k => $v) {
+                    foreach ($inner as $i => $w) {
+                        foreach ($one as $j => $x) {
+                            foreach ($one as $l => $y) {
+                                foreach (['literal'] as $m => $z) {
+                                    $out .= $k . $v . $i . $w . $j . $l . $m;
+                                    break;
+                                }
+                            }
+                        }
+                        if ($i === 1) break;
+                    }
+                    if ($k === 'b') {
+                        foreach ($empty as $e => $ignored) $out .= 'unexpected';
+                    }
+                }
+                return $out;
+            }
+            // Compile before the frame has ever needed five iterators.
+            for ($i = 0; $i < 80; ++$i) nested([], [], [], []);
+            $rows = ['a' => 'A', 'b' => 'B'];
+            for ($i = 0; $i < 120; ++$i)
+                $out = nested($rows, ['x','y','z'], ['!'], []);
+            echo $out;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"aA0x000aA1y000bB0x000bB1y000");
+        // Five live cursors exceed the iterator vector's initial capacity.
+        // Every backedge, including exhaustion, should find a fresh view.
+        assert!(SEEDS.get() - seeds > 1000);
+        assert_eq!(PAIR_BRIDGES.get(), pairs);
+    }
+
+    #[test]
+    fn literal_snapshots_stay_frameless_and_spl_rows_follow_the_live_cursor() {
+        use crate::jit::FramelessState;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let pairs = PAIR_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function literals() {
+                $n = 0;
+                foreach ([] as $v) ++$n;
+                foreach ([3, 5, 7] as $i => $v) $n += $i * $v;
+                return $n;
+            }
+            function liveRows($rows, $seek) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $i => $row) {
+                    $out .= $i . $row[0];
+                    if ($seek && $i === 0) $rows->seek(1);
+                }
+                return $out;
+            }
+            $rows = new ArrayIterator([['a'],['b'],['c']]);
+            for ($i = 0; $i < 120; ++$i) {
+                $n = literals();
+                $s = liveRows($rows, false);
+            }
+            echo $n, '|', $s, '|', liveRows($rows, true);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"19|0a1b2c|0a2c");
+        assert!(PAIR_BRIDGES.get() - pairs > 100);
+        let jit = vm.functions[b"literals".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        let state = jit.frameless_state.borrow();
+        let FramelessState::Compiled(f) = &*state else {
+            panic!()
+        };
+        assert_eq!(f.meta.exit_score.get(), 0);
     }
 
     #[test]
