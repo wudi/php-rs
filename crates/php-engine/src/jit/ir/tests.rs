@@ -116,6 +116,15 @@ fn byte_scanner_hoists_lengths_and_data() {
         }
     }
     opt::optimize(&mut g);
+    // The else-if label is reached by the taken edge over the first arm.
+    assert_eq!(
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|id| matches!(g.values[id.0].kind, Kind::Fetch { .. }))
+            .count(),
+        1
+    );
     let entry: Vec<_> = g.entry.body.iter().map(|v| g.values[v.0].kind).collect();
     assert_eq!(
         entry.iter().filter(|k| matches!(k, Kind::Len(_))).count(),
@@ -686,6 +695,7 @@ fn mixed_numeric_comparisons_division_and_zero_bailout() {
             Zval::Double(2.0),
         ],
     );
+    assert!(probe_candidate(&oa.ops[header..=end]));
     let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
     let exit = enter(&mut vm, fi, &oa, entry, 10);
     assert_eq!(exit.next_ip, end + 1);
@@ -702,6 +712,32 @@ fn mixed_numeric_comparisons_division_and_zero_bailout() {
     let exit = enter(&mut vm, fi, &oa, entry, 5);
     assert_eq!(oa.ops[exit.next_ip].code, Opcode::Div);
     assert!(matches!(vm.frames[fi].slots[0], Zval::Long(6)));
+}
+
+#[test]
+fn early_division_assignment_replays_before_writing_the_dividend() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($i,$x,$d) { while ($i < 3) { ++$i; $x /= $d; } }",
+        vec![Zval::Long(0), Zval::Double(12.0), Zval::Double(2.0)],
+    );
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 10).next_ip, end + 1);
+    assert!(matches!(
+        &vm.frames[fi].slots[..2],
+        [Zval::Long(3), Zval::Double(1.5)]
+    ));
+    vm.frames[fi].slots[0] = Zval::Long(0);
+    vm.frames[fi].slots[2] = Zval::Double(-0.0);
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::AssignOp);
+    assert!(matches!(
+        &vm.frames[fi].slots[..2],
+        [Zval::Long(1), Zval::Double(1.5)]
+    ));
 }
 
 #[test]
@@ -1275,6 +1311,41 @@ fn isset_scan_forwards_only_the_same_checked_byte() {
     assert!(matches!(
         vm.frames[fi].slots[1..3],
         [Zval::Long(8), Zval::Long(3)]
+    ));
+}
+
+#[test]
+fn byte_scan_join_rechecks_the_offset_after_a_conditional_increment() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $i, $count) {
+            while ($i < strlen($s)) {
+                if ('a' === $s[$i]) ++$i;
+                if ('b' === $s[$i]) ++$count;
+                ++$i;
+            }
+        }"#,
+        vec![text(b"abba"), Zval::Long(0), Zval::Long(0)],
+    );
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    let mut comparisons = 0;
+    for id in g.blocks.iter().flat_map(|b| &b.body) {
+        if let Kind::Binary(Opcode::IsIdentical, x, y) = g.values[id.0].kind {
+            assert!(matches!(g.values[x.0].kind, Kind::Fetch { .. }));
+            assert!(matches!(g.values[y.0].kind, Kind::Const(_)));
+            comparisons += 1;
+        }
+    }
+    assert_eq!(comparisons, 2);
+    let entry = emit::emit(&g, &regalloc::allocate(&g).unwrap()).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::FetchDimR);
+    assert!(matches!(
+        &vm.frames[fi].slots[1..3],
+        [Zval::Long(4), Zval::Long(2)]
     ));
 }
 

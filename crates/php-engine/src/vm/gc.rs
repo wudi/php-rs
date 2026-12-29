@@ -338,6 +338,52 @@ impl GcScratch {
         Some(())
     }
 
+    fn find_white_roots(&mut self, root_count: usize) {
+        let starts = &mut self.fast_starts;
+        starts.clear();
+        let edges = &self.fast_edges;
+        // An upgraded root had a strong owner before the trial hold. With
+        // no edges, no owner was discounted and every root is still live.
+        if edges.is_empty() {
+            return;
+        }
+        let nodes = &mut self.fast_nodes;
+        let stack = &mut self.fast_stack;
+        // The grey walk already discounted each property owner. Seed
+        // liveness from the dense counts without revisiting object headers.
+        let mut edge_start = 0;
+        for (key, node) in nodes.iter_mut().enumerate() {
+            if node.remaining != 0 {
+                node.color = Color::Black;
+                if node.edge_end != edge_start {
+                    stack.push(key as u32);
+                }
+            }
+            edge_start = node.edge_end;
+        }
+        while let Some(key) = stack.pop() {
+            for &child in FastGcNode::children(nodes, edges, key as usize) {
+                let child_node = &mut nodes[child as usize];
+                if child_node.color == Color::White {
+                    child_node.color = Color::Black;
+                    stack.push(child);
+                }
+            }
+        }
+
+        // Use the same compaction order as the mixed pass.
+        let white = |k: usize| nodes[k].color == Color::White;
+        if self.slots.is_empty() {
+            starts.extend(compact_roots(0..root_count, |&k| white(k)).map(|k| k as u32));
+        } else {
+            starts.extend(
+                compact_roots(self.slots.iter().copied(), |slot| slot.is_some_and(white))
+                    .flatten()
+                    .map(|k| k as u32),
+            );
+        }
+    }
+
     /// The plain walk discovered a mixed graph or a white destructor.
     /// Keep the compacted root order and root marks. Only
     /// children discovered speculatively must lose their marks and holds.
@@ -2936,43 +2982,12 @@ impl Vm<'_> {
             k += 1;
         }
 
+        scratch.find_white_roots(root_count);
         let objs = &mut scratch.fast_objs;
         let nodes = &mut scratch.fast_nodes;
         let edges = &mut scratch.fast_edges;
         let stack = &mut scratch.fast_stack;
-        // The grey walk already discounted each property owner. Seed
-        // liveness from the dense counts without revisiting object headers.
-        for (key, node) in nodes.iter_mut().enumerate() {
-            if node.remaining != 0 {
-                node.color = Color::Black;
-                stack.push(key as u32);
-            }
-        }
-        while let Some(key) = stack.pop() {
-            for &child in FastGcNode::children(nodes, edges, key as usize) {
-                let child_node = &mut nodes[child as usize];
-                if child_node.color == Color::White {
-                    child_node.color = Color::Black;
-                    stack.push(child);
-                }
-            }
-        }
-
-        // Use the same compaction order as the mixed pass.
-        let starts = &mut scratch.fast_starts;
-        starts.clear();
-        let white = |k: usize| nodes[k].color == Color::White;
-        if scratch.slots.is_empty() {
-            starts.extend(compact_roots(0..root_count, |&k| white(k)).map(|k| k as u32));
-        } else {
-            starts.extend(
-                compact_roots(scratch.slots.iter().copied(), |slot| {
-                    slot.is_some_and(white)
-                })
-                .flatten()
-                .map(|k| k as u32),
-            );
-        }
+        let starts = &scratch.fast_starts;
 
         // collect_white.
         let garbage = &mut scratch.fast_garbage;
@@ -3768,6 +3783,39 @@ mod request_reset_tests {
         assert_eq!(vm.gc_collect_cycles(), 3);
         assert!(dead.upgrade().is_none());
         assert_eq!(status(), (1, 3, THRESHOLD_DEFAULT, 0));
+    }
+
+    #[test]
+    fn edgeless_roots_retire_marks_without_a_traversal_stack() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        reset();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"leaf".into()));
+        let leaves: Vec<_> = (0..32)
+            .map(|i| {
+                let leaf = ZObj::new(ce.clone(), vec![Zval::Long(i)], Extra::None);
+                leaf.note_possible_root();
+                leaf
+            })
+            .collect();
+        let mut scratch = GcScratch::default();
+        assert!(matches!(
+            vm.try_gc_run_plain_objects(&[], &mut scratch),
+            PlainPass::Collected(0, 32)
+        ));
+        assert_eq!(status(), (1, 0, THRESHOLD_DEFAULT, 0));
+        assert_eq!(scratch.fast_stack.capacity(), 0);
+        for leaf in &leaves {
+            assert_eq!((leaf.gc_idx.get(), leaf.gc_mark.get()), (0, u32::MAX));
+            assert_eq!(leaf.refcount(), 1);
+        }
+        leaves[0].props.borrow_mut()[0] = Zval::Obj(leaves[0].clone());
+        drop(leaves);
+        assert!(matches!(
+            vm.try_gc_run_plain_objects(&[], &mut scratch),
+            PlainPass::Collected(1, 1)
+        ));
+        assert_eq!(status(), (2, 1, THRESHOLD_DEFAULT, 0));
     }
 
     #[test]

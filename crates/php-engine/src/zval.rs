@@ -192,9 +192,32 @@ impl ZStr {
     /// long_to_str shares the ten digit strings.
     #[inline]
     pub(crate) fn from_integer(value: i64) -> Self {
-        if (0..=9).contains(&value) {
-            return Self::one_byte(b'0' + value as u8);
-        }
+        let bytes = match value {
+            0..=9 => return Self::one_byte(b'0' + value as u8),
+            10..=99 => {
+                let n = value as u8;
+                StringHandle::from_slice(&[b'0' + n / 10, b'0' + n % 10])
+            }
+            100..=9999 => {
+                let n = value as u16;
+                let hi = (n / 100) as u8;
+                let lo = (n % 100) as u8;
+                let digits = [
+                    b'0' + hi / 10,
+                    b'0' + hi % 10,
+                    b'0' + lo / 10,
+                    b'0' + lo % 10,
+                ];
+                StringHandle::from_slice(&digits[usize::from(hi < 10)..])
+            }
+            _ => return Self::from_signed_decimal(value),
+        };
+        Self::from_template(bytes, true, false)
+    }
+
+    // Keep the general formatter's buffer off the small integer path.
+    #[inline(never)]
+    fn from_signed_decimal(value: i64) -> Self {
         let mut buffer = itoa::Buffer::new();
         let bytes = buffer.format(value).as_bytes();
         Self::from_template(StringHandle::from_slice(bytes), true, false)
@@ -808,6 +831,23 @@ impl From<ZObj> for Zval {
 #[cfg(test)]
 mod string_storage_tests {
     use super::*;
+
+    #[test]
+    fn integer_strings_preserve_digits_and_ownership() {
+        let _request = crate::RequestGuard::begin();
+        for n in (0..=10_000).chain([i64::MIN, -10_000, -99, -1, 10_001, i64::MAX]) {
+            let s = ZStr::from_integer(n);
+            assert_eq!(s.as_bytes(), n.to_string().as_bytes());
+            assert!(s.is_valid_utf8());
+            if (0..=9).contains(&n) {
+                assert!(s.is_interned() && s.counted().is_none());
+                assert!(ZStr::ptr_eq(&s, &ZStr::one_byte(b'0' + n as u8)));
+            } else {
+                assert!(!s.is_interned());
+                assert_eq!(s.rc_count(), 1);
+            }
+        }
+    }
 
     #[test]
     fn exported_handles_share_the_original_owner_and_release_on_last_drop() {

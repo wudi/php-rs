@@ -1332,18 +1332,18 @@ impl ZObj {
     /// and invoking native creation or handle registration.
     #[inline]
     pub(crate) fn from_defaults_with(ce: Rc<ClassEntry>, create: impl FnOnce() -> Extra) -> ZObj {
-        let kind = if ce.defaults_ready.get() {
-            ce.default_kind
-        } else {
-            DefaultKind::General
-        };
-        let slots = match kind {
-            DefaultKind::Undef => ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef),
-            DefaultKind::Null => ObjectTailSlot::repeat(ce.slots.len(), Zval::Null),
-            DefaultKind::Scalar => ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow()),
-            DefaultKind::General => {
-                ObjectTailSlot::from_slice(&ce.defaults.borrow(), clone_default_slot)
+        // General tables always copy the current slots, even during evaluation.
+        let slots = match ce.default_kind {
+            DefaultKind::Undef if ce.defaults_ready.get() => {
+                ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef)
             }
+            DefaultKind::Null if ce.defaults_ready.get() => {
+                ObjectTailSlot::repeat(ce.slots.len(), Zval::Null)
+            }
+            DefaultKind::Scalar if ce.defaults_ready.get() => {
+                ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow())
+            }
+            _ => ObjectTailSlot::from_slice(&ce.defaults.borrow(), copy_property::<false>),
         };
         Self::allocate(ce, slots, create())
     }
@@ -2008,6 +2008,47 @@ mod tests {
             assert_eq!(ArrayHandle::strong_count(&array), 2);
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
+        }
+    }
+
+    #[test]
+    fn implicit_defaults_bypass_the_table_only_after_evaluation() {
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                "class Typed { public int $a, $b, $c; }
+             class Untyped {
+                public $a { get => $this->a; }
+                public $b { get => $this->b; }
+                public $c { get => $this->c; }
+             }
+             new Typed; new Untyped;"
+            ),
+            0
+        );
+        for (name, typed) in [("Typed", true), ("Untyped", false)] {
+            let ce = vm.find_class(name.as_bytes()).unwrap();
+            assert!(ce.defaults_ready.get());
+            {
+                let mut defaults = ce.defaults.borrow_mut();
+                let object = ZObj::from_defaults(&ce);
+                let slots = object.props.borrow();
+                assert_eq!(slots.len(), 3);
+                assert!(slots.iter().all(|slot| if typed {
+                    matches!(slot, Zval::Undef)
+                } else {
+                    matches!(slot, Zval::Null)
+                }));
+                ce.defaults_ready.set(false);
+                defaults[1] = Zval::Ref(ZRef::new(Zval::Long(7)));
+            }
+            let object = ZObj::from_defaults(&ce);
+            let slots = object.props.borrow();
+            let Zval::Ref(reference) = &slots[1] else {
+                panic!("lost default reference")
+            };
+            assert_eq!(reference.refcount(), 2);
+            assert!(reference.0.allocation.may_share_source());
         }
     }
 
