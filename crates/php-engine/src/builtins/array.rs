@@ -186,7 +186,8 @@ fn reindex_values(a: &ZArray, len: usize) -> Zval {
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // Keep the two inputs across the size check, empty-side shortcut and
     // copy. Reading each argument again would reacquire both array owners.
-    if args.len() == 2
+    let argc = args.len();
+    if argc == 2
         && let [Zval::Arr(left), Zval::Arr(right)] = args.deref_prefix()
     {
         let left_len = left.len();
@@ -206,10 +207,19 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         merge_input(&mut out, &right);
         return Zval::arr(out);
     }
-    // array.c:4346: the total is checked before anything is copied
-    let count: u64 = (0..args.len())
-        .map(|i| arg(args, i).as_arr().map_or(0, |a| a.len() as u64))
-        .sum();
+    // Check the total before copying (array.c:4346). Plain positional
+    // operands can be counted under one borrow without acquiring owners.
+    let mut count = 0u64;
+    let plain = args.matching_prefix(argc, |value| {
+        let Zval::Arr(a) = value else { return false };
+        count += a.len() as u64;
+        true
+    });
+    for i in plain..argc {
+        if let Some(Zval::Arr(a)) = args.deref_value(i) {
+            count += a.len() as u64;
+        }
+    }
     if count >= HT_MAX_SIZE {
         return merge_size_error(vm);
     }
@@ -218,7 +228,7 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut out = merge_destination(&first, count as usize);
     merge_input(&mut out, &first);
-    for i in 1..args.len() {
+    for i in 1..argc {
         if let Some(Zval::Arr(a)) = args.deref_value(i) {
             merge_input(&mut out, &a);
         }
@@ -898,7 +908,7 @@ pub(crate) fn map_single(vm: &mut Vm, [cb, input]: [Zval; 2]) -> Zval {
         // key zero needs neither a result builder nor a general Call.
         if n == 1
             && a.is_packed()
-            && let Some(value) = indexed_argument(&a, 0)
+            && let Some(value) = packed_argument(&a, 0)
         {
             return map_one(vm, &callback, a, value);
         }
@@ -919,6 +929,7 @@ fn map_call(vm: &mut Vm, cb: &Zval, a: ArrayHandle) -> Zval {
 
 /// The dimension reader copies strings and integers directly and dereferences
 /// aliases under the same borrow. Only use this when the integer key is known.
+#[cfg(not(target_os = "wasi"))]
 #[inline(always)]
 fn indexed_argument(a: &ZArray, index: usize) -> Option<Zval> {
     a.read_dimension(&Zval::Long(index as i64)).flatten()
@@ -1027,8 +1038,28 @@ fn map_keyed(
     } else {
         ZArray::from_unique_str_keys(n, [])
     };
+    // A dense mixed table has the same correspondence between live rows
+    // and physical positions as a list. Evaluate plain builtin arguments
+    // without promoting string keys to snapshots. Resume at the first
+    // coercion, reference or interrupt after releasing the table borrow.
+    let mut start = 0;
+    if !by_ref
+        && used == n
+        && let Some(call) = callback.resolved_call()
+        && let Some(builtin) = vm.unary_callback_builtin(call)
+    {
+        let _ = a.try_for_each_entry(|key, value| -> Result<(), ()> {
+            let result = vm.eval_unary_scalar(builtin, value).ok_or(())?;
+            out.set(key.clone(), result);
+            start += 1;
+            Ok(())
+        });
+        if start == used {
+            return Zval::arr(out);
+        }
+    }
     let invoker = callback.invoker();
-    for position in 0..used {
+    for position in start..used {
         let input = if by_ref {
             a.entry_at(position)
                 .map(|(key, value)| (key, (*value).clone()))

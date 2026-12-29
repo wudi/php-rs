@@ -2,7 +2,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray};
-use std::cell::Cell;
+use std::cell::{Cell, Ref};
 use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, this_obj};
@@ -669,14 +669,44 @@ fn note_receiver_release(o: &ZObj) {
     }
 }
 
-/// A direct table needs no lazy initialization or temporary store owner.
-/// End the payload borrow before notifying the collector or returning a value
-/// that the caller may release.
+/// Borrow only a registered view's current owner. Store replacement can
+/// invalidate the registration, and releasing a temporary owner can add
+/// a GC root. Leave both cases to the general store lookup.
 #[inline]
-fn direct_cursor<R>(o: &ZObj, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
+fn registered_array<'a>(
+    o: &ZObj,
+    owner: &'a ZObj,
+    flags: i64,
+    cursor: &Cursor,
+) -> Option<Ref<'a, ZArray>> {
+    if flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
+        || owner.gc_idx.get() == 0
+        || ZObj::ptr_eq(o, owner)
+        || super::lazy::must_init(owner)
+    {
+        return None;
+    }
+    Ref::filter_map(owner.extra.borrow(), |extra| {
+        let root = array_data(extra)?;
+        if !cursor.bound_to(&root.cursor) {
+            return None;
+        }
+        root.direct_array()
+    })
+    .ok()
+}
+
+/// End both payload borrows before notifying the collector or returning
+/// a value that the caller may release.
+#[inline]
+fn array_cursor<R>(o: &ZObj, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
     let result = with_data(o, |d| match &d.backing {
         Backing::Array(a) => Some(f(&mut d.cursor, a)),
-        _ => None,
+        Backing::Object(owner) => {
+            let a = registered_array(o, owner, d.flags, &d.cursor)?;
+            Some(f(&mut d.cursor, &a))
+        }
+        Backing::Empty => None,
     })??;
     note_receiver_release(o);
     Some(result)
@@ -685,7 +715,7 @@ fn direct_cursor<R>(o: &ZObj, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Opti
 /// `spl_array_create_ht_iter` and rewind both save the first live bucket.
 /// Later reads skip holes without moving a previously initialized cursor.
 pub(crate) fn it_rewind(o: &ZObj) -> usize {
-    if let Some(first) = direct_cursor(o, Cursor::rewind) {
+    if let Some(first) = array_cursor(o, Cursor::rewind) {
         return first;
     }
     rewind_store(o)
@@ -765,35 +795,21 @@ pub(crate) fn try_fetch_array(
     // borrowed directly so the bucket result can go straight to foreach.
     let extra = o.extra.borrow();
     let d = array_data(&extra)?;
-    let slot = d.cursor.slot()?;
     let Some(a) = d.direct_array() else {
-        return fetch_registered(o, d, slot, first, need_key);
+        return fetch_registered(o, d, first, need_key);
     };
-    // Keep the direct result separate from the fallible view lookup.
-    let advance = !*first;
-    let (pos, entry) = a.cursor_entry(slot.get(), advance, need_key);
-    commit_fetch(slot, first, advance, pos);
-    Some(entry)
+    Some(fetch_bucket(a, d.cursor.slot()?, first, need_key))
 }
 
-/// Only a view needs to validate its registration. A promoted owner
-/// still uses the same direct bucket read as a local cursor.
-#[inline(never)]
-fn fetch_registered(
-    o: &ZObj,
-    d: &SplArrayData,
+#[inline(always)]
+fn fetch_bucket(
+    a: &ZArray,
     slot: &Cell<usize>,
     first: &mut bool,
     need_key: bool,
-) -> Option<Option<(Zval, Zval)>> {
+) -> Option<(Zval, Zval)> {
     let advance = !*first;
-    let (pos, entry) = fetch_view(o, d, slot.get(), advance, need_key)?;
-    commit_fetch(slot, first, advance, pos);
-    Some(entry)
-}
-
-#[inline]
-fn commit_fetch(slot: &Cell<usize>, first: &mut bool, advance: bool, pos: usize) {
+    let (pos, entry) = a.cursor_entry(slot.get(), advance, need_key);
     // Rewind already positioned the first entry. A read may skip a
     // hole, but only an advance changes the object's shared cursor.
     if advance {
@@ -801,35 +817,26 @@ fn commit_fetch(slot: &Cell<usize>, first: &mut bool, advance: bool, pos: usize)
     } else {
         *first = false;
     }
+    entry
 }
 
-/// A view needs a second native borrow and a live cursor registration.
-/// Keep those checks out of the direct iterator's per-bucket path.
+/// A registered view always has a shared position. Validate it before
+/// committing either the first-fetch flag or the cursor.
 #[inline(never)]
-fn fetch_view(
+fn fetch_registered(
     o: &ZObj,
     view: &SplArrayData,
-    position: usize,
-    advance: bool,
+    first: &mut bool,
     need_key: bool,
-) -> Option<(usize, Option<(Zval, Zval)>)> {
-    let owner = view.backing_object()?;
-    if view.flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
-        || owner.gc_idx.get() == 0
-        || ZObj::ptr_eq(o, owner)
-    {
+) -> Option<Option<(Zval, Zval)>> {
+    let Cursor::Shared(cursor) = &view.cursor else {
+        return None;
+    };
+    if !cursor.initialized {
         return None;
     }
-    let extra = owner.extra.borrow();
-    let root = array_data(&extra)?;
-    // Leave registration after a store change to set_position.
-    if !view.cursor.bound_to(&root.cursor) {
-        return None;
-    }
-    Some(
-        root.direct_array()?
-            .cursor_entry(position, advance, need_key),
-    )
+    let a = registered_array(o, view.backing_object()?, view.flags, &view.cursor)?;
+    Some(fetch_bucket(&a, &cursor.position, first, need_key))
 }
 
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
@@ -855,7 +862,9 @@ fn current_bucket(vm: &mut Vm, o: &ZObj, need_key: bool) -> Option<(Zval, Zval)>
             if let Some(a) = d.direct_array() {
                 return a.cursor_entry(pos, false, need_key).1;
             }
-            if let Some((_, entry)) = fetch_view(o, d, pos, false, need_key) {
+            // A current read has the same non-advancing semantics as the
+            // first fetch, independent of the foreach frame's own flag.
+            if let Some(entry) = fetch_registered(o, d, &mut true, need_key) {
                 return entry;
             }
         }
@@ -2159,12 +2168,12 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 // ---- ArrayIterator methods ------------------------------------------------------------------
 
 #[inline]
-fn direct_method<R>(vm: &Vm, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
-    direct_cursor(vm.frames.last()?.this.as_ref()?, f)
+fn array_method<R>(vm: &Vm, f: impl FnOnce(&mut Cursor, &ZArray) -> R) -> Option<R> {
+    array_cursor(vm.frames.last()?.this.as_ref()?, f)
 }
 
 fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    if direct_method(vm, Cursor::rewind).is_some() {
+    if array_method(vm, Cursor::rewind).is_some() {
         return Zval::Null;
     }
     let Some(o) = this_spl(vm) else {
@@ -2175,7 +2184,7 @@ fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn method_bucket(vm: &mut Vm, need_key: bool) -> Option<(Zval, Zval)> {
-    if let Some(entry) = direct_method(vm, |cursor, array| {
+    if let Some(entry) = array_method(vm, |cursor, array| {
         let pos = cursor.position();
         let (at, entry) = array.cursor_entry(pos.unwrap_or(0), false, need_key);
         // The first observation initializes the cursor. A later read
@@ -2200,7 +2209,7 @@ fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    if direct_method(vm, Cursor::advance).is_some() {
+    if array_method(vm, Cursor::advance).is_some() {
         return Zval::Null;
     }
     let Some(o) = this_spl(vm) else {
@@ -2211,7 +2220,7 @@ fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    if let Some(valid) = direct_method(vm, |cursor, array| {
+    if let Some(valid) = array_method(vm, |cursor, array| {
         let pos = match cursor.position() {
             Some(pos) => array.valid_pos(pos),
             None => cursor.rewind(array),
