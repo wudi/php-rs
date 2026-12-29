@@ -96,11 +96,64 @@ pub(crate) struct GcScratch {
 enum PlainPass {
     Skipped,
     Collected(usize, usize),
-    /// The object roots already own their trial holds and dense indices.
+    /// Object roots own trial holds. With scalar references the original
+    /// buffer also remains available for mixed root discovery.
     Mixed(usize),
 }
 
 impl GcScratch {
+    /// A buffered reference can have been reassigned since its insertion.
+    /// Scalar payloads have no outgoing edges, and a plain walk rejects any
+    /// incoming reference edge. Leave the buffer and indices intact until
+    /// that walk succeeds so a mixed retry can gather every original root.
+    fn try_scalar_ref_roots(
+        &mut self,
+        roots: &RootBuffer,
+        objects: &[crate::kernel::rc::ObjectSlot],
+    ) -> Option<usize> {
+        let mut references = 0;
+        for (index, root) in roots.slots.iter().enumerate() {
+            if let Root::Ref(weak) = root
+                && let Some(owner) = weak.upgrade()
+            {
+                if owner.gc_idx.get() as usize != index + 1
+                    || !matches!(
+                        &*owner.val.try_borrow().ok()?,
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                    )
+                {
+                    return None;
+                }
+                references += 1;
+                if references == roots.references {
+                    break;
+                }
+            }
+        }
+        // As in gather_roots, preserve holes until black roots are removed.
+        let objects_len = roots.len() - roots.references;
+        self.fast_objs.reserve(objects_len);
+        self.fast_nodes.reserve(objects_len);
+        self.slots.reserve(roots.slots.len());
+        for (index, root) in roots.slots.iter().enumerate() {
+            if let Root::Obj(handle, slot) = root
+                && let Some(owner) = slot.upgrade(objects, *handle)
+                && owner.gc_idx.get() as usize == index + 1
+                && owner.gc_mark.get() == u32::MAX
+            {
+                let key = self.fast_objs.len();
+                owner.gc_mark.set(key as u32);
+                self.fast_nodes
+                    .push(FastGcNode::new(FlexRc::strong_count(&owner) - 1));
+                self.fast_objs.push(Some(owner));
+                self.slots.push(Some(key));
+            } else {
+                self.slots.push(None);
+            }
+        }
+        Some(references)
+    }
+
     /// The plain walk discovered a mixed graph or a white destructor.
     /// Keep the compacted root order and root marks. Only
     /// children discovered speculatively must lose their marks and holds.
@@ -2223,14 +2276,19 @@ impl Vm<'_> {
         let mut graph;
         let (root_count, nodes) = match self.try_gc_run_plain_objects(&carry, scratch) {
             PlainPass::Collected(count, scanned) => return (count, scanned, None),
-            PlainPass::Skipped => {
+            PlainPass::Mixed(count) if scratch.slots.is_empty() => {
+                graph = Graph::default();
+                (count, scratch.transfer_object_roots(&mut graph, count))
+            }
+            PlainPass::Skipped | PlainPass::Mixed(_) => {
+                // Scalar references were only provisionally excluded. Undo
+                // every speculative hold before seeding mixed trial counts.
+                for owner in scratch.fast_objs.drain(..).flatten() {
+                    owner.gc_mark.set(u32::MAX);
+                }
                 graph = Graph::default();
                 let count = scratch.gather_roots(&mut graph, &carry);
                 (count, std::mem::take(&mut scratch.mixed_nodes))
-            }
-            PlainPass::Mixed(count) => {
-                graph = Graph::default();
-                (count, scratch.transfer_object_roots(&mut graph, count))
             }
         };
         let roots = &mut scratch.roots;
@@ -2615,23 +2673,28 @@ impl Vm<'_> {
     /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
     /// borrow. Falls back cleanly to the general collector on any non-plain node.
     fn try_gc_run_plain_objects(&mut self, carry: &[ZObj], scratch: &mut GcScratch) -> PlainPass {
-        if !carry.is_empty() || crate::builtins::classobj::has_registered_maps() {
+        if !carry.is_empty() || crate::builtins::classobj::has_active_maps() {
             return PlainPass::Skipped;
         }
-        let objs = &mut scratch.fast_objs;
-        let nodes = &mut scratch.fast_nodes;
-        let edges = &mut scratch.fast_edges;
-        let stack = &mut scratch.fast_stack;
-        debug_assert!(objs.is_empty() && stack.is_empty() && scratch.slots.is_empty());
+        debug_assert!(
+            scratch.fast_objs.is_empty()
+                && scratch.fast_stack.is_empty()
+                && scratch.slots.is_empty()
+        );
         // Pin roots under one shared handle-table borrow. No payload
         // callbacks can run while moving these holds into scratch.
-        let taken = with_root_slots(|roots, objects| {
+        let references = with_root_slots(|roots, objects| {
             let live = roots.len();
-            if live == 0 || roots.references != 0 {
-                return false;
+            if live == 0 {
+                return None;
             }
-            nodes.clear();
-            edges.clear();
+            scratch.fast_nodes.clear();
+            scratch.fast_edges.clear();
+            if roots.references != 0 {
+                return scratch.try_scalar_ref_roots(roots, objects);
+            }
+            let objs = &mut scratch.fast_objs;
+            let nodes = &mut scratch.fast_nodes;
             objs.reserve(live);
             nodes.reserve(live);
             // Check the original index even when compacting from the back.
@@ -2653,15 +2716,17 @@ impl Vm<'_> {
                 }
             }
             roots.clear();
-            true
+            Some(0)
         });
-        if !taken {
+        let Some(references) = references else {
             return PlainPass::Skipped;
-        }
+        };
+        let objs = &mut scratch.fast_objs;
+        let nodes = &mut scratch.fast_nodes;
+        let edges = &mut scratch.fast_edges;
+        let stack = &mut scratch.fast_stack;
         let root_count = objs.len();
-        if root_count == 0 {
-            return PlainPass::Collected(0, 0);
-        }
+        let scanned = root_count + references;
 
         // The dense holds are also the grey work queue. Move the current
         // hold out while appending children so growth needs no extra clone
@@ -2740,18 +2805,17 @@ impl Vm<'_> {
         // Use the same compaction order as the mixed pass.
         let starts = &mut scratch.fast_starts;
         starts.clear();
-        starts.extend(
-            compact_roots(0..root_count, |&k| nodes[k].color == Color::White).map(|k| k as u32),
-        );
-
-        // Every node was reached from a root. With no white roots there
-        // is nothing to free and gc_status must not accrue free time.
-        if starts.is_empty() {
-            for obj in objs.drain(..).flatten() {
-                obj.gc_mark.set(u32::MAX);
-            }
-            STATS.with(|s| s.borrow_mut().runs += 1);
-            return PlainPass::Collected(0, root_count);
+        let white = |k: usize| nodes[k].color == Color::White;
+        if scratch.slots.is_empty() {
+            starts.extend(compact_roots(0..root_count, |&k| white(k)).map(|k| k as u32));
+        } else {
+            starts.extend(
+                compact_roots(scratch.slots.iter().copied(), |slot| {
+                    slot.is_some_and(white)
+                })
+                .flatten()
+                .map(|k| k as u32),
+            );
         }
 
         // collect_white.
@@ -2787,7 +2851,22 @@ impl Vm<'_> {
             }
         }
 
-        STATS.with(|s| s.borrow_mut().runs += 1);
+        // No more mixed exits. Retire the original scalar reference slots
+        // before releasing any properties that can buffer surviving owners.
+        if !scratch.slots.is_empty() {
+            clear_roots();
+            scratch.slots.clear();
+        }
+        if scanned != 0 {
+            STATS.with(|s| s.borrow_mut().runs += 1);
+        }
+        // With no white roots gc_status must not accrue free time.
+        if starts.is_empty() {
+            for obj in objs.drain(..).flatten() {
+                obj.gc_mark.set(u32::MAX);
+            }
+            return PlainPass::Collected(0, scanned);
+        }
         let collected = garbage.len() + scalar_arrays;
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
@@ -2880,7 +2959,7 @@ impl Vm<'_> {
             s.free_ns += free_ns;
             s.collected += collected as i64;
         });
-        PlainPass::Collected(collected, root_count)
+        PlainPass::Collected(collected, scanned)
     }
 }
 
@@ -3320,6 +3399,202 @@ mod request_reset_tests {
 
     fn nested(value: Zval, levels: usize) -> Zval {
         (0..levels).fold(value, |v, _| Zval::arr(ZArray::from_list(vec![v])))
+    }
+
+    fn scalar_tree_cycle(extra: Zval) -> crate::object::WeakZObj {
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
+        let object = ZObj::new(
+            ce,
+            vec![Zval::Null, nested(Zval::Long(42), 2), extra],
+            Extra::None,
+        );
+        object.props.borrow_mut()[0] = Zval::Obj(object.clone());
+        object.downgrade()
+    }
+
+    #[test]
+    fn expired_and_empty_maps_allow_plain_cycles_until_an_entry_is_added() {
+        use crate::builtins::classobj;
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = vm.find_class(b"WeakMap").unwrap();
+        drop(vm.instantiate_raw(&ce));
+        assert!(classobj::has_registered_maps());
+        reset();
+        let dead = scalar_tree_cycle(Zval::Null);
+        assert_eq!(vm.gc_collect_cycles(), 3);
+        assert!(!classobj::has_registered_maps());
+        assert!(dead.upgrade().is_none());
+        assert_eq!(vm.gc_scratch.fast_release.len(), 1);
+        assert_eq!(status(), (1, 3, THRESHOLD_DEFAULT, 0));
+
+        vm.gc_scratch = GcScratch::default();
+        let map = vm.instantiate_raw(&ce);
+        let dead = scalar_tree_cycle(Zval::Null);
+        assert_eq!(vm.gc_collect_cycles(), 3);
+        assert!(dead.upgrade().is_none());
+        assert_eq!(vm.gc_scratch.fast_release.len(), 1);
+        assert_eq!(status(), (2, 6, THRESHOLD_DEFAULT, 0));
+        assert_eq!(map.refcount(), 1);
+        assert!(classobj::has_registered_maps());
+        assert!(!classobj::has_active_maps());
+        // The only path back to the key is the map's conditional value.
+        let key = ZObj::new_empty(vm.find_class(b"stdClass").unwrap(), Extra::None);
+        let weak = key.downgrade();
+        classobj::set_dim(&mut vm, &map, Some(Zval::Obj(key.clone())), Zval::Obj(key));
+        let mut scratch = GcScratch::default();
+        assert!(matches!(
+            vm.try_gc_run_plain_objects(&[], &mut scratch),
+            PlainPass::Skipped
+        ));
+        assert_eq!(classobj::iter_len(&map), 1);
+        assert_eq!(vm.gc_collect_cycles(), 1);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(classobj::iter_len(&map), 0);
+        assert_eq!(status(), (3, 7, THRESHOLD_DEFAULT, 0));
+    }
+
+    #[test]
+    fn empty_map_reached_from_a_cycle_transfers_to_mixed_collection() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = vm.find_class(b"WeakMap").unwrap();
+        for back_edge in [false, true] {
+            let map = vm.instantiate_raw(&ce);
+            let weak = map.downgrade();
+            reset();
+            vm.gc_scratch = GcScratch::default();
+            let dead = scalar_tree_cycle(Zval::Obj(map.clone()));
+            if back_edge {
+                // Model a strong back edge separately from the native entries
+                // so the registered map itself belongs to the cycle.
+                let node = ZObj::from_rc(dead.upgrade().unwrap());
+                map.dyn_props
+                    .replace(Some(BoxArray::new(ZArray::from_list(vec![Zval::Obj(
+                        node,
+                    )]))));
+            }
+            drop(map);
+            assert_eq!(status().3, 2);
+            assert_eq!(vm.gc_collect_cycles(), 4);
+            assert_eq!(vm.gc_scratch.fast_nodes.len(), 2);
+            assert!(vm.gc_scratch.fast_release.is_empty());
+            assert!(vm.gc_scratch.mixed_nodes.capacity() >= 2);
+            assert!(weak.upgrade().is_none() && dead.upgrade().is_none());
+            assert_eq!(status(), (1, 4, THRESHOLD_DEFAULT, 0));
+        }
+    }
+
+    #[test]
+    fn reassigned_scalar_roots_survive_plain_and_mixed_cycles() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for mixed in [false, true] {
+            reset();
+            vm.gc_scratch = GcScratch::default();
+            let text = crate::zval::ZStr::from_slice(b"counted scalar");
+            let refs = [
+                Zval::Null,
+                Zval::Bool(false),
+                Zval::Long(3),
+                Zval::Double(0.5),
+                Zval::Str(text.clone()),
+            ]
+            .map(|value| {
+                let r = ZRef::new(Zval::new_arr());
+                drop(r.clone());
+                assert_ne!(r.0.gc_idx.get(), 0);
+                drop(r.set(value));
+                r
+            });
+            push_root(Root::Ref(KernelWeak::new()));
+            let dead = scalar_tree_cycle(if mixed {
+                Zval::Ref(refs[4].clone())
+            } else {
+                Zval::Null
+            });
+            assert_eq!(status(), (0, 0, THRESHOLD_DEFAULT, 7));
+            assert_eq!(vm.gc_collect_cycles(), 3);
+            assert!(dead.upgrade().is_none());
+            assert_eq!(status(), (1, 3, THRESHOLD_DEFAULT, 0));
+            assert_eq!(vm.gc_scratch.fast_nodes.len(), 1);
+            assert_eq!(vm.gc_scratch.fast_release.len(), usize::from(!mixed));
+            assert_eq!(vm.gc_scratch.refs.capacity() >= refs.len(), mixed);
+            assert!(
+                refs.iter()
+                    .all(|r| r.refcount() == 1 && r.0.gc_idx.get() == 0)
+            );
+            assert_eq!(text.rc_count(), 2);
+            assert!(
+                matches!(&*refs[4].borrow(), Zval::Str(s) if s.as_bytes() == b"counted scalar")
+            );
+            drop(refs[0].set(Zval::new_arr()));
+            drop(refs[0].clone());
+            assert_eq!(status().3, 1);
+            assert_eq!(vm.gc_collect_cycles(), 0);
+            assert_eq!(status(), (2, 3, THRESHOLD_DEFAULT, 0));
+        }
+    }
+
+    #[test]
+    fn scalar_root_preserves_compaction_order_on_white_destructor_retry() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                "class Collectible {
+                public $id, $link;
+                function __destruct() { echo $this->id; }
+            }"
+            ),
+            0
+        );
+        let ce = vm.find_class(b"Collectible").unwrap();
+        reset();
+        let scalar = ZRef::new(Zval::new_arr());
+        possible_ref_root(&scalar.0);
+        drop(scalar.set(Zval::Null));
+        for id in [1, 2] {
+            let object = ZObj::new(ce.clone(), vec![Zval::Long(id), Zval::Null], Extra::None);
+            object.props.borrow_mut()[1] = Zval::Obj(object.clone());
+        }
+        assert_eq!(status().3, 3);
+        // The last white root fills the black reference's slot first.
+        assert_eq!(vm.gc_collect_cycles(), 2);
+        assert_eq!(vm.take_output(), b"21");
+        assert_eq!(status(), (2, 2, THRESHOLD_DEFAULT, 0));
+        assert_eq!((scalar.0.gc_idx.get(), scalar.refcount()), (0, 1));
+    }
+
+    #[test]
+    fn uninspectable_or_collectable_reference_leaves_the_whole_buffer_intact() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        reset();
+        let first = ZRef::new(Zval::new_arr());
+        possible_ref_root(&first.0);
+        drop(first.set(Zval::Long(7)));
+        let dead = scalar_tree_cycle(Zval::Null);
+        let last = ZRef::new(Zval::new_arr());
+        possible_ref_root(&last.0);
+        let mut scratch = GcScratch::default();
+        for borrowed in [false, true] {
+            let guard = borrowed.then(|| last.borrow_mut());
+            assert!(matches!(
+                vm.try_gc_run_plain_objects(&[], &mut scratch),
+                PlainPass::Skipped
+            ));
+            assert_eq!((first.0.gc_idx.get(), last.0.gc_idx.get()), (1, 3));
+            assert_eq!(status().3, 3);
+            assert!(scratch.fast_objs.is_empty() && scratch.slots.is_empty());
+            drop(guard);
+            drop(last.set(Zval::Null));
+        }
+        assert_eq!(vm.gc_collect_cycles(), 3);
+        assert!(dead.upgrade().is_none());
+        assert_eq!(status(), (1, 3, THRESHOLD_DEFAULT, 0));
     }
 
     #[test]

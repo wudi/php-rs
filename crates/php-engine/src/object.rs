@@ -268,39 +268,16 @@ pub struct ObjectCold {
     pub slot_flags_overflow: Vec<u8>,
 }
 
-/// Scalars occupy a contiguous tag range. Copy those slots directly and
-/// acquire the common owners without entering reference-source handling.
+/// Only references need separation or typed-source bookkeeping.
 #[inline(always)]
 fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
-    if matches!(
-        value,
-        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-    ) {
-        return clone_slot(value);
+    if let Zval::Ref(reference) = value {
+        if SEPARATE && reference.refcount() == 1 {
+            return clone_default_slot(&reference.borrow());
+        }
+        return clone_default_slot(value);
     }
-    if let Zval::Str(text) = value {
-        return Zval::Str(text.clone());
-    }
-    if let Zval::Arr(array) = value {
-        return Zval::Arr(array.clone());
-    }
-    if let Zval::Obj(object) = value {
-        return Zval::Obj(object.clone());
-    }
-    copy_other_property::<SEPARATE>(value)
-}
-
-/// A clone separates a sole reference. Retained references, including
-/// those in evaluated defaults, must mark their type source as shared.
-#[cold]
-fn copy_other_property<const SEPARATE: bool>(value: &Zval) -> Zval {
-    if SEPARATE
-        && let Zval::Ref(reference) = value
-        && reference.refcount() == 1
-    {
-        return clone_default_slot(&reference.borrow());
-    }
-    clone_default_slot(value)
+    clone_slot(value)
 }
 
 impl TailRef<'_, Zval> {
@@ -1314,7 +1291,7 @@ impl ZObj {
 
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
         let props = self.props.borrow();
-        let slots = ObjectTailSlot::from_slice(&props, copy_property::<true>);
+        let slots = ObjectTailSlot::from_properties(&props, copy_property::<true>);
         drop(props);
         Self::allocate(self.ce.clone(), slots, extra)
     }
@@ -1341,9 +1318,8 @@ impl ZObj {
         let slots = match kind {
             DefaultKind::Undef => ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef),
             DefaultKind::Null => ObjectTailSlot::repeat(ce.slots.len(), Zval::Null),
-            DefaultKind::Scalar => ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow()),
-            DefaultKind::General => {
-                ObjectTailSlot::from_slice(&ce.defaults.borrow(), clone_default_slot)
+            DefaultKind::Scalar | DefaultKind::General => {
+                ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow())
             }
         };
         Self::allocate(ce, slots, create())
@@ -2081,6 +2057,66 @@ mod tests {
         assert_eq!(text.rc_count(), 3);
         assert!(reference.0.allocation.may_share_source());
         assert_eq!(reference.refcount(), 3);
+    }
+
+    #[test]
+    fn scalar_defaults_and_clones_bulk_copy_only_owner_free_slots() {
+        use crate::array::{ArrayHandle, ZArray};
+
+        let _request = crate::RequestGuard::begin();
+        let child = bare_object();
+        let ce = child.ce.clone();
+        let mut values = vec![
+            Zval::Undef,
+            Zval::Null,
+            Zval::Str(ZStr::interned_empty()),
+            Zval::Bool(true),
+            Zval::Str(ZStr::one_byte(b'x')),
+            Zval::Double(-0.0),
+        ];
+        // The owner-copy callback must be unreachable even for string views.
+        drop(ObjectTailSlot::from_properties(&values, |_| unreachable!()));
+        let text = ZStr::interned(ZStr::from_slice(b"counted interned view").rc());
+        assert!(text.is_interned() && text.counted().is_some());
+        let array = ArrayHandle::new(ZArray::new());
+        crate::vm::gc::register_immutable(&array);
+        values.extend([
+            Zval::Str(text.clone()),
+            Zval::Arr(array.clone()),
+            Zval::Obj(child.clone()),
+        ]);
+        let object = ZObj::allocate(
+            ce,
+            ObjectTailSlot::from_scalar_defaults(&values),
+            Extra::None,
+        );
+        drop(values);
+        assert_eq!(text.rc_count(), 2);
+        assert_eq!(ArrayHandle::strong_count(&array), 2);
+        assert_eq!(child.refcount(), 2);
+
+        struct Payload;
+        crate::native_leaf!(Payload, Payload);
+        let copy = object.clone_with_extra(Extra::Native(Box::new(Payload)));
+        assert_ne!(object.handle(), copy.handle());
+        assert!(matches!(*object.extra.borrow(), Extra::None));
+        assert!(matches!(&*copy.extra.borrow(), Extra::Native(data) if data.is::<Payload>()));
+        assert_eq!(text.rc_count(), 3);
+        assert_eq!(ArrayHandle::strong_count(&array), 3);
+        assert_eq!(child.refcount(), 3);
+        drop(object);
+        assert!(matches!(
+            &copy.props.borrow()[..],
+            [Zval::Undef, Zval::Null, Zval::Str(empty), Zval::Bool(true), Zval::Str(x),
+             Zval::Double(n), Zval::Str(s), Zval::Arr(a), Zval::Obj(o)]
+            if empty.is_empty() && x.as_bytes() == b"x" && n.is_sign_negative()
+                && ZStr::ptr_eq(s, &text) && ArrayHandle::as_ptr(a) == ArrayHandle::as_ptr(&array)
+                && ZObj::ptr_eq(o, &child)
+        ));
+        drop(copy);
+        assert_eq!(text.rc_count(), 1);
+        assert_eq!(ArrayHandle::strong_count(&array), 1);
+        assert_eq!(child.refcount(), 1);
     }
 
     #[test]

@@ -181,6 +181,32 @@ pub(crate) fn has_registered_maps() -> bool {
     WEAKMAPS.with(|maps| !maps.borrow().is_empty())
 }
 
+/// Empty maps contribute no conditional edges. Keep their registrations for
+/// later writes and inspect the raw owners without buffering new object roots.
+pub(crate) fn has_active_maps() -> bool {
+    WEAKMAPS.with(|maps| {
+        let mut maps = maps.borrow_mut();
+        maps.retain(|map| map.strong_count() != 0);
+        maps.iter().any(|map| {
+            let Some(owner) = map.upgrade() else {
+                return false;
+            };
+            let Ok(extra) = owner.extra.try_borrow() else {
+                return true;
+            };
+            let Extra::Native(data) = &*extra else {
+                return true;
+            };
+            let Some(map) = data.downcast_ref::<WeakMapData>() else {
+                return true;
+            };
+            !map.body
+                .try_borrow()
+                .is_ok_and(|body| body.entries.is_empty())
+        })
+    })
+}
+
 /// Pin every live map before releasing the registry borrow. Keep the
 /// first pin inline even when the registry also contains expired maps.
 fn live_map_snapshot(maps: &[WeakZObj]) -> impl Iterator<Item = ZObj> + use<> {
@@ -2203,5 +2229,37 @@ impl crate::object::NativeData for WeakMapIterData {
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
         visit(&Zval::Obj(self.map.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_map_check_requires_readable_empty_storage() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = vm.find_class(b"WeakMap").unwrap();
+        let map = vm.instantiate_raw(&ce);
+        let body = map_body(&map).unwrap();
+        assert!(!has_active_maps());
+        {
+            let _borrow = body.borrow_mut();
+            assert!(has_active_maps());
+        }
+        {
+            let _borrow = map.extra.borrow_mut();
+            assert!(has_active_maps());
+        }
+        let extra = map.extra.replace(Extra::None);
+        assert!(has_active_maps());
+        map.extra.replace(extra);
+        assert!(!has_active_maps());
+        assert_eq!(map.gc_idx.get(), 0);
+        assert_eq!(map.refcount(), 1);
+        drop(map);
+        assert!(!has_active_maps());
+        assert!(!has_registered_maps());
     }
 }
