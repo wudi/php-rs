@@ -566,6 +566,17 @@ impl<'a> Emitter<'a> {
                 a.ldr(A, SP, self.plan.area[data.0]);
                 write(a, dst, A);
             }
+            Kind::IssetOffset { len, index } => {
+                // Translate [-len, len) to [0, 2*len) modulo 2^64. String
+                // lengths fit in u32, so the unsigned test covers even INT_MIN.
+                read(a, A, loc[index.0]);
+                read(a, B, loc[len.0]);
+                a.add(A, A, B);
+                a.add(B, B, B);
+                a.cmp(A, B);
+                a.cset(A, Cond::Lo);
+                write(a, dst, A);
+            }
             Kind::Fetch { data, len, index } => {
                 read(a, A, loc[index.0]);
                 read(a, B, loc[len.0]);

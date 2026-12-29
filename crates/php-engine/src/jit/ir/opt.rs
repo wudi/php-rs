@@ -84,10 +84,62 @@ fn rewrite_edge(edge: &mut Edge, aliases: &[ValueId]) {
     }
 }
 
+// Short-circuit tests often fetch the same byte once per label. On a
+// single-predecessor fallthrough the first fetch already checked bounds.
+// Pass its result explicitly so no register must stay live across blocks.
+fn forward_bytes(g: &mut Graph) {
+    let mut incoming = vec![0; g.blocks.len()];
+    for edge in g.blocks.iter().flat_map(Block::edges) {
+        if let Edge::Jump(dest, _) = edge {
+            incoming[dest.0] += 1;
+        }
+    }
+    let mut last = None;
+    for (i, count) in incoming.into_iter().enumerate() {
+        let (before, rest) = g.blocks.split_at_mut(i);
+        let block = &mut rest[0];
+        let previous = last.take();
+        for &id in &block.body {
+            let v = &mut g.values[id.0];
+            let Kind::Fetch { data, len, index } = v.kind else {
+                continue;
+            };
+            if v.ty != Type::Byte {
+                continue;
+            }
+            last = Some((id, data, len, index));
+            let Some((byte, ptr, size, offset)) = previous else {
+                continue;
+            };
+            if count != 1 || (ptr, size) != (data, len) {
+                continue;
+            }
+            let Some(Edge::Jump(dest, args)) = &mut before[i - 1].next else {
+                continue;
+            };
+            if dest.0 == i
+                && (index == offset
+                    || block
+                        .params
+                        .iter()
+                        .zip(args.iter())
+                        .any(|(&p, &arg)| p == index && arg == offset))
+            {
+                args.push(byte);
+                block.params.push(id);
+                v.kind = Kind::Param;
+                v.exit = None;
+            }
+        }
+        block.body.retain(|id| g.values[id.0].kind != Kind::Param);
+    }
+}
+
 pub(super) fn optimize(g: &mut Graph) {
     let mut aliases: Vec<_> = (0..g.values.len()).map(ValueId).collect();
     let mut invariant = vec![false; g.values.len()];
     let mut pre = Vec::<ValueId>::new();
+    let mut byte_fetches = 0;
     for block in std::iter::once(&mut g.entry).chain(&mut g.blocks) {
         let mut local = Vec::<ValueId>::new();
         for id in block.body.drain(..) {
@@ -107,6 +159,7 @@ pub(super) fn optimize(g: &mut Graph) {
                 continue;
             }
             let hoist = match v.kind {
+                Kind::IssetOffset { len, index } => invariant[len.0] && invariant[index.0],
                 Kind::Len(x) | Kind::Data(x) | Kind::ToFloat(x) => invariant[x.0],
                 Kind::Slice(s, start, len) => {
                     invariant[s.0] && invariant[start.0] && len.is_none_or(|x| invariant[x.0])
@@ -148,6 +201,9 @@ pub(super) fn optimize(g: &mut Graph) {
             }) {
                 aliases[id.0] = old;
             } else {
+                if v.ty == Type::Byte && matches!(v.kind, Kind::Fetch { .. }) {
+                    byte_fetches += 1;
+                }
                 invariant[id.0] = hoist;
                 pool.push(id);
             }
@@ -173,6 +229,9 @@ pub(super) fn optimize(g: &mut Graph) {
     pre.retain(|id| !matches!(g.values[id.0].kind, Kind::GuardTag(slot, Type::Any) if scalars.contains(&slot)));
     g.entry.body = pre;
     rewrite_state(&mut g.poll, &aliases);
+    if byte_fetches > 1 {
+        forward_bytes(g);
+    }
     // A side exit is an observable use. Keeping its snapshot live also
     // preserves temporaries consumed by the failing bytecode instruction.
     let mut live = vec![false; g.values.len()];

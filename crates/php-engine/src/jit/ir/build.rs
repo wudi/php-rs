@@ -7,7 +7,7 @@ use super::graph::*;
 use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
 use crate::func::{FastBuiltin, acc};
 use crate::jit::abi;
-use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
+use crate::opcode::{FUSE_NEXT_BRANCH, Op, OpArray, Opcode, Operand, path_base};
 use crate::types::mask;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -349,6 +349,13 @@ impl Builder<'_, '_> {
         }
     }
 
+    fn borrow_operand(&mut self, src: Operand) -> Option<ValueId> {
+        match src {
+            Operand::Tmp(t) => self.slots.get(&Slot::Local(t)).copied(),
+            _ => self.operand(src),
+        }
+    }
+
     fn result(&mut self, dst: Operand, v: ValueId) -> Option<()> {
         match dst {
             Operand::Unused => {}
@@ -461,7 +468,7 @@ impl Builder<'_, '_> {
         Some(self.constant(u64::from(op.ext & (bits | mask::MIXED) != 0), Type::Bool))
     }
 
-    fn byte_literal(&mut self, x: ValueId) -> Option<ValueId> {
+    fn byte_literal(&self, x: ValueId) -> Option<u8> {
         let Kind::Literal(c) = self.graph.values[x.0].kind else {
             return None;
         };
@@ -469,7 +476,7 @@ impl Builder<'_, '_> {
             return None;
         };
         let &[byte] = s.as_bytes() else { return None };
-        Some(self.constant(u64::from(byte), Type::Byte))
+        Some(byte)
     }
 
     // A length guard makes the following single unaligned load safe even
@@ -514,16 +521,35 @@ impl Builder<'_, '_> {
         state: Snapshot,
     ) -> Option<ValueId> {
         use Opcode::*;
+        // Loose string comparison is numeric only if both strings are
+        // numeric. A single byte can be numeric only for an ASCII digit.
+        let code = if matches!(code, IsEqual | IsNotEqual)
+            && self.graph.ty(x).is_string()
+            && self.graph.ty(y).is_string()
+            && [x, y]
+                .into_iter()
+                .any(|v| self.byte_literal(v).is_some_and(|b| !b.is_ascii_digit()))
+        {
+            if code == IsEqual {
+                IsIdentical
+            } else {
+                IsNotIdentical
+            }
+        } else {
+            code
+        };
         let strict = matches!(code, IsIdentical | IsNotIdentical);
-        if self.graph.ty(x) == Type::Byte
+        if strict
+            && self.graph.ty(x) == Type::Byte
             && let Some(byte) = self.byte_literal(y)
         {
-            y = byte;
+            y = self.constant(u64::from(byte), Type::Byte);
         }
-        if self.graph.ty(y) == Type::Byte
+        if strict
+            && self.graph.ty(y) == Type::Byte
             && let Some(byte) = self.byte_literal(x)
         {
-            x = byte;
+            x = self.constant(u64::from(byte), Type::Byte);
         }
         let (tx, ty) = (self.graph.ty(x), self.graph.ty(y));
         if strict && tx.is_string() && ty.is_string() && (tx, ty) != (Type::Byte, Type::Byte) {
@@ -739,12 +765,23 @@ impl Builder<'_, '_> {
                     v
                 }
                 QmAssign | CopyTmp => {
-                    let x = if let (CopyTmp, Operand::Tmp(t)) = (op.code, op.op1) {
-                        *self.slots.get(&Slot::Local(t))?
+                    let x = if op.code == CopyTmp {
+                        self.borrow_operand(op.op1)?
                     } else {
                         self.operand(op.op1)?
                     };
                     self.push(Kind::Copy(x), self.graph.ty(x), None)
+                }
+                Case | CaseStrict if matches!(op.op2, Operand::Const(_)) => {
+                    // Each label borrows the same subject until the final FREE.
+                    let x = self.borrow_operand(op.op1)?;
+                    let y = self.operand(op.op2)?;
+                    let cmp = if op.code == CaseStrict {
+                        IsIdentical
+                    } else {
+                        IsEqual
+                    };
+                    self.binary(cmp, x, y, state)?
                 }
                 Cast => self.cast(op, state)?,
                 TypeCheck => self.type_check(op)?,
@@ -762,6 +799,15 @@ impl Builder<'_, '_> {
                 Strlen => {
                     let x = self.operand(op.op1)?;
                     self.length(x)?
+                }
+                IssetIsEmptyDimObj if matches!(op.ext, 0 | FUSE_NEXT_BRANCH) => {
+                    let s = self.operand(op.op1)?;
+                    let index = self.operand(op.op2)?;
+                    if self.graph.ty(index) != Type::Int {
+                        return None;
+                    }
+                    let len = self.length(s)?;
+                    self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
                 }
                 FetchDimR => {
                     let index = self.operand(op.op2)?;

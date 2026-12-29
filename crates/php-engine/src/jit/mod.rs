@@ -297,6 +297,8 @@ pub(crate) struct OpArrayJit {
     func_state: Cell<FuncState>,
     pic_recompiles: Cell<u8>,
     method_hits: Cell<u16>,
+    /// One short, already warm loop may specialize on the last interpreted call.
+    probe_ir: Cell<bool>,
     method_recompiles: Cell<u8>,
     /// Fast steady-state Framed `MethodEntryFn` pointer (`0` while cold/recompiling/loop-backed).
     method_entry: Cell<usize>,
@@ -347,6 +349,7 @@ impl OpArrayJit {
                 func_state: Cell::new(FuncState::Unsupported),
                 pic_recompiles: Cell::new(0),
                 method_hits: Cell::new(0),
+                probe_ir: Cell::new(false),
                 method_recompiles: Cell::new(0),
                 method_entry: Cell::new(0),
                 method_inline_return: Cell::new(false),
@@ -403,6 +406,7 @@ impl OpArrayJit {
             func_state: Cell::new(FuncState::Cold),
             pic_recompiles: Cell::new(0),
             method_hits: Cell::new(0),
+            probe_ir: Cell::new(false),
             method_recompiles: Cell::new(0),
             method_entry: Cell::new(0),
             method_inline_return: Cell::new(false),
@@ -774,6 +778,7 @@ impl OpArrayJit {
     // A caller can still be executing the previous version on a suspended
     // or recursive stack, even when publishing its replacement failed.
     fn replace_method_state(&self, state: MethodState) {
+        self.probe_ir.set(false);
         self.method_unsupported
             .set(matches!(state, MethodState::Unsupported));
         // OSR also queries this bit when a loop suppresses the fast entry.
@@ -858,6 +863,7 @@ impl OpArrayJit {
                 FuncState::Unsupported
             });
             self.method_hits.set(0);
+            self.probe_ir.set(false);
             self.method_recompiles.set(0);
             self.method_entry.set(0);
             self.method_inline_return.set(false);
@@ -1063,7 +1069,13 @@ impl OpArrayJit {
                 } else {
                     let hits = self.method_hits.get().saturating_add(1);
                     self.method_hits.set(hits);
-                    if hits < method_hot_threshold(vm) {
+                    let threshold = method_hot_threshold(vm);
+                    if hits < threshold {
+                        // Framed code embeds the SSA entries known at compilation.
+                        // Sample at a live header while locals are initialized.
+                        if self.has_loops && hits == threshold - 1 {
+                            self.probe_ir.set(true);
+                        }
                         return None;
                     }
                     self.method_hits.set(0);
@@ -2019,6 +2031,14 @@ impl OpArrayJit {
         }
     }
 
+    fn can_probe_ir(&self, slot: &LoopSlot) -> bool {
+        self.probe_ir.get()
+            && slot.hits >= LOOP_HOT_THRESHOLD / 2
+            && slot.backedge_ip - slot.header_ip < 64
+            && slot.last_failed_closure == 0
+            && slot.recompiles == 0
+    }
+
     /// Cheap backedge check called inside `'pure: loop`: returns `true` when
     /// `target` is ready to enter or compile via OSR.
     #[inline]
@@ -2039,7 +2059,7 @@ impl OpArrayJit {
                     LoopState::Cold => {
                         self.dirty.set(true);
                         slot.hits = slot.hits.saturating_add(1);
-                        slot.hits >= LOOP_HOT_THRESHOLD
+                        slot.hits >= LOOP_HOT_THRESHOLD || self.can_probe_ir(slot)
                     }
                 };
             }
@@ -2063,6 +2083,7 @@ impl OpArrayJit {
         if !self.has_loops || vm.timer.armed() {
             return None;
         }
+        let mut probe_only = false;
         let (slot_idx, backedge_ip, entry_fn, last_failed_closure) = {
             let mut loops = self.loops.borrow_mut();
             let idx = loops.iter().position(|s| s.header_ip as usize == ip)?;
@@ -2075,9 +2096,19 @@ impl OpArrayJit {
                 }
                 LoopState::Cold => {
                     self.dirty.set(true);
-                    slot.hits = slot.hits.saturating_add(1);
-                    if slot.hits < LOOP_HOT_THRESHOLD {
-                        return None;
+                    if slot.hits < LOOP_HOT_THRESHOLD && self.can_probe_ir(slot) {
+                        // Framed foreach owns its cursor. Save the probe for
+                        // a nested loop that its header can actually enter.
+                        if matches!(oa.ops[ip].code, Opcode::FeFetchR | Opcode::FeFetchRw) {
+                            return None;
+                        }
+                        self.probe_ir.set(false);
+                        probe_only = true;
+                    } else {
+                        slot.hits = slot.hits.saturating_add(1);
+                        if slot.hits < LOOP_HOT_THRESHOLD {
+                            return None;
+                        }
                     }
                     (
                         idx,
@@ -2101,6 +2132,11 @@ impl OpArrayJit {
                     return None;
                 }
                 let ir_entry = ir::compile_loop(vm, fi, oa, ip, backedge_ip);
+                // A speculative miss must leave normal OSR hotness and the
+                // exclusive loop tier untouched.
+                if probe_only && ir_entry.is_none() {
+                    return None;
+                }
                 match ir_entry.or_else(|| loop_jit::compile_loop(vm, fi, oa, ip, backedge_ip)) {
                     Some(f) => {
                         #[cfg(test)]

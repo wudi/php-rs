@@ -111,6 +111,10 @@ pub(super) enum Kind {
     Mask([u64; 4]),
     PackedData(u32),
     PackedLen(ValueId),
+    IssetOffset {
+        len: ValueId,
+        index: ValueId,
+    },
     Fetch {
         data: ValueId,
         len: ValueId,
@@ -149,7 +153,7 @@ impl Kind {
                 x.operands(&mut visit);
                 y.operands(&mut visit);
             }
-            Self::Binary(_, x, y) => {
+            Self::Binary(_, x, y) | Self::IssetOffset { len: x, index: y } => {
                 visit(x);
                 visit(y);
             }
