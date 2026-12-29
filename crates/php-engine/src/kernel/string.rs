@@ -490,13 +490,13 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        let empty_left = left.byte_len() == 0;
-        if empty_left | (right.byte_len() == 0) {
-            return if empty_left { right } else { left }.clone();
+        // Test the actual spans so the two copies also know their lengths
+        // are nonzero, including for transferred byte buffers.
+        let (a, b) = (left.as_bytes(), right.as_bytes());
+        if a.is_empty() | b.is_empty() {
+            return if a.is_empty() { right } else { left }.clone();
         }
-        let mut result = Self::alloc_with_spans(left.as_bytes(), right.as_bytes(), 0, || {
-            left.concat_source(Some(right))
-        });
+        let mut result = Self::alloc_with_spans(a, b, 0, || left.concat_source(Some(right)));
         // A fresh owner inherits only the common UTF-8 view bit.
         result.flags = StringViewFlags::from_bits(left.flags.bits() & right.flags.bits() & 1);
         result
@@ -898,6 +898,29 @@ mod tests {
         assert_eq!(input.rc_count(), 1);
         assert_eq!(joined.rc_count(), 1);
         assert!(!StringHandle::ptr_eq(&input, &joined));
+    }
+
+    #[test]
+    fn concat_preserves_empty_identity_and_intersects_utf8_views() {
+        let empty = StringHandle::new(Vec::new());
+        let mut left = StringHandle::from_slice("é".as_bytes());
+        let mut right = StringHandle::new(b"suffix".to_vec());
+        for a in 0..4 {
+            left.set_metadata(a);
+            for b in 0..4 {
+                right.set_metadata(b);
+                let joined = StringHandle::concat_handles(&left, &right);
+                assert_eq!(joined.metadata(), a & b & 1);
+                assert_eq!(joined.as_bytes(), "ésuffix".as_bytes());
+            }
+            for joined in [
+                StringHandle::concat_handles(&empty, &left),
+                StringHandle::concat_handles(&left, &empty),
+            ] {
+                assert!(StringHandle::ptr_eq(&left, &joined));
+                assert_eq!(joined.metadata(), a);
+            }
+        }
     }
 
     #[test]

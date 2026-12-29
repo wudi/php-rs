@@ -338,7 +338,7 @@ impl super::ArrayHandle {
         self.clone()
     }
 
-    /// A separating assignment preserves bucket offsets. Probe before
+    /// A separating overwrite preserves bucket offsets. Probe before
     /// consuming the RHS, then use that position or reserve the new bucket
     /// while copying. The producer can only copy or move a plain operand.
     #[cfg(all(
@@ -370,23 +370,24 @@ impl super::ArrayHandle {
         }
         let inserting = probe.is_err();
         let value = produce();
-        let assign = |table: &mut ArrayBody| match probe {
+        let assign = |table: &mut ArrayBody, compacted: bool| match probe {
             Ok(pos) => {
                 table.note_val(&value);
                 Some(table.val_slot_mut_known(pos).displace(value))
             }
             Err(vacant) => {
-                table.insert_probed(key, value, vacant);
+                table.insert_probed(key, value, if compacted { None } else { vacant });
                 None
             }
         };
         let displaced = if Self::strong_count(self) > 1 {
             // Keep the source borrowed until its buckets and index have been
-            // duplicated. The copy can consume the original probe directly.
+            // duplicated. Only an insertion can rebuild the probe chains.
             let mut old = None;
             let copy = self.copy_with(|| {
                 let mut copy = body.copy(Self::as_ptr(self), inserting);
-                old = assign(&mut copy);
+                let compacted = copy.generation != body.generation;
+                old = assign(&mut copy, compacted);
                 ZArray::from_body(copy)
             });
             drop(body);
@@ -395,15 +396,14 @@ impl super::ArrayHandle {
         } else {
             // Detaching weak handles moves the table without duplicating it.
             drop(body);
-            assign(&mut Self::make_mut(self).body.borrow_mut())
+            assign(&mut Self::make_mut(self).body.borrow_mut(), false)
         };
         drop(displaced);
         true
     }
 
-    /// Validate before separating. A nonempty COW copy preserves both
-    /// bucket offsets and the complete hash index. No PHP code runs between
-    /// this probe and the removal, including when detaching weak handles.
+    /// Validate before separating. No PHP code runs between this probe
+    /// and the removal, including when detaching weak handles.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -422,18 +422,12 @@ impl super::ArrayHandle {
             return false;
         }
         if Self::strong_count(self) > 1 {
-            // The copy has its own inline storage. Remove at the probed
-            // position before publishing it, keeping the displaced value
-            // alive until the new header has replaced the old owner.
-            let mut removed = None;
+            // The source retains the removed owners throughout separation.
             let copy = self.copy_with(|| {
-                let mut copy = body.copy(Self::as_ptr(self), false);
-                removed = Some(copy.remove_at_indexed(pos, slot));
-                ZArray::from_body(copy)
+                ZArray::from_body(body.copy_without_indexed(Self::as_ptr(self), pos, slot))
             });
             drop(body);
             *self = copy;
-            drop(removed);
             return true;
         }
         drop(body);

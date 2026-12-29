@@ -43,12 +43,20 @@ impl HashIndex {
     /// rehashes into a fresh buffer. Avoid sharing just to detach again.
     #[inline]
     pub(super) fn duplicate(&self, inserting: bool) -> Self {
+        if inserting && !self.needs_rehash() {
+            return self.duplicate_writable();
+        }
         Self {
-            slots: if inserting && !self.needs_rehash() {
-                self.slots.copy_buf()
-            } else {
-                self.slots.clone_buf()
-            },
+            slots: self.slots.clone_buf(),
+            live: self.live,
+            used: self.used,
+        }
+    }
+
+    #[inline]
+    pub(super) fn duplicate_writable(&self) -> Self {
+        Self {
+            slots: self.slots.copy_buf(),
             live: self.live,
             used: self.used,
         }
@@ -88,10 +96,13 @@ impl HashIndex {
         self.slots.len()
     }
 
-    pub(super) fn clear(&mut self) {
-        self.slots.as_mut_slice().fill(EMPTY_ENTRY);
+    #[inline]
+    pub(super) fn clear(&mut self) -> &mut [u64] {
+        let slots = self.slots.as_mut_slice();
+        slots.fill(EMPTY_ENTRY);
         self.live = 0;
         self.used = 0;
+        slots
     }
 
     #[inline]
@@ -239,13 +250,18 @@ impl HashIndex {
     /// counts together after the last bucket, including for filtered input.
     #[inline]
     pub(super) fn fill_unique(&mut self, hashes: impl Iterator<Item = u64>) {
+        self.fill_positions(hashes.enumerate().map(|(pos, hash)| (pos as u32, hash)));
+    }
+
+    #[inline]
+    pub(super) fn fill_positions(&mut self, entries: impl Iterator<Item = (u32, u64)>) {
         assert_eq!(self.used, 0);
         let slots = self.slots.as_mut_slice();
         let limit = slots.len() / 4 * 3;
         let mut count = 0;
-        for hash in hashes {
+        for (pos, hash) in entries {
             assert!(count < limit, "too many entries for preallocated index");
-            Self::place_entry(slots, pack(hash, count as u32));
+            Self::place_entry(slots, pack(hash, pos));
             count += 1;
         }
         self.live = count as u32;
@@ -274,31 +290,36 @@ impl HashIndex {
         ip: usize,
     ) -> u32 {
         let mut old_pos = 0;
-        let mut new_ip = 0;
-        let mut kept = 0;
-        let previous = self.live;
-        let shrink = self.slot_count() > (previous as usize).max(8).saturating_mul(8);
-        if !shrink {
-            self.clear();
-        }
-        let slots = self.slots.as_mut_slice();
-        buckets.retain(|bucket| {
-            let before_cursor = old_pos < ip;
+        let mut new_ip = ip.min(buckets.len()) as u32;
+        let mut keep = |bucket: &super::Bucket| {
+            let pos = old_pos;
             old_pos += 1;
             if bucket.val.is_undef() {
+                new_ip -= u32::from(pos < ip);
                 return false;
             }
-            new_ip += u32::from(before_cursor);
-            // Retention cannot increase the previous index load.
-            debug_assert!(kept < previous);
-            if !shrink {
-                Self::place_entry(slots, pack(super::hash_key(&bucket.key), kept));
-            }
-            kept += 1;
             true
-        });
-        self.live = kept;
-        self.used = kept;
+        };
+        let previous = self.live;
+        if self.slot_count() > (previous as usize).max(8).saturating_mul(8) {
+            // The old index may be shared. Avoid detaching a buffer we
+            // are about to discard, or testing for shrink on every move.
+            buckets.retain(keep);
+        } else {
+            let slots = self.clear();
+            let mut kept = 0;
+            buckets.retain(|bucket| {
+                if !keep(bucket) {
+                    return false;
+                }
+                debug_assert!(kept < previous);
+                Self::place_entry(slots, pack(super::hash_key(&bucket.key), kept));
+                kept += 1;
+                true
+            });
+            self.live = kept;
+            self.used = kept;
+        }
 
         // Shrink only after releasing the removed buckets, using the
         // actual retained length even for temporarily undefined values.
