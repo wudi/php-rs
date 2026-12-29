@@ -627,6 +627,44 @@ impl Builder<'_, '_> {
         Some(Bytes::View { data, len })
     }
 
+    fn array_count(&mut self, src: Operand) -> Option<ValueId> {
+        let Operand::Cv(cv) = src else { return None };
+        if self.slots.contains_key(&Slot::Local(cv))
+            || !matches!(
+                self.vm.frames[self.fi].slots.get(cv as usize)?,
+                Zval::Arr(_)
+            )
+        {
+            return None;
+        }
+        // PackedLen includes holes left by unset. COUNT needs the live count.
+        Some(self.entry_guard(Kind::ArrayCount(cv), Type::Int))
+    }
+
+    fn dimension(&mut self, base: Operand, key: Operand, state: Snapshot) -> Option<ValueId> {
+        let index = self.operand(key)?;
+        if self.graph.ty(index) != Type::Int {
+            return None;
+        }
+        if let Operand::Cv(cv) = base
+            && !self.slots.contains_key(&Slot::Local(cv))
+            && let Zval::Arr(arr) = self.vm.frames[self.fi].slots.get(cv as usize)?
+        {
+            // The sample chooses a representation only. The entry rebinds the
+            // view and each read checks the actual slot before borrowing it.
+            arr.jit_packed_slice_ptr()?;
+            let ty = arr.query(&crate::array::Key::Int(0), specialize)??;
+            if !matches!(ty, Type::Int | Type::StrPtr) {
+                return None;
+            }
+            let data = self.entry_guard(Kind::PackedData(cv), Type::Any);
+            let len = self.push(Kind::PackedLen(data), Type::Int, None);
+            return Some(self.push(Kind::Fetch { data, len, index }, ty, Some(state)));
+        }
+        let s = self.operand(base)?;
+        self.string_byte(s, index, state)
+    }
+
     fn string_byte(&mut self, s: ValueId, index: ValueId, state: Snapshot) -> Option<ValueId> {
         if self.graph.ty(index) != Type::Int {
             return None;
@@ -809,31 +847,8 @@ impl Builder<'_, '_> {
                     let len = self.length(s)?;
                     self.push(Kind::IssetOffset { len, index }, Type::Bool, None)
                 }
-                FetchDimR => {
-                    let index = self.operand(op.op2)?;
-                    if self.graph.ty(index) != Type::Int {
-                        return None;
-                    }
-                    if let Operand::Cv(cv) = op.op1
-                        && let Some(Zval::Arr(arr)) = self.vm.frames[self.fi].slots.get(cv as usize)
-                    {
-                        // Leave row binding, float arrays and other layouts to
-                        // the specialized loop tier. Never trust a sample at run time.
-                        if self.slots.contains_key(&Slot::Local(cv))
-                            || arr.jit_packed_slice_ptr().is_none()
-                            || !arr
-                                .query(&crate::array::Key::Int(0), |z| matches!(z, Zval::Long(_)))?
-                        {
-                            return None;
-                        }
-                        let data = self.entry_guard(Kind::PackedData(cv), Type::Any);
-                        let len = self.push(Kind::PackedLen(data), Type::Int, None);
-                        self.push(Kind::Fetch { data, len, index }, Type::Int, Some(state))
-                    } else {
-                        let s = self.operand(op.op1)?;
-                        self.string_byte(s, index, state)?
-                    }
-                }
+                Count => self.array_count(op.op1)?,
+                FetchDimR => self.dimension(op.op1, op.op2, state)?,
                 InitFcallByName | InitNsFcallByName => {
                     let checkpoint = self.graph.blocks[block].body.len();
                     let Some((last, v)) = self.call(ip, end, &state, 0) else {
@@ -872,7 +887,11 @@ impl Builder<'_, '_> {
         let ops = &self.oa.ops[start..end];
         let mut i = 1;
         let mut value = match ops[0].ext {
-            path_base::VAR if ops.get(i)?.code == PathDim => self.operand(ops[0].op1)?,
+            path_base::VAR if ops.get(i)?.code == PathDim => {
+                let value = self.dimension(ops[0].op1, ops[i].op2, state.clone())?;
+                i += 1;
+                value
+            }
             path_base::THIS
                 if ops[0].op1.is_unused() && ops.get(i)?.code == PathObj && ops[i].jmp != 0 =>
             {
@@ -920,13 +939,12 @@ impl Builder<'_, '_> {
                     ip = last;
                 }
                 FetchDimR => {
-                    let s = self.operand(op.op1)?;
-                    let index = self.operand(op.op2)?;
-                    let v = self.string_byte(s, index, state.clone())?;
+                    let v = self.dimension(op.op1, op.op2, state.clone())?;
                     self.result(op.result, v)?;
                 }
-                Cast | Bool | BoolNot | TypeCheck | Strlen => {
+                Cast | Bool | BoolNot | BwNot | TypeCheck | Strlen | Count => {
                     let v = match op.code {
+                        Count => self.array_count(op.op1)?,
                         Cast => self.cast(op, state.clone())?,
                         TypeCheck => self.type_check(op)?,
                         _ => {
@@ -946,7 +964,7 @@ impl Builder<'_, '_> {
                     let v = self.increment(op, state.clone())?;
                     self.result(op.result, v)?;
                 }
-                Add | Sub | Mul | BwAnd | BwOr | BwXor => {
+                Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor => {
                     let x = self.operand(op.op1)?;
                     let y = self.operand(op.op2)?;
                     let v = self.binary(op.code, x, y, state.clone())?;
@@ -1050,15 +1068,33 @@ impl Builder<'_, '_> {
                     return None;
                 };
                 let mut mask = [0u64; 4];
+                let mut packed = 0u64;
+                let mut count = 0;
                 for &c in chars.as_bytes() {
-                    mask[usize::from(c >> 6)] |= 1 << (c & 63);
+                    let word = &mut mask[usize::from(c >> 6)];
+                    let bit = 1 << (c & 63);
+                    if *word & bit == 0 {
+                        *word |= bit;
+                        if count < 3 {
+                            packed |= u64::from(c) << (8 * count);
+                        }
+                        count += 1;
+                    }
                 }
-                (
-                    Search::Span {
-                        accept: builtin == FastBuiltin::Strspn,
-                    },
-                    self.push(Kind::Mask(mask), Type::Any, None),
-                )
+                if builtin == FastBuiltin::Strcspn && (1..=3).contains(&count) {
+                    // The memchr helper takes up to three stops and their count.
+                    (
+                        Search::StopBytes,
+                        self.constant(packed | (count << 24), Type::Any),
+                    )
+                } else {
+                    (
+                        Search::Span {
+                            accept: builtin == FastBuiltin::Strspn,
+                        },
+                        self.push(Kind::Mask(mask), Type::Any, None),
+                    )
+                }
             }
             _ => return None,
         };

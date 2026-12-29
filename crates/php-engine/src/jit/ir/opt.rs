@@ -14,6 +14,8 @@ fn fold(op: Opcode, x: i64, y: i64) -> Option<i64> {
         Sub => x.checked_sub(y)?,
         Mul => x.checked_mul(y)?,
         Mod => x.checked_rem(y)?,
+        Sl if y >= 64 => 0,
+        Sr if y >= 64 => x >> 63,
         Sl => x.checked_shl(y.try_into().ok()?)?,
         Sr => x.checked_shr(y.try_into().ok()?)?,
         BwAnd => x & y,
@@ -56,9 +58,8 @@ fn simplify(kind: Kind, values: &[Value]) -> Kind {
                 (_, Kind::Const(a), Kind::Const(b)) => {
                     fold(op, a as i64, b as i64).map_or(kind, |n| Kind::Const(n as u64))
                 }
-                (Add | Sub | BwOr | BwXor, _, Kind::Const(0)) | (Mul, _, Kind::Const(1)) => {
-                    Kind::Copy(x)
-                }
+                (Add | Sub | BwOr | BwXor | Sl | Sr, _, Kind::Const(0))
+                | (Mul, _, Kind::Const(1)) => Kind::Copy(x),
                 (Add | BwOr | BwXor, Kind::Const(0), _) | (Mul, Kind::Const(1), _) => Kind::Copy(y),
                 _ => kind,
             }
@@ -135,11 +136,89 @@ fn forward_bytes(g: &mut Graph) {
     }
 }
 
+// A while loop starts at its body. The backedge isset proves the next
+// byte exists, but an OSR entry can arrive independently. Check both inputs
+// to the header and carry the normalized offset separately from the PHP CV.
+fn forward_offset(g: &mut Graph, invariant: &[bool]) {
+    let mut backedges = g.blocks.iter().enumerate().filter(|(_, block)| {
+        block
+            .edges()
+            .any(|edge| matches!(edge, Edge::Jump(BlockId(0), _)))
+    });
+    let Some((i, latch)) = backedges.next() else {
+        return;
+    };
+    if backedges.next().is_some() {
+        return;
+    }
+    let (Some((test, true, Edge::Jump(BlockId(0), args))), Some(Edge::Exit(done))) =
+        (&latch.branch, &latch.next)
+    else {
+        return;
+    };
+    let Kind::IssetOffset { len, index } = g.values[test.0].kind else {
+        return;
+    };
+    if !invariant[len.0] {
+        return;
+    }
+    let header = &g.blocks[0];
+    let Some((fetch, param)) = header.body.iter().find_map(|&id| {
+        let v = &g.values[id.0];
+        let Kind::Fetch {
+            len: size,
+            index: offset,
+            ..
+        } = v.kind
+        else {
+            return None;
+        };
+        let p = header.params.iter().position(|&x| x == offset)?;
+        (v.ty == Type::Byte && size == len && args[p] == index).then_some((id, p))
+    }) else {
+        return;
+    };
+    let Some(Edge::Jump(_, inputs)) = &g.entry.next else {
+        return;
+    };
+    let first = inputs[param];
+    let done = done.clone();
+    let miss = Snapshot {
+        ip: g.poll.ip,
+        slots: vec![],
+    };
+    let initial = g.value(
+        Kind::CheckedOffset { len, index: first },
+        Type::Int,
+        Some(miss),
+    );
+    let next = g.value(Kind::CheckedOffset { len, index }, Type::Int, Some(done));
+    let offset = g.value(Kind::Param, Type::Int, None);
+    g.entry.body.push(initial);
+    if let Some(Edge::Jump(_, inputs)) = &mut g.entry.next {
+        inputs.push(initial);
+    }
+    let latch = &mut g.blocks[i];
+    latch.body.push(next);
+    let (_, _, mut edge) = latch.branch.take().unwrap();
+    if let Edge::Jump(_, args) = &mut edge {
+        args.push(next);
+    }
+    latch.next = Some(edge);
+    g.blocks[0].params.push(offset);
+    let v = &mut g.values[fetch.0];
+    if let Kind::Fetch { index, .. } = &mut v.kind {
+        *index = offset;
+        v.exit = None;
+    }
+}
+
 pub(super) fn optimize(g: &mut Graph) {
     let mut aliases: Vec<_> = (0..g.values.len()).map(ValueId).collect();
     let mut invariant = vec![false; g.values.len()];
     let mut pre = Vec::<ValueId>::new();
     let mut byte_fetches = 0;
+    let mut has_isset = false;
     for block in std::iter::once(&mut g.entry).chain(&mut g.blocks) {
         let mut local = Vec::<ValueId>::new();
         for id in block.body.drain(..) {
@@ -149,9 +228,11 @@ pub(super) fn optimize(g: &mut Graph) {
                 rewrite_state(s, &aliases);
             }
             let kind = simplify(v.kind, &g.values);
+            let safe_shift = matches!(kind, Kind::Binary(Opcode::Sl | Opcode::Sr, _, y)
+                if matches!(g.values[y.0].kind, Kind::Const(n) if (n as i64) >= 0));
             let v = &mut g.values[id.0];
             v.kind = kind;
-            if matches!(kind, Kind::Const(_)) {
+            if matches!(kind, Kind::Const(_)) || safe_shift {
                 v.exit = None;
             }
             if let Kind::Copy(src) = v.kind {
@@ -159,12 +240,15 @@ pub(super) fn optimize(g: &mut Graph) {
                 continue;
             }
             let hoist = match v.kind {
-                Kind::IssetOffset { len, index } => invariant[len.0] && invariant[index.0],
+                Kind::IssetOffset { len, index } => {
+                    has_isset = true;
+                    invariant[len.0] && invariant[index.0]
+                }
                 Kind::Len(x) | Kind::Data(x) | Kind::ToFloat(x) => invariant[x.0],
                 Kind::Slice(s, start, len) => {
                     invariant[s.0] && invariant[start.0] && len.is_none_or(|x| invariant[x.0])
                 }
-                Kind::Scan(Search::Span { .. }, s, mask, off, len)
+                Kind::Scan(Search::Span { .. } | Search::StopBytes, s, mask, off, len)
                     if invariant[s.0]
                         && invariant[mask.0]
                         && off.is_none_or(|x| invariant[x.0])
@@ -179,6 +263,7 @@ pub(super) fn optimize(g: &mut Graph) {
                     true
                 }
                 Kind::LoadSlot(_)
+                | Kind::ArrayCount(_)
                 | Kind::PackedData(_)
                 | Kind::PackedLen(_)
                 | Kind::LoadByte(_)
@@ -231,6 +316,9 @@ pub(super) fn optimize(g: &mut Graph) {
     rewrite_state(&mut g.poll, &aliases);
     if byte_fetches > 1 {
         forward_bytes(g);
+    }
+    if has_isset && byte_fetches != 0 {
+        forward_offset(g, &invariant);
     }
     // A side exit is an observable use. Keeping its snapshot live also
     // preserves temporaries consumed by the failing bytecode instruction.

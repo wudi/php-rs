@@ -71,6 +71,13 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
         block.terminator_uses(|v| last[v.0] = pos);
         pos += 1;
     }
+    // A byte is already zero-extended. Keep its location live through
+    // every use of ord(), including after calls and in exit snapshots.
+    for &(id, _) in &order {
+        if let Kind::Ord(Bytes::Byte(src)) = g.values[id.0].kind {
+            last[src.0] = last[src.0].max(last[id.0]);
+        }
+    }
     let entry_end = g.entry.body.len();
     let mut loc = vec![Loc::Imm(0); g.values.len()];
     let mut active = Vec::<(usize, Loc)>::new();
@@ -80,6 +87,10 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     for (id, start) in order {
         let v = &g.values[id.0];
         match v.kind {
+            Kind::Ord(Bytes::Byte(src)) => {
+                loc[id.0] = loc[src.0];
+                continue;
+            }
             Kind::Const(bits) => {
                 loc[id.0] = Loc::Imm(bits);
                 continue;

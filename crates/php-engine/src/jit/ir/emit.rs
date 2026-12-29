@@ -435,7 +435,7 @@ impl<'a> Emitter<'a> {
                     write(a, dst, RET0);
                 }
             }
-            Kind::Ord(Bytes::Byte(x)) => copy(a, dst, loc[x.0]),
+            Kind::Ord(Bytes::Byte(x)) => debug_assert_eq!(dst, loc[x.0]),
             Kind::Ord(Bytes::View { data, len }) => {
                 let n = input(a, loc[len.0], A);
                 a.cmp_imm(n, 1);
@@ -555,6 +555,12 @@ impl<'a> Emitter<'a> {
                 a.add_imm(A, SP, off as u16);
                 write(a, dst, A);
             }
+            Kind::ArrayCount(slot) => {
+                a.slot_addr(ARG0, LOOP_SLOTS, slot);
+                a.call_abs(CALL_TMP, abi::jit_array_count as *const () as usize);
+                a.tbnz(RET0, 63, self.miss);
+                write(a, dst, RET0);
+            }
             Kind::PackedData(slot) => {
                 a.slot_addr(ARG0, LOOP_SLOTS, slot);
                 a.call_abs(CALL_TMP, abi::jit_packed_read_view as *const () as usize);
@@ -577,20 +583,36 @@ impl<'a> Emitter<'a> {
                 a.cset(A, Cond::Lo);
                 write(a, dst, A);
             }
-            Kind::Fetch { data, len, index } => {
+            Kind::CheckedOffset { len, index } => {
                 read(a, A, loc[index.0]);
-                read(a, B, loc[len.0]);
-                a.cmp(A, B);
+                let size = input(a, loc[len.0], B);
+                let positive = a.label();
+                a.tbz(A, 63, positive);
+                a.add(A, A, size);
+                a.bind(positive);
+                a.cmp(A, size);
                 a.b_cond(Cond::Hs, slow.unwrap());
-                read(a, B, loc[data.0]);
+                write(a, dst, A);
+            }
+            Kind::Fetch { data, len, index } => {
+                let offset = input(a, loc[index.0], A);
+                if let Some(miss) = slow {
+                    let size = input(a, loc[len.0], B);
+                    a.cmp(offset, size);
+                    a.b_cond(Cond::Hs, miss);
+                }
+                let base = input(a, loc[data.0], B);
                 if v.ty == Type::Byte {
-                    a.add(A, A, B);
+                    a.add(A, offset, base);
                     a.ldrb(A, A, 0);
                 } else {
-                    a.add_lsl(B, B, A, 4);
+                    a.add_lsl(B, base, offset, 4);
                     a.ldrb(A, B, 0);
-                    a.cmp_w_imm(A, u16::from(abi.slot_tag_long));
-                    a.b_cond(Cond::Ne, slow.unwrap());
+                    guard(a, v.ty, slow.unwrap());
+                    if v.ty == Type::StrPtr {
+                        write(a, dst, B);
+                        return;
+                    }
                     a.ldr(A, B, 8);
                 }
                 write(a, dst, A);
@@ -730,6 +752,12 @@ impl<'a> Emitter<'a> {
                         }
                         a.add_imm(ARG5, SP, OUTPUT as u16);
                         a.call_abs(CALL_TMP, abi::jit_substr_compare as *const () as usize);
+                        a.cbz(RET0, slow.unwrap());
+                    }
+                    Search::StopBytes => {
+                        numeric_arg(a, ARG3, LENGTH, length.map(|x| loc[x.0]));
+                        a.add_imm(ARG4, SP, OUTPUT as u16);
+                        a.call_abs(CALL_TMP, abi::jit_strcspn_memchr as *const () as usize);
                         a.cbz(RET0, slow.unwrap());
                     }
                     Search::Span { accept } => {
@@ -950,24 +978,50 @@ fn binary(a: &mut Assembler, op: Opcode, x: Loc, y: Loc, dst: Loc, slow: Option<
             let r = input(a, y, B);
             a.mul_checked(out, lhs, r, C, D, A, slow.unwrap());
         }
-        Mod | Sl | Sr => {
+        Mod => {
             read(a, A, x);
             read(a, B, y);
-            if op == Mod {
-                a.smod_checked(A, A, B, C, slow.unwrap());
-            } else {
-                // Negative and large shifts use the interpreter's PHP rules.
-                a.cmp_imm(B, 64);
-                a.b_cond(Cond::Hs, slow.unwrap());
-                if op == Sl {
-                    a.lslv(A, A, B);
-                } else {
-                    a.asrv(A, A, B);
-                }
-            }
+            a.smod_checked(A, A, B, C, slow.unwrap());
             write(a, dst, A);
             return;
         }
+        Sl | Sr if slow.is_none() => {
+            // Zero shifts became copies. PHP saturates the shift count
+            // instead of masking it to the low six bits.
+            let Loc::Imm(n) = y else { unreachable!() };
+            if op == Sr {
+                a.asr_imm(out, lhs, n.min(63) as u8);
+            } else if n >= 64 {
+                a.mov_imm64(out, 0);
+            } else {
+                a.lsl_imm(out, lhs, n as u8);
+            }
+        }
+        Sl | Sr => {
+            read(a, A, x);
+            read(a, B, y);
+            let small = a.label();
+            let done = a.label();
+            a.cmp_imm(B, 64);
+            a.b_cond(Cond::Lo, small);
+            a.tbnz(B, 63, slow.unwrap());
+            if op == Sl {
+                a.mov_imm64(A, 0);
+            } else {
+                a.asr_imm(A, A, 63);
+            }
+            a.b(done);
+            a.bind(small);
+            if op == Sl {
+                a.lslv(A, A, B);
+            } else {
+                a.asrv(A, A, B);
+            }
+            a.bind(done);
+            write(a, dst, A);
+            return;
+        }
+        BwAnd if matches!(y, Loc::Imm(mask) if a.and_immediate(out, lhs, mask)) => {}
         BwAnd | BwOr | BwXor => {
             let r = input(a, y, B);
             match op {

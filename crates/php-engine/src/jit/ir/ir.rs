@@ -50,6 +50,7 @@ pub(super) enum Search {
     Compare {
         insensitive: Option<ValueId>,
     },
+    StopBytes,
     Span {
         accept: bool,
     },
@@ -109,12 +110,19 @@ pub(super) enum Kind {
     Len(ValueId),
     Data(ValueId),
     Mask([u64; 4]),
+    ArrayCount(u32),
     PackedData(u32),
     PackedLen(ValueId),
     IssetOffset {
         len: ValueId,
         index: ValueId,
     },
+    /// Return a nonnegative byte index or take the attached exit.
+    CheckedOffset {
+        len: ValueId,
+        index: ValueId,
+    },
+    /// A byte fetch without an exit receives a checked, normalized index.
     Fetch {
         data: ValueId,
         len: ValueId,
@@ -153,7 +161,9 @@ impl Kind {
                 x.operands(&mut visit);
                 y.operands(&mut visit);
             }
-            Self::Binary(_, x, y) | Self::IssetOffset { len: x, index: y } => {
+            Self::Binary(_, x, y)
+            | Self::IssetOffset { len: x, index: y }
+            | Self::CheckedOffset { len: x, index: y } => {
                 visit(x);
                 visit(y);
             }
@@ -184,6 +194,7 @@ impl Kind {
             | Self::GuardTag(..)
             | Self::GuardWritable(_)
             | Self::LoadSlot(_)
+            | Self::ArrayCount(_)
             | Self::PackedData(_)
             | Self::LoadByte(_)
             | Self::Literal(_)
@@ -197,6 +208,7 @@ impl Kind {
         matches!(
             self,
             Self::Scan(..)
+                | Self::ArrayCount(_)
                 | Self::PackedData(_)
                 | Self::LoadByte(_)
                 | Self::VerifyCall(..)
