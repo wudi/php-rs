@@ -202,6 +202,23 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
     }
 }
 
+/// Keep a one-byte separator and short spans inline. For larger inputs
+/// let the platform copy routine select the width.
+///
+/// SAFETY: dst must be writable for src.len() bytes and disjoint from src.
+#[inline(always)]
+unsafe fn copy_concat_span(src: &[u8], dst: *mut u8) {
+    unsafe {
+        if let [byte] = src {
+            dst.write(*byte);
+        } else if src.len() <= 16 {
+            copy_span(src, dst);
+        } else {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+    }
+}
+
 /// An opaque strong owner of shared PHP string bytes.
 #[repr(C)]
 pub struct StringHandle {
@@ -528,33 +545,38 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        // Test the actual spans so the two copies also know their lengths
-        // are nonzero, including for transferred byte buffers.
-        let (a, b) = (left.as_bytes(), right.as_bytes());
-        if a.is_empty() | b.is_empty() {
-            return if a.is_empty() { right } else { left }.clone();
+        if left.byte_len() == 0 {
+            return right.clone();
         }
-        // Both lengths are bounded by isize::MAX. A one-byte separator
-        // needs only a load and store, even next to a large span.
-        let ptr = Self::alloc_inline(a.len() + b.len(), 0, || left.concat_source(Some(right)));
-        // SAFETY: both sources stay live, even for self-concat. The fresh
-        // allocation covers their sum and is disjoint from both inputs.
+        let suffix = right.as_bytes();
+        if suffix.is_empty() {
+            return left.clone();
+        }
+        left.alloc_concat(suffix, 0, Some(right), left.concat_flags(right))
+    }
+
+    // Detached append and fresh concatenation initialize the same header.
+    #[inline]
+    fn alloc_concat(
+        &self,
+        suffix: &[u8],
+        min_cap: usize,
+        owner: Option<&Self>,
+        flags: StringViewFlags,
+    ) -> Self {
+        let prefix = self.as_bytes();
+        let ptr = Self::alloc_inline(prefix.len() + suffix.len(), min_cap, || {
+            self.concat_source(owner)
+        });
+        // SAFETY: the fresh allocation covers both spans and is disjoint
+        // from the inputs. The handles can share their source allocation.
         unsafe {
             let data = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            if let [byte] = a {
-                data.write(*byte);
-            } else {
-                ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
-            }
-            let suffix = data.add(a.len());
-            if let [byte] = b {
-                suffix.write(*byte);
-            } else {
-                ptr::copy_nonoverlapping(b.as_ptr(), suffix, b.len());
-            }
+            copy_concat_span(prefix, data);
+            copy_concat_span(suffix, data.add(prefix.len()));
         }
         Self {
-            flags: left.concat_flags(right),
+            flags,
             ptr,
             _not_send: PhantomData,
         }
@@ -784,9 +806,8 @@ impl StringHandle {
             return;
         }
         let old_len = self.header().len as usize;
-        let new_len = old_len
-            .checked_add(suffix.len())
-            .expect("string length overflow");
+        // Both byte spans fit isize, so their sum fits usize.
+        let new_len = old_len + suffix.len();
         let len = u32::try_from(new_len).expect("string length exceeds u32::MAX");
         let flags = owner.map_or(StringViewFlags::Plain, |s| self.concat_flags(s));
         match self.prepare_in_place(new_len, exact, flags) {
@@ -802,11 +823,7 @@ impl StringHandle {
             Err(capacity) => {
                 // Initialize both spans before releasing the old owner. The
                 // suffix may borrow another view of the same string.
-                let mut result = Self::alloc_with_spans(self.as_bytes(), suffix, capacity, || {
-                    self.concat_source(owner)
-                });
-                result.flags = flags;
-                *self = result;
+                *self = self.alloc_concat(suffix, capacity, owner, flags);
                 return;
             }
         }
@@ -814,7 +831,7 @@ impl StringHandle {
         // reserved space for the suffix. Publish the length after the copy.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            copy_span(suffix, data.add(old_len));
+            copy_concat_span(suffix, data.add(old_len));
             (*self.ptr.as_ptr()).len = len;
         }
     }
@@ -962,6 +979,44 @@ mod tests {
             assert_eq!(alias.as_bytes(), b"prefix!");
             value.append_handle(&StringHandle::static_byte(0xff));
             assert_eq!(value.metadata(), 0);
+        }
+    }
+
+    #[test]
+    fn append_and_concat_agree_at_short_copy_boundaries() {
+        let _request = crate::RequestGuard::begin();
+        for n in [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 64, 65] {
+            let bytes = &b"0123456789abcdef".repeat(5)[..n];
+            let mut suffix = StringHandle::from_slice(bytes);
+            for valid in [0, 1] {
+                suffix.set_metadata(valid);
+                for shared in [false, true] {
+                    let mut prefix = StringHandle::with_capacity(96);
+                    prefix.extend_from_slice(b"a");
+                    prefix.set_metadata(3);
+                    prefix.set_cached_hash(123);
+                    prefix.mark_checked_utf8();
+                    let start = prefix.identity();
+                    let alias = shared.then(|| prefix.clone());
+                    let joined = StringHandle::concat_handles(&prefix, &suffix);
+                    prefix.append_handle(&suffix);
+                    assert_eq!(prefix.as_bytes(), [b"a".as_slice(), bytes].concat());
+                    assert_eq!(prefix.as_bytes(), joined.as_bytes());
+                    assert_eq!(prefix.metadata(), if n == 0 { 3 } else { valid });
+                    assert_eq!(prefix.metadata(), joined.metadata());
+                    assert_eq!(prefix.identity() == start, !shared || n == 0);
+                    assert_eq!(prefix.cached_hash(), if n == 0 { 123 } else { 0 });
+                    assert_eq!(prefix.checked_utf8(), n == 0);
+                    if let Some(alias) = alias {
+                        assert_eq!(alias.as_bytes(), b"a");
+                        assert_eq!(alias.cached_hash(), 123);
+                        assert!(alias.checked_utf8());
+                    }
+                    let mut empty = StringHandle::static_empty(false);
+                    empty.append_handle(&suffix);
+                    assert!(StringHandle::ptr_eq(&empty, &suffix));
+                }
+            }
         }
     }
 

@@ -660,12 +660,7 @@ impl ArrayBody {
         let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
             buckets.clone_hash_scalars_removing(capacity, pos)
         } else if Self::can_copy_inline(flags) {
-            Self::copy_except(
-                buckets,
-                capacity,
-                pos,
-                crate::kernel::vec::clone_inline_bucket,
-            )
+            buckets.clone_hash_inline_removing(capacity, pos)
         } else {
             copied_flags = 0;
             Self::copy_except(buckets, capacity, pos, |bucket| {
@@ -938,6 +933,14 @@ impl ArrayBody {
             }
             // Keep the index alive until the last bucket has been released.
             ArrayData::Hash(buckets, _) => {
+                if buckets.len() == 1 {
+                    let Bucket { key, val } = buckets.pop().unwrap();
+                    key.release_key();
+                    if let Some(child) = DropIter::release(val) {
+                        DropIter::Hash(std::mem::take(buckets).into_iter()).drop_nested(child);
+                    }
+                    return;
+                }
                 let mut rest = std::mem::take(buckets).into_iter();
                 let child = if promoted {
                     DropIter::next_hash(&mut rest, ArraySlot::release_key)
@@ -1342,10 +1345,12 @@ impl ArrayBody {
         if count == 1 {
             // A single literal has a known reservation and no partial
             // prefix to guard. Keep the allocation before operand transfer.
-            let mut slots = OwnedVec::with_packed_capacity(8);
-            let value = vals.next().expect("packed value");
-            let flags = Self::value_flags(&value);
-            slots.push(ArraySlot::new(value));
+            let mut flags = 0;
+            let slots = OwnedVec::from_packed_fill_with(8, 1, || {
+                let value = vals.next().expect("packed value");
+                flags = Self::value_flags(&value);
+                ArraySlot::new(value)
+            });
             assert!(vals.next().is_none(), "packed value count");
             return Self::packed_body(slots, 1, 3, flags);
         }
@@ -3040,6 +3045,92 @@ mod removal_tests {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn single_packed_value_keeps_its_flags_and_first_reservation() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"payload");
+        let child = ArrayHandle::new(ZArray::new());
+        for value in [
+            Zval::Long(9),
+            Zval::Str(ZStr::one_byte(b'x')),
+            Zval::Str(text.clone()),
+            Zval::Arr(child.clone()),
+            Zval::Ref(ZRef::new(Zval::Long(2))),
+        ] {
+            let flags = ArrayBody::value_flags(&value);
+            let mut body = ArrayBody::from_values(std::iter::once(value));
+            assert_eq!(body.flags.get(), flags);
+            assert_eq!((body.len(), body.used(), body.next_index()), (1, 1, 1));
+            let ArrayData::Packed(slots) = &body.data else {
+                panic!("expected a packed singleton");
+            };
+            assert_eq!(slots.capacity(), 8);
+            assert_eq!(body.push_reserved(|| Zval::Long(2)), Some(1));
+        }
+        assert_eq!(text.rc_count(), 1);
+        assert_eq!(ArrayHandle::strong_count(&child), 1);
+    }
+
+    #[test]
+    fn leaf_bucket_release_handles_singletons_holes_and_repeated_owners() {
+        use crate::class::ClassEntry;
+        use crate::object::ZObj;
+        use crate::resource::{Resource, ResourceKind};
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"repeated");
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
+        let object = ZObj::from_defaults(&ce);
+        let resource = Rc::new(Resource::new(1, ResourceKind::Closed));
+        for count in [1, 6] {
+            let mut buckets = OwnedVec::with_capacity(count);
+            for i in 0..count {
+                if i == 1 {
+                    buckets.push(Bucket::hole());
+                    continue;
+                }
+                let value = match i {
+                    2 => Zval::Long(7),
+                    3 => Zval::Str(text.clone()),
+                    4 => Zval::Resource(resource.clone()),
+                    _ => Zval::Obj(object.clone()),
+                };
+                buckets.push(Bucket {
+                    key: ArraySlot::new(Key::Str(text.clone())),
+                    val: ArraySlot::new(value),
+                });
+            }
+            ArrayBody::drop_leaf_buckets(&mut buckets);
+            assert!(buckets.is_empty());
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(object.refcount(), 1);
+            assert_eq!(Rc::strong_count(&resource), 1);
+        }
+    }
+
+    #[test]
+    fn singleton_hash_releases_shared_and_deep_children() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"child");
+        let leaf = ArrayHandle::new(ZArray::new());
+        let wrap = |child| {
+            ArrayHandle::new(ZArray::from_unique_str_keys(
+                1,
+                [(key.clone(), Zval::Arr(child))],
+            ))
+        };
+        drop(wrap(leaf.clone()));
+        assert_eq!(ArrayHandle::strong_count(&leaf), 1);
+        let mut parent = leaf.clone();
+        for _ in 0..64 {
+            parent = wrap(parent);
+        }
+        assert_eq!(key.rc_count(), 65);
+        drop(parent);
+        assert_eq!(key.rc_count(), 1);
+        assert_eq!(ArrayHandle::strong_count(&leaf), 1);
+    }
 
     #[test]
     fn filter_prefix_packed_keeps_dense_lists_and_indexes_sparse_results() {
