@@ -147,22 +147,18 @@ fn decode_bytes(mut st: &[u8], plus: bool, mut emit: impl FnMut(&[u8])) {
 pub(super) fn transform_bytes(
     builtin: crate::func::FastBuiltin,
     bytes: &[u8],
-    mut push: impl FnMut(u8),
+    mut emit: impl FnMut(&[u8]),
 ) -> Option<()> {
     use crate::func::FastBuiltin;
     match builtin {
         FastBuiltin::Rawurlencode | FastBuiltin::Urlencode => {
-            encode_bytes(bytes, builtin == FastBuiltin::Rawurlencode, |span| {
-                span.iter().copied().for_each(&mut push)
-            });
+            encode_bytes(bytes, builtin == FastBuiltin::Rawurlencode, emit);
         }
         FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => {
-            decode_bytes(bytes, builtin == FastBuiltin::Urldecode, |span| {
-                span.iter().copied().for_each(&mut push)
-            });
+            decode_bytes(bytes, builtin == FastBuiltin::Urldecode, emit);
         }
-        FastBuiltin::Strtolower => bytes.iter().for_each(|b| push(b.to_ascii_lowercase())),
-        FastBuiltin::Strtoupper => bytes.iter().for_each(|b| push(b.to_ascii_uppercase())),
+        FastBuiltin::Strtolower => bytes.iter().for_each(|b| emit(&[b.to_ascii_lowercase()])),
+        FastBuiltin::Strtoupper => bytes.iter().for_each(|b| emit(&[b.to_ascii_uppercase()])),
         _ => return None,
     }
     Some(())
@@ -510,11 +506,19 @@ fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize, key: i64) {
     // path scan or locale checks on the remaining bytes.
     if key < 0 {
         [ret.path, ret.query, ret.fragment] = split_url_path(&s[sp..]).map(|v| v.map(ctrl_strip));
-    } else if (5..=7).contains(&key) {
+    } else if key == 5 {
+        // A path-only query never needs to search the query for '#'.
+        let tail = &s[sp..];
+        ret.path = url_path(tail, memchr::memchr2(b'?', b'#', tail)).map(ctrl_strip);
+    } else if (6..=7).contains(&key) {
         let index = key as usize - 5;
         let fields = [&mut ret.path, &mut ret.query, &mut ret.fragment];
         *fields[index] = split_url_path(&s[sp..])[index].map(ctrl_strip);
     }
+}
+
+fn url_path(input: &[u8], delimiter: Option<usize>) -> Option<&[u8]> {
+    (delimiter != Some(0)).then(|| &input[..delimiter.unwrap_or(input.len())])
 }
 
 fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -594,14 +598,7 @@ fn parse_url_value(url: &[u8], key: i64) -> Option<Zval> {
     if colon.is_none() && !url.starts_with(b"//") {
         return match key {
             0..=4 => Some(Zval::Null),
-            5 => {
-                let path = &url[..first.unwrap_or(url.len())];
-                Some(if first == Some(0) {
-                    Zval::Null
-                } else {
-                    url_text(ctrl_strip(path))
-                })
-            }
+            5 => Some(url_path(url, first).map_or(Zval::Null, |path| url_text(ctrl_strip(path)))),
             6 | 7 => Some(
                 split_url_at(url, first)[key as usize - 5]
                     .map_or(Zval::Null, |v| url_suffix(ctrl_strip(v))),
@@ -786,7 +783,11 @@ fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
         return None;
     }
     let max = (h.len() - n.len()).min(until);
-    memchr::memmem::rfind(&h[..max + n.len()], n)
+    match n {
+        [] => Some(max),
+        [byte] => memchr::memrchr(*byte, &h[..=max]),
+        _ => memchr::memmem::rfind(&h[..max + n.len()], n),
+    }
 }
 
 fn search_offset(len: usize, off: i64) -> Option<usize> {
@@ -1080,6 +1081,16 @@ fn trim_impl(vm: &mut Vm, args: &CallArgs, left: bool, right: bool) -> Zval {
         }),
         Some([]) => Zval::Str(st),
         Some([ch]) => trim_bytes(st, left, right, |b| b == *ch),
+        Some(chars @ [a, b, rest @ ..])
+            if chars.len() <= 4 && !chars.windows(2).any(|pair| pair == b"..") =>
+        {
+            // Pad with an existing member so the edge checks are independent.
+            let c = rest.first().unwrap_or(a);
+            let d = rest.last().unwrap_or(b);
+            trim_bytes(st, left, right, |x| {
+                (x == *a) | (x == *b) | (x == *c) | (x == *d)
+            })
+        }
         Some(chars) => {
             // Ranges must be parsed even when the input is empty.
             let mask = char_mask(vm, chars);
@@ -1090,24 +1101,25 @@ fn trim_impl(vm: &mut Vm, args: &CallArgs, left: bool, right: bool) -> Zval {
 
 #[inline]
 fn trim_bytes(st: ZStr, left: bool, right: bool, trim: impl Fn(u8) -> bool) -> Zval {
+    let bytes = st.as_bytes();
     let mut a = 0;
-    let mut e = st.len();
+    let mut e = bytes.len();
     if left {
-        while a < e && trim(st[a]) {
+        while a < e && trim(bytes[a]) {
             a += 1;
         }
     }
     if right {
-        while e > a && trim(st[e - 1]) {
+        while e > a && trim(bytes[e - 1]) {
             e -= 1;
         }
     }
-    Zval::Str(if e - a == st.len() {
+    Zval::Str(if e - a == bytes.len() {
         st
     } else if e == a {
         ZStr::interned_empty()
     } else {
-        ZStr::from_slice(&st[a..e])
+        ZStr::from_slice(&bytes[a..e])
     })
 }
 
@@ -1206,6 +1218,24 @@ fn replace_bounded(
             }
         }
         *count += hits;
+        return Some(out);
+    }
+    if search.len() == replace.len() {
+        // Subsequent searches still read the original, even when the
+        // replacement itself contains the start of the search string.
+        let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        bytes[first..first + replace.len()].copy_from_slice(replace);
+        let mut pos = first + search.len() + second;
+        loop {
+            let end = pos + search.len();
+            bytes[pos..end].copy_from_slice(replace);
+            *count += 1;
+            let Some(next) = find(&subject[end..]) else {
+                break;
+            };
+            pos = end + next;
+        }
         return Some(out);
     }
     let mut out = Vec::with_capacity(capacity);
@@ -3609,6 +3639,13 @@ fn translate_single_byte(st: &ZStr, from: u8, to: u8) -> Zval {
 // Keep the full table off the stack on a cache hit.
 #[inline(never)]
 fn translate_uncached(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
+    // A short alphabet can reject a miss before initializing all 256
+    // entries. Only the paired prefix participates in the translation.
+    match &from[..from.len().min(to.len())] {
+        [a, b] if memchr::memchr2(*a, *b, st).is_none() => return Zval::Str(st.clone()),
+        [a, b, c] if memchr::memchr3(*a, *b, *c, st).is_none() => return Zval::Str(st.clone()),
+        _ => {}
+    }
     translate_bytes(st, &translation_table(from, to))
 }
 
@@ -3618,6 +3655,18 @@ fn translate_uncached(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
 pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
+    }
+    // Compare a whole block with independent loads instead of a chain
+    // of early exits on each word of a long pattern.
+    #[inline(always)]
+    fn word(s: &[u8], at: usize) -> u128 {
+        u128::from_ne_bytes(*s[at..].first_chunk().unwrap())
+    }
+    #[inline(always)]
+    fn equal_block(a: &[u8], b: &[u8], at: usize) -> bool {
+        let lo = word(a, at) ^ word(b, at);
+        let hi = word(a, at + 16) ^ word(b, at + 16);
+        (lo | hi) == 0
     }
     match a.len() {
         4..=7 => {
@@ -3638,14 +3687,8 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
             (a.first_chunk::<32>() == b.first_chunk::<32>())
                 & (a.last_chunk::<16>() == b.last_chunk::<16>())
         }
-        49..=64 => {
-            (a.first_chunk::<32>() == b.first_chunk::<32>())
-                & (a.last_chunk::<32>() == b.last_chunk::<32>())
-        }
-        65..=96 => {
-            (a.first_chunk::<64>() == b.first_chunk::<64>())
-                & (a.last_chunk::<32>() == b.last_chunk::<32>())
-        }
+        49..=64 => equal_block(a, b, 0) & equal_block(a, b, a.len() - 32),
+        65..=96 => equal_block(a, b, 0) & equal_block(a, b, 32) & equal_block(a, b, a.len() - 32),
         _ => a == b,
     }
 }
@@ -3867,33 +3910,19 @@ fn replace_substring(sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>) -> Zval {
     if len == 0 {
         return Zval::Str(ZStr::from_slice(&[]));
     }
-    // With one empty span the other two can initialize the entire
-    // allocation directly, without growing the published length in steps.
-    if rv.is_empty() {
-        return Zval::Str(ZStr::concat_bytes(&sv[..a], &sv[e..], false));
-    }
-    if a == 0 {
-        return Zval::Str(ZStr::concat_bytes(rv, &sv[e..], false));
-    }
-    if e == sv.len() {
-        return Zval::Str(ZStr::concat_bytes(&sv[..a], rv, false));
-    }
-    let mut out = ZStr::with_capacity(len);
-    out.extend_from_slice(&sv[..a]);
-    out.extend_from_slice(rv);
-    out.extend_from_slice(&sv[e..]);
-    Zval::Str(out)
+    Zval::Str(join_pair(&sv[..a], rv, &sv[e..], len))
 }
 
 fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let subj = arg(args, 0);
-    let rep = arg(args, 1);
-    let start = arg(args, 2);
-    let len = if has_arg(args, 3) {
-        arg(args, 3)
-    } else {
-        Zval::Null
-    };
+    let [subj, rep, start, mut len] = args.deref_prefix();
+    if let (Zval::Str(s), Zval::Str(r), Zval::Long(offset), Zval::Long(n)) =
+        (&subj, &rep, &start, &len)
+    {
+        return replace_substring(s, r, *offset, Some(*n));
+    }
+    if len.is_undef() {
+        len = Zval::Null;
+    }
     if !matches!(subj, Zval::Arr(_)) {
         for (i, v) in [(3, &start), (4, &len)] {
             if matches!(v, Zval::Arr(_)) {
@@ -5902,4 +5931,133 @@ fn _unused() -> [BuiltinFn; 4] {
         str_word_count_unused,
         md5_dummy,
     ]
+}
+
+#[cfg(test)]
+mod hot_string_tests {
+    use super::*;
+
+    #[test]
+    fn cache_keys_compare_every_byte_at_block_boundaries() {
+        let original = [b'a'; 128];
+        for len in 0..=original.len() {
+            let mut other = original;
+            assert!(cached_bytes_equal(&original[..len], &other[..len]));
+            for i in 0..len {
+                other[i] = 0xff;
+                assert!(!cached_bytes_equal(&original[..len], &other[..len]));
+                other[i] = b'a';
+            }
+        }
+    }
+
+    #[test]
+    fn short_translation_masks_ignore_unpaired_bytes_and_use_the_last_rule() {
+        let _request = crate::RequestGuard::begin();
+        let input = ZStr::from("a\0a");
+        for (from, to) in [(b"bca".as_slice(), b"XY".as_slice()), (b"bcda", b"XYZ")] {
+            let output = translate_string(&input, from, to);
+            assert!(ZStr::ptr_eq(output.as_zstr().unwrap(), &input));
+        }
+        let output = translate_string(&input, b"a\0a", b"XYZ");
+        assert_eq!(output.as_zstr().unwrap().as_bytes(), b"ZYZ");
+    }
+
+    #[test]
+    fn trim_edges_keep_binary_masks_and_ranges_distinct() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let input = ZStr::from("//abc//");
+        for (handler, expected) in [
+            (trim as BuiltinFn, "abc"),
+            (ltrim as BuiltinFn, "abc//"),
+            (rtrim as BuiltinFn, "//abc"),
+        ] {
+            let mut args = CallArgs::from([Zval::Str(input.clone()), Zval::str("/")]);
+            let result = handler(&mut vm, &mut args);
+            assert_eq!(result.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+            let mut args = CallArgs::from([Zval::Str(input.clone()), Zval::str(".")]);
+            let result = handler(&mut vm, &mut args);
+            assert!(ZStr::ptr_eq(result.as_zstr().unwrap(), &input));
+        }
+        for (bytes, mask, expected) in [
+            (b"\0x\0".as_slice(), b"\0".as_slice(), b"x".as_slice()),
+            (b"\xff.x.\xff", b".\xff", b"x"),
+            (b"cabxcc", b"abc", b"x"),
+            (b"dbaxc", b"abcd", b"x"),
+            (b"c1az", b"a..z", b"1"),
+            (b"aa", b"a", b""),
+        ] {
+            let mut args = CallArgs::from([
+                Zval::Str(ZStr::from_slice(bytes)),
+                Zval::Str(ZStr::from_slice(mask)),
+            ]);
+            assert_eq!(
+                trim(&mut vm, &mut args).as_zstr().unwrap().as_bytes(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn substring_replacement_clamps_both_ends_and_keeps_binary_bytes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for (start, length, expected) in [
+            (2, 1, "ab\0!de"),
+            (-3, -1, "ab\0!e"),
+            (i64::MIN, i64::MAX, "\0!"),
+            (i64::MAX, 1, "abcde\0!"),
+            (1, i64::MIN, "a\0!bcde"),
+        ] {
+            let values = [
+                Zval::str("abcde"),
+                Zval::str("\0!"),
+                Zval::Long(start),
+                Zval::Long(length),
+            ];
+            let fast = fast_string_query(b"substr_replace", &values).unwrap();
+            let framed = substr_replace(&mut vm, &mut CallArgs::from(values));
+            for result in [fast, framed] {
+                assert_eq!(result.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+            }
+        }
+        let input = [b'a'; 160];
+        let result = replace_substring(&input, b"!", 80, Some(0));
+        assert_eq!(
+            result.as_zstr().unwrap().as_bytes(),
+            [&input[..80], b"!", &input[80..]].concat()
+        );
+    }
+
+    #[test]
+    fn equal_width_replacements_read_only_original_spans() {
+        let _request = crate::RequestGuard::begin();
+        let mut count = 0;
+        let result = replace_bounded(b"aaaaa-aa", b"aa", b"ba", 8, &mut count).unwrap();
+        assert_eq!(result.as_bytes(), b"babaa-ba");
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn path_component_stops_at_the_first_delimiter() {
+        let _request = crate::RequestGuard::begin();
+        for (url, expected) in [
+            ("https://example.org/a\tb?q#f", Some("/a_b")),
+            ("//host?x/y#z", None),
+            ("scheme:#part", None),
+            ("", Some("")),
+            ("/a#b?c", Some("/a")),
+        ] {
+            let value = parse_url_value(url.as_bytes(), 5).unwrap();
+            match expected {
+                Some(path) => assert_eq!(value.as_zstr().unwrap().as_bytes(), path.as_bytes()),
+                None => assert!(value.is_null()),
+            }
+        }
+        assert!(matches!(
+            parse_url_value(b"http://host:99999/p", 5),
+            Some(Zval::Bool(false))
+        ));
+    }
 }

@@ -461,14 +461,18 @@ fn match_key(subject: &[u8], pce: &Pce, search: u32) -> u64 {
 }
 
 // Equal keys, pattern identities and search modes imply equal subject_word.
-// Through 24 bytes the prefix covers the first and (if present) middle
-// words. Cancelling them leaves an invertible rotation of the last word.
+// The prefix must cover every load except the final word in subject_word.
+// Cancelling those loads leaves an invertible rotation of the final word.
+// From 25 bytes on, even the middle and penultimate words end before it.
 #[inline]
 fn same_subject(saved: &[u8], subject: &[u8]) -> bool {
     match subject.len() {
         9..=16 => saved.first_chunk::<8>() == subject.first_chunk::<8>(),
         17..=24 => saved.first_chunk::<16>() == subject.first_chunk::<16>(),
-        _ => cached_bytes_equal(saved, subject),
+        _ => {
+            let prefix = subject.len() - 8;
+            cached_bytes_equal(&saved[..prefix], &subject[..prefix])
+        }
     }
 }
 
@@ -1484,9 +1488,10 @@ pub(crate) fn cached_callback_replace(
         let next = len + (start - copied);
         super::string::copy_short_span(&mut out[len..next], &subject[copied..start]);
         len = next;
-        super::string::transform_bytes(builtin, &subject[start..end], |byte| {
-            out[len] = byte;
-            len += 1;
+        super::string::transform_bytes(builtin, &subject[start..end], |span| {
+            let next = len + span.len();
+            super::string::copy_short_span(&mut out[len..next], span);
+            len = next;
         })?;
         copied = end;
     }
@@ -1698,6 +1703,20 @@ pub(crate) fn fast_preg_match_matches(
                 if hit.len == 2 && (pce.capture_count == 0 || flags & PREG_UNMATCHED_AS_NULL == 0) {
                     let [a, b, ..] = hit.offsets;
                     let row = whole_match(subject, usize::from(a), usize::from(b), flags);
+                    return Some((Zval::Long(1), row));
+                }
+                if flags == 0 && pce.name_count == 0 {
+                    // Read only the live byte pairs into the packed buckets.
+                    // Interior holes use the empty string, trailing holes
+                    // have already been omitted by the native search.
+                    let pairs = hit.offsets[..usize::from(hit.len)].as_chunks::<2>().0;
+                    let row = ZArray::from_exact_values(pairs.iter().map(|&[a, b]| {
+                        if a == u8::MAX {
+                            Zval::Str(ZStr::interned_empty())
+                        } else {
+                            substr(subject, usize::from(a), usize::from(b))
+                        }
+                    }));
                     return Some((Zval::Long(1), row));
                 }
                 let ov = &hit.expand()[..usize::from(hit.len)];
@@ -3383,6 +3402,83 @@ mod tests {
                 assert_eq!(slot.key, other.unwrap().key);
                 assert!(hit.is_none());
             });
+        }
+    }
+
+    #[test]
+    fn longer_match_keys_require_every_byte_before_the_final_word() {
+        for len in 25..=CACHED_SUBJECT {
+            let original = &[0; CACHED_SUBJECT][..len];
+            for i in 0..len - 8 {
+                let mut collision = original.to_vec();
+                collision[i] = 1;
+                // Cancel the changed prefix loads with the final rotation.
+                let change = subject_word(&collision).rotate_right(29);
+                collision[len - 8..].copy_from_slice(&change.to_le_bytes());
+                assert_eq!(subject_word(original), subject_word(&collision));
+                assert!(!same_subject(original, &collision));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_captures_preserve_holes_names_and_offsets() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for (pattern, named) in [("~(a)?(bc)(d)?~", false), ("~(a)?(?<word>bc)(d)?~", true)] {
+            let regex = ZStr::from(pattern);
+            let _compiled = get_compiled(&mut vm, &regex).unwrap();
+            for _ in 0..2 {
+                let (rc, row) = fast_preg_match_matches(&vm, &regex, b"abc", 0, 1).unwrap();
+                assert!(matches!(rc, Zval::Long(1)));
+                assert_eq!(row.len(), if named { 4 } else { 3 });
+                for (index, expected) in [(0, "bc"), (1, ""), (2, "bc")] {
+                    let value = row.get_int(index).unwrap();
+                    assert_eq!(value.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+                }
+                if named {
+                    assert_eq!(
+                        row.get_str(b"word").unwrap().as_zstr().unwrap().as_bytes(),
+                        b"bc"
+                    );
+                }
+            }
+            let flags = PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL;
+            let (_, row) = fast_preg_match_matches(&vm, &regex, b"abc", flags, 1).unwrap();
+            for (index, offset) in [(0, 1), (1, -1), (2, 1), (3, -1)] {
+                let pair = row.get_int(index).unwrap();
+                let pair = pair.as_arr().unwrap();
+                assert!(matches!(*pair.get_int(1).unwrap(), Zval::Long(n) if n == offset));
+                assert_eq!(pair.get_int(0).unwrap().is_null(), offset < 0);
+            }
+            assert!(matches!(
+                fast_preg_match_2(&vm, &regex, b"abc"),
+                Some(Zval::Long(1))
+            ));
+            assert!(matches!(
+                fast_preg_match_2(&vm, &regex, b"x"),
+                Some(Zval::Long(0))
+            ));
+        }
+    }
+
+    #[test]
+    fn cached_callback_spans_keep_gaps_and_limit() {
+        use crate::func::FastBuiltin;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~[^,]+~");
+        let _compiled = get_compiled(&mut vm, &regex).unwrap();
+        let subject = ZStr::from("a b,,c/d");
+        for (action, limit, expected, count) in [
+            (FastBuiltin::Rawurlencode, -1, "a%20b,,c%2Fd", 2),
+            (FastBuiltin::Urlencode, 1, "a+b,,c/d", 1),
+            (FastBuiltin::Strtoupper, -1, "A B,,C/D", 2),
+        ] {
+            let (value, hits) =
+                cached_callback_replace(&vm, &regex, &subject, action, limit).unwrap();
+            assert_eq!(hits, count);
+            assert_eq!(value.as_zstr().unwrap().as_bytes(), expected.as_bytes());
         }
     }
 

@@ -228,14 +228,40 @@ impl ByteOutput for JsonOutput {
 }
 
 fn push_u(buf: &mut impl ByteOutput, us: u32) {
-    buf.extend_from_slice(&[
+    buf.extend_from_slice(&unicode_escape(us));
+}
+
+fn unicode_escape(us: u32) -> [u8; 6] {
+    [
         b'\\',
         b'u',
         DIGITS[((us >> 12) & 0xf) as usize],
         DIGITS[((us >> 8) & 0xf) as usize],
         DIGITS[((us >> 4) & 0xf) as usize],
         DIGITS[(us & 0xf) as usize],
-    ]);
+    ]
+}
+
+// Shared by the bounded and general encoders. Other control bytes use
+// unicode_escape, whose hexadecimal digits are lowercase even with HEX_TAG.
+#[inline]
+fn ascii_escape(c: u8, options: i64) -> Option<&'static [u8]> {
+    Some(match c {
+        b'"' if options & HEX_QUOT != 0 => b"\\u0022",
+        b'"' => b"\\\"",
+        b'\\' => b"\\\\",
+        b'/' if options & UNESCAPED_SLASHES == 0 => b"\\/",
+        0x08 => b"\\b",
+        0x0c => b"\\f",
+        b'\n' => b"\\n",
+        b'\r' => b"\\r",
+        b'\t' => b"\\t",
+        b'<' if options & HEX_TAG != 0 => b"\\u003C",
+        b'>' if options & HEX_TAG != 0 => b"\\u003E",
+        b'&' if options & HEX_AMP != 0 => b"\\u0026",
+        b'\'' if options & HEX_APOS != 0 => b"\\u0027",
+        _ => return None,
+    })
 }
 
 // Only these option bits can make an otherwise plain ASCII byte need
@@ -284,15 +310,32 @@ fn escape_mask(options: i64, text: &ZStr) -> u8 {
 
 #[inline]
 fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
+    // All ASCII escapes except '<', '>' and '\' are below '0'. Fold
+    // the angle brackets together by setting bit 1. Any high bit or
+    // subtraction borrow sends the whole word to the exact mask check.
+    let mut skipped = 0;
+    if bytes.len() >= 12 {
+        const ONES: u64 = u64::from_ne_bytes([1; 8]);
+        for &chunk in bytes.as_chunks::<8>().0 {
+            let word = u64::from_ne_bytes(chunk);
+            let low = word.wrapping_sub(u64::from_ne_bytes([b'0'; 8]));
+            let backslash = (word ^ u64::from_ne_bytes([b'\\'; 8])).wrapping_sub(ONES);
+            let angle = ((word | (2 * ONES)) ^ u64::from_ne_bytes([b'>'; 8])).wrapping_sub(ONES);
+            if (word | low | backslash | angle) & (128 * ONES) != 0 {
+                break;
+            }
+            skipped += 8;
+        }
+    }
     // Four independent table reads share a branch. Inspect individual
     // bytes only in the first exceptional group and the final partial one.
     let escape = |b: u8| ESCAPE_BYTES[usize::from(b)];
-    let (groups, tail) = bytes.as_chunks::<4>();
+    let (groups, tail) = bytes[skipped..].as_chunks::<4>();
     let start = match groups
         .iter()
         .position(|&[a, b, c, d]| (escape(a) | escape(b) | escape(c) | escape(d)) & mask != 0)
     {
-        Some(i) => i * 4,
+        Some(i) => skipped + i * 4,
         None => bytes.len() - tail.len(),
     };
     bytes[start..]
@@ -391,33 +434,12 @@ fn escape_string(
             continue;
         }
         i += 1;
-        match c {
-            b'"' => {
-                if options & HEX_QUOT != 0 {
-                    buf.extend_from_slice(b"\\u0022")
-                } else {
-                    buf.extend_from_slice(b"\\\"")
-                }
-            }
-            b'\\' => buf.extend_from_slice(b"\\\\"),
-            b'/' => {
-                if options & UNESCAPED_SLASHES != 0 {
-                    buf.push(b'/')
-                } else {
-                    buf.extend_from_slice(b"\\/")
-                }
-            }
-            0x08 => buf.extend_from_slice(b"\\b"),
-            0x0c => buf.extend_from_slice(b"\\f"),
-            b'\n' => buf.extend_from_slice(b"\\n"),
-            b'\r' => buf.extend_from_slice(b"\\r"),
-            b'\t' => buf.extend_from_slice(b"\\t"),
-            b'<' if options & HEX_TAG != 0 => buf.extend_from_slice(b"\\u003C"),
-            b'>' if options & HEX_TAG != 0 => buf.extend_from_slice(b"\\u003E"),
-            b'&' if options & HEX_AMP != 0 => buf.extend_from_slice(b"\\u0026"),
-            b'\'' if options & HEX_APOS != 0 => buf.extend_from_slice(b"\\u0027"),
-            c if c < b' ' => push_u(buf, u32::from(c)),
-            c => buf.push(c),
+        if let Some(bytes) = ascii_escape(c, options) {
+            buf.extend_from_slice(bytes);
+        } else if c < b' ' {
+            push_u(buf, u32::from(c));
+        } else {
+            buf.push(c);
         }
     }
     buf.push(b'"');
@@ -796,17 +818,54 @@ impl SmallJson {
     }
 
     #[inline]
-    fn quoted(&mut self, text: &ZStr, options: i64) -> Result<(), ()> {
-        let end = self.len + text.len() + 2;
+    fn quoted<const KEY: bool>(&mut self, text: &ZStr, options: i64) -> Result<(), ()> {
+        let end = self.len + text.len() + 2 + usize::from(KEY);
         let dest = self.bytes.get_mut(self.len..end).ok_or(())?;
-        if unescaped_prefix(text, escape_mask(options, text)) != text.len() {
-            return Err(());
+        let mask = escape_mask(options, text);
+        let ordinary = unescaped_prefix(text, mask);
+        if ordinary != text.len() {
+            return self.escaped(text, ordinary, mask, options, KEY);
         }
         dest[0] = b'"';
         super::string::copy_short_span(&mut dest[1..text.len() + 1], text);
         dest[text.len() + 1] = b'"';
+        if KEY {
+            dest[text.len() + 2] = b':';
+        }
         self.len = end;
         Ok(())
+    }
+
+    // Keep the common plain-string path small. Resume at the first escape
+    // instead of discarding earlier fields and scanning them again.
+    #[inline(never)]
+    fn escaped(
+        &mut self,
+        mut text: &[u8],
+        mut ordinary: usize,
+        mask: u8,
+        options: i64,
+        key: bool,
+    ) -> Result<(), ()> {
+        self.put(b"\"")?;
+        loop {
+            self.put(&text[..ordinary])?;
+            let Some((&c, rest)) = text[ordinary..].split_first() else {
+                break;
+            };
+            if let Some(bytes) = ascii_escape(c, options) {
+                self.put(bytes)?;
+            } else if c < b' ' {
+                self.put(&unicode_escape(u32::from(c)))?;
+            } else {
+                // Validation, Unicode escapes and line terminators need
+                // the full encoder and its error handling.
+                return Err(());
+            }
+            text = rest;
+            ordinary = unescaped_prefix(text, mask);
+        }
+        self.put(if key { b"\":" } else { b"\"" })
     }
 
     fn array(&mut self, array: &ZArray, options: i64) -> Result<(), ()> {
@@ -819,22 +878,22 @@ impl SmallJson {
             }
             if object {
                 match key {
-                    Key::Str(s) => self.quoted(s, options)?,
+                    Key::Str(s) => self.quoted::<true>(s, options)?,
                     Key::Int(i) => {
                         // Decimal keys contain only digits and an optional sign.
                         self.put(b"\"")?;
                         self.put(itoa::Buffer::new().format(*i).as_bytes())?;
-                        self.put(b"\"")?;
+                        self.put(b"\":")?;
                     }
                 }
-                self.put(b":")?;
             }
             match value {
                 Zval::Null => self.put(b"null"),
                 Zval::Bool(true) => self.put(b"true"),
                 Zval::Bool(false) => self.put(b"false"),
+                Zval::Long(n @ 0..=9) => self.put(&[b'0' + *n as u8]),
                 Zval::Long(n) => self.put(itoa::Buffer::new().format(*n).as_bytes()),
-                Zval::Str(s) => self.quoted(s, options),
+                Zval::Str(s) => self.quoted::<false>(s, options),
                 _ => Err(()),
             }
         })?;
@@ -847,7 +906,7 @@ impl SmallJson {
             len: 0,
         };
         match value {
-            Zval::Str(s) => buf.quoted(s, options),
+            Zval::Str(s) => buf.quoted::<false>(s, options),
             Zval::Arr(a) => buf.array(a, options),
             _ => return None,
         }
@@ -1543,3 +1602,85 @@ pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
     php_function!("json", json_last_error() -> int),
     php_function!("json", json_last_error_msg() -> string),
 ];
+
+#[cfg(test)]
+mod small_json_tests {
+    use super::*;
+
+    #[test]
+    fn word_scan_agrees_with_the_escape_table_in_every_lane() {
+        let mut text = [b'a'; 19];
+        for i in 0..text.len() {
+            for byte in 0..=u8::MAX {
+                text[i] = byte;
+                for mask in [ALWAYS_ESCAPE, ALWAYS_ESCAPE | CHECK_LINE, u8::MAX] {
+                    let expected = if ESCAPE_BYTES[usize::from(byte)] & mask != 0 {
+                        i
+                    } else {
+                        text.len()
+                    };
+                    assert_eq!(unescaped_prefix(&text, mask), expected);
+                }
+            }
+            text[i] = b'a';
+        }
+    }
+
+    #[test]
+    fn escaped_keys_values_and_single_digits_stay_in_the_small_buffer() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut fields = ZArray::new();
+        fields.set(
+            Key::Str(ZStr::from("<&'\"")),
+            Zval::str("a/b\\c\n\x0b\x1f>"),
+        );
+        fields.set(Key::Str(ZStr::from("n")), Zval::Long(7));
+        fields.set(Key::Int(-1), Zval::Long(-10));
+        let input = Zval::arr(fields);
+        let hex = HEX_TAG | HEX_APOS | HEX_AMP | HEX_QUOT;
+        for (options, expected) in [
+            (0, r#"{"<&'\"":"a\/b\\c\n\u000b\u001f>","n":7,"-1":-10}"#),
+            (
+                hex | UNESCAPED_SLASHES,
+                r#"{"\u003C\u0026\u0027\u0022":"a/b\\c\n\u000b\u001f\u003E","n":7,"-1":-10}"#,
+            ),
+        ] {
+            let small = SmallJson::encode(&input, options).unwrap();
+            assert_eq!(small.as_bytes(), expected.as_bytes());
+            assert_eq!(
+                encode_value(&mut vm, &input, options).unwrap(),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_size_and_utf8_validation_can_fall_back() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let slash = |n| Zval::Str(ZStr::from_slice(&vec![b'/'; n]));
+        let limit = (256 - STRING_OVERHEAD - 3) / 2;
+        assert_eq!(
+            SmallJson::encode(&slash(limit), 0).unwrap().len(),
+            2 * limit + 2
+        );
+        assert!(SmallJson::encode(&slash(limit + 1), 0).is_none());
+        assert!(SmallJson::encode(&slash(limit + 1), UNESCAPED_SLASHES).is_some());
+        for (input, options, expected) in [
+            (
+                b"/\xff".as_slice(),
+                INVALID_UTF8_SUBSTITUTE,
+                r#""\/\ufffd""#,
+            ),
+            ("/é".as_bytes(), 0, r#""\/\u00e9""#),
+            ("/\u{2028}".as_bytes(), UNESCAPED_UNICODE, r#""\/\u2028""#),
+        ] {
+            let value = Zval::Str(ZStr::from_slice(input));
+            assert!(SmallJson::encode(&value, options).is_none());
+            let mut args = CallArgs::from([value, Zval::Long(options)]);
+            let output = json_encode(&mut vm, &mut args);
+            assert_eq!(output.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+        }
+    }
+}
