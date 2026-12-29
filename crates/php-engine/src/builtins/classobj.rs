@@ -194,16 +194,21 @@ pub(crate) fn has_active_maps() -> bool {
             let Ok(extra) = owner.extra.try_borrow() else {
                 return true;
             };
-            let Extra::Native(data) = &*extra else {
-                return true;
-            };
-            let Some(map) = data.downcast_ref::<WeakMapData>() else {
-                return true;
-            };
-            !map.body
-                .try_borrow()
-                .is_ok_and(|body| body.entries.is_empty())
+            !empty_map(&extra)
         })
+    })
+}
+
+/// Neither the registry scan nor a directly reachable map can assume
+/// that an inaccessible body has no conditional edges.
+pub(crate) fn empty_map(extra: &Extra) -> bool {
+    let Extra::Native(data) = extra else {
+        return false;
+    };
+    data.downcast_ref::<WeakMapData>().is_some_and(|map| {
+        map.body
+            .try_borrow()
+            .is_ok_and(|body| body.entries.is_empty())
     })
 }
 

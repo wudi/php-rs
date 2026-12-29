@@ -668,6 +668,14 @@ pub(crate) struct ObjectState {
     dtors: RefCell<Vec<FlexRc<ZObject, Zval>>>,
 }
 
+#[inline]
+fn scalar_property(value: &Zval) -> bool {
+    matches!(
+        value,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    )
+}
+
 impl ObjectState {
     pub(crate) const fn new(objects: ObjectSlots) -> Self {
         Self {
@@ -784,11 +792,24 @@ impl ObjectState {
     /// store. Recheck aliases after each preceding owner has been released.
     #[inline]
     fn release_property_prefix(&self, slots: &mut [Zval], depth: u8) -> usize {
-        let first = crate::kernel::vec::reset_property_prefix(slots);
-        if first == slots.len() {
+        // The common short scalar tail needs only tag loads. Consume pairs
+        // without entering the owner loop or touching the payload words.
+        let len = slots.len();
+        let mut rest = slots;
+        while let [a, b, ..] = &*rest
+            && scalar_property(a) & scalar_property(b)
+        {
+            rest = &mut rest[2..];
+        }
+        if rest.is_empty() {
+            return len;
+        }
+        let consumed = crate::kernel::vec::reset_property_prefix(rest);
+        let first = len - rest.len() + consumed;
+        if first == len {
             return first;
         }
-        first + self.release_child_prefix(&mut slots[first..], depth)
+        first + self.release_child_prefix(&mut rest[consumed..], depth)
     }
 
     fn release_child_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
@@ -1251,7 +1272,7 @@ impl ZObj {
     ))]
     #[inline]
     pub(crate) fn new_two_plain_with_root(ce: Rc<ClassEntry>, v0: Zval, v1: Zval) -> ZObj {
-        Self::new_with_root_from_iter(ce, [v0, v1].into_iter(), Extra::None)
+        Self::new_with_root_from_iter(ce, [v0, v1].into_iter())
     }
 
     #[cfg(any(
@@ -1265,10 +1286,9 @@ impl ZObj {
     pub(crate) fn new_with_root_from_iter(
         ce: Rc<ClassEntry>,
         values: impl ExactSizeIterator<Item = Zval>,
-        extra: Extra,
     ) -> ZObj {
         let slots = ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source));
-        Self::finish_with_root(ce, slots, extra)
+        Self::finish_with_root(ce, slots)
     }
 
     /// The initializer has already rejected references and nonscalar owners.
@@ -1279,7 +1299,7 @@ impl ZObj {
     #[inline(always)]
     pub(crate) fn new_with_root_from_ptrs(ce: Rc<ClassEntry>, args: &[&Zval]) -> ZObj {
         let slots = ObjectTailSlot::from_slice(args, |arg| clone_default_slot(arg));
-        Self::finish_with_root(ce, slots, Extra::None)
+        Self::finish_with_root(ce, slots)
     }
 
     /// The handle borrow ends before publishing the root. Overflow can
@@ -1292,9 +1312,9 @@ impl ZObj {
         )
     ))]
     #[inline]
-    fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
+    fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot) -> ZObj {
         STORE.with(|state| {
-            let obj = Self::allocate_with(ce, slots, extra, Some(state));
+            let obj = Self::allocate_with(ce, slots, Extra::None, Some(state));
             let flags = state.safepoint.get_or_init(crate::safepoint::handle);
             if flags.get() & crate::safepoint::OVERFLOW == 0
                 && state.roots.borrow_mut().buffer_object(obj.rc())
@@ -1738,7 +1758,7 @@ mod tests {
         let handle = free.handle();
         drop(free);
         STORE.with(|state| state.push_free(live.handle()));
-        let next = ZObj::new_with_root_from_iter(live.ce.clone(), [].into_iter(), Extra::None);
+        let next = ZObj::new_with_root_from_iter(live.ce.clone(), [].into_iter());
         assert_eq!(next.handle(), handle);
         assert_ne!(next.gc_idx.get(), 0);
         assert!(ZObj::ptr_eq(
@@ -2267,6 +2287,39 @@ mod tests {
             assert_eq!(shared.refcount(), 3);
             drop(copy);
             assert_eq!(shared.refcount(), 2);
+        }
+    }
+
+    #[test]
+    fn scalar_prefix_stops_before_each_kind_of_owner_at_either_alignment() {
+        let _request = crate::RequestGuard::begin();
+        let reference = ZRef::new(Zval::Long(42));
+        let text = ZStr::from_slice(b"owned property");
+        for len in 0..=9 {
+            let mut slots: Vec<_> = [
+                Zval::Null,
+                Zval::Long(1),
+                Zval::Bool(false),
+                Zval::Double(0.25),
+                Zval::Undef,
+            ]
+            .into_iter()
+            .cycle()
+            .take(len)
+            .collect();
+            STORE.with(|state| assert_eq!(state.release_property_prefix(&mut slots, 0), len));
+            slots.extend([
+                Zval::Str(text.clone()),
+                Zval::Ref(reference.clone()),
+                Zval::Str(text.clone()),
+            ]);
+            STORE.with(|state| assert_eq!(state.release_property_prefix(&mut slots, 0), len + 1));
+            assert_eq!(text.rc_count(), 2);
+            assert_eq!(reference.refcount(), 2);
+            assert!(matches!(slots[len + 1], Zval::Ref(_)));
+            drop(slots);
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(reference.refcount(), 1);
         }
     }
 
