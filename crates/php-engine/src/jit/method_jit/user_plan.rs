@@ -788,6 +788,16 @@ impl ArgumentPlanner<'_, '_> {
                         return None;
                     }
                 }
+                Opcode::FetchStaticPropR | Opcode::FetchStaticPropIs
+                    if let Operand::Tmp(dst_tmp) = cur.result
+                        && !produced_tmps.contains(&dst_tmp)
+                        && let Some(cell) = super::properties::resolve_static_prop_cell(
+                            vm, scope_id, cur, literals,
+                        ) =>
+                {
+                    produced_tmps.push(dst_tmp);
+                    inter_ops.push(VirtualInterOp::FetchStaticProp { dst_tmp, cell });
+                }
                 Opcode::FetchConstant => {
                     if let Operand::Tmp(dst) = cur.result
                         && let Some(val) = resolve_folded_global_const(vm, cur, literals)
@@ -1176,4 +1186,77 @@ fn native_early_return_materializes_only_for_argument_inspection() {
     let oa = func.op_array().unwrap();
     assert!(oa.ops.iter().any(|op| op.code == Opcode::FuncGetArgs));
     assert_ne!(oa.jit().frameless_entry.get(), 0);
+}
+
+#[test]
+fn cold_frame_operations_preserve_native_calls_and_exception_state() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        class Fold {
+            private static int $bias = 1;
+            function add($n, $v) {
+                if ($v < 0) throw new Exception('negative');
+                return $n + $v;
+            }
+            function run($rows, $edit = false) {
+                if ($edit) {
+                    foreach ($rows as &$item) $item++;
+                    unset($item);
+                }
+                $n = 0;
+                try {
+                    foreach ($rows as $v) $n = $this->add($n + self::$bias, $v);
+                } catch (Exception $e) {
+                    return $e->getMessage() . ':' . $n;
+                }
+                return $n;
+            }
+            function inspect($show) {
+                if ($show) return implode(',', func_get_args());
+                return 42;
+            }
+            function countCalls($slow) {
+                if (!$slow) return 0;
+                static $calls = 0;
+                return ++$calls;
+            }
+            static function change() { self::$bias = 3; }
+        }
+        $f = new Fold;
+        for ($i = 0; $i < 160; ++$i) {
+            $a = $f->run([2, 4]);
+            $b = $f->inspect(false);
+            $c = $f->countCalls(false);
+        }
+        echo $a, ':', $b, ':', $c, '|';
+        Fold::change();
+        echo $f->run([2, 4]), ':', $f->run([2, -1, 4]), ':', $f->run([2, 4], true), '|';
+        echo $f->inspect(true, 7), ':', $f->countCalls(true), ':', $f->countCalls(true);
+        for ($i = 0; $i < 32; ++$i) {
+            $f->run([2, 4]);
+            $f->inspect(false);
+            $f->countCalls(false);
+        }
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"8:42:0|12:negative:5:14|1,7:1:2");
+    let class = &vm.classes[b"fold".as_slice()];
+    for name in ["run", "inspect", "countcalls"] {
+        let method = &class.methods[name.as_bytes()];
+        let oa = method.op_array().unwrap();
+        assert!(is_frameless_eligible(method, oa), "{name}");
+        let jit = oa.jit();
+        assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+        let state = jit.frameless_state.borrow();
+        let crate::jit::FramelessState::Compiled(entry) = &*state else {
+            panic!("missing frameless entry for {name}");
+        };
+        assert_eq!(entry.meta.exit_score.get(), 0, "{name}");
+    }
 }

@@ -88,6 +88,10 @@ pub(super) enum VirtualInterOp {
         dst_tmp: u32,
         prop_slot: usize,
     },
+    FetchStaticProp {
+        dst_tmp: u32,
+        cell: usize,
+    },
     FoldedConst {
         dst_tmp: u32,
         val: Zval,
@@ -427,6 +431,9 @@ pub(super) fn emit_virtual_inter_ops(
                 a.b_cond(Cond::Ne, lbl_abort);
                 a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, *prop_slot as u32, MJ_SCR3);
                 emit_clone_defined_prop_to_slot(a, abi, *dst_tmp, lbl_abort, lbl_stub_clone, None);
+            }
+            VirtualInterOp::FetchStaticProp { dst_tmp, cell } => {
+                super::prop_read::emit_static_read(a, *cell, *dst_tmp, lbl_abort);
             }
             VirtualInterOp::FoldedConst { dst_tmp, val } => {
                 emit_load_const_cloned(a, abi, val, RET0, RET1, lbl_stub_clone);

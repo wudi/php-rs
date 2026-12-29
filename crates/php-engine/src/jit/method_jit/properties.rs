@@ -46,7 +46,7 @@ pub(super) fn resolve_static_prop_cell(
         return None;
     }
     let info = ce.props.get(pname)?;
-    if !info.is_static() || info.has_hooks() {
+    if !info.is_static() || info.has_hooks() || info.flags & acc::DEPRECATED != 0 {
         return None;
     }
     let visible = if info.flags & acc::PUBLIC != 0 {

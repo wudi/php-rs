@@ -21,6 +21,7 @@ use crate::jit::arch::{
 };
 use crate::jit::memory::emit_code;
 use crate::vm::Vm;
+use crate::zval::Zval;
 
 /// The release bridge drains destructors only in framed code. Keep separate
 /// sets for the two modes, including truth tests that consume a temporary.
@@ -327,8 +328,21 @@ fn emit_short_cleanup(
 
 /// Use the array's own conservative storage and promotion checks. The
 /// layout of its private flags is independent of the JIT value ABI.
-extern "C" fn scalar_array(slot: &crate::zval::Zval) -> usize {
-    usize::from(matches!(slot, crate::zval::Zval::Arr(array) if array.has_only_scalars()))
+unsafe extern "C" fn drop_if_scalar_array(slot: *mut Zval) -> usize {
+    // SAFETY: the cleanup stub passes its current, exclusively owned live slot.
+    let slot = unsafe { &mut *slot };
+    if !matches!(slot, Zval::Arr(array) if array.has_only_scalars()) {
+        return 0;
+    }
+    *slot = Zval::Undef;
+    #[cfg(test)]
+    SCALAR_DROPS.set(SCALAR_DROPS.get() + 1);
+    1
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCALAR_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn emit_cleanup_slot(
@@ -400,16 +414,17 @@ fn emit_cleanup_slot(
     a.b(lbl_c_cleanup);
 
     a.bind(final_owner);
-    // Keep the count and slot intact until a final array is known to
-    // contain only scalars and strings. The probe clobbers the raw pair.
+    // Only final strings need the raw drop stub. The array bridge either
+    // clears this slot or leaves the entire suffix for VM cleanup.
     let drop = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
     a.b_cond(Cond::Lo, drop);
     a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
     a.b_cond(Cond::Ne, lbl_c_cleanup);
     a.add_imm(ARG0, MJ_THIS, offset as u16);
-    a.call_abs(CALL_TMP, scalar_array as *const () as usize);
-    a.cbz(RET0, lbl_c_cleanup);
+    a.call_abs(CALL_TMP, drop_if_scalar_array as *const () as usize);
+    a.cbnz(RET0, lbl_next);
+    a.b(lbl_c_cleanup);
     a.bind(drop);
     a.ldp_slot(ARG0, ARG1, MJ_THIS, offset / 16, MJ_SCR3);
     a.bl(lbl_stub_drop);
@@ -794,6 +809,7 @@ mod tests {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();
+        let before = SCALAR_DROPS.get();
         assert_eq!(
             vm.run_direct(
                 r#"
@@ -801,14 +817,14 @@ mod tests {
                 function __construct(public $name) {}
                 function __destruct() { echo $this->name; }
             }
-            function dispose($n, $a, $rows, $c) {
-                $tail = [$n, 'last'];
-                return $n;
+            function dispose($leaf, $a, $rows, $c) {
+                $tail = [$leaf[0], 'last'];
+                return $leaf[0];
             }
             for ($i = 0; $i < 160; ++$i) {
                 $v = dispose([$i], new Marker('a'), [new Marker('b')], new Marker('c'));
             }
-            echo $v[0];
+            echo $v;
         "#
             ),
             0
@@ -817,6 +833,7 @@ mod tests {
             vm.take_output(),
             format!("{}159", "abc".repeat(160)).as_bytes()
         );
+        assert!(SCALAR_DROPS.get() - before > 100);
         assert_ne!(
             vm.functions[b"dispose".as_slice()]
                 .op_array()

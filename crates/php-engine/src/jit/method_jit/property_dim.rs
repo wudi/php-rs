@@ -11,7 +11,7 @@ use super::{
 };
 use crate::array::{ArrayHandle, numeric_key};
 use crate::class::ClassId;
-use crate::jit::abi::jit_guarded_dim;
+use crate::jit::abi::{jit_guarded_dim, overwrite_scalar_slot};
 use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
 use crate::zval::Zval;
 
@@ -140,14 +140,19 @@ extern "C" fn read_reinsert(container: &mut Zval, key: &Zval, dst: &mut Zval) ->
     let (Zval::Arr(owner), Zval::Str(key)) = (container, key) else {
         return 0;
     };
-    if numeric_key(key).is_some() || !crate::vm::execute::slot_is_safe_overwrite(dst) {
+    // Reject shared snapshots before inspecting the key bytes. No owner
+    // is acquired until all the local and table guards have passed.
+    let Some(array) = ArrayHandle::get_mut(owner) else {
+        return 0;
+    };
+    if !crate::vm::execute::slot_is_safe_overwrite(dst) || numeric_key(key).is_some() {
         return 0;
     }
-    let Some(value) = ArrayHandle::get_mut(owner).and_then(|a| a.try_reinsert_zstr(key)) else {
+    let Some(value) = array.try_reinsert_zstr(key) else {
         return 0;
     };
     // The destination guard excludes every owner except a string.
-    crate::jit::abi::overwrite_scalar_slot(dst, value);
+    overwrite_scalar_slot(dst, value);
     1
 }
 
@@ -187,9 +192,12 @@ pub(super) fn emit(
     let fallback = a.label();
     // The caller has checked the receiver, property table and first TMP.
     // Undefined properties and references still need the normal fetch.
-    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Ne, fallback);
+    // The writable reinsert bridge checks the live array tag itself.
+    if move_key.is_none() {
+        a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Ne, fallback);
+    }
     if tmp != dst {
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, fallback);
     }
@@ -233,8 +241,7 @@ pub(super) fn emit(
         // A subclass can change the write visibility or install a setter.
         a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-        a.mov_imm64(MJ_SCR1, scope as u64);
-        a.cmp_w(MJ_SCR0, MJ_SCR1);
+        a.cmp_u32(MJ_SCR0, scope, MJ_SCR1);
         a.b_cond(Cond::Ne, fallback);
         emit_guard_obj_slot_writable(a, abi, MJ_THIS, slot, fallback);
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
@@ -270,34 +277,31 @@ thread_local! {
     static KEY_ASSIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A successful read proves the old key is an integer or string. Replacing
-/// it cannot enter PHP. Keep the value in the caller so a second lookup
-/// need not cross another C bridge or reload the key from the frame.
+/// Only an integer or string offset can succeed. Commit the mapped
+/// owner directly to the CV without general destruction of the old key.
 #[inline(always)]
-fn mapped_key<const ISSET: bool>(container: &Zval, key: &Zval) -> Result<Zval, usize> {
+fn map_key<const ISSET: bool>(container: &Zval, key: &mut Zval) -> usize {
     let Zval::Arr(array) = container else {
-        return Err(0);
+        return 0;
     };
-    let value = array.read_dimension(key).ok_or(0usize)?.ok_or(2usize)?;
+    let Some(found) = array.read_dimension(key) else {
+        return 0;
+    };
+    let Some(value) = found else { return 2 };
     match value {
-        Zval::Null | Zval::Undef if ISSET => Err(2),
-        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => Err(0),
+        Zval::Null | Zval::Undef if ISSET => 2,
+        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => 0,
         _ => {
             #[cfg(test)]
             KEY_ASSIGNMENTS.set(KEY_ASSIGNMENTS.get() + 1);
-            Ok(value)
+            overwrite_scalar_slot(key, value);
+            1
         }
     }
 }
 
 extern "C" fn replace_key<const ISSET: bool>(container: &Zval, key: &mut Zval) -> usize {
-    match mapped_key::<ISSET>(container, key) {
-        Ok(value) => {
-            *key = value;
-            1
-        }
-        Err(status) => status,
-    }
+    map_key::<ISSET>(container, key)
 }
 
 /// After replacing the key, failure of the second read must resume at
@@ -311,21 +315,20 @@ extern "C" fn replace_and_read<const ISSET: bool>(
     source: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    let value = match mapped_key::<ISSET>(container, key) {
-        Ok(value) => value,
-        Err(status) => return status,
-    };
+    let status = map_key::<ISSET>(container, key);
+    if status != 1 {
+        return status;
+    }
     // Project directly into the guarded TMP. Neither lookup can invoke
     // PHP, and the first array borrow has ended even if both tables alias.
     let copy = |v: &Zval| {
         out.write(v.deref());
     };
-    let hit = match (source, &value) {
+    let hit = match (source, key) {
         (Zval::Arr(array), Zval::Str(name)) => array.query_string_offset(name, copy),
         (Zval::Arr(array), Zval::Long(index)) => array.query_int(*index, copy),
         _ => None,
     };
-    *key = value;
     if hit.is_some() {
         #[cfg(test)]
         MAPPED_READS.set(MAPPED_READS.get() + 1);
@@ -825,6 +828,32 @@ mod tests {
             br#"ok:missing:Undefined array key "unknown""#
         );
         assert!(MAPPED_READS.get() - before > 100);
+    }
+
+    #[test]
+    fn mapped_reads_allow_shared_tables_and_preserve_the_second_miss() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let table = Zval::arr(ZArray::from_exact_values(
+            [Zval::str("1"), Zval::Ref(ZRef::new(Zval::Long(9)))].into_iter(),
+        ));
+        let mut key = Zval::str("0");
+        let mut out = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            replace_and_read::<true>(&table, &mut key, &table, &mut out),
+            MAPPED_HIT
+        );
+        // SAFETY: only MAPPED_HIT initializes the result.
+        assert!(matches!(unsafe { out.assume_init() }, Zval::Long(9)));
+        assert!(matches!(&key, Zval::Str(s) if s.as_bytes() == b"1"));
+        let mut out = std::mem::MaybeUninit::new(Zval::Long(42));
+        assert_eq!(
+            replace_and_read::<true>(&table, &mut key, &table, &mut out),
+            1
+        );
+        assert!(matches!(key, Zval::Long(9)));
+        // SAFETY: the initialized output is left intact on a miss.
+        assert!(matches!(unsafe { out.assume_init() }, Zval::Long(42)));
     }
 
     #[test]

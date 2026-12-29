@@ -7,7 +7,9 @@ use super::{
     RET1, SP, Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
     emit_quiet_release, emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
 };
-use crate::jit::abi::{jit_fe_fetch_r_inline, jit_fe_finish_inline};
+use crate::jit::abi::{
+    FirstFetch, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_reset_r_framed,
+};
 
 use std::mem::{MaybeUninit, offset_of};
 
@@ -24,10 +26,85 @@ struct FramedCursor {
 }
 const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::OFF_FL_LINK);
 
+impl FramedCursor {
+    #[inline]
+    fn seed(
+        view: &mut MaybeUninit<Self>,
+        iter: u32,
+        arr: &crate::array::ArrayHandle,
+        pos: &mut usize,
+    ) {
+        if let Some((data, len, hash)) = arr.jit_fe_read_slice_ptr() {
+            view.write(Self {
+                position: pos,
+                data,
+                length: len | (usize::from(hash) << 63),
+                iter,
+            });
+            #[cfg(test)]
+            SEEDS.set(SEEDS.get() + 1);
+        }
+    }
+}
+
+/// A fused reset already owns the snapshot. Publish its view before the
+/// first body execution so even a one-element loop can test exhaustion
+/// without a second bridge. SPL and failed resets never publish a view.
+pub(super) struct ResetFetch {
+    pub(super) first: FirstFetch,
+    pub(super) iter: u32,
+    #[cfg(test)]
+    pub(super) pair: bool,
+}
+
+unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    src: *mut Zval,
+    temporary: usize,
+    plan: &ResetFetch,
+    view: &mut MaybeUninit<FramedCursor>,
+) -> usize {
+    // SAFETY: the generated caller supplies the same frame and source slot
+    // as the ordinary reset. Borrow the cursor only after the push and fetch.
+    let status = unsafe {
+        jit_fe_reset_r_framed::<MATCHING_FREE>(vm, fi, src, temporary, plan.iter, Some(&plan.first))
+    };
+    if status == 3 {
+        #[cfg(test)]
+        if plan.pair {
+            crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
+        }
+        // SAFETY: a committed first fetch cannot run PHP or retire the frame.
+        let vm = unsafe { &mut *vm };
+        if let Some((id, crate::vm::iter::FeIter::Arr { arr, pos })) = vm.frames[fi]
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.iters.last_mut())
+            && *id == plan.iter
+        {
+            FramedCursor::seed(view, *id, arr, pos);
+        }
+    }
+    status
+}
+
+pub(super) fn emit_cached_reset(a: &mut Assembler, plan: *const ResetFetch, matching_free: bool) {
+    a.mov_imm64(ARG4, plan as u64);
+    a.add_imm(ARG5, SP, VIEW as u16);
+    let helper = if matching_free {
+        reset_and_seed::<true> as *const ()
+    } else {
+        reset_and_seed::<false> as *const ()
+    };
+    a.call_abs(CALL_TMP, helper as usize);
+}
+
 /// A push can move the iterator vector and a pop can release the snapshot.
 /// Invalidate before either opcode, even when the VM will execute it.
 pub(super) fn invalidate_cursor(a: &mut Assembler) {
-    let zero = a.store_operand(MJ_SCR0, 0);
+    // Redispatch still carries the resume IP in RET0.
+    let zero = a.store_operand(MJ_SCR3, 0);
     a.str(zero, SP, VIEW);
 }
 
@@ -84,6 +161,8 @@ extern "C" fn next_pair(
     tmp: &mut Zval,
     view: Option<&mut MaybeUninit<FramedCursor>>,
 ) -> Step {
+    #[cfg(test)]
+    PAIR_BRIDGES.set(PAIR_BRIDGES.get() + 1);
     if !tmp.is_undef() {
         return Step::Retry;
     }
@@ -101,6 +180,8 @@ extern "C" fn next_value(
     dst: &mut Zval,
     view: Option<&mut MaybeUninit<FramedCursor>>,
 ) -> Step {
+    #[cfg(test)]
+    VALUE_BRIDGES.set(VALUE_BRIDGES.get() + 1);
     next_entry(vm, iter, dst, None, view)
 }
 
@@ -153,15 +234,8 @@ fn next_entry(
                 return Step::End;
             };
             *pos = next;
-            if let Some(view) = view
-                && let Some((data, len, hash)) = arr.jit_fe_read_slice_ptr()
-            {
-                view.write(FramedCursor {
-                    position: pos,
-                    data,
-                    length: len | (usize::from(hash) << 63),
-                    iter,
-                });
+            if let Some(view) = view {
+                FramedCursor::seed(view, iter, arr, pos);
             }
             install_entry::<false>(dst, keys, key, value)
         }
@@ -193,12 +267,8 @@ fn install_entry<const SPL: bool>(
         }
     }
     let Some((cv, tmp)) = keys else {
-        #[cfg(test)]
-        DIRECT_VALUES.set(DIRECT_VALUES.get() + 1);
         return Step::Fetched;
     };
-    #[cfg(test)]
-    DIRECT_PAIRS.set(DIRECT_PAIRS.get() + 1);
     match (cv, key) {
         (Zval::Str(old), Zval::Str(new)) => *old = new,
         (old, new) if slot_is_safe_overwrite(old) => overwrite_scalar_slot(old, new),
@@ -218,8 +288,9 @@ fn unwrap_reference(value: Zval) -> Zval {
 
 #[cfg(test)]
 thread_local! {
-    static DIRECT_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static DIRECT_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VALUE_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAIR_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A direct fetch enters the ordinary body label with all guards intact.
@@ -628,7 +699,7 @@ mod tests {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();
-        let before = DIRECT_VALUES.get();
+        let before = VALUE_BRIDGES.get();
         assert_eq!(
             vm.run_direct(
                 r#"
@@ -656,7 +727,7 @@ mod tests {
             0
         );
         assert_eq!(vm.take_output(), b"abcabcaczbc0");
-        assert!(DIRECT_VALUES.get() - before > 200);
+        assert!(VALUE_BRIDGES.get() - before > 200);
     }
 
     #[test]
@@ -664,7 +735,7 @@ mod tests {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();
-        let before = DIRECT_PAIRS.get();
+        let before = PAIR_BRIDGES.get();
         assert_eq!(
             vm.run_direct(
                 r#"
@@ -700,7 +771,58 @@ mod tests {
             0
         );
         assert_eq!(vm.take_output(), b"ka3a9bka3a9b9ka9C9");
-        assert!(DIRECT_PAIRS.get() - before > 200);
+        assert!(PAIR_BRIDGES.get() - before > 200);
+    }
+
+    #[test]
+    fn framed_pairs_keep_the_snapshot_across_calls_and_reseed_after_unwind() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let seeds = SEEDS.get();
+        let pairs = PAIR_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function visitPair($v, $k) {
+                if ($v === '!') throw new Exception($k);
+                return $k . strtoupper($v);
+            }
+            function walkPairs($rows, $inner = null) {
+                static $visits = 0;
+                ++$visits;
+                $out = '';
+                foreach ($rows as $k => $v) {
+                    $out .= visitPair($v, $k);
+                    if ($inner === null || $k !== 1) continue;
+                    try {
+                        foreach ($inner as $i => $s) {
+                            $out .= visitPair($s, $i);
+                            if ($i === 1) break;
+                        }
+                    } catch (Exception $e) {
+                        $out .= 'caught' . $e->getMessage();
+                    }
+                }
+                return $out;
+            }
+            $rows = ['a', 'b', 'c', 'd', 'e'];
+            for ($i = 0; $i < 160; ++$i) $out = walkPairs($rows);
+            echo $out, '|', walkPairs($rows, ['x', 'y', 'z']), '|',
+                 walkPairs($rows, ['x', '!', 'z']), '|',
+                 walkPairs($rows, new ArrayIterator(['x', 'y', 'z']));
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"0A1B2C3D4E|0A1B0X1Y2C3D4E|0A1B0Xcaught12C3D4E|0A1B0X1Y2C3D4E"
+        );
+        assert!(SEEDS.get() - seeds > 100);
+        // Only the nested cursors and the first outer fetch after an
+        // unwind or FREE need a bridge. Ordinary calls keep the view.
+        assert!(PAIR_BRIDGES.get() - pairs < 12);
     }
 
     #[test]
@@ -741,8 +863,9 @@ mod tests {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();
-        let pairs = DIRECT_PAIRS.get();
-        let values = DIRECT_VALUES.get();
+        let seeds = SEEDS.get();
+        let pairs = PAIR_BRIDGES.get();
+        let values = VALUE_BRIDGES.get();
         assert_eq!(
             vm.run_direct(
                 r#"
@@ -790,10 +913,11 @@ mod tests {
             vm.take_output(),
             b"0a1b3d4e5f6g|0a1b3d5f6gextraz|abdfgz|01356extra"
         );
-        // One bridge seeds each cursor after the fused first step. A
-        // bridge on every iteration would exceed these bounds severalfold.
-        assert!((100..=320).contains(&(DIRECT_PAIRS.get() - pairs)));
-        assert!((50..=160).contains(&(DIRECT_VALUES.get() - values)));
+        // RESET publishes each view. Neither the second element nor
+        // exhaustion should require a separate fetch bridge.
+        assert!(SEEDS.get() - seeds > 300);
+        assert_eq!(PAIR_BRIDGES.get(), pairs);
+        assert_eq!(VALUE_BRIDGES.get(), values);
     }
 
     #[test]

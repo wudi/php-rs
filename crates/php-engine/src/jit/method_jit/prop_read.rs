@@ -17,6 +17,15 @@ use crate::jit::abi::{
     jit_clone_plain_obj, jit_clone_this_obj, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
 };
 
+/// Both callers have guarded the destination as an unowned scalar. A
+/// reference, borrow conflict or uninitialized cell leaves it untouched.
+pub(super) fn emit_static_read(a: &mut Assembler, cell: usize, dst: u32, slow: super::Label) {
+    a.mov_imm64(ARG0, cell as u64);
+    a.slot_addr(ARG1, MJ_SLOTS, dst);
+    a.call_abs(CALL_TMP, jit_fetch_static_prop_r as *const () as usize);
+    a.cbz(RET0, slow);
+}
+
 impl Reads<'_, '_> {
     pub(super) fn property(
         &self,
@@ -182,13 +191,7 @@ impl Reads<'_, '_> {
                 {
                     let slow = make_slow(a, slow_sites, ip, ip + 1);
                     emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
-                    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
-                    a.mov_imm64(ARG0, cell_ptr as u64);
-                    a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_fetch_static_prop_r as *const () as usize);
-                    a.cbz(RET0, slow);
-                    a.load_scratch(MJ_SCR0, MJ_SCR1);
-                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                    emit_static_read(a, cell_ptr, dst, slow);
                 } else {
                     self.control.slow(a, ip);
                 }

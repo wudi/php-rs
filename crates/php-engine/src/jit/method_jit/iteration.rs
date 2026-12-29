@@ -7,38 +7,15 @@ use super::foreach::{
 };
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, ClassId, Cond, FE_ITER_STRIDE,
-    HashMap, InlinedLeafCall, Label, MAX_INLINE_FE_ITERS, MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SLOTS,
-    MJ_VM, OFF_FE_ITERS, OpArray, Opcode, Operand, PackedList, PinnedTables, RET0, SP, SlowSite,
-    VirtualArg, VirtualBuiltinCall, Vm, Zval, ZvalAbi, emit_guard_scalar_slot,
-    emit_load_operand_tag, emit_operand_ptr, load_fi_or_depth, make_dtor_exit, make_slow,
+    HashMap, InlinedLeafCall, Label, MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SLOTS, MJ_VM, OFF_FE_ITERS,
+    OpArray, Opcode, Operand, PackedList, PinnedTables, RET0, SP, SlowSite, VirtualArg,
+    VirtualBuiltinCall, Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_load_operand_tag,
+    emit_operand_ptr, load_fi_or_depth, make_dtor_exit, make_slow,
 };
 use crate::jit::abi::{
     self, jit_explode_singleton, jit_fe_fetch_r, jit_fe_free_framed, jit_fe_reset_r_framed,
     jit_fe_reset_r_inline,
 };
-
-/// Collect distinct `FeResetR` iterator tmp slots in `oa` (at most `MAX_INLINE_FE_ITERS`).
-/// Returns `None` if `oa` uses `FeResetRw` or exceeds `MAX_INLINE_FE_ITERS` distinct iterators.
-pub(super) fn collect_fe_iter_tmps(oa: &OpArray) -> Option<Vec<u32>> {
-    let mut tmps = Vec::new();
-    for op in &oa.ops {
-        if matches!(op.code, Opcode::FeResetRw | Opcode::FeFetchRw) {
-            return None;
-        }
-        if op.code == Opcode::FeResetR {
-            let Operand::Tmp(t) = op.result else {
-                return None;
-            };
-            if !tmps.contains(&t) {
-                if tmps.len() >= MAX_INLINE_FE_ITERS {
-                    return None;
-                }
-                tmps.push(t);
-            }
-        }
-    }
-    Some(tmps)
-}
 
 pub(super) struct Iteration<'a, 'vm> {
     pub(super) vm: &'a Vm<'vm>,
@@ -65,7 +42,7 @@ impl Iteration<'_, '_> {
         let ops = &self.oa.ops;
         let op = &ops[ip];
         let op_labels = self.op_labels;
-        if self.cache_cursor && op.code != Opcode::FeFetchR {
+        if self.cache_cursor && matches!(op.code, Opcode::FeResetR | Opcode::FeFree) {
             super::foreach::invalidate_cursor(a);
         }
         let slot = if op.code == Opcode::FeResetR {
@@ -161,12 +138,16 @@ impl Iteration<'_, '_> {
             .filter(|leaf| leaf.max_slots <= 128 && ops[next].code == Opcode::InitMethodCall);
         let check_leaf = leaf.is_some();
         let mut checked_leaf = None;
-        // Keep the context precheck for unrelated leaf calls. Ordinary CV
-        // loops can pass the already addressed slots, including keyless ones.
-        let direct_pair =
-            pair.is_some() && leaf.is_none_or(|l| l.receiver == super::UserCallReceiver::Cv(dst));
-        let direct_value =
-            !check_leaf && op.result.is_unused() && matches!(op.op2, Operand::Cv(_)) && dst != iter;
+        // A cached array scan needs no fetch call. Let the following
+        // leaf guard its own context. Keep the combined bridge for other
+        // loops that would need to call the VM for each fetch anyway.
+        let direct_pair = pair.is_some()
+            && (self.cache_cursor
+                || leaf.is_none_or(|l| l.receiver == super::UserCallReceiver::Cv(dst)));
+        let direct_value = (self.cache_cursor || !check_leaf)
+            && op.result.is_unused()
+            && matches!(op.op2, Operand::Cv(_))
+            && dst != iter;
         if direct_pair || direct_value {
             emit_framed_fetch(
                 a,
@@ -285,30 +266,44 @@ impl Iteration<'_, '_> {
             load_fi_or_depth(a, ARG1);
             emit_operand_ptr(a, op.op1, ARG2);
             a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
-            a.mov_imm64(ARG4, iter as u64);
             let first = ops
                 .get(ip + 1)
                 .filter(|fetch| {
                     fetch.code == Opcode::FeFetchR && fetch.op1 == op.result && ip + 2 < ops.len()
                 })
-                .and_then(abi::FirstFetch::new)
-                .map(|site| pinned_tables.pin(site));
-            a.mov_imm64(ARG5, first.map_or(0, |site| site as u64));
+                .and_then(abi::FirstFetch::new);
             let end = op.jmp as usize;
-            if ops[end].code == Opcode::FeFree && ops[end].op1 == op.result && end + 1 < ops.len() {
-                a.call_abs(
-                    CALL_TMP,
-                    jit_fe_reset_r_framed::<true> as *const () as usize,
-                );
+            let matching_free =
+                ops[end].code == Opcode::FeFree && ops[end].op1 == op.result && end + 1 < ops.len();
+            let fused = first.is_some();
+            if self.cache_cursor
+                && let Some(fetch) = ops.get(ip + 1)
+                && matches!(fetch.op2, Operand::Cv(_))
+                && (fetch.result.is_unused() || fe_key_assignment(ops, ip + 1).is_some())
+                && let Some(first) = first
+            {
+                let plan = pinned_tables.pin(super::foreach::ResetFetch {
+                    first,
+                    iter,
+                    #[cfg(test)]
+                    pair: !fetch.result.is_unused(),
+                });
+                super::foreach::emit_cached_reset(a, plan, matching_free);
+            } else {
+                a.mov_imm64(ARG4, iter as u64);
+                a.mov_imm64(ARG5, first.map_or(0, |site| pinned_tables.pin(site) as u64));
+                let helper = if matching_free {
+                    jit_fe_reset_r_framed::<true> as *const ()
+                } else {
+                    jit_fe_reset_r_framed::<false> as *const ()
+                };
+                a.call_abs(CALL_TMP, helper as usize);
+            }
+            if matching_free {
                 a.cmp_imm(RET0, 4);
                 a.b_cond(Cond::Eq, op_labels[end + 1]);
-            } else {
-                a.call_abs(
-                    CALL_TMP,
-                    jit_fe_reset_r_framed::<false> as *const () as usize,
-                );
             }
-            if first.is_some() {
+            if fused {
                 let regular = a.label();
                 a.cmp_imm(RET0, 3);
                 a.b_cond(Cond::Ne, regular);

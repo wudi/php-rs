@@ -152,6 +152,7 @@ pub(super) fn emit_inline_return_operand(
 }
 
 pub(super) struct Epilogue {
+    pub(super) cache_cursor: bool,
     pub(super) mode: EmitMode,
     pub(super) has_native_calls: bool,
     pub(super) framed_meta_ptr: usize,
@@ -173,6 +174,7 @@ impl Epilogue {
     ) -> Option<()> {
         let Self {
             mode,
+            cache_cursor,
             has_native_calls,
             framed_meta_ptr,
             lbl_dispatch_ip,
@@ -298,6 +300,9 @@ impl Epilogue {
         } else {
             #[cfg(feature = "jit-profile")]
             a.region("dispatch", None);
+            if cache_cursor {
+                super::foreach::invalidate_cursor(a);
+            }
             a.mov_imm64(MJ_SCR3, framed_meta_ptr as u64);
             a.ldr(MJ_SCR1, MJ_SCR3, 16);
             a.cmp(RET0, MJ_SCR1);

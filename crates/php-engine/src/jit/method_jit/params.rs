@@ -223,6 +223,11 @@ impl Bindings<'_, '_> {
                 a.stp_slot(RET1, RET0, MJ_SLOTS, dst, MJ_SCR3);
             }
 
+            // Ordinary static locals belong to the actual function. An
+            // enclosing native closure may still be active on this thread.
+            Opcode::BindStatic if mode.is_frameless() && !func.is_closure() => {
+                control.slow(a, ip);
+            }
             Opcode::BindStatic
                 if op.ext
                     & (crate::compile::stmt::STATIC_INIT_OR_JMP

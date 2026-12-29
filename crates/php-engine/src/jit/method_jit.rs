@@ -82,7 +82,7 @@ use framed::{
     emit_framed_handler, emit_framed_result, emit_op_slow, framed_handler, positional_run,
 };
 use identity::emit_strict_identity;
-use iteration::{collect_fe_iter_tmps, emit_split_loop};
+use iteration::emit_split_loop;
 use leaf::{
     InlinedLeafCall, analyze_inlined_leaf_calls, emit_inlined_leaf_call, emit_leaf_capacity,
     emit_leaf_guard,
@@ -500,31 +500,54 @@ pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
 
 /// Check whether `oa` is eligible for Frameless Direct JIT compilation.
 pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
+    frameless_iterators(func, oa).is_some()
+}
+
+/// Plan only the snapshots the native activation can own. Operations
+/// requiring a full frame can still live on a cold branch. Materialize
+/// before the first such operation, while its inputs are still intact.
+fn frameless_iterators(func: &FuncRef, oa: &OpArray) -> Option<Vec<u32>> {
     let abi = ZvalAbi::get();
-    if !abi.zobj_fast_layout || !abi.fast_rc_at_zero {
-        return false;
-    }
-    if !accepts_direct_values(func, oa)
+    if !abi.zobj_fast_layout
+        || !abi.fast_rc_at_zero
+        || !accepts_direct_values(func, oa)
         || oa.ops.is_empty()
         || (oa.ops.len() == 1 && oa.ops[0].code != Opcode::Return)
         || oa.ops.len() > 2048
         || oa.num_slots > 128
         || oa.try_catch.iter().any(|tc| tc.finally_op != 0)
-        || (!oa.statics.is_empty() && !func.is_closure())
         || (func.is_variadic() && func.params.last().is_none_or(|p| p.by_ref))
     {
-        return false;
+        return None;
     }
-    if collect_fe_iter_tmps(oa).is_none() {
-        return false;
-    }
-    // FUNC_GET_ARGS always materializes at the opcode. A preceding early
-    // return can stay native, while an unconditional inspection gains nothing.
+    let mut tmps = Vec::new();
     let mut early_return = false;
-    for op in &oa.ops {
-        early_return |= op.code == Opcode::Return;
-        if op.code == Opcode::FuncGetArgs && !early_return {
-            return false;
+    let mut skip_until = 0;
+    for (ip, op) in oa.ops.iter().enumerate() {
+        // Avoid compiling a prefix that must immediately materialize.
+        // This is a profitability check. Every unsupported operation has
+        // its own unconditional VM exit, regardless of control flow.
+        let conditional = early_return || ip < skip_until;
+        match op.code {
+            Opcode::JmpZ | Opcode::JmpNz | Opcode::Coalesce | Opcode::JmpSet => {
+                skip_until = skip_until.max(op.jmp as usize);
+            }
+            Opcode::Return => early_return = true,
+            Opcode::BindStatic if !func.is_closure() && !conditional => return None,
+            Opcode::FuncGetArgs | Opcode::FeResetRw if !conditional => return None,
+            Opcode::FeResetR => {
+                let Operand::Tmp(t) = op.result else {
+                    return None;
+                };
+                if !tmps.contains(&t) {
+                    if tmps.len() < MAX_INLINE_FE_ITERS {
+                        tmps.push(t);
+                    } else if !conditional {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
         }
         if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName)
             && let Operand::Const(ci) = op.op2
@@ -540,11 +563,11 @@ pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
                 || b.eq_ignore_ascii_case(b"compact")
                 || b.eq_ignore_ascii_case(b"extract")
             {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some(tmps)
 }
 
 /// Compile an eligible `OpArray` to a frame-resident general native method.
@@ -626,10 +649,7 @@ pub(crate) fn compile_frameless_method(
     scope: Option<Rc<ClassEntry>>,
     expected_this_ce: Option<ClassId>,
 ) -> Option<CompiledFrameless> {
-    if !is_frameless_eligible(func, oa_ref) {
-        return None;
-    }
-    let fe_iter_tmps = collect_fe_iter_tmps(oa_ref)?;
+    let fe_iter_tmps = frameless_iterators(func, oa_ref)?;
     let scope_id = scope.as_ref().map(|s| s.id);
     let num_fe_iters = fe_iter_tmps.len();
     let mut meta = Box::new(FramelessMeta {
@@ -808,12 +828,13 @@ fn emit_method_code(
             .values()
             .any(|v| v.nested_user_call.is_some());
 
-    // Only ordinary by-value loops have a stable cursor between RESET and
-    // FREE. Exception handlers and generators can retire it out of line.
+    // Child calls own separate frames. The boxed cold state stays in place
+    // across frame-stack growth and fiber switches. RESET/FREE, handler
+    // entry and redispatch discard the view before it can be reused.
     let cache_cursor = !mode.is_frameless()
         && abi.slot_inline_matches_zval
         && !oa.is_generator
-        && oa.try_catch.is_empty()
+        && oa.try_catch.iter().all(|tc| tc.finally_op == 0)
         && oa.ops.iter().any(|op| op.code == Opcode::FeFetchR)
         && !oa
             .ops
@@ -903,6 +924,9 @@ fn emit_method_code(
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
 
+        if cache_cursor && ops[ip].code == Opcode::Catch {
+            foreach::invalidate_cursor(&mut a);
+        }
         if matches!(
             ops[ip].code,
             Opcode::InitFcallByName | Opcode::InitNsFcallByName
@@ -1268,6 +1292,7 @@ fn emit_method_code(
 
     exits::Epilogue {
         mode,
+        cache_cursor,
         has_native_calls,
         framed_meta_ptr,
         lbl_dispatch_ip,
