@@ -39,18 +39,18 @@ pub struct GcStats {
 
 #[derive(Clone, Copy)]
 struct FastGcNode {
-    // Every incoming property is a strong owner. For a white node these
-    // are all its owners apart from the collector's single trial hold.
-    incoming: usize,
+    // Trial count after discounting the collector hold and visited edges.
+    // White nodes reuse it for the remaining edges during ordered release.
+    remaining: usize,
     color: Color,
     // The grey walk appends adjacency lists in dense index order.
     edge_end: u32,
 }
 
 impl FastGcNode {
-    fn new(incoming: usize) -> Self {
+    fn new(remaining: usize) -> Self {
         Self {
-            incoming,
+            remaining,
             color: Color::White,
             edge_end: 0,
         }
@@ -237,11 +237,10 @@ impl RootBuffer {
     }
 
     #[inline]
-    fn at_threshold(&self, flags: u8) -> bool {
-        self.first_unused == 0
+    fn append_would_overflow(&self, flags: u8) -> bool {
+        self.slots.len() + 1 >= self.threshold
+            && self.threshold != 0
             && flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED
-            && self.threshold > 0
-            && self.slots.len() >= self.threshold - 1
     }
 
     /// A true result leaves the release to the overflow handler, which
@@ -252,10 +251,17 @@ impl RootBuffer {
         if self.flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
             return false;
         }
-        if self.at_threshold(self.flags) {
-            return true;
-        }
-        object.gc_idx.set(self.push(Root::object(object)));
+        // Reuse precedes threshold checks. On the append path only consult
+        // the collector mode if the new one-based index reaches the limit.
+        let index = if self.first_unused != 0 {
+            self.reuse(Root::object(object))
+        } else {
+            if self.append_would_overflow(self.flags) {
+                return true;
+            }
+            self.append(Root::object(object))
+        };
+        object.gc_idx.set(index);
         false
     }
 
@@ -264,18 +270,28 @@ impl RootBuffer {
         if matches!(root, Root::Ref(_)) {
             self.references += 1;
         }
-        let head = self.first_unused;
-        if head != 0 {
-            let slot = &mut self.slots[head - 1];
-            // Consume the link as we publish the owner. A vacant slot
-            // carries no weak handle to release.
-            let Root::Unused(next) = std::mem::replace(slot, root) else {
-                unreachable!("free list must point to an unused root")
-            };
-            self.first_unused = next;
-            self.unused -= 1;
-            return head as u32;
+        if self.first_unused != 0 {
+            self.reuse(root)
+        } else {
+            self.append(root)
         }
+    }
+
+    #[inline]
+    fn reuse(&mut self, root: Root) -> u32 {
+        let head = self.first_unused;
+        let slot = &mut self.slots[head - 1];
+        // A vacant slot carries no weak handle to release.
+        let Root::Unused(next) = std::mem::replace(slot, root) else {
+            unreachable!("free list must point to an unused root")
+        };
+        self.first_unused = next;
+        self.unused -= 1;
+        head as u32
+    }
+
+    #[inline]
+    fn append(&mut self, root: Root) -> u32 {
         if self.slots.len() == self.slots.capacity() {
             self.grow();
         }
@@ -335,7 +351,7 @@ fn buffer_possible_root(
 ) {
     let full = try_with_roots(|roots| {
         let mut roots = roots.borrow_mut();
-        if roots.at_threshold(flags) {
+        if roots.first_unused == 0 && roots.append_would_overflow(flags) {
             return true;
         }
         index.set(roots.push(weak()));
@@ -2478,8 +2494,7 @@ impl Vm<'_> {
             match node.kind {
                 NodeKind::Obj => {
                     let o = held_objs[index].as_ref().unwrap();
-                    let props = o.props.take_all();
-                    o.release_declared_properties(props);
+                    o.release_declared_properties();
                     let dynamic = o.dyn_props.borrow_mut().take();
                     if let Some(d) = dynamic {
                         drop(Zval::arr(BoxArray::into_inner(d)));
@@ -2581,7 +2596,7 @@ impl Vm<'_> {
                 {
                     rc.gc_mark.set(objs.len() as u32);
                     rc.gc_idx.set(0);
-                    nodes.push(FastGcNode::new(0));
+                    nodes.push(FastGcNode::new(FlexRc::strong_count(&rc) - 1));
                     objs.push(Some(rc));
                 }
             }
@@ -2614,11 +2629,13 @@ impl Vm<'_> {
                         if key == u32::MAX {
                             key = objs.len() as u32;
                             child.gc_mark.set(key);
-                            nodes.push(FastGcNode::new(1));
+                            // The first edge is already accounted for. Take
+                            // the trial hold only after reading the real count.
+                            nodes.push(FastGcNode::new(child.refcount() - 1));
                             objs.push(Some(child.rc().clone()));
                         } else {
                             // Count repeated and self edges independently.
-                            nodes[key as usize].incoming += 1;
+                            nodes[key as usize].remaining -= 1;
                         }
                         edges.push(key);
                     }
@@ -2638,10 +2655,10 @@ impl Vm<'_> {
             k += 1;
         }
 
-        // The graph is stable until dismantling. Discount one trial hold
-        // for each node, then propagate liveness from the external owners.
-        for (key, (node, obj)) in nodes.iter_mut().zip(objs.iter()).enumerate() {
-            if FlexRc::strong_count(obj.as_ref().unwrap()) > node.incoming + 1 {
+        // The grey walk already discounted each property owner. Seed
+        // liveness from the dense counts without revisiting object headers.
+        for (key, node) in nodes.iter_mut().enumerate() {
+            if node.remaining != 0 {
                 node.color = Color::Black;
                 stack.push(key as u32);
             }
@@ -2684,10 +2701,14 @@ impl Vm<'_> {
             while let Some(ku) = next {
                 // Only a white destructor requires the mixed pass. No
                 // object flags or properties have been changed yet.
-                if needs_dtor(objs[ku as usize].as_ref().unwrap()) {
+                let obj = objs[ku as usize].as_ref().unwrap();
+                if needs_dtor(obj) {
                     stack.clear();
                     return PlainPass::Mixed(root_count);
                 }
+                // The graph is still unchanged. Every real owner of a white
+                // node is an incoming edge, including repeated and self edges.
+                nodes[ku as usize].remaining = FlexRc::strong_count(obj) - 1;
                 garbage.push(ku);
                 let children = FastGcNode::children(nodes, edges, ku as usize);
                 next = next_white(children, stack, |child| {
@@ -2725,8 +2746,8 @@ impl Vm<'_> {
                     let child = edges[edge as usize];
                     let node = &mut nodes[child as usize];
                     if node.color == Color::Dead {
-                        node.incoming -= 1;
-                        if node.incoming == 0 {
+                        node.remaining -= 1;
+                        if node.remaining == 0 {
                             node.color = Color::Done;
                             rel_stack.push((child, FastGcNode::edge_range(nodes, child as usize)));
                         }
@@ -2759,8 +2780,9 @@ impl Vm<'_> {
         // surviving children must be allowed to become roots again.
         for &ku in garbage.iter() {
             let o = objs[ku as usize].as_ref().unwrap();
-            let props = o.props.take_all();
-            drop(props);
+            // The plain walk excluded references. No typed sources can
+            // need removal, but surviving children still need normal drops.
+            o.props.release_for_gc(|_, _| {});
         }
 
         // Check whether all garbage objects can release their STORE handles
@@ -3082,6 +3104,45 @@ mod request_reset_tests {
         );
         assert_eq!(vm.take_output(), b"dtor/0/2/1/0");
         assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn plain_cycle_releases_repeated_edges_and_rebuffers_the_survivor() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        reset();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
+        let new = || ZObj::new(ce.clone(), vec![Zval::Null; 5], Extra::None);
+        let root = new();
+        let child = new();
+        let live = new();
+        let handles = (root.handle(), child.handle());
+        let text = crate::zval::ZStr::from_slice(b"cycle");
+        {
+            let mut props = root.props.borrow_mut();
+            props[0] = Zval::Str(text.clone());
+            props[1] = Zval::Obj(child.clone());
+            props[2] = Zval::Obj(root.clone());
+            props[3] = Zval::Obj(child.clone());
+            props[4] = Zval::Obj(live.clone());
+        }
+        child.props.borrow_mut()[0] = Zval::Obj(root.clone());
+        root.note_possible_root();
+        // Leave only the root buffered. The first edge discovers the child.
+        child.drop_borrow();
+        drop(root);
+        assert_eq!(status().3, 1);
+        assert_eq!(vm.gc_collect_cycles(), 2);
+        assert_eq!(live.refcount(), 1);
+        assert_eq!(live.gc_mark.get(), u32::MAX);
+        assert_eq!(live.gc_idx.get(), 1);
+        assert_eq!(FlexRc::weak_count(live.rc()), 0);
+        assert_eq!(text.rc_count(), 1);
+        let first = new();
+        let second = new();
+        assert_eq!((first.handle(), second.handle()), handles);
+        assert_eq!(vm.gc_collect_cycles(), 0);
+        assert_eq!(live.gc_idx.get(), 0);
     }
 
     #[test]

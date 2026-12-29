@@ -97,6 +97,12 @@ pub struct TailRef<'a, T>(&'a TailCell<T>);
 pub struct TailRefMut<'a, T>(&'a TailCell<T>);
 
 impl<T> TailCell<T> {
+    // A dismantled object with no active views can record that its store
+    // slot was removed before final drop. Only ObjectSlots sets this state.
+    // A later borrow of the empty table consumes the hint, so final drop
+    // simply rechecks the store in that unusual case.
+    const UNREGISTERED: i32 = -2;
+
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.len.get() as usize
@@ -119,17 +125,21 @@ impl<T> TailCell<T> {
 
     #[inline(always)]
     pub fn try_borrow(&self) -> Result<TailRef<'_, T>, TailBorrowError> {
-        let next = self.borrow.get().wrapping_add(1);
-        if next <= 0 {
+        let count = self.borrow.get();
+        let next = count.wrapping_add(1);
+        if next > 0 {
+            self.borrow.set(next);
+        } else if count == Self::UNREGISTERED {
+            self.borrow.set(1);
+        } else {
             return Err(TailBorrowError);
         }
-        self.borrow.set(next);
         Ok(TailRef(self))
     }
 
     #[inline(always)]
     pub fn try_borrow_mut(&self) -> Result<TailRefMut<'_, T>, TailBorrowError> {
-        if self.borrow.get() != 0 {
+        if !matches!(self.borrow.get(), 0 | Self::UNREGISTERED) {
             return Err(TailBorrowError);
         }
         self.borrow.set(-1);
@@ -181,6 +191,26 @@ impl<T> TailCell<T> {
             self.borrow.as_ptr().addr() - base,
             self.len.as_ptr().addr() - base,
         )
+    }
+}
+
+impl TailCell<Zval> {
+    /// The collector holds the object alive while releasing its properties.
+    /// Publish an empty table first, so even a reentrant typed-source search
+    /// can borrow it without seeing any of the retiring owners.
+    #[inline]
+    pub(crate) fn release_for_gc(&self, before_ref: impl FnMut(usize, &crate::zval::ZRef)) {
+        let len = self.len();
+        if len == 0 {
+            return;
+        }
+        self.borrow_mut().discard_cleared_mut();
+        // SAFETY: the exclusive borrow above ruled out all outstanding views.
+        // A tail never grows, so subsequent borrows can only see an empty
+        // slice. The held header pins this unpublished prefix until the
+        // reset guard has released all its owners, including on unwind.
+        let slots = unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) };
+        super::vec::reset_slot_owners::<false>(slots, before_ref);
     }
 }
 
@@ -386,6 +416,9 @@ impl ObjectSlots {
     #[inline]
     pub(crate) fn append_empty(&self) -> u32 {
         let mut slots = self.0.borrow_mut();
+        if slots.is_empty() {
+            slots.push_retained(FlexHandleSlot(Cell::new(None))); // reserve handle zero
+        }
         let handle = u32::try_from(slots.len()).expect("object handle overflow");
         slots.push_retained(FlexHandleSlot(Cell::new(None)));
         handle
@@ -393,7 +426,28 @@ impl ObjectSlots {
 
     #[inline]
     pub(crate) fn remove(&self, object: &ZObject) -> bool {
-        let slots = self.0.borrow();
+        Self::remove_from(&self.borrow(), object)
+    }
+
+    /// Public object flags alone cannot prove the raw slot was cleared.
+    #[inline]
+    pub(crate) fn already_removed(object: &ZObject) -> bool {
+        object.props.borrow.get() == TailCell::<Zval>::UNREGISTERED
+    }
+
+    #[inline]
+    pub(crate) fn remove_early(slots: &[ObjectSlot], object: &ZObject) -> bool {
+        if !Self::remove_from(slots, object) {
+            return false;
+        }
+        if object.props.is_empty() && object.props.borrow.get() == 0 {
+            object.props.borrow.set(TailCell::<Zval>::UNREGISTERED);
+        }
+        true
+    }
+
+    #[inline]
+    fn remove_from(slots: &[ObjectSlot], object: &ZObject) -> bool {
         if let Some(slot) = slots.get(object.handle as usize)
             && slot.ptr_eq(object)
         {
@@ -584,9 +638,8 @@ impl ObjectTailSlot {
             let slots = state.objects();
             let free_head = state.free_head();
             // Fast path: reuse a cached free handle in a single RefCell borrow.
-            let published = {
+            if free_head.get()[0] != 0 {
                 let entries = slots.0.borrow();
-                let mut found = false;
                 while free_head.get()[0] != 0 {
                     let [head, older] = free_head.get();
                     free_head.set([older, 0]);
@@ -597,22 +650,18 @@ impl ObjectTailSlot {
                         // unwind. No header reference is used to derive the slot pointer.
                         unsafe { (*owner.ptr.as_ptr()).header.handle = head };
                         slot.0.set(Some(owner.ptr));
-                        found = true;
-                        break;
+                        return owner;
                     }
                 }
-                found
-            };
-            if !published {
-                let handle = state.reserve_handle_slow();
-                let entries = slots.0.borrow();
-                let slot = &entries[handle as usize];
-                debug_assert!(slot.is_empty());
-                // SAFETY: the first owner has not escaped. Neither operation can
-                // unwind. No header reference is used to derive the slot pointer.
-                unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
-                slot.0.set(Some(owner.ptr));
             }
+            let handle = state.reserve_handle_slow();
+            let entries = slots.0.borrow();
+            let slot = &entries[handle as usize];
+            debug_assert!(slot.is_empty());
+            // SAFETY: the first owner has not escaped. Neither operation can
+            // unwind. No header reference is used to derive the slot pointer.
+            unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
+            slot.0.set(Some(owner.ptr));
         }
         owner
     }
@@ -1205,6 +1254,32 @@ mod tests {
         assert_eq!(drops.get(), 0);
         drop(values);
         assert_eq!(drops.get(), 4);
+    }
+
+    #[test]
+    fn gc_release_unpublishes_slots_and_drops_the_suffix_on_unwind() {
+        use crate::zval::{ZRef, ZStr};
+        let _request = crate::RequestGuard::begin();
+        let reference = ZRef::new(Zval::Long(42));
+        let text = ZStr::from_slice(b"shared");
+        let owner = with_tail(5, |i| match i {
+            0 => Zval::Undef,
+            2 => Zval::Ref(reference.clone()),
+            _ => Zval::Str(text.clone()),
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            owner.slots.release_for_gc(|index, value| {
+                assert_eq!(index, 2);
+                assert!(ZRef::ptr_eq(value, &reference));
+                assert_eq!(text.rc_count(), 3);
+                assert!(owner.slots.borrow_mut().is_empty());
+                std::panic::resume_unwind(Box::new(index));
+            });
+        }));
+        assert_eq!(result.unwrap_err().downcast_ref::<usize>(), Some(&2));
+        assert_eq!(reference.refcount(), 1);
+        assert_eq!(text.rc_count(), 1);
+        owner.slots.release_for_gc(|_, _| unreachable!());
     }
 
     #[test]
