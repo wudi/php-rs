@@ -962,7 +962,7 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Retire the prefix that needs no PHP callbacks or GC notification.
+/// Retire the prefix that needs no PHP callbacks.
 /// Check each count at its turn: two arguments may be the last two owners
 /// of the same payload. Moved tails belong to the reservation owner.
 #[inline(always)]
@@ -978,6 +978,18 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
 #[inline(never)]
 fn drop_scalar_array(array: crate::array::ArrayHandle) {
     drop(array);
+}
+
+// Non-final releases may buffer a possible root. Overflow only requests a
+// safepoint. Keep collector access out of the already-buffered paths.
+#[inline(never)]
+fn drop_shared_unbuffered_obj(object: crate::object::ZObj) {
+    drop(object);
+}
+
+#[inline(never)]
+fn drop_shared_ref(reference: crate::zval::ZRef) {
+    drop(reference);
 }
 
 #[inline(always)]
@@ -1032,11 +1044,21 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
                     // or root notification can run before the overwrite below.
                     unsafe { ptr::read(object) }.drop_borrow();
                 }
+                Zval::Obj(object) if object.refcount() > 1 => {
+                    drop_shared_unbuffered_obj(take_slot_owner!(slot, object));
+                    live = &mut live[1..];
+                    continue;
+                }
                 Zval::Ref(reference)
                     if reference.0.gc_idx.get() != 0 && reference.refcount() > 1 =>
                 {
                     // SAFETY: the reference is already rooted and remains live.
                     unsafe { ptr::drop_in_place(reference) };
+                }
+                Zval::Ref(reference) if reference.refcount() > 1 => {
+                    drop_shared_ref(take_slot_owner!(slot, reference));
+                    live = &mut live[1..];
+                    continue;
                 }
                 _ => return if short { trim_undef_tail(live) } else { live },
             }
@@ -2295,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn stack_prefix_leaves_unbuffered_and_final_references_for_cleanup() {
+    fn stack_prefix_buffers_shared_references_and_stops_at_the_last_owner() {
         use crate::array::{ArrayHandle, ZArray};
         use crate::zval::ZRef;
 
@@ -2304,8 +2326,9 @@ mod tests {
         let weak = ArrayHandle::downgrade(&array);
         let reference = ZRef::new(Zval::Arr(array));
         let mut first = [Zval::Ref(reference.clone())];
-        assert_eq!(reset_stack_prefix(&mut first).len(), 1);
-        reset_stack_values(&mut first);
+        assert!(reset_stack_prefix(&mut first).is_empty());
+        assert!(first[0].is_undef());
+        assert_eq!(reference.refcount(), 1);
         assert_ne!(reference.0.gc_idx.get(), 0);
         let mut aliases = [
             Zval::Ref(reference.clone()),
@@ -2317,6 +2340,57 @@ mod tests {
         reset_stack_values(last);
         assert!(aliases.iter().all(Zval::is_undef));
         assert_eq!(weak.strong_count(), 0);
+        assert_eq!(crate::vm::gc::status().3, 0);
+    }
+
+    #[test]
+    fn stack_reset_buffers_shared_objects_and_releases_final_owners_in_order() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::class::{class_by_id, reserve_class_id};
+        use crate::object::{Extra, ZObj};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let ce = class_by_id(reserve_class_id(&"test".into()));
+        let shared = ZObj::new_empty(ce.clone(), Extra::None);
+        let last = ZObj::new_empty(ce.clone(), Extra::None);
+        let other = ZObj::new_empty(ce, Extra::None);
+        let weak = shared.downgrade();
+        let final_weak = last.downgrade();
+        let other_weak = other.downgrade();
+        let text = ZStr::from_slice(b"held");
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let array_weak = ArrayHandle::downgrade(&array);
+        let mut slots = [
+            Zval::Obj(shared.clone()),
+            Zval::Str(text.clone()),
+            Zval::Arr(array),
+            Zval::Obj(shared.clone()),
+            Zval::Obj(last),
+            Zval::Obj(other.clone()),
+            Zval::Str(text.clone()),
+        ];
+        assert_eq!(shared.gc_idx.get(), 0);
+        assert_eq!(shared.refcount(), 3);
+        let tail = reset_stack_prefix(&mut slots);
+        assert!(matches!(tail, [Zval::Obj(_), Zval::Obj(_), Zval::Str(_)]));
+        assert_eq!(shared.refcount(), 1);
+        assert_ne!(shared.gc_idx.get(), 0);
+        assert_eq!(crate::vm::gc::status().3, 1);
+        assert_eq!(array_weak.strong_count(), 0);
+        assert_eq!(text.rc_count(), 2);
+        assert_eq!(other.gc_idx.get(), 0);
+        assert_eq!(other.refcount(), 2);
+        reset_stack_values(tail);
+        assert!(slots.iter().all(Zval::is_undef));
+        assert!(final_weak.upgrade().is_none());
+        assert_eq!(text.rc_count(), 1);
+        assert_eq!(other.refcount(), 1);
+        assert_ne!(other.gc_idx.get(), 0);
+        assert_eq!(crate::vm::gc::status().3, 2);
+        drop((shared, other));
+        assert!(weak.upgrade().is_none() && other_weak.upgrade().is_none());
+        assert_eq!(crate::vm::gc::status().3, 0);
     }
 
     #[test]

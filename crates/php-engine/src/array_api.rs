@@ -1551,25 +1551,11 @@ impl ZArray {
     pub(crate) fn filter_prefix(
         &self,
         out: &mut ZArray,
-        mut test: impl FnMut(&Zval) -> Option<bool>,
+        test: impl FnMut(&Zval) -> Option<bool>,
     ) -> Option<usize> {
         let src = self.body.borrow();
         let mut dst = out.body.borrow_mut();
-        if src.has_duplicate_keys || dst.used() != 0 {
-            return Some(0);
-        }
-        let mut processed = 0;
-        src.try_for_each_entry(|key, value| {
-            let Some(keep) = test(value) else {
-                return Err(processed);
-            };
-            if keep {
-                dst.insert_missing(key.clone(), value.clone());
-            }
-            processed += 1;
-            Ok(())
-        })
-        .err()
+        src.filter_prefix(&mut dst, test)
     }
 
     /// Capture the arguments and the bucket token under one borrow. Only

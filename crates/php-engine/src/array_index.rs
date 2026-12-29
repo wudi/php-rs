@@ -74,7 +74,9 @@ impl HashIndex {
         let slots = if capacity <= 6 {
             KernelU64Buf::new_filled(8, EMPTY_ENTRY)
         } else {
-            let cap = (capacity.saturating_mul(4) / 3 + 1).next_power_of_two();
+            // The last insertion may reach exactly 3/4 load. Rounding up
+            // only the remainder avoids doubling a fresh 12, 24, ... table.
+            let cap = capacity.saturating_mul(4).div_ceil(3).next_power_of_two();
             let cap = u32::try_from(cap).expect("array hash index capacity overflow");
             KernelU64Buf::new_filled(cap, EMPTY_ENTRY)
         };

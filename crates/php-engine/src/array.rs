@@ -678,9 +678,17 @@ impl ArrayBody {
             Self::remove_index_entry(&mut copy, buckets, pos, None);
             copy
         };
+        let omitted_tail = copy.len() == pos;
         let mut body =
             self.copy_with_data::<false>(source, ArrayData::Hash(copy, index), copied_flags);
-        body.finish_removal(pos);
+        if omitted_tail {
+            // The shrink clamps the cursor even when it pointed at the
+            // omitted bucket. Earlier holes may now be at the tail too.
+            body.n_live -= 1;
+            body.trim_deleted_tail();
+        } else {
+            body.finish_removal(pos);
+        }
         body
     }
 
@@ -695,16 +703,17 @@ impl ArrayBody {
         pos: usize,
         mut copy: impl FnMut(&Bucket) -> Bucket,
     ) -> OwnedVec<Bucket> {
-        OwnedVec::from_exact_iter_with_capacity(
-            capacity,
-            buckets.iter().enumerate().map(|(at, bucket)| {
-                if at == pos {
-                    Bucket::hole()
-                } else {
-                    copy(bucket)
-                }
-            }),
-        )
+        let (before, rest) = buckets.split_at(pos);
+        let after = &rest[1..];
+        let mut out =
+            OwnedVec::from_exact_iter_with_capacity(capacity, before.iter().map(&mut copy));
+        if !after.is_empty() {
+            out.push(Bucket::hole());
+            for bucket in after {
+                out.push_with(|| copy(bucket));
+            }
+        }
+        out
     }
 
     // Isolate the partial-copy guard for promoted slots and references
@@ -1181,6 +1190,121 @@ impl ArrayBody {
         );
         let count = buckets.len();
         Self::initialized(ArrayData::Hash(buckets, index), count, shift, flags)
+    }
+
+    /// Build only the tested prefix. Keep the unpublished buffers local so
+    /// an unwind drops every retained owner even before flags are committed.
+    #[inline]
+    fn filter_prefix(
+        &self,
+        dst: &mut Self,
+        mut test: impl FnMut(&Zval) -> Option<bool>,
+    ) -> Option<usize> {
+        if self.has_duplicate_keys || dst.used() != 0 {
+            return Some(0);
+        }
+        let reserve = self.len().min(64);
+        let dense = self.used() == self.len();
+        let mut processed = 0usize;
+        let mut flags = 0;
+        let mut keep = |value: &Zval| -> Result<bool, usize> {
+            if !dense && value.is_undef() {
+                return Ok(false);
+            }
+            let accepted = test(value).ok_or(processed)?;
+            processed += 1;
+            if accepted {
+                flags |= Self::value_flags(value);
+            }
+            Ok(accepted)
+        };
+        let mut packed = OwnedVec::new();
+        let mut mixed = None;
+        let mut max_int = None;
+        let result = match &self.data {
+            ArrayData::Packed(slots) => slots.iter().enumerate().try_for_each(|(i, value)| {
+                if keep(value)? {
+                    max_int = Some(i as i64);
+                    if i == packed.len() {
+                        if i == 0 {
+                            packed = OwnedVec::with_packed_capacity(reserve.max(8));
+                        }
+                        packed.push(ArraySlot::new(crate::kernel::vec::clone_slot(value)));
+                    } else {
+                        // After the first gap no later key can extend the list.
+                        let hash = mixed.get_or_insert_with(|| {
+                            Self::filtered_hash(reserve, std::mem::take(&mut packed))
+                        });
+                        Self::push_filtered(hash, &Key::Int(i as i64), value);
+                    }
+                }
+                Ok(())
+            }),
+            ArrayData::Hash(buckets, _) => buckets.iter().try_for_each(|bucket| {
+                if keep(&bucket.val)? {
+                    let key = &*bucket.key;
+                    if let Key::Int(i) = *key {
+                        max_int = Some(max_int.map_or(i, |old| old.max(i)));
+                    }
+                    let hash =
+                        mixed.get_or_insert_with(|| Self::filtered_hash(reserve, OwnedVec::new()));
+                    Self::push_filtered(hash, key, &bucket.val);
+                }
+                Ok(())
+            }),
+        };
+        let data = match mixed {
+            Some((buckets, index)) => ArrayData::Hash(buckets, index),
+            None if packed.is_empty() => return result.err(),
+            None => ArrayData::Packed(packed),
+        };
+        // Physical reserve is speculative. PHP's logical table grows only
+        // with the number kept, including when the caller resumes on a miss.
+        dst.set_bucket_capacity(dst.bucket_capacity().max(data.len()));
+        dst.storage_flags.set(dst.storage_flags.get() | 0x80);
+        dst.n_live = data.len() as u32;
+        dst.note_value_flags(flags);
+        if let Some(i) = max_int {
+            dst.bump_next_free(i);
+        }
+        dst.data = data;
+        result.err()
+    }
+
+    /// Move the consecutive prefix once and leave room for the first
+    /// nonconsecutive key. A mixed source always starts with an empty prefix.
+    #[inline(never)]
+    fn filtered_hash(
+        reserve: usize,
+        prefix: OwnedVec<ArraySlot<Zval>>,
+    ) -> (OwnedVec<Bucket>, HashIndex) {
+        let capacity = reserve.max(prefix.len() + 1).max(4);
+        let mut buckets = OwnedVec::with_capacity(capacity);
+        let mut index = HashIndex::with_capacity(capacity);
+        if !prefix.is_empty() {
+            index.fill_unique(
+                &mut buckets,
+                prefix.into_iter().enumerate().map(|(i, val)| {
+                    let key = ArraySlot::new(Key::Int(i as i64));
+                    (hash_int(i as i64), Bucket { key, val })
+                }),
+            );
+        }
+        (buckets, index)
+    }
+
+    #[inline]
+    fn push_filtered(
+        (buckets, index): &mut (OwnedVec<Bucket>, HashIndex),
+        key: &Key,
+        value: &Zval,
+    ) {
+        let pos = buckets.len();
+        buckets.push_with(|| Bucket {
+            key: ArraySlot::new(key.clone()),
+            val: ArraySlot::new(crate::kernel::vec::clone_slot(value)),
+        });
+        index.insert_unique(hash_key(key), pos as u32);
     }
 
     /// A packed list `[v0, v1, ...]`.
@@ -2598,6 +2722,83 @@ mod removal_tests {
     use crate::zval::ZRef;
 
     #[test]
+    fn separating_inline_unset_retains_only_surviving_keys_and_values() {
+        use crate::class::ClassEntry;
+        use crate::object::ZObj;
+
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+            .filter(|k| k.array_hash() & 7 == 7)
+            .take(5)
+            .collect();
+        let text = ZStr::from_slice(b"payload");
+        let child = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(7)]));
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
+        let object = ZObj::from_defaults(&ce);
+        let mut table = ZArray::from_unique_str_keys(
+            5,
+            keys.iter().cloned().zip([
+                Zval::Str(text.clone()),
+                Zval::Null,
+                Zval::Arr(child.clone()),
+                Zval::Null,
+                Zval::Obj(object.clone()),
+            ]),
+        );
+        for i in [1, 3] {
+            table.remove(&Key::Str(keys[i].clone()));
+        }
+        table.set_next_free(73);
+        let source = ArrayHandle::new(table);
+        let flags = source.body.borrow().flags.get();
+        assert!(ArrayBody::can_copy_inline(flags));
+        assert_ne!(flags & ArrayBody::MAY_HAVE_OWNED_VAL, 0);
+        for removed in [0, 2, 4] {
+            let mut copy = source.clone();
+            assert!(copy.try_remove_zstr_releasable(&keys[removed], |_| true));
+            let used = if removed == 4 { 3 } else { 5 };
+            assert_eq!((copy.len(), copy.used(), copy.next_index()), (2, used, 73));
+            assert_eq!(text.rc_count(), 2 + usize::from(removed != 0));
+            assert_eq!(
+                ArrayHandle::strong_count(&child),
+                2 + usize::from(removed != 2)
+            );
+            assert_eq!(object.refcount(), 2 + usize::from(removed != 4));
+            {
+                let body = copy.body.borrow();
+                for (i, key) in keys.iter().enumerate() {
+                    let present = i % 2 == 0;
+                    let kept = present && i != removed;
+                    assert_eq!(source.find_zstr_pos(key), present.then_some(i));
+                    assert_eq!(body.find_zstr_pos(key), kept.then_some(i));
+                    assert_eq!(body.find_str_pos(key), kept.then_some(i));
+                    assert_eq!(key.rc_count(), 1 + usize::from(present) + usize::from(kept));
+                    if i < used {
+                        assert_eq!(body.val_slot(i).is_hole(), !kept);
+                    }
+                    match (i, body.get_str(key)) {
+                        (0, Some(Zval::Str(s))) => assert_eq!(s, &text),
+                        (2, Some(Zval::Arr(a))) => assert!(ArrayHandle::ptr_eq(a, &child)),
+                        (4, Some(Zval::Obj(o))) => assert!(ZObj::ptr_eq(o, &object)),
+                        (_, None) if !kept => {}
+                        _ => panic!("unexpected value at {i}"),
+                    }
+                }
+            }
+            drop(copy);
+            assert_eq!(text.rc_count(), 2);
+            assert_eq!(ArrayHandle::strong_count(&child), 2);
+            assert_eq!(object.refcount(), 2);
+        }
+        drop(source);
+        assert!(keys.iter().all(|k| k.rc_count() == 1));
+        assert_eq!(text.rc_count(), 1);
+        assert_eq!(ArrayHandle::strong_count(&child), 1);
+        assert_eq!(object.refcount(), 1);
+    }
+
+    #[test]
     fn separating_unset_keeps_offsets_cursors_and_append_history() {
         let _request = crate::RequestGuard::begin();
         let keys: Vec<_> = (0..8)
@@ -2782,6 +2983,144 @@ mod removal_tests {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn filter_prefix_packed_keeps_dense_lists_and_indexes_sparse_results() {
+        let _request = crate::RequestGuard::begin();
+        let src = ZArray::from_list((0..8).map(Zval::Long).collect());
+        for (keys, miss, packed) in [
+            (&[0, 1, 2, 3, 4, 5, 6, 7][..], None, true),
+            (&[0, 1, 2], None, true),
+            (&[0, 1, 4, 7], None, false),
+            (&[1, 3, 6], None, false),
+            (&[], None, true),
+            (&[0, 1], Some(3), true),
+            (&[0, 3], Some(5), false),
+        ] {
+            let mut out = ZArray::new();
+            let stopped = src.filter_prefix(&mut out, |v| {
+                let Zval::Long(i) = v else { unreachable!() };
+                (Some(*i as usize) != miss).then(|| keys.contains(i))
+            });
+            assert_eq!(stopped, miss);
+            assert_eq!((out.len(), out.used()), (keys.len(), keys.len()));
+            assert_eq!(out.is_packed(), packed);
+            assert_eq!(out.has_bucket_allocation(), !keys.is_empty());
+            for (pos, &key) in keys.iter().enumerate() {
+                assert_eq!(out.find_pos(&Key::Int(key)), Some(pos));
+                assert!(matches!(out.query_int(key, Zval::clone), Some(Zval::Long(n)) if n == key));
+            }
+            let next = keys.last().map_or(0, |i| i + 1);
+            assert_eq!(out.next_index(), next);
+            out.push(Zval::Null);
+            assert_eq!(out.find_pos(&Key::Int(next)), Some(keys.len()));
+        }
+    }
+
+    #[test]
+    fn filter_prefix_grows_past_the_initial_reserve_and_skips_holes() {
+        let _request = crate::RequestGuard::begin();
+        let mut src = ZArray::from_list((0..300).map(Zval::Long).collect());
+        src.remove(&Key::Int(99));
+        for hash in [false, true] {
+            if hash {
+                src.make_hash();
+                src.remove(&Key::Int(101));
+            }
+            let mut out = ZArray::new();
+            let miss = src.filter_prefix(&mut out, |v| {
+                (!matches!(v, Zval::Long(280))).then_some(true)
+            });
+            let count = 279 - usize::from(hash);
+            assert_eq!(miss, Some(count));
+            assert_eq!(
+                (out.len(), out.used(), out.next_index()),
+                (count, count, 280)
+            );
+            assert_eq!(out.body.borrow().bucket_capacity(), 512);
+            for i in 0..300 {
+                assert_eq!(
+                    out.find_pos(&Key::Int(i)).is_some(),
+                    i < 280 && i != 99 && !(hash && i == 101)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_prefix_mixed_commits_shared_references_and_integer_history_on_miss() {
+        let _request = crate::RequestGuard::begin();
+        let alias = ZRef::new(Zval::Long(7));
+        let text = ZStr::from_slice(b"kept");
+        let mut src = ZArray::from_entries(vec![
+            (Key::from("text"), Zval::Str(text.clone())),
+            (Key::Int(55), Zval::Null),
+            (Key::Int(-7), Zval::Long(2)),
+            (Key::from("alias"), Zval::Ref(alias.clone())),
+            (Key::Int(-12), Zval::Long(3)),
+            (Key::Int(91), Zval::Bool(false)),
+            (Key::Int(i64::MAX), Zval::Long(4)),
+        ]);
+        src.remove(&Key::Int(55));
+        for stop in [true, false] {
+            let mut out = ZArray::new();
+            let miss = src.filter_prefix(&mut out, |v| match v {
+                Zval::Bool(_) => Some(false),
+                Zval::Long(4) if stop => None,
+                _ => Some(true),
+            });
+            assert_eq!(miss, stop.then_some(5));
+            assert_eq!(out.len(), if stop { 4 } else { 5 });
+            assert_eq!(out.used(), out.len());
+            assert_eq!(out.find_str_pos(b"text"), Some(0));
+            assert_eq!(out.find_pos(&Key::Int(-7)), Some(1));
+            assert_eq!(out.find_str_pos(b"alias"), Some(2));
+            assert_eq!(out.find_pos(&Key::Int(-12)), Some(3));
+            assert_eq!(out.find_pos(&Key::Int(91)), None);
+            assert_eq!(out.find_pos(&Key::Int(i64::MAX)), (!stop).then_some(4));
+            assert_eq!(out.next_index(), if stop { -6 } else { i64::MAX });
+            assert_eq!(alias.refcount(), 3);
+            assert_eq!(text.rc_count(), 3);
+            assert!(out.body.borrow().has_flag(ArrayBody::MAY_HAVE_DIRECT_REFS));
+            assert!(
+                out.query_str(
+                    b"alias",
+                    |v| matches!(v, Zval::Ref(r) if ZRef::ptr_eq(r, &alias))
+                )
+                .unwrap()
+            );
+            if stop {
+                out.push(Zval::Null);
+                assert_eq!(out.find_pos(&Key::Int(-6)), Some(4));
+            }
+        }
+        assert_eq!(alias.refcount(), 2);
+        assert_eq!(text.rc_count(), 2);
+    }
+
+    #[test]
+    fn unique_string_tables_fill_to_the_probe_limit_before_growing() {
+        let _request = crate::RequestGuard::begin();
+        for count in [6, 12, 24, 48] {
+            let keys: Vec<_> = (0..=count)
+                .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+                .collect();
+            let mut table = ArrayBody::from_unique_str_keys(
+                count,
+                keys[..count].iter().map(|k| (k.clone(), Zval::Null)),
+            );
+            let slots = |body: &ArrayBody| match &body.data {
+                ArrayData::Hash(_, index) => index.slot_count(),
+                _ => unreachable!(),
+            };
+            assert_eq!(slots(&table), count * 4 / 3);
+            table.set(Key::Str(keys[count].clone()), Zval::Long(1));
+            assert_eq!(slots(&table), count * 8 / 3);
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(table.find_zstr_pos(key), Some(i));
+            }
+        }
+    }
 
     #[test]
     fn empty_next_free_one_is_shared_uncharged_and_separates_across_requests() {
