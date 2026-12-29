@@ -240,10 +240,20 @@ fn push_u(buf: &mut impl ByteOutput, us: u32) {
 
 // Only these option bits can make an otherwise plain ASCII byte need
 // escaping. Quotes always need escaping, regardless of HEX_QUOT.
+const CHECK_UTF8: u8 = 0x10;
+const CHECK_LINE: u8 = 0x20;
 const ALWAYS_ESCAPE: u8 = 0x80;
 const ESCAPE_BYTES: [u8; 256] = {
-    let mut table = [ALWAYS_ESCAPE; 256];
-    let mut i = 0x20;
+    let mut table = [CHECK_UTF8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        table[i] = ALWAYS_ESCAPE;
+        i += 1;
+    }
+    // Keep surrogate encodings on the validating path. U+2028 and U+2029
+    // must also reach the decoder unless line terminators are allowed.
+    table[0xed] = ALWAYS_ESCAPE;
+    table[0xe2] = CHECK_UTF8 | CHECK_LINE;
     while i < 0x80 {
         table[i] = 0;
         i += 1;
@@ -259,8 +269,17 @@ const ESCAPE_BYTES: [u8; 256] = {
 };
 
 #[inline]
-fn escape_mask(options: i64) -> u8 {
-    ALWAYS_ESCAPE | (options ^ UNESCAPED_SLASHES) as u8
+fn escape_mask(options: i64, text: &ZStr) -> u8 {
+    let ascii = (options ^ UNESCAPED_SLASHES) & (HEX_TAG | HEX_AMP | HEX_APOS | UNESCAPED_SLASHES);
+    let mut mask = ALWAYS_ESCAPE | ascii as u8;
+    if options & (UNESCAPED_UNICODE | PARTIAL_OUTPUT_ON_ERROR) != UNESCAPED_UNICODE
+        || !text.known_utf8()
+    {
+        mask |= CHECK_UTF8;
+    } else if options & UNESCAPED_LINE_TERMINATORS == 0 {
+        mask |= CHECK_LINE;
+    }
+    mask
 }
 
 #[inline]
@@ -286,7 +305,7 @@ fn unescaped_prefix(bytes: &[u8], mask: u8) -> usize {
 fn escape_string(
     vm: &Vm,
     buf: &mut impl ByteOutput,
-    s: &[u8],
+    s: &ZStr,
     options: i64,
     enc: &mut Encoder,
 ) -> bool {
@@ -315,8 +334,8 @@ fn escape_string(
         return false;
     }
     buf.push(b'"');
-    let copy_ascii_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
-    let mask = escape_mask(options);
+    let copy_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
+    let mask = escape_mask(options, s);
     let mut i = 0;
     while i < s.len() {
         if crate::mem::overflow_pending() {
@@ -326,7 +345,7 @@ fn escape_string(
         // The initial reservation covers the entire unescaped string.
         // With hex flags, batch the ordinary prefix too. After an escape,
         // keep the bytewise growth points of the hex-encoding path.
-        if copy_ascii_runs || i == 0 {
+        if copy_runs || i == 0 {
             let tail = &s[i..];
             let ordinary = unescaped_prefix(tail, mask);
             if ordinary != 0 {
@@ -408,7 +427,7 @@ fn escape_string(
 fn encode_key(
     vm: &Vm,
     buf: &mut impl ByteOutput,
-    key: &[u8],
+    key: &ZStr,
     options: i64,
     enc: &mut Encoder,
 ) -> bool {
@@ -756,7 +775,7 @@ pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
     if enc.error_code != 0 { None } else { Some(buf) }
 }
 
-/// Stage a flat array in the space covered by the first smart_str allocation.
+/// Stage a string or flat array within the first smart_str allocation.
 /// A failed attempt has neither written to the real buffer nor visited PHP.
 /// Keep the last byte free because reaching capacity grows the buffer.
 struct SmallJson {
@@ -777,10 +796,10 @@ impl SmallJson {
     }
 
     #[inline]
-    fn quoted(&mut self, text: &[u8], mask: u8) -> Result<(), ()> {
+    fn quoted(&mut self, text: &ZStr, options: i64) -> Result<(), ()> {
         let end = self.len + text.len() + 2;
         let dest = self.bytes.get_mut(self.len..end).ok_or(())?;
-        if unescaped_prefix(text, mask) != text.len() {
+        if unescaped_prefix(text, escape_mask(options, text)) != text.len() {
             return Err(());
         }
         dest[0] = b'"';
@@ -790,41 +809,49 @@ impl SmallJson {
         Ok(())
     }
 
-    fn encode(array: &ZArray, options: i64) -> Option<ZStr> {
+    fn array(&mut self, array: &ZArray, options: i64) -> Result<(), ()> {
         let object = options & FORCE_OBJECT != 0 || !array.is_list();
-        let mask = escape_mask(options);
-        let mut buf = Self {
-            bytes: [0; 256 - STRING_OVERHEAD - 1],
-            len: 1,
-        };
-        buf.bytes[0] = if object { b'{' } else { b'[' };
-        let result = array.try_for_each_entry(|key, value| {
-            if buf.len > 1 {
-                buf.put(b",")?;
+        self.len = 1;
+        self.bytes[0] = if object { b'{' } else { b'[' };
+        array.try_for_each_entry(|key, value| {
+            if self.len > 1 {
+                self.put(b",")?;
             }
             if object {
                 match key {
-                    Key::Str(s) => buf.quoted(s, mask)?,
+                    Key::Str(s) => self.quoted(s, options)?,
                     Key::Int(i) => {
                         // Decimal keys contain only digits and an optional sign.
-                        buf.put(b"\"")?;
-                        buf.put(itoa::Buffer::new().format(*i).as_bytes())?;
-                        buf.put(b"\"")?;
+                        self.put(b"\"")?;
+                        self.put(itoa::Buffer::new().format(*i).as_bytes())?;
+                        self.put(b"\"")?;
                     }
                 }
-                buf.put(b":")?;
+                self.put(b":")?;
             }
             match value {
-                Zval::Null => buf.put(b"null"),
-                Zval::Bool(true) => buf.put(b"true"),
-                Zval::Bool(false) => buf.put(b"false"),
-                Zval::Long(n) => buf.put(itoa::Buffer::new().format(*n).as_bytes()),
-                Zval::Str(s) => buf.quoted(s, mask),
+                Zval::Null => self.put(b"null"),
+                Zval::Bool(true) => self.put(b"true"),
+                Zval::Bool(false) => self.put(b"false"),
+                Zval::Long(n) => self.put(itoa::Buffer::new().format(*n).as_bytes()),
+                Zval::Str(s) => self.quoted(s, options),
                 _ => Err(()),
             }
-        });
-        result.ok()?;
-        buf.put(if object { b"}" } else { b"]" }).ok()?;
+        })?;
+        self.put(if object { b"}" } else { b"]" })
+    }
+
+    fn encode(value: &Zval, options: i64) -> Option<ZStr> {
+        let mut buf = Self {
+            bytes: [0; 256 - STRING_OVERHEAD - 1],
+            len: 0,
+        };
+        match value {
+            Zval::Str(s) => buf.quoted(s, options),
+            Zval::Arr(a) => buf.array(a, options),
+            _ => return None,
+        }
+        .ok()?;
         // The exact length is known. Copy directly into the string owner,
         // leaving tight budgets to the normal smart_str growth checks.
         crate::mem::has_string_result_headroom(buf.len)
@@ -851,14 +878,19 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // No references or nested containers are followed under the table
     // borrow. On any unsupported value, restart with the reentrant encoder.
     let report_error = options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0;
-    if let Zval::Arr(a) = &val
-        && max_depth > 0
-        && options & (PRETTY_PRINT | NUMERIC_CHECK) == 0
-        && a.len() <= (256 - STRING_OVERHEAD) / 2
-        && !vm.stack_overflowed()
-        && !is_protected(vm, ArrayHandle::as_ptr(a) as usize)
+    if options & (PRETTY_PRINT | NUMERIC_CHECK) == 0
+        && match &val {
+            Zval::Str(s) => s.len() <= 256 - STRING_OVERHEAD - 3,
+            Zval::Arr(a) => {
+                max_depth > 0
+                    && a.len() <= (256 - STRING_OVERHEAD) / 2
+                    && !vm.stack_overflowed()
+                    && !is_protected(vm, ArrayHandle::as_ptr(a) as usize)
+            }
+            _ => false,
+        }
         && !crate::mem::overflow_pending()
-        && let Some(text) = SmallJson::encode(a, options)
+        && let Some(text) = SmallJson::encode(&val, options)
     {
         if report_error {
             vm.ext.json_last_error = ERROR_NONE;

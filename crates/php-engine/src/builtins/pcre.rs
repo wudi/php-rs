@@ -393,8 +393,7 @@ impl ShortCaptures {
     }
 }
 
-// Keep the candidates compact. The word is exact for up to
-// eight bytes. Longer keys also compare the saved subject in full.
+// The word is exact for up to eight bytes.
 const INLINE_SUBJECT: usize = 8;
 
 #[derive(Default)]
@@ -419,8 +418,7 @@ fn subject_ends(subject: &[u8]) -> [u64; 2] {
 }
 
 // Both PHP strings and borrowed byte slices select a set with bounded
-// loads. Longer inputs need a full byte comparison on a candidate hit,
-// so avoid hashing the whole subject before comparing it again.
+// loads. Avoid hashing the whole subject before verifying a candidate.
 #[inline(always)]
 fn subject_word(subject: &[u8]) -> u64 {
     match subject {
@@ -460,6 +458,18 @@ fn match_key(subject: &[u8], pce: &Pce, search: u32) -> u64 {
     let pattern = (std::ptr::from_ref(pce) as usize >> 4) as u64;
     let word = subject_word(subject) ^ pattern ^ u64::from(search).rotate_left(17);
     word.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+// Equal keys, pattern identities and search modes imply equal subject_word.
+// Through 24 bytes the prefix covers the first and (if present) middle
+// words. Cancelling them leaves an invertible rotation of the last word.
+#[inline]
+fn same_subject(saved: &[u8], subject: &[u8]) -> bool {
+    match subject.len() {
+        9..=16 => saved.first_chunk::<8>() == subject.first_chunk::<8>(),
+        17..=24 => saved.first_chunk::<16>() == subject.first_chunk::<16>(),
+        _ => cached_bytes_equal(saved, subject),
+    }
 }
 
 // Keep the immutable compiled entry borrowed while updating match state.
@@ -1181,7 +1191,7 @@ impl MatchState {
                 && entry.search == search
                 && entry.pattern.ptr_eq(&pce.identity)
                 && (subject.len() <= INLINE_SUBJECT
-                    || cached_bytes_equal(
+                    || same_subject(
                         &self.subjects[MATCH_WAYS * set + i][..subject.len()],
                         subject,
                     ))
@@ -1641,10 +1651,16 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
                 .byte_class
                 .as_deref()
                 .filter(|_| subject.len() < u64::BITS as usize);
-            if class.is_some_and(|c| c.accepts(subject, g.limits_rev)) {
-                return Some(Zval::Long(1));
-            }
-            g.test_pattern::<false>(pce, subject, pce.match_options(subject), class)?
+            let options = if let Some(c) = class {
+                if c.accepts(subject, g.limits_rev) {
+                    return Some(Zval::Long(1));
+                }
+                // ByteClass::recognize excludes UTF patterns.
+                PCRE2_NO_UTF_CHECK
+            } else {
+                pce.match_options(subject)
+            };
+            g.test_pattern::<false>(pce, subject, options, class)?
         };
         Some(Zval::Long(matched.into()))
     })
@@ -3341,6 +3357,34 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_match_keys_still_check_the_subject_prefix() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let pattern = get_compiled(&mut vm, b"~^x~").unwrap();
+        for len in [16, 24] {
+            let original = &[0u8; 24][..len];
+            let mut collision = original.to_vec();
+            // Cancel the last word with the first (16) or middle (24).
+            let change = if len == 16 {
+                1u64.rotate_left(29)
+            } else {
+                1u64.rotate_right(43 - 29)
+            };
+            collision[len - 16..len - 8].copy_from_slice(&change.to_le_bytes());
+            collision[len - 8] = 1;
+            with_g(|g| {
+                let state = &mut g.matches;
+                let (slot, _) = state.probe_match(&pattern, original, PCRE2_NO_UTF_CHECK, 0);
+                let slot = slot.unwrap();
+                state.store_match(slot, &pattern, original, ShortResult::Miss);
+                let (other, hit) = state.probe_match(&pattern, &collision, PCRE2_NO_UTF_CHECK, 0);
+                assert_eq!(slot.key, other.unwrap().key);
+                assert!(hit.is_none());
+            });
+        }
+    }
 
     #[test]
     fn match_context_follows_the_active_ini_map_across_requests() {

@@ -1173,11 +1173,33 @@ fn replace_bounded(
         *count += 1;
         return Some(ZStr::from_slice_fast(replace));
     }
+    // Most misses need only the initial byte. Defer the substring search
+    // until that byte starts a false positive.
+    let mut finder = None;
+    let mut find = |bytes: &[u8]| {
+        if bytes.len() < search.len() {
+            return None;
+        }
+        let pos = memchr::memchr(search[0], &bytes[..=bytes.len() - search.len()])?;
+        if search.len() == 1 || bytes[pos..].starts_with(search) {
+            return Some(pos);
+        }
+        let finder = finder.get_or_insert_with(|| memchr::memmem::Finder::new(search));
+        finder.find(&bytes[pos + 1..]).map(|i| pos + 1 + i)
+    };
+    let first = find(subject)?;
+    let mut rest = &subject[first + search.len()..];
+    *count += 1;
+    let Some(second) = find(rest) else {
+        let len = first + replace.len() + rest.len();
+        return Some(join_pair(&subject[..first], replace, rest, len));
+    };
     if let ([from], [to]) = (search, replace) {
-        let first = memchr::memchr(*from, subject)?;
         let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        bytes[first] = *to;
         let mut hits = 0;
-        for byte in &mut out.unique_bytes_mut()[first..] {
+        for byte in &mut bytes[first + 1 + second..] {
             if *byte == *from {
                 *byte = *to;
                 hits += 1;
@@ -1186,31 +1208,19 @@ fn replace_bounded(
         *count += hits;
         return Some(out);
     }
-    let finder = (search.len() > 1).then(|| memchr::memmem::Finder::new(search));
-    let find = |bytes: &[u8]| match &finder {
-        Some(finder) => finder.find(bytes),
-        None => memchr::memchr(search[0], bytes),
-    };
-    let first = find(subject)?;
     let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&subject[..first]);
-    let mut rest = &subject[first..];
+    out.extend_from_slice(replace);
+    let mut next = second;
     loop {
+        out.extend_from_slice(&rest[..next]);
         out.extend_from_slice(replace);
         *count += 1;
-        rest = &rest[search.len()..];
-        if rest.len() < search.len() {
+        rest = &rest[next + search.len()..];
+        let Some(pos) = find(rest) else {
             break;
-        }
-        // Adjacent matches need only a prefix comparison. Resume the
-        // substring search when there is an unchanged span to copy.
-        if !rest.starts_with(search) {
-            let Some(next) = find(rest) else {
-                break;
-            };
-            out.extend_from_slice(&rest[..next]);
-            rest = &rest[next..];
-        }
+        };
+        next = pos;
     }
     out.extend_from_slice(rest);
     Some(ZStr::new(out))
@@ -3118,32 +3128,6 @@ fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
     Zval::Str(ZStr::from_buffer(out))
 }
 
-/// Filter out impossible keys before copying rules. Only borrow the table
-/// for plain strings. Warnings and conversions must run in their usual order.
-fn visit_strtr_candidates(
-    input: &[u8],
-    map: &ZArray,
-    mut visit: impl FnMut(&[u8]) -> Result<(), ()>,
-) -> Result<(), ()> {
-    if input.len() > 64 {
-        return Err(());
-    }
-    let mut present = [false; 256];
-    for &byte in input {
-        present[byte as usize] = true;
-    }
-    map.try_for_each_entry(|key, value| {
-        let (Key::Str(key), Zval::Str(_)) = (key, value) else {
-            return Err(());
-        };
-        let &first = key.first().ok_or(())?;
-        if key.len() <= input.len() && present[first as usize] {
-            visit(key)?;
-        }
-        Ok(())
-    })
-}
-
 const STRTR_LARGE_MAP: usize = 32;
 
 /// Check four independent table entries per branch in unchanged spans.
@@ -3389,22 +3373,94 @@ pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
     translate_small_map(input, map)
 }
 
-fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
-    if map.len() < STRTR_LARGE_MAP {
-        return None;
+#[derive(Default)]
+struct InitialBytes([u64; 4]);
+
+impl InitialBytes {
+    fn insert(&mut self, byte: u8) {
+        self.0[usize::from(byte >> 6)] |= 1 << (byte & 63);
     }
-    let limit = map.len() / 4;
-    let mut keys = Vec::new();
-    visit_strtr_candidates(input, map, |key| {
-        // Avoid building a second large index for dense tables.
-        if keys.len() >= limit {
-            return Err(());
+
+    fn contains(&self, byte: u8) -> bool {
+        self.0[usize::from(byte >> 6)] & (1 << (byte & 63)) != 0
+    }
+}
+
+#[derive(Default)]
+struct TranslationIndex {
+    initials: InitialBytes,
+    // Bit n - 1 records length n. Only unusually long keys need storage.
+    lengths: u64,
+    long_lengths: std::collections::BTreeSet<usize>,
+    numeric: bool,
+}
+
+impl TranslationIndex {
+    fn build(vm: &mut Vm, map: &ZArray, limit: usize) -> Self {
+        let mut index = Self::default();
+        let mut empty_key = false;
+        map.for_each_entry(|key, _| {
+            let mut digits;
+            let bytes = match key {
+                Key::Str(s) => s.as_bytes(),
+                Key::Int(i) => {
+                    index.numeric = true;
+                    digits = itoa::Buffer::new();
+                    digits.format(*i).as_bytes()
+                }
+            };
+            if bytes.is_empty() {
+                empty_key = true;
+            } else if bytes.len() <= limit {
+                index.initials.insert(bytes[0]);
+                if bytes.len() <= 64 {
+                    index.lengths |= 1 << (bytes.len() - 1);
+                } else {
+                    index.long_lengths.insert(bytes.len());
+                }
+            }
+        });
+        // A warning handler can access the original array. The argument
+        // owns its copy-on-write view throughout warnings and conversions.
+        if empty_key {
+            vm.warn("strtr(): Ignoring replacement of empty string");
         }
-        keys.push(key.to_vec());
-        Ok(())
-    })
-    .ok()?;
-    Some(keys)
+        index
+    }
+
+    fn longest<'a>(
+        &self,
+        map: &'a ZArray,
+        rest: &[u8],
+    ) -> Option<(usize, crate::array::ArrayRead<'a>)> {
+        if !self.initials.contains(rest[0]) {
+            return None;
+        }
+        if rest.len() > 64 && !self.long_lengths.is_empty() {
+            for &len in self.long_lengths.range(..=rest.len()).rev() {
+                if let Some(value) = map.get_str(&rest[..len]) {
+                    return Some((len, value));
+                }
+            }
+        }
+        let mut lengths = self.lengths & (u64::MAX >> 64usize.saturating_sub(rest.len()));
+        while lengths != 0 {
+            let len = 64 - lengths.leading_zeros() as usize;
+            let key = &rest[..len];
+            let value = if self.numeric
+                && let Some(i) = crate::array::numeric_key(key)
+            {
+                map.get_int(i).or_else(|| map.get_str(key))
+            } else {
+                map.get_str(key)
+            };
+            if let Some(value) = value {
+                return Some((len, value));
+            }
+            lengths ^= 1 << (len - 1);
+        }
+        None
+    }
 }
 
 // string.c: php_strtr_array_ex. Match longest keys against the original
@@ -3413,53 +3469,15 @@ fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
     if let Some(result) = translate_small_map(&input, map) {
         return result;
     }
-    // Keep slot versions until a match needs conversion. Index by the
-    // first byte so that misses never hash a long prefix of the input.
-    let mut rules = Vec::new();
-    if let Some(keys) = strtr_candidates(&input, map) {
-        rules.reserve(keys.len());
-        for key in keys {
-            let value = map.get_str(&key).expect("unchanged translation table");
-            rules.push((key, value));
-        }
-    } else {
-        rules.reserve(map.len());
-        for (key, value) in map.iter() {
-            let bytes = match &*key {
-                Key::Str(s) if s.is_empty() => {
-                    vm.warn("strtr(): Ignoring replacement of empty string");
-                    continue;
-                }
-                Key::Str(s) if s.len() > input.len() => continue,
-                Key::Str(s) => s.to_vec(),
-                Key::Int(i) => i.to_string().into_bytes(),
-            };
-            rules.push((bytes, value));
-        }
-    }
-    if rules.is_empty() {
+    let index = TranslationIndex::build(vm, map, input.len());
+    if index.lengths == 0 && index.long_lengths.is_empty() {
         return Zval::Str(input);
-    }
-    rules.sort_by_key(|(key, _)| (key[0], std::cmp::Reverse(key.len())));
-    // The number of live array buckets fits in u32.
-    let mut first = [u32::MAX; 256];
-    for (i, (key, _)) in rules.iter().enumerate().rev() {
-        first[key[0] as usize] = i as u32;
     }
     let mut out = ByteBuffer::new();
     let mut pos = 0;
     let mut copied = 0;
     while pos < input.len() {
-        let byte = input[pos];
-        let found = rules
-            .get(first[byte as usize] as usize..)
-            .and_then(|group| {
-                group
-                    .iter()
-                    .take_while(|(key, _)| key[0] == byte)
-                    .find(|(key, _)| key.len() == 1 || input[pos..].starts_with(key))
-            });
-        let Some((key, value)) = found else {
+        let Some((width, value)) = index.longest(map, &input[pos..]) else {
             pos += 1;
             continue;
         };
@@ -3467,7 +3485,7 @@ fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
             return Zval::Null;
         }
         let converted;
-        let replacement = match &**value {
+        let replacement = match &*value {
             Zval::Str(s) => s,
             v => {
                 let Some(s) = vm.to_zstr(v) else {
@@ -3484,7 +3502,7 @@ fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
         if crate::mem::overflow_pending() {
             return Zval::Null;
         }
-        pos += key.len();
+        pos += width;
         copied = pos;
     }
     if copied == 0 {
@@ -3603,12 +3621,14 @@ pub(super) fn cached_bytes_equal(a: &[u8], b: &[u8]) -> bool {
     }
     match a.len() {
         4..=7 => {
-            (a.first_chunk::<4>() == b.first_chunk::<4>())
-                & (a.last_chunk::<4>() == b.last_chunk::<4>())
+            let first = |s: &[u8]| u32::from_ne_bytes(*s.first_chunk().unwrap());
+            let last = |s: &[u8]| u32::from_ne_bytes(*s.last_chunk().unwrap());
+            ((first(a) ^ first(b)) | (last(a) ^ last(b))) == 0
         }
         8..=16 => {
-            (a.first_chunk::<8>() == b.first_chunk::<8>())
-                & (a.last_chunk::<8>() == b.last_chunk::<8>())
+            let first = |s: &[u8]| u64::from_ne_bytes(*s.first_chunk().unwrap());
+            let last = |s: &[u8]| u64::from_ne_bytes(*s.last_chunk().unwrap());
+            ((first(a) ^ first(b)) | (last(a) ^ last(b))) == 0
         }
         17..=32 => {
             (a.first_chunk::<16>() == b.first_chunk::<16>())
@@ -3809,6 +3829,8 @@ fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
         4..=7 => return translate_short::<4, 3>(input, map),
         8..=12 => return translate_short::<8, 4>(input, map),
         13..=16 => return translate_short::<8, 8>(input, map),
+        17..=24 => return translate_short::<16, 8>(input, map),
+        25..=32 => return translate_short::<16, 16>(input, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first
