@@ -286,7 +286,7 @@ impl Vm<'_> {
                 i += 1;
             }
             self.frames[idx]
-                .args
+                .builtin_args_mut()
                 .push_default_run(Some(first), &func.params[start..i]);
         }
         if n == 0 && named.is_none() {
@@ -297,11 +297,11 @@ impl Vm<'_> {
         let supplied = n.min(nparams);
         let (defined, checked) =
             if bundled && !own_zpp && func.flags & acc::CUSTOM_ARGUMENT_CHECK == 0 {
-                Self::builtin_prefix(&self.frames[idx].args, func, n, supplied)
+                Self::builtin_prefix(self.frames[idx].builtin_args(), func, n, supplied)
             } else {
                 (
                     self.frames[idx]
-                        .args
+                        .builtin_args()
                         .matching_prefix(supplied, |v| !v.is_undef()),
                     0,
                 )
@@ -328,7 +328,7 @@ impl Vm<'_> {
         let fname = || vm::errors::func_display_name(func);
         for i in remaining {
             let p = &func.params[i];
-            if !self.frames[idx].args.is_defined(i) {
+            if !self.frames[idx].builtin_args().is_defined(i) {
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
                         "ArgumentCountError",
@@ -346,7 +346,7 @@ impl Vm<'_> {
                         let Some(v) = self.builtin_default(func, i) else {
                             return false;
                         };
-                        drop(self.frames[idx].args.replace(i, v));
+                        drop(self.frames[idx].builtin_args().replace(i, v));
                     }
                     None => {
                         self.throw_error(
@@ -458,7 +458,7 @@ impl Vm<'_> {
             // ZPP's NUL check runs after the coercion, before the native body
             if bundled
                 && crate::builtins::zpp_path_arg(func, i + 1)
-                && let Zval::Str(s) = self.frames[idx].args.deref_value(i).unwrap()
+                && let Zval::Str(s) = self.frames[idx].builtin_args().deref_value(i).unwrap()
                 && s.as_bytes().contains(&0)
             {
                 self.arg_value_error(i + 1, "must not contain any null bytes");
@@ -486,7 +486,7 @@ impl Vm<'_> {
             #[cfg(not(all(unix, feature = "ext-ev")))]
             let ev_path = false;
             // already the declared type: skip the coercion/error scaffolding
-            let val_ty = self.frames[idx].args.value_type(i).unwrap();
+            let val_ty = self.frames[idx].builtin_args().value_type(i).unwrap();
             if !ev_path
                 && over.is_none()
                 && (t.accepts_scalar(val_ty)
@@ -504,7 +504,7 @@ impl Vm<'_> {
             };
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
-            let v = self.frames[idx].args.copy_value(i).unwrap();
+            let v = self.frames[idx].builtin_args().copy_value(i).unwrap();
             let declared_native_ref = by_ref && !bundled;
             let dereferenced;
             let checked = if declared_native_ref
@@ -539,7 +539,11 @@ impl Vm<'_> {
                         && matches!(&nv, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_));
                     let invalid_path =
                         ev_path && matches!(&nv, Zval::Str(path) if path.as_bytes().contains(&0));
-                    let old = self.frames[idx].args.replace(i, nv).unwrap().into_value();
+                    let old = self.frames[idx]
+                        .builtin_args()
+                        .replace(i, nv)
+                        .unwrap()
+                        .into_value();
                     if invalid_path {
                         // The exception trace sees the string produced by ZPP.
                         drop(old);

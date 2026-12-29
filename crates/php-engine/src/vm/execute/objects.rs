@@ -301,7 +301,7 @@ pub(super) fn cached_static_property(
     op: &Op,
 ) -> Option<(Rc<std::cell::RefCell<Zval>>, u32)> {
     let cache = &frame.oa()?.property_cache;
-    let scope_id = frame.scope;
+    let scope_id = frame.scope();
     let cell = |class: &crate::class::ClassEntry, index: usize, mask: u32| {
         if !class.statics_ready.get() {
             return None;
@@ -312,7 +312,7 @@ pub(super) fn cached_static_property(
         let (id, index, mask) = cache.named_static(op.jmp, scope_id)?;
         return crate::class::query_class_by_id(id, |class| cell(class, index, mask))?;
     }
-    let id = relative_class_id(op, scope_id, frame.called_scope)?;
+    let id = relative_class_id(op, scope_id, frame.called_scope())?;
     let (index, write) = cache.get_write(op.jmp, id, scope_id)?;
     crate::class::query_class_by_id(id, |class| cell(class, index, write.mask))?
 }
@@ -373,7 +373,7 @@ impl Vm<'_> {
         if op.jmp != 0
             && let Some(oa) = frame.oa()
             && let Some(value) =
-                Self::cached_class_constant(oa, frame.scope, frame.called_scope, op)
+                Self::cached_class_constant(oa, frame.scope(), frame.called_scope(), op)
         {
             self.set(fi, op.result, value);
             return;
@@ -399,7 +399,7 @@ impl Vm<'_> {
             && !self.unresolved_variance.contains(&ce.id)
             && let Some(oa) = self.frames[fi].oa()
             && let Some(value) =
-                Self::cache_class_constant(oa, self.frames[fi].scope, op.jmp, &ce, &name)
+                Self::cache_class_constant(oa, self.frames[fi].scope(), op.jmp, &ce, &name)
         {
             self.set(fi, op.result, value);
             return;

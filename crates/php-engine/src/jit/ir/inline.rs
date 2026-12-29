@@ -108,12 +108,12 @@ impl Builder<'_, '_> {
                     return None;
                 }
                 let ce = obj.ce();
-                let idx = oa.method_cache.get_scoped(site, ce.id, frame.scope)?;
+                let idx = oa.method_cache.get_scoped(site, ce.id, frame.scope())?;
                 let (_, f) = ce.methods.get_index(idx)?;
                 if f.flags & acc::STATIC != 0 {
                     return None;
                 }
-                let value = self.entry_guard(Kind::Receiver(cv, ce.id, frame.scope), Type::Any);
+                let value = self.entry_guard(Kind::Receiver(cv, ce.id, frame.scope()), Type::Any);
                 receiver = Some((value, ce.id));
                 f.clone()
             }

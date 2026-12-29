@@ -507,8 +507,9 @@ pub(in crate::jit) unsafe fn push_materialized_frameless_frame(
     if extra_scalar {
         frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
     } else if extra_general > 0 {
+        let args = &mut vm.frame_pool.cold_mut(&mut frame.cold).args;
         for s in &mut src[n..n + extra_general] {
-            frame.args.push(std::mem::take(s));
+            args.push(std::mem::take(s));
         }
     }
     frame.this = this;
@@ -518,7 +519,7 @@ pub(in crate::jit) unsafe fn push_materialized_frameless_frame(
     if pkt.call_info & BORROWED_THIS != 0 {
         frame.flags |= crate::vm::fflags::BORROWED_THIS;
     }
-    frame.called_scope = called_scope;
+    frame.set_called_scope(called_scope);
     frame.flags |= crate::vm::fflags::NESTED;
     if let Some(owner) = closure_from_tmp {
         frame.closure = Some(owner);

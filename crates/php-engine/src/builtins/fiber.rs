@@ -940,7 +940,7 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
         for v in &fr.slots {
             f(v, None);
         }
-        for v in &fr.args {
+        for v in fr.args().into_iter().flatten() {
             f(&v, None);
         }
         if let Some(t) = &fr.this {

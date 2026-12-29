@@ -2287,7 +2287,7 @@ impl Vm<'_> {
         }
         let (object, slot, accepted) = super::objects::cached_write_target(
             frame.oa()?,
-            frame.scope,
+            frame.scope(),
             frame.this.as_ref(),
             &frame.slots,
             op,

@@ -184,6 +184,9 @@ pub struct Path {
 /// frames stay compact.
 #[derive(Clone, Default)]
 pub struct FrameCold {
+    /// All internal arguments, or the user arguments beyond the fixed CVs.
+    /// A single extra scalar stays at the end of the opcode slots instead.
+    pub args: Arguments,
     pub path: Path,
     /// variables not in CVs (dynamic `$$x`, extract())
     pub sym: Option<BoxArray>,
@@ -247,6 +250,26 @@ impl std::ops::Deref for FrameFunc {
     }
 }
 
+/// Class arena indices start at zero. Reserve the top index for an absent
+/// scope so each frame stores both visibility and late binding in eight bytes.
+#[derive(Clone, Copy)]
+struct FrameScope(ClassId);
+
+impl FrameScope {
+    const NONE: Self = Self(ClassId::MAX);
+
+    #[inline(always)]
+    fn new(scope: Option<ClassId>) -> Self {
+        debug_assert_ne!(scope, Some(Self::NONE.0));
+        Self(scope.unwrap_or(Self::NONE.0))
+    }
+
+    #[inline(always)]
+    fn get(self) -> Option<ClassId> {
+        (self.0 != Self::NONE.0).then_some(self.0)
+    }
+}
+
 /// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
 /// its foreach iterators keep the objects but drop their store handles.
 pub struct Frame {
@@ -256,21 +279,21 @@ pub struct Frame {
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
-    pub scope: Option<ClassId>,
+    scope: FrameScope,
     /// late static binding class
-    pub called_scope: Option<ClassId>,
+    called_scope: FrameScope,
     pub calls: call_buffer::CallBuffer<Call>,
-    /// Builtins store all arguments here. User functions store extras
-    /// here unless EXTRA_SCALAR places the only extra in the slot tail.
-    pub args: Arguments,
+    // Keep argument destruction after slots and the receiver, before the closure.
+    pub cold: Option<Box<FrameCold>>,
     pub num_args: u32,
     pub ret_op: Operand,
     pub flags: u32,
     pub closure: Option<ZObj>,
     /// line of the op that called into this frame (for internal frames)
     pub call_line: u32,
-    pub cold: Option<Box<FrameCold>>,
 }
+
+const _: () = assert!(size_of::<Frame>() <= 128);
 
 impl Drop for Frame {
     #[inline(always)]
@@ -293,7 +316,6 @@ impl Clone for Frame {
             scope: self.scope,
             called_scope: self.called_scope,
             calls: self.calls.clone(),
-            args: self.args.clone(),
             num_args: self.num_args,
             ret_op: self.ret_op,
             flags: self.flags & !fflags::BORROWED_FUNC,
@@ -306,6 +328,10 @@ impl Clone for Frame {
 }
 
 impl Frame {
+    pub(crate) const SCOPE_NONE: u32 = FrameScope::NONE.0;
+    pub(crate) const SCOPE_OFFSET: u32 = std::mem::offset_of!(Self, scope) as u32;
+    pub(crate) const CALLED_SCOPE_OFFSET: u32 = std::mem::offset_of!(Self, called_scope) as u32;
+
     #[inline]
     pub fn func_ref(&self) -> FuncRef {
         self.func.to_func_ref()
@@ -356,15 +382,35 @@ impl Frame {
         self.func.op_array()
     }
 
+    #[inline(always)]
+    pub fn scope(&self) -> Option<ClassId> {
+        self.scope.get()
+    }
+
+    #[inline(always)]
+    pub fn set_scope(&mut self, scope: Option<ClassId>) {
+        self.scope = FrameScope::new(scope);
+    }
+
+    #[inline(always)]
+    pub fn called_scope(&self) -> Option<ClassId> {
+        self.called_scope.get()
+    }
+
+    #[inline(always)]
+    pub fn set_called_scope(&mut self, scope: Option<ClassId>) {
+        self.called_scope = FrameScope::new(scope);
+    }
+
     // Class IDs refer to the request's class arena, including for suspended frames.
     #[inline(always)]
     pub fn scope_entry(&self) -> Option<Rc<ClassEntry>> {
-        self.scope.map(crate::class::class_by_id)
+        self.scope().map(crate::class::class_by_id)
     }
 
     #[inline(always)]
     pub fn called_scope_entry(&self) -> Option<Rc<ClassEntry>> {
-        self.called_scope.map(crate::class::class_by_id)
+        self.called_scope().map(crate::class::class_by_id)
     }
 
     pub(super) fn script(oa: OpArrayRef, scope: Option<ClassId>) -> Frame {
@@ -428,10 +474,9 @@ impl Frame {
             ip: 0,
             slots,
             this: None,
-            scope,
-            called_scope: None,
+            scope: FrameScope::new(scope),
+            called_scope: FrameScope::NONE,
             calls: call_buffer::CallBuffer::pooled(),
-            args: Arguments::new(),
             num_args: 0,
             ret_op: Operand::Unused,
             flags,
@@ -445,6 +490,25 @@ impl Frame {
     pub fn cold_mut(&mut self) -> &mut FrameCold {
         self.cold
             .get_or_insert_with(|| Box::new(FrameCold::default()))
+    }
+
+    #[inline]
+    pub fn args(&self) -> Option<&Arguments> {
+        self.cold.as_deref().map(|cold| &cold.args)
+    }
+
+    #[inline]
+    pub(super) fn builtin_args(&self) -> &Arguments {
+        self.args().expect("installed internal frame")
+    }
+
+    #[inline]
+    pub(super) fn builtin_args_mut(&mut self) -> &mut Arguments {
+        &mut self
+            .cold
+            .as_deref_mut()
+            .expect("installed internal frame")
+            .args
     }
 
     #[inline]
@@ -516,7 +580,7 @@ impl Frame {
     #[inline(always)]
     pub(super) fn retire_plain(mut self, used: usize) {
         debug_assert!(self.cold.is_none() && self.closure.is_none());
-        debug_assert!(!self.args.has_storage() && self.calls.capacity() == 0);
+        debug_assert_eq!(self.calls.capacity(), 0);
         debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
         let rc_mask = self.oa().map_or(u128::MAX, |oa| oa.rc_slot_mask);
         // Move the two remaining owners into locals in reverse drop order.
@@ -822,7 +886,7 @@ impl Vm<'_> {
             if let Some(o) = &f.this {
                 return Some(o.clone());
             }
-            if f.is_user() || f.scope.is_some() {
+            if f.is_user() || f.scope().is_some() {
                 return None;
             }
         }
@@ -1194,6 +1258,38 @@ mod tests {
     }
 
     #[test]
+    fn only_owning_extras_need_argument_storage_on_plain_user_calls() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        install_probe(&mut vm, |vm, args| {
+            let builtin = vm.frame();
+            assert!(builtin.slots.is_empty());
+            assert_eq!(builtin.builtin_args().identity(), args.identity());
+            let caller = &vm.frames[vm.frames.len() - 2];
+            if let Some(extra) = caller.args() {
+                assert_eq!(extra.len(), 1);
+                assert_eq!(caller.flags & fflags::EXTRA_SCALAR, 0);
+                return extra.deref_value(0).unwrap();
+            }
+            if caller.flags & fflags::EXTRA_SCALAR != 0 {
+                return caller.slots.last().unwrap().clone();
+            }
+            assert_eq!(caller.num_args, 1);
+            caller.slots[0].clone()
+        });
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function probe($x) { return frame_probe(); }
+            echo probe(1), probe(1, 2), probe(1, "three"), probe(4);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"12three4");
+    }
+
+    #[test]
     fn live_user_frames_borrow_the_exact_declaration() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -1312,13 +1408,31 @@ mod tests {
     }
 
     #[test]
+    fn compact_scopes_preserve_class_zero_and_distinct_bindings() {
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let mut frame = Frame::with_slots_and_scope(vm.dummy_func(), ValueBuffer::new(), Some(0));
+        assert_eq!(frame.scope(), Some(0));
+        assert_eq!(frame.called_scope(), None);
+        frame.set_called_scope(Some(1));
+        let snapshot = frame.clone();
+        frame.set_scope(None);
+        frame.set_called_scope(Some(0));
+        assert_eq!(
+            (snapshot.scope(), snapshot.called_scope()),
+            (Some(0), Some(1))
+        );
+        assert_eq!((frame.scope(), frame.called_scope()), (None, Some(0)));
+    }
+
+    #[test]
     fn call_and_frame_buffer_layouts() {
         #[cfg(target_pointer_width = "64")]
         {
             assert!(size_of::<super::Call>() <= 104);
             assert_eq!(size_of::<FrameFunc>(), 8);
-            assert!(size_of::<Frame>() <= 160);
-            assert_eq!(size_of::<Frame>(), 160);
+            assert_eq!(size_of::<FrameScope>(), 4);
+            assert_eq!(size_of::<Frame>(), 128);
             assert_eq!(align_of::<super::Call>(), 8);
             assert_eq!(align_of::<super::Frame>(), 8);
         }

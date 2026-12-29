@@ -349,7 +349,7 @@ impl Vm<'_> {
                 && (method.flags & acc::PUBLIC != 0
                     || (!self.main_finished
                         && method.scope.is_some()
-                        && method.scope == self.frames.last().and_then(|f| f.scope))))
+                        && method.scope == self.frames.last().and_then(|f| f.scope()))))
             .then(|| method.clone())
         })?
     }
@@ -454,7 +454,7 @@ impl Vm<'_> {
         if !Self::is_relative_callable_class(name) {
             return;
         }
-        if let Some(cs) = self.frames[fi].called_scope
+        if let Some(cs) = self.frames[fi].called_scope()
             && crate::class::query_class_by_id(cs, |class| class.instance_of(lookup))
                 .unwrap_or(false)
         {

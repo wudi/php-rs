@@ -146,7 +146,7 @@ impl Vm<'_> {
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let caller_oa = frame.oa().unwrap();
-        let caller_scope = frame.scope;
+        let caller_scope = frame.scope();
         let Some(index) = caller_oa
             .method_cache
             .get_scoped(cache_slot, ce.id, caller_scope)

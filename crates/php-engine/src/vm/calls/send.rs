@@ -229,6 +229,7 @@ impl Vm<'_> {
             Operand::Tmp(i) => i as usize,
             _ => frame.slots.len(),
         };
+        let scope = frame.scope();
         let (locals, temps) = frame.slots.split_at_mut(split);
         let object = match (begin.ext, begin.op1) {
             (path_base::THIS, Operand::Unused) => frame.this.as_ref()?,
@@ -240,7 +241,6 @@ impl Vm<'_> {
         };
         let oa = frame.func.op_array()?;
         let literals = &oa.literals;
-        let scope = frame.scope;
         if use_op.code == Opcode::SendVarEx {
             let call = frame.calls.last_mut()?;
             let argno = (use_op.ext & SEND_ARGS) as usize;
@@ -363,6 +363,7 @@ impl Vm<'_> {
         {
             return false;
         }
+        let scope = frame.scope();
         let Some(call) = frame.calls.last_mut() else {
             return false;
         };
@@ -399,7 +400,7 @@ impl Vm<'_> {
             };
             let Some(slot) = vm::objects::path_property_slot(
                 object,
-                frame.scope,
+                scope,
                 frame.func.op_array().unwrap(),
                 &ops[ip + 1],
                 false,

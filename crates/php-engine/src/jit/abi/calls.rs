@@ -652,9 +652,9 @@ pub(in crate::jit) unsafe extern "C" fn jit_frame_info<const FIELD: u8>(
     let frame = &vm.frames[fi];
     match FIELD {
         NUM_ARGS => frame.num_args as usize,
-        CALLED_SCOPE => frame.called_scope.map_or(0, |id| id as usize + 1),
+        CALLED_SCOPE => frame.called_scope().map_or(0, |id| id as usize + 1),
         STATIC_RETURN => usize::from(matches!(
-            (&frame.slots[slot], frame.called_scope),
+            (&frame.slots[slot], frame.called_scope()),
             (Zval::Obj(object), Some(called)) if crate::vm::typecheck::matches_class_id(object.ce(), called)
         )),
         _ => unreachable!(),

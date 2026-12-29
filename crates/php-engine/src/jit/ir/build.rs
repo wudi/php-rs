@@ -92,7 +92,7 @@ pub(super) extern "C" fn resolve(
     let Some(obj) = obj else {
         return std::ptr::null();
     };
-    let scope = frame.scope;
+    let scope = frame.scope();
     if op.code == Opcode::AssignObj && write != 0 {
         // A dynamic bucket is stable only for an existing plain property.
         // A held read must not be silently separated by a speculative write.
@@ -432,7 +432,7 @@ fn static_cell(vm: &Vm<'_>, fi: usize, oa: &OpArray, ip: usize, write: u32) -> O
         return None;
     }
     let frame = &vm.frames[fi];
-    let scope = frame.scope;
+    let scope = frame.scope();
     if matches!(op.op1, Operand::Const(_)) {
         let (_, _, mask) = oa.property_cache.named_static(op.jmp, scope)?;
         if mask & write != write {
@@ -1772,7 +1772,7 @@ pub(super) extern "C" fn writable_property_array(
         _ => None,
     };
     let Some(obj) = obj else { return miss };
-    let scope = frame.scope;
+    let scope = frame.scope();
     let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) else {
         return miss;
     };

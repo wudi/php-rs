@@ -3377,7 +3377,7 @@ mod request_state_tests {
         let mut call = Call::new(func.clone());
         call.called_scope = Some(child.id);
         let mut frame = Frame::new_owned(func);
-        frame.called_scope = call.called_scope;
+        frame.set_called_scope(call.called_scope);
         frame.calls.push(call);
         let snapshot = frame.clone();
         assert!(Rc::ptr_eq(&snapshot.scope_entry().unwrap(), base));

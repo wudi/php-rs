@@ -581,7 +581,7 @@ impl BuiltinConstructor {
         let oa = frame.oa().unwrap();
         let site = oa.ops[self.ip + 1].ext & !super::METHOD_NAME_LOWERCASE;
         let ce = this.ce();
-        let Some(index) = oa.method_cache.get_scoped(site, ce.id, frame.scope) else {
+        let Some(index) = oa.method_cache.get_scoped(site, ce.id, frame.scope()) else {
             return Status::Arguments;
         };
         let Some((_, method)) = ce.methods.get_index(index) else {
@@ -780,7 +780,7 @@ unsafe extern "C" fn jit_new_builtin(
         crate::value_buffer::ValueBuffer::undef(meta.num_slots as usize),
         meta.scope.as_ref().map(|ce| ce.id),
     );
-    frame.called_scope = receiver.as_ref().map(|o| o.ce().id).or(frame.scope);
+    frame.set_called_scope(receiver.as_ref().map(|o| o.ce().id).or(frame.scope()));
     frame.this = receiver;
     frame.num_args = nargs;
     frame.flags = fflags::NESTED;

@@ -226,10 +226,11 @@ pub(super) fn invoke(
     // Preserve the previous zero-argument reservation and its accounting.
     let (owner, frame) = if let Some(vm) = vm {
         let frame = vm.frames.last_mut().map(|frame| {
-            if frame.args.capacity() == 0 {
-                frame.args.reserve_exact(1);
+            let args = &mut frame.cold_mut().args;
+            if args.capacity() == 0 {
+                args.reserve_exact(1);
             }
-            frame.args.identity()
+            args.identity()
         });
         let owner = vm.request_identity;
         context.vm = std::ptr::from_mut(vm).cast();
@@ -293,7 +294,13 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
                     // The registered wrapper can be suspended. Check for its
                     // state before inspecting the frame that owns this handle.
                     let state = unsafe { &*vm.cast::<Vm<'_>>() }.active_state()?;
-                    if state.frames.last().map(|frame| frame.args.identity()) != Some(key) {
+                    if state
+                        .frames
+                        .last()
+                        .and_then(|frame| frame.args())
+                        .map(|args| args.identity())
+                        != Some(key)
+                    {
                         return None;
                     }
                 }

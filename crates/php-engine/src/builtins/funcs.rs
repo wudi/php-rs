@@ -387,7 +387,7 @@ fn call_user_func_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // basic_functions.c:1554: the caller must be inside a class scope
     let fi = vm.caller_frame_idx();
-    if vm.frames[fi].scope.is_none() {
+    if vm.frames[fi].scope().is_none() {
         vm.plain_error("Cannot call forward_static_call() when no class scope is active");
         return Zval::Null;
     }
@@ -399,7 +399,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // "called_scope" of this function is the class the caller was called on:
     // when it derives from the target's calling scope, late static binding
     // keeps using it (basic_functions.c:1561)
-    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope, call.func.scope)
+    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope(), call.func.scope)
         && crate::class::query_class_by_id(called, |ce| {
             crate::vm::typecheck::matches_class_id(ce, scope)
         })
@@ -420,7 +420,7 @@ fn forward_static_call_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
-    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope, call.func.scope)
+    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope(), call.func.scope)
         && crate::class::query_class_by_id(called, |ce| {
             crate::vm::typecheck::matches_class_id(ce, scope)
         })
@@ -903,7 +903,7 @@ pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut call = crate::vm::Call::new(f);
     call.this = vm.frames.last().and_then(|f| f.this.clone());
-    call.called_scope = vm.frames.last().and_then(|f| f.called_scope);
+    call.called_scope = vm.frames.last().and_then(|f| f.called_scope());
     vm.invoke_call_values(call, args.to_values())
         .unwrap_or(Zval::Null)
 }

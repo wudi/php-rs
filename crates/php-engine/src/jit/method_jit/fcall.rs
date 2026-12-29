@@ -695,7 +695,7 @@ fn cached_pending_call(
             }
             let index =
                 oa.method_cache
-                    .get_scoped(op.ext & !METHOD_NAME_LOWERCASE, ce.id, frame.scope)?;
+                    .get_scoped(op.ext & !METHOD_NAME_LOWERCASE, ce.id, frame.scope())?;
             let func = ce.methods.get_index(index)?.1.clone();
             let called_scope = ce.id;
             // Transfer a temporary only after the last possible miss.
@@ -908,7 +908,7 @@ fn enter_reserved_method(
             child.ip = start;
             child.num_args = count;
             child.this = call.this;
-            child.called_scope = call.called_scope.or(child.scope);
+            child.set_called_scope(call.called_scope.or(child.scope()));
             child.ret_op = op.result;
             child.call_line = op.line;
             if call.implicit_this {
@@ -958,7 +958,7 @@ fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
     if oa.is_generator || frame.func.returns_ref() || frame.flags & crate::vm::fflags::CTOR != 0 {
         return;
     }
-    let Some(entry) = oa.jit().fast_method_entry(frame.scope) else {
+    let Some(entry) = oa.jit().fast_method_entry(frame.scope()) else {
         return;
     };
     // Keep the code alive across reentry and match the execution depth

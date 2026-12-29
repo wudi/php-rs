@@ -12,7 +12,7 @@ extern "C" fn receiver(
     ce: u32,
     scope: u64,
 ) -> *const crate::object::ZObject {
-    if vm.frames[fi].scope.map(u64::from).unwrap_or(u64::MAX) != scope {
+    if vm.frames[fi].scope().map(u64::from).unwrap_or(u64::MAX) != scope {
         return std::ptr::null();
     }
     // SAFETY: the frame and receiver index are from the guarded op array.
@@ -29,7 +29,7 @@ extern "C" fn enter_cursor(
 ) -> usize {
     if cv != u32::MAX {
         let frame = &vm.frames[fi];
-        if frame.scope.map(u64::from).unwrap_or(u64::MAX) != scope {
+        if frame.scope().map(u64::from).unwrap_or(u64::MAX) != scope {
             return 0;
         }
         // Replacing the value on exit must not drop a last owner. A previous

@@ -2144,8 +2144,8 @@ impl Vm<'_> {
     fn exec_compiled_include(&mut self, fi: usize, oa: OpArrayRef, is_eval: bool) -> Option<Zval> {
         // run the included code sharing the includer's variables
         let mut f = Frame::script(oa.clone(), self.frames[fi].func.scope);
-        f.scope = self.frames[fi].scope;
-        f.called_scope = self.frames[fi].called_scope;
+        f.set_scope(self.frames[fi].scope());
+        f.set_called_scope(self.frames[fi].called_scope());
         f.this = self.frames[fi].this.clone();
         f.flags = fflags::NESTED
             | fflags::ATTACHED

@@ -72,7 +72,7 @@ impl Vm<'_> {
         if !FastBuiltinSpec::eligible(&func) || !self.bundled_function_semantics(&func) {
             return None;
         }
-        let scope = frame.scope;
+        let scope = frame.scope();
         // property_call_span checked the path shapes and positional sends.
         // Keep each borrow alive only until the builtin returns.
         let mut guards = [const { None }; MAX_INPUTS];

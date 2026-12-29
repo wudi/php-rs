@@ -1210,9 +1210,10 @@ impl Vm<'_> {
         if !f.is_user() {
             // `debug_backtrace_get_args` walks CALL_NUM_ARGS — the count
             // actually passed — not the default-filled args array
-            let count = (f.num_args as usize).min(f.args.len());
+            let Some(args) = f.args() else { return a };
+            let count = (f.num_args as usize).min(args.len());
             for i in 0..count {
-                let argument = || f.args.at(i).deref();
+                let argument = || args.at(i).deref();
                 #[cfg(all(unix, feature = "ext-ev"))]
                 let value = f
                     .slots
@@ -1237,7 +1238,7 @@ impl Vm<'_> {
         if f.flags & fflags::EXTRA_SCALAR != 0 {
             a.push(f.slots.last().unwrap().clone());
         } else if f.func.is_variadic() || n > nparams {
-            for v in &f.args {
+            for v in f.args().into_iter().flatten() {
                 a.push(v.deref());
             }
         }

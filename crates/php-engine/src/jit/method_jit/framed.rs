@@ -87,7 +87,7 @@ impl Plan {
             target,
             jit: std::ptr::from_ref(oa.jit()) as usize,
             expected: OpArrayJit::encode_scope(f.scope),
-            scope: f.scope.unwrap_or_default(),
+            scope: f.scope.unwrap_or(Frame::SCOPE_NONE),
             start: f.positional_entry(argc as u32),
             slots,
             argc: argc as u32,
@@ -319,17 +319,9 @@ fn emit_push(a: &mut Assembler, vm: &super::Vm<'_>, abi: &ZvalAbi, l: &FrameLayo
         TARGET + offset_of!(FramedCallTarget, call_line) as u32,
     );
     a.str_w(MJ_SCR2, ARG4, offset_of!(Frame, call_line) as u32);
-    let no_scope = a.label();
-    a.ldr_w(MJ_SCR2, MJ_SLOTS, offset_of!(Plan, expected) as u32);
-    a.cmp_w_imm(MJ_SCR2, OpArrayJit::encode_scope(None) as u16);
-    a.b_cond(Cond::Eq, no_scope);
     a.ldr_w(MJ_SCR2, MJ_SLOTS, offset_of!(Plan, scope) as u32);
-    a.mov_imm64(MJ_SCR0, 1);
-    for off in [offset_of!(Frame, scope), offset_of!(Frame, called_scope)] {
-        a.str_w(MJ_SCR0, ARG4, off as u32);
-        a.str_w(MJ_SCR2, ARG4, off as u32 + 4);
-    }
-    a.bind(no_scope);
+    a.str_w(MJ_SCR2, ARG4, Frame::SCOPE_OFFSET);
+    a.str_w(MJ_SCR2, ARG4, Frame::CALLED_SCOPE_OFFSET);
     let ready = a.label();
     let moved = a.label();
     let install = a.label();
@@ -361,7 +353,7 @@ fn emit_push(a: &mut Assembler, vm: &super::Vm<'_>, abi: &ZvalAbi, l: &FrameLayo
     a.add_imm(MJ_SCR2, MJ_SCR2, abi.zobj_rc_delta as u16);
     a.ldr(MJ_SCR0, MJ_SCR2, abi.zobj_ce_off);
     a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-    a.str_w(MJ_SCR0, ARG4, offset_of!(Frame, called_scope) as u32 + 4);
+    a.str_w(MJ_SCR0, ARG4, Frame::CALLED_SCOPE_OFFSET);
     a.bind(ready);
     a.mov(ARG3, MJ_SCR2);
     a.str_w(MJ_SCR3, ARG4, offset_of!(Frame, flags) as u32);
@@ -445,17 +437,14 @@ fn emit_pop(
     }
     a.ldr_w(MJ_SCR0, ARG4, offset_of!(Frame, flags) as u32);
     a.tbz(MJ_SCR0, l.borrowed.trailing_zeros() as u8, slow);
-    let args = offset_of!(Frame, args) as u32;
-    for off in [args, args + 8, args + 16, l.slots_descriptor] {
-        a.ldr(MJ_SCR0, ARG4, off);
-        let word = l.empty_frame_words[off as usize / 8];
-        if word == 0 {
-            a.cbnz(MJ_SCR0, slow);
-        } else {
-            a.mov_imm64(MJ_SCR3, word);
-            a.cmp(MJ_SCR0, MJ_SCR3);
-            a.b_cond(Cond::Ne, slow);
-        }
+    a.ldr(MJ_SCR0, ARG4, l.slots_descriptor);
+    let word = l.empty_frame_words[l.slots_descriptor as usize / 8];
+    if word == 0 {
+        a.cbnz(MJ_SCR0, slow);
+    } else {
+        a.mov_imm64(MJ_SCR3, word);
+        a.cmp(MJ_SCR0, MJ_SCR3);
+        a.b_cond(Cond::Ne, slow);
     }
     a.ldr(MJ_SCR2, SP, SLOTS);
     a.ldr(MJ_SCR0, ARG4, l.slots_ptr);
@@ -848,7 +837,7 @@ pub(in crate::jit) unsafe fn enter_frame_general(
         #[inline(always)]
         move || {
             let mut frame = crate::vm::Frame::new_borrowed(func, slots, scope);
-            frame.called_scope = this.as_ref().map(|o| o.ce().id).or(scope);
+            frame.set_called_scope(this.as_ref().map(|o| o.ce().id).or(scope));
             frame.ip = start;
             frame.num_args = argc as u32;
             frame.this = this;
@@ -862,7 +851,7 @@ pub(in crate::jit) unsafe fn enter_frame_general(
     );
     let child = fi + 1;
     if extra {
-        install_extra_argument(&mut vm.frames[child], count);
+        install_extra_argument(vm, child, count);
     }
     let Some(entry) = entry else {
         let value = run_direct_fallback(vm, child, oa, start);
@@ -954,11 +943,13 @@ pub(in crate::jit) unsafe fn leave_frame_general(
 /// Keep the allocation for an owning extra argument off the ordinary
 /// positional path. A scalar can stay in the reservation's last slot.
 #[inline(never)]
-fn install_extra_argument(frame: &mut crate::vm::Frame, count: usize) {
+fn install_extra_argument(vm: &mut Vm<'_>, child: usize, count: usize) {
+    let frame = &mut vm.frames[child];
     if crate::vm::Call::extra_scalar(&frame.slots, count) {
         frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
     } else {
-        frame.args.push(frame.slots.pop().unwrap());
+        let value = frame.slots.pop().unwrap();
+        vm.frame_cold_mut(child).args.push(value);
     }
 }
 

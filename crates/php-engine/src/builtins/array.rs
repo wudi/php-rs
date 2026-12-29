@@ -1027,7 +1027,7 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>, n: us
 /// editing. No argument borrow or displaced PHP destructor spans a callback.
 #[inline]
 fn take_list_argument<'a>(vm: &Vm, index: usize, a: &'a mut ArrayHandle) -> Option<&'a mut ZArray> {
-    let args = &vm.frame().args;
+    let args = vm.frame().args()?;
     if a.is_immutable() || !a.has_only_scalars() {
         return None;
     }
@@ -1373,7 +1373,10 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
             && a.used() == len
-            && vm.frame().args.matches_array(0, &a)
+            && vm
+                .frame()
+                .args()
+                .is_some_and(|args| args.matches_array(0, &a))
         {
             if len <= 2 {
                 let Some(rejected) = filter_short_list(vm, &a, &invoker, len) else {

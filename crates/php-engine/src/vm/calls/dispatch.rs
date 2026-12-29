@@ -453,13 +453,13 @@ impl Vm<'_> {
                 }
                 let mut args = if checked == Some(n) {
                     // No conversion can move the frame before the handler.
-                    frame.args.share()
+                    frame.builtin_args_mut().share()
                 } else {
                     if !self.finish_positional_checks(idx, checked, n) {
                         self.frames.pop();
                         return;
                     }
-                    self.frames[idx].args.share()
+                    self.frames[idx].builtin_args_mut().share()
                 };
                 handler(self, &mut args)
             }
@@ -609,7 +609,7 @@ impl Vm<'_> {
             BuiltinDispatch::Callback(plan) => plan,
             BuiltinDispatch::Return(_) | BuiltinDispatch::Frame(_) => unreachable!(),
         };
-        let args = &mut frame.args;
+        let args = frame.builtin_args_mut();
         match plan {
             CallbackPlan::Map => {
                 let values = args.deref_prefix();
@@ -928,8 +928,8 @@ impl Vm<'_> {
         diagnostic.body = FuncBody::None;
         let scope = func.scope;
         let mut f = Frame::with_slots_and_scope(func, Default::default(), scope);
-        f.args = call.args.into();
-        f.num_args = f.args.len() as u32;
+        f.num_args = call.args.len() as u32;
+        f.cold_mut().args = call.args.into();
         f.this = call.this;
         f.call_line = self.frames[fi].line();
         self.frames.push(f);
@@ -1091,25 +1091,29 @@ impl Vm<'_> {
                         f.slots[i as usize] = Zval::Ref(r);
                     }
                     if oa.auto_globals.is_empty() {
-                        f.args = Arguments::take_extras(call.args, &mut f.slots[..nparams]);
+                        self.frame_pool.cold_mut(&mut f.cold).args =
+                            Arguments::take_extras(call.args, &mut f.slots[..nparams]);
                     } else {
                         let mut args = call.args.into_iter();
                         for i in 0..n.min(nparams) {
                             f.slots[i] = args.next().unwrap();
                         }
-                        f.args = ArgumentValues::from_exact_iter(args).into();
+                        if n > nparams {
+                            self.frame_pool.cold_mut(&mut f.cold).args =
+                                ArgumentValues::from_exact_iter(args).into();
+                        }
                     }
                     f
                 };
                 f.num_args = n as u32;
                 if let Some(named) = call.named.take() {
-                    f.cold_mut().named_extra = Some(named);
+                    self.frame_pool.cold_mut(&mut f.cold).named_extra = Some(named);
                 }
                 f.this = call.this.take();
                 if call.implicit_this && f.oa().is_some_and(|oa| !oa.is_generator) {
                     f.flags |= fflags::BORROWED_THIS;
                 }
-                f.called_scope = called_scope.or(f.scope);
+                f.set_called_scope(called_scope.or(f.scope()));
                 if let Some(c) = call.closure.take() {
                     self.setup_closure_frame(&mut f, c);
                 }
@@ -1196,7 +1200,7 @@ impl Vm<'_> {
             frame.flags |= fflags::ERROR_HANDLER;
         }
         frame.this = call.this;
-        frame.called_scope = call.called_scope.or(frame.scope);
+        frame.set_called_scope(call.called_scope.or(frame.scope()));
         frame.closure = call.closure;
         if let Some(named) = call.named {
             frame.cold_mut().named_extra = Some(named);
@@ -1231,7 +1235,7 @@ impl Vm<'_> {
         }
         if self.sandbox.is_some() {
             let scope_name = self.frames[idx]
-                .scope
+                .scope()
                 .and_then(|id| crate::class::query_class_by_id(id, |ce| ce.name.clone()));
             if !crate::sandbox::check_builtin(self, func.name.as_bytes(), scope_name.as_deref()) {
                 self.frames.pop();
@@ -1287,11 +1291,12 @@ impl Vm<'_> {
         } else {
             args.into()
         };
-        self.frames.push_with(|| {
+        let state: &mut vm::VmState = self;
+        state.frames.push_with(|| {
             let mut frame = Frame::with_slots_and_scope(func, Default::default(), scope);
             frame.flags = flags;
             frame.num_args = num_args;
-            frame.args = args;
+            state.frame_pool.cold_mut(&mut frame.cold).args = args;
             frame.call_line = call_line;
             frame
         });
@@ -1303,13 +1308,18 @@ impl Vm<'_> {
         let n = frame.num_args as usize;
         let fixed = frame.func.num_params();
         if n < fixed {
-            frame.args.push_defaults(&frame.func.params[n..fixed]);
+            frame
+                .cold
+                .as_deref_mut()
+                .unwrap()
+                .args
+                .push_defaults(&frame.func.params[n..fixed]);
         }
     }
 
     #[inline]
     fn invoke_builtin_handler(&mut self, idx: usize, handler: BuiltinFn) -> Zval {
-        let mut args = self.frames[idx].args.share();
+        let mut args = self.frames[idx].builtin_args_mut().share();
         handler(self, &mut args)
     }
 
@@ -1349,7 +1359,7 @@ impl Vm<'_> {
         // Reentry may have unwound the frame. Detach the live argument
         // store once, keeping the receiver in place until it is retired.
         let frame = self.frames.get_mut(idx)?;
-        let args = std::mem::take(&mut frame.args);
+        let args = std::mem::take(frame.builtin_args_mut());
         if let Some(func) = ctor_func
             && let Some(receiver) = frame.ctor_this().cloned()
         {
@@ -1433,7 +1443,7 @@ impl Vm<'_> {
         func: &FuncRef,
     ) {
         let saved = args.take_or_copy_values();
-        let scope = self.frames[idx].scope;
+        let scope = self.frames[idx].scope();
         self.retire_builtin_frame(idx, args);
         self.assign_promoted_params(&receiver, func, &saved, scope);
         drop(receiver);
@@ -1444,6 +1454,10 @@ impl Vm<'_> {
         // vm_stack_free_args precedes OBJ_RELEASE(call->This).
         args.retire_builtin(&mut self.args_pool);
         if self.frames.len() == idx + 1 {
+            let state = &mut **self;
+            state
+                .frame_pool
+                .recycle_builtin_storage(&mut state.frames[idx]);
             self.pop_or_recycle_frame_used(idx, usize::MAX);
         } else {
             // An interrupted callback can leave an entire suffix to unwind.
@@ -1480,11 +1494,12 @@ impl Vm<'_> {
                     *v = Zval::Undef;
                 }
             }
-            for i in 0..caller.args.len() {
-                if caller.args.get(i).is_some_and(
+            let Some(args) = caller.args() else { return };
+            for i in 0..args.len() {
+                if args.get(i).is_some_and(
                     |v| matches!(&*v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)),
                 ) {
-                    drop(caller.args.replace(i, Zval::Undef));
+                    drop(args.replace(i, Zval::Undef));
                 }
             }
         }

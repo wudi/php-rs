@@ -343,7 +343,7 @@ impl Vm<'_> {
         {
             return;
         }
-        let Some(entry) = oa.jit().fast_method_entry(frame.scope) else {
+        let Some(entry) = oa.jit().fast_method_entry(frame.scope()) else {
             return;
         };
 

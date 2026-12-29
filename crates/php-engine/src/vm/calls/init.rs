@@ -22,8 +22,8 @@ impl Frame {
     ) -> Option<(ClassId, u32, vm::FrameFunc)> {
         let cache = &self.oa()?.static_method_cache;
         let (id, index) = if op.op1.is_unused() {
-            let id = self.called_scope?;
-            (id, cache.get_scoped(op.jmp, id, Some(self.scope?))?)
+            let id = self.called_scope()?;
+            (id, cache.get_scoped(op.jmp, id, Some(self.scope()?))?)
         } else {
             cache.get_named(op.jmp)?
         };
@@ -38,7 +38,7 @@ impl Frame {
 
     fn cache_static_method(&self, op: &Op, ce: &ClassEntry, name: &[u8], func: &FuncRef) {
         let scope = if op.op1.is_unused() {
-            let (Some(scope), Some(called)) = (self.scope, self.called_scope) else {
+            let (Some(scope), Some(called)) = (self.scope(), self.called_scope()) else {
                 return;
             };
             if called != ce.id {
@@ -330,7 +330,7 @@ impl Vm<'_> {
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let frame = &self.frames[fi];
         let oa = frame.oa().unwrap();
-        let caller_scope = frame.scope;
+        let caller_scope = frame.scope();
         if let Some(index) = oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)
             && let Some((_, function)) = ce.methods.get_index(index)
         {
@@ -773,7 +773,7 @@ impl Vm<'_> {
         }
         // parent::/self::/static:: forward the late static binding scope
         if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
-            if let Some(cs) = self.frames[fi].called_scope
+            if let Some(cs) = self.frames[fi].called_scope()
                 && crate::class::query_class_by_id(cs, |class| class.instance_of(&ce))
                     .unwrap_or(false)
             {
@@ -999,7 +999,7 @@ impl Vm<'_> {
                             frame.ip = frame.func.as_func_ref().positional_entry(frame.num_args);
                         }
                         frame.this = Some(o);
-                        frame.called_scope = Some(id);
+                        frame.set_called_scope(Some(id));
                         frame.flags |= fflags::CTOR;
                         frame.ret_op = call.result;
                         frame.call_line = call.line;

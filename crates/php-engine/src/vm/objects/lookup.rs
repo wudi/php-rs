@@ -582,7 +582,7 @@ impl Vm<'_> {
             && resolved_f.flags & (acc::STATIC | acc::ABSTRACT) == 0
             && let Some((index, _, table_f)) = method
             && std::ptr::eq(&**resolved_f, &**table_f)
-            && let Some(caller_scope) = self.frames[fi].scope
+            && let Some(caller_scope) = self.frames[fi].scope()
             && let Some(oa) = self.frames[fi].oa()
         {
             oa.method_cache

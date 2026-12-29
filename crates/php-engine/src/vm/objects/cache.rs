@@ -325,7 +325,7 @@ impl Vm<'_> {
         if object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
             return None;
         }
-        let scope = frame.scope;
+        let scope = frame.scope();
         let offset = frame
             .oa()?
             .property_cache
@@ -342,7 +342,7 @@ impl Vm<'_> {
         let Some(o) = direct_property_receiver(frame, op.op1) else {
             return false;
         };
-        let scope = frame.scope;
+        let scope = frame.scope();
         let offset = if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0 {
             frame
                 .oa()
@@ -427,7 +427,7 @@ impl Vm<'_> {
         let frame = &self.frames[fi];
         update_integer_property(
             frame.oa()?,
-            frame.scope,
+            frame.scope(),
             frame.this.as_ref(),
             &frame.slots,
             op,
@@ -446,7 +446,7 @@ impl Vm<'_> {
         let frame = &self.frames[fi];
         let Some((o, slot, accepted)) = cached_write_target(
             frame.oa().unwrap(),
-            frame.scope,
+            frame.scope(),
             frame.this.as_ref(),
             &frame.slots,
             op,

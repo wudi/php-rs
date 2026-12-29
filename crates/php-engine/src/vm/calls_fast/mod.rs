@@ -478,7 +478,7 @@ impl Vm<'_> {
         self.frames.push_with(|| {
             let mut f = Frame::new_borrowed(callee.func, slots, callee.scope);
             f.ip = entry;
-            f.called_scope = callee.called_scope;
+            f.set_called_scope(callee.called_scope);
             f.this = callee.this;
             if implicit_this {
                 f.flags |= fflags::BORROWED_THIS;

@@ -497,8 +497,8 @@ impl Vm<'_> {
         strict: bool,
     ) -> Option<Zval> {
         let ctx = TypeCtx {
-            scope: func.scope.or(self.frames[fi].scope),
-            called: self.frames[fi].called_scope,
+            scope: func.scope.or(self.frames[fi].scope()),
+            called: self.frames[fi].called_scope(),
             strict,
             internal: None,
 
@@ -547,8 +547,8 @@ impl Vm<'_> {
             return Some(v);
         }
         let ctx = TypeCtx {
-            scope: func.scope.or(self.frames[fi].scope),
-            called: self.frames[fi].called_scope,
+            scope: func.scope.or(self.frames[fi].scope()),
+            called: self.frames[fi].called_scope(),
             strict,
             internal: None,
 

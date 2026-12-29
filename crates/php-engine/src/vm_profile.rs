@@ -164,7 +164,7 @@ pub(crate) fn method_frame(receiver: crate::opcode::Operand, frame: &crate::vm::
     use crate::opcode::Operand;
     let implicit = receiver.is_unused();
     let zero = frame.num_args == 0;
-    let same = frame.called_scope.is_some() && frame.called_scope == frame.func.scope;
+    let same = frame.called_scope().is_some() && frame.called_scope() == frame.func.scope;
     count(|c| &c.method_frames);
     if zero {
         count(|c| &c.method_zero_args);

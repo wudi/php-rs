@@ -45,8 +45,8 @@ fn retirement_reuses_the_shell_and_releases_every_php_owner() {
     frame.slots[0] = Zval::Obj(receiver.clone());
     frame.this = Some(receiver.clone());
     frame.closure = Some(receiver.clone());
-    frame.called_scope = Some(ce.id);
-    frame.args.push(Zval::Obj(receiver.clone()));
+    frame.set_called_scope(Some(ce.id));
+    frame.cold_mut().args.push(Zval::Obj(receiver.clone()));
     frame.cold_mut().path.base = super::super::PathBase::Value(Zval::Obj(receiver));
     frame.calls.push(Call::new(func.clone()));
     frame.calls.drop_last();
@@ -67,7 +67,7 @@ fn retirement_reuses_the_shell_and_releases_every_php_owner() {
     ));
     assert_eq!(vm.frames.as_ptr(), address);
     assert!(vm.frame().calls.is_empty());
-    assert!(vm.frame().args.is_empty());
+    assert!(vm.frame().args().is_none());
     assert!(vm.frame().slots.is_empty());
     assert!(vm.frame().this.is_none() && vm.frame().closure.is_none());
     assert!(matches!(
@@ -140,7 +140,7 @@ fn plain_retirement_releases_extras_and_resets_the_stack_tail() {
     let slots = crate::value_buffer::ValueBuffer::undef(3);
     assert!(slots.iter().all(Zval::is_undef));
     let mut frame = Frame::with_slots_and_scope(func, slots, None);
-    frame.args.push(Zval::Str(text.clone()));
+    frame.cold_mut().args.push(Zval::Str(text.clone()));
     vm.frames.push(frame);
     vm.pop_or_recycle_frame_used(0, 0);
     assert_eq!(text.rc_count(), 1);
@@ -161,8 +161,8 @@ fn empty_argument_views_and_closures_retain_owners_until_retirement() {
             frame.this = Some(object.clone());
             assert_eq!(object.refcount(), 3);
         } else {
-            frame.args = Arguments::from([Zval::Str(text.clone())]).slice(1..);
-            assert!(frame.args.is_empty());
+            frame.cold_mut().args = Arguments::from([Zval::Str(text.clone())]).slice(1..);
+            assert!(frame.args().unwrap().is_empty());
             assert_eq!(text.rc_count(), 2);
         }
         vm.frames.push(frame);
@@ -291,7 +291,18 @@ fn direct_positional_builtin_preserves_pending_calls_and_frame_checks() {
     args.push(Zval::Ref(ZRef::new(Zval::from("text"))));
     vm.dispatch_direct_positional_builtin(0, &op, strlen.clone(), args);
     assert!(matches!(vm.frames[0].slots[0], Zval::Long(4)));
-    assert!(!vm.args_pool.is_empty());
+    let store = vm.args_pool.last().unwrap().identity();
+    let cold = std::ptr::from_ref(&**vm.frame_pool.cold.last().unwrap());
+    for _ in 0..8 {
+        let mut args = ValueBuffer::with_capacity(1);
+        args.push(Zval::Ref(ZRef::new(Zval::from("again"))));
+        vm.dispatch_direct_positional_builtin(0, &op, strlen.clone(), args);
+        assert!(matches!(vm.frames[0].slots[0], Zval::Long(5)));
+        assert_eq!(vm.args_pool.last().unwrap().identity(), store);
+        let recycled = vm.frame_pool.cold.last().unwrap();
+        assert!(std::ptr::eq(&**recycled, cold));
+        assert!(!recycled.args.has_storage());
+    }
 
     vm.error_handler_call = true;
     vm.dispatch_direct_positional_builtin(0, &op, strlen, ValueBuffer::new());

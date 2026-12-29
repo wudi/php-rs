@@ -561,20 +561,24 @@ impl Vm<'_> {
             .position(Zval::is_undef)
             .map_or(invoker.entry, |i| i as u32);
         let line = self.frames.last().unwrap().line();
+        let mut cold = None;
+        if invoker.extra && !Call::extra_scalar(&slots, count) {
+            // Owning extras retire after the receiver, as in do_call.
+            self.frame_pool
+                .cold_mut(&mut cold)
+                .args
+                .push(slots.pop().unwrap());
+        }
         let build = || {
             let mut frame = Frame::new_borrowed(binding.func, slots, binding.scope);
             frame.ip = entry;
             frame.num_args = N as u32;
-            if invoker.extra {
-                if Call::extra_scalar(&frame.slots, count) {
-                    frame.flags |= fflags::EXTRA_SCALAR;
-                } else {
-                    // Owning extras retire after the receiver, as in do_call.
-                    frame.args.push(frame.slots.pop().unwrap());
-                }
+            if invoker.extra && cold.is_none() {
+                frame.flags |= fflags::EXTRA_SCALAR;
             }
+            frame.cold = cold;
             frame.this = binding.this.clone();
-            frame.called_scope = binding.called_scope;
+            frame.set_called_scope(binding.called_scope);
             frame.call_line = line;
             frame
         };

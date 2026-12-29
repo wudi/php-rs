@@ -576,7 +576,7 @@ fn called_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
         if let Some(c) = f.called_scope_entry() {
             return Some(c);
         }
-        if f.is_user() || f.scope.is_some() {
+        if f.is_user() || f.scope().is_some() {
             return None;
         }
     }

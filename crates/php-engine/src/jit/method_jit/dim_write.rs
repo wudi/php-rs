@@ -75,7 +75,7 @@ fn native_map(vm: &super::Vm<'_>, fi: usize, ip: usize) -> Option<super::ZObj> {
         || info.flags
             & (acc::STATIC | acc::CHANGED | acc::DEPRECATED | acc::PRIVATE_SET | acc::PROTECTED_SET)
             != 0
-        || (info.visibility() != acc::PUBLIC && frame.scope != Some(info.ce))
+        || (info.visibility() != acc::PUBLIC && frame.scope() != Some(info.ce))
         || info.has_hooks()
         || info.is_readonly()
         || info.is_virtual()

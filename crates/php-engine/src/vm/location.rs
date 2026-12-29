@@ -166,7 +166,7 @@ impl From<&Slot> for Slot {
 impl Slot {
     pub(crate) fn frame(vm: &mut Vm, frame: usize, index: usize) -> Self {
         Self::Frame {
-            identity: vm.frames[frame].args.identity_token(),
+            identity: vm.frame_cold_mut(frame).args.identity_token(),
             hint: frame,
             index,
         }
@@ -179,13 +179,13 @@ impl Slot {
         if vm
             .frames
             .get(*hint)
-            .is_some_and(|frame| identity.matches(&frame.args))
+            .is_some_and(|frame| frame.args().is_some_and(|args| identity.matches(args)))
         {
             return Some(*hint);
         }
         vm.frames
             .iter()
-            .position(|frame| identity.matches(&frame.args))
+            .position(|frame| frame.args().is_some_and(|args| identity.matches(args)))
     }
 
     pub(crate) fn object_identity(object: &ZObj) -> usize {

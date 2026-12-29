@@ -716,7 +716,8 @@ impl OpArrayJit {
 
     #[cold]
     fn refresh_inherited_entry(&self, vm: &Vm<'_>, frame: &crate::vm::Frame) -> bool {
-        let (Some(receiver), Some(scope), Some(oa)) = (&frame.this, frame.scope, frame.oa()) else {
+        let (Some(receiver), Some(scope), Some(oa)) = (&frame.this, frame.scope(), frame.oa())
+        else {
             return false;
         };
         let ce = receiver.ce();
@@ -989,7 +990,7 @@ impl OpArrayJit {
         {
             return None;
         }
-        if !self.check_or_bind_scope(vm.frames[fi].scope) {
+        if !self.check_or_bind_scope(vm.frames[fi].scope()) {
             return None;
         }
         let fast_entry = self.method_entry.get();
@@ -1072,7 +1073,7 @@ impl OpArrayJit {
                     vm,
                     frame.func.as_func_ref(),
                     oa_ref,
-                    frame.scope,
+                    frame.scope(),
                     frame.this.as_ref(),
                     can_inline_return_caller,
                 );
@@ -1446,7 +1447,7 @@ impl OpArrayJit {
             return None;
         }
         let oa: &OpArray = oa_ref;
-        if !self.check_or_bind_scope(vm.frames[fi].scope) {
+        if !self.check_or_bind_scope(vm.frames[fi].scope()) {
             return None;
         }
         let mut need_recompile = false;
@@ -1485,7 +1486,7 @@ impl OpArrayJit {
                     vm,
                     frame.func.as_func_ref(),
                     oa_ref,
-                    frame.scope,
+                    frame.scope(),
                     frame.this.as_ref(),
                     false,
                 );

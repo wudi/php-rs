@@ -37,7 +37,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
     for v in &f.slots {
         zval_key(graph, v, out);
     }
-    for v in &f.args {
+    for v in f.args().into_iter().flatten() {
         zval_key(graph, &v, out);
     }
     if let Some(t) = &f.this {

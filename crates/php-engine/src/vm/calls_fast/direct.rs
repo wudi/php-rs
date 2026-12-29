@@ -34,15 +34,18 @@ impl Vm<'_> {
         else {
             return false;
         };
-        let caller = &self.frames[fi];
-        let (Zval::Obj(obj), Some(receiver)) = (&caller.slots[index as usize], &caller.this) else {
-            return false;
-        };
         if send.op1 != fetch.result
-            || !caller.slots[tmp as usize].is_undef()
             || !self.can_enter_direct_call()
             || !self.can_omit_prefix_frame()
         {
+            return false;
+        }
+        let state = &mut **self;
+        let caller = &state.frames[fi];
+        let (Zval::Obj(obj), Some(receiver)) = (&caller.slots[index as usize], &caller.this) else {
+            return false;
+        };
+        if !caller.slots[tmp as usize].is_undef() {
             return false;
         }
         let data = obj.extra.borrow();
@@ -78,7 +81,7 @@ impl Vm<'_> {
             ),
             c.scope.as_ref().map(|ce| ce.id),
         );
-        frame.called_scope = c.called_scope.as_ref().map(|ce| ce.id).or(frame.scope);
+        frame.set_called_scope(c.called_scope.as_ref().map(|ce| ce.id).or(frame.scope()));
         frame.this = c.this.clone();
         frame.closure = Some(obj.clone());
         frame.ip = func.positional_entry(nargs as u32);
@@ -86,15 +89,16 @@ impl Vm<'_> {
         if fixed == nargs {
             frame.slots[fixed - 1] = Zval::Obj(receiver.clone());
         } else {
+            let args = &mut state.frame_pool.cold_mut(&mut frame.cold).args;
             for arg in &prefix[fixed..] {
                 let value = match arg.op1 {
                     Operand::Cv(i) => &caller.slots[i as usize],
                     Operand::Const(i) => &caller.oa().unwrap().literals[i as usize],
                     _ => unreachable!(),
                 };
-                frame.args.push(value.clone());
+                args.push(value.clone());
             }
-            frame.args.push(Zval::Obj(receiver.clone()));
+            args.push(Zval::Obj(receiver.clone()));
         }
         frame.num_args = nargs as u32;
         frame.flags |= fflags::DYNAMIC;

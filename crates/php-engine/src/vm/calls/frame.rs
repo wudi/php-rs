@@ -64,8 +64,31 @@ impl vm::FramePool {
         cold.get_or_insert_with(|| self.cold.pop().unwrap_or_default())
     }
 
+    /// The handler's argument store has already been detached. Most internal
+    /// calls can return the box unchanged and take the plain frame exit.
+    #[inline]
+    pub(super) fn recycle_builtin_storage(&mut self, frame: &mut Frame) {
+        if self.cold.len() < 32
+            && let Some(cold) = frame.cold.take_if(|c| {
+                matches!(c.path.base, vm::PathBase::None)
+                    && c.path.segs.is_empty()
+                    && c.sym.is_none()
+                    && c.sym_before_cvs == 0
+                    && c.generator.is_none()
+                    && c.iters.is_empty()
+                    && c.named_extra.is_none()
+                    && c.prev.is_none()
+                    && c.silence.is_empty()
+            })
+        {
+            debug_assert!(!cold.args.has_storage());
+            self.cold.push(cold);
+        }
+    }
+
     #[inline(never)]
     fn recycle_cold_frame(&mut self, mut cold: Box<vm::FrameCold>) {
+        debug_assert!(!cold.args.has_storage());
         if self.cold.len() < 32 && cold.prev.is_none() {
             cold.path = Default::default();
             cold.sym = None;
@@ -243,19 +266,20 @@ impl Vm<'_> {
         } else {
             call.func.prepared_entry(n as u32, &slots)
         };
+        let state: &mut vm::VmState = self;
         let configure = |f: &mut Frame| {
             f.ip = entry;
             if extra_scalar {
                 f.flags |= fflags::EXTRA_SCALAR;
             } else if let Some(extra) = extra_args {
-                f.args = extra;
+                state.frame_pool.cold_mut(&mut f.cold).args = extra;
             }
             f.num_args = n as u32;
             f.this = call.this;
             if implicit_this {
                 f.flags |= fflags::BORROWED_THIS;
             }
-            f.called_scope = called_scope.or(f.scope);
+            f.set_called_scope(called_scope.or(f.scope()));
             f.ret_op = op.result;
             f.call_line = op.line;
             if op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
@@ -269,7 +293,7 @@ impl Vm<'_> {
             }
         };
         let Some(closure) = call.closure else {
-            self.frames.push_with(|| {
+            state.frames.push_with(|| {
                 let mut f = Frame::for_call(call.func, slots, scope, anchored);
                 configure(&mut f);
                 f
@@ -319,7 +343,7 @@ impl Vm<'_> {
         };
         if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
         {
-            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
+            if retained_calls | frame.closure.is_some() {
                 // Keep the full drop glue in place for frames with payloads.
                 // truncate detaches the frame before releasing its owners.
                 frame.slots.clamp_frame_len(used);
@@ -334,17 +358,25 @@ impl Vm<'_> {
 
     #[inline(never)]
     fn recycle_frame_storage(&mut self, fi: usize, used: usize) {
-        if let Some(cold) = self.frames[fi].cold.take() {
-            self.frame_pool.recycle_cold_frame(cold);
+        let state: &mut vm::VmState = self;
+        let frame = &mut state.frames[fi];
+        // Cold control state retires first. Keep even an empty argument
+        // view with backing storage alive through slot and receiver drop.
+        let tail = frame.cold.take().and_then(|mut cold| {
+            let tail = cold
+                .args
+                .has_storage()
+                .then(|| (std::mem::take(&mut cold.args), frame.closure.take()));
+            state.frame_pool.recycle_cold_frame(cold);
+            tail
+        });
+        frame.slots.clamp_frame_len(used);
+        let slots = (!frame.slots.is_on_stack()).then(|| std::mem::take(&mut frame.slots));
+        state.frames.truncate(fi);
+        drop(tail);
+        if let Some(slots) = slots {
+            state.slot_pool.recycle(slots);
         }
-        self.frames[fi].slots.clamp_frame_len(used);
-        if self.frames[fi].slots.is_on_stack() {
-            self.frames.truncate(fi);
-            return;
-        }
-        let slots = std::mem::take(&mut self.frames[fi].slots);
-        self.frames.truncate(fi);
-        self.slot_pool.recycle(slots);
     }
 
     pub(super) fn can_return_constant(&self, fi: usize, ret: Operand, call: &Call) -> bool {

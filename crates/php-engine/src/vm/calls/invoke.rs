@@ -209,7 +209,7 @@ impl Vm<'_> {
         if oa.is_generator || frame.func.returns_ref() || frame.func.flags & acc::CTOR != 0 {
             return None;
         }
-        let entry = oa.jit().fast_method_entry(frame.scope)?;
+        let entry = oa.jit().fast_method_entry(frame.scope())?;
         let start = frame.ip as usize;
         // A slow opcode can pop the frame while native code is active.
         // A fixed callback already keeps the body alive across that exit.
@@ -559,7 +559,7 @@ impl Vm<'_> {
             let mut frame = Frame::with_slots_and_scope(func, slots, scope);
             frame.ip = entry;
             frame.num_args = n;
-            frame.called_scope = Some(o.ce().id);
+            frame.set_called_scope(Some(o.ce().id));
             frame.this = Some(o);
             frame.call_line = line;
             frame

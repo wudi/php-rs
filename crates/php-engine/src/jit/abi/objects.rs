@@ -24,7 +24,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_declared_prop(
     let oa = unsafe { &*oa };
     let frame = &vm.frames[fi];
     let op = &oa.ops[op_ip];
-    let scope_id = frame.scope;
+    let scope_id = frame.scope();
     let obj = match op.op1 {
         Operand::Unused => frame.this.as_ref(),
         Operand::Cv(cv) => match frame.slots.get(cv as usize) {
@@ -138,7 +138,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_prop_packed_write(
     let frame = &vm.frames[fi];
     let begin = &oa.ops[begin_ip];
     let prop_op = &oa.ops[begin_ip + 1];
-    let scope_id = frame.scope;
+    let scope_id = frame.scope();
     let obj = match begin.op1 {
         Operand::Unused => frame.this.as_ref(),
         Operand::Cv(cv) => match frame.slots.get(cv as usize) {
@@ -230,7 +230,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
     if !ce.statics_ready.get() {
         return std::ptr::null_mut();
     }
-    let scope = vm.frames[fi].scope;
+    let scope = vm.frames[fi].scope();
     let Some(info) = ce.props.get(pname) else {
         return std::ptr::null_mut();
     };

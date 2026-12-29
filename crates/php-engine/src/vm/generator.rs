@@ -135,7 +135,7 @@ fn computed_array_key(
         {
             return None;
         }
-        let scope = frame.scope;
+        let scope = frame.scope();
         let slot = oa.property_cache.get(fetch.ext, object.ce().id, scope)?;
         let Zval::Long(base) = object.props.borrow()[slot] else {
             return None;

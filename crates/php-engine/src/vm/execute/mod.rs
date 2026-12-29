@@ -373,7 +373,8 @@ impl Vm<'_> {
                     }
                     let frame = &mut state.frames[fi];
                     let property_this = frame.this.as_ref();
-                    let property_scope = frame.scope;
+                    let property_scope = frame.scope();
+                    let called_scope = frame.called_scope();
                     let slots: &mut [Zval] = &mut frame.slots;
                     'pure: loop {
                         let op = &ops[ip];
@@ -899,7 +900,7 @@ impl Vm<'_> {
                                         } else if recv.jmp != 0
                                             && let Some(value) = Self::cached_parameter_default(
                                                 &oa,
-                                                frame.scope,
+                                                property_scope,
                                                 recv,
                                             )
                                             && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
@@ -946,7 +947,7 @@ impl Vm<'_> {
                                     && state.exception.is_none()
                                     && let Some(next) = try_integer_property_update(
                                         &oa,
-                                        frame.scope,
+                                        property_scope,
                                         frame.this.as_ref(),
                                         slots,
                                         ip,
@@ -956,7 +957,7 @@ impl Vm<'_> {
                                 continue;
                             }
                             Opcode::AssignObj if op.jmp != 0 => {
-                                let scope_id = frame.scope;
+                                let scope_id = property_scope;
                                 let this_ref = frame.this.as_ref();
                                 // The receiver can only be $this or a local. Split
                                 // off OP_DATA so a temporary can move after all
@@ -1014,7 +1015,7 @@ impl Vm<'_> {
                                 }
                             }
                             Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
-                                let scope_id = frame.scope;
+                                let scope_id = property_scope;
                                 // Only $this and CV receivers have literal property sites.
                                 if let Some(o) = super::objects::property_receiver(
                                     frame.this.as_ref(),
@@ -1404,8 +1405,8 @@ impl Vm<'_> {
                                     && slot_is_safe_overwrite(&slots[dst as usize])
                                     && let Some(value) = Self::cached_class_constant(
                                         &oa,
-                                        frame.scope,
-                                        frame.called_scope,
+                                        property_scope,
+                                        called_scope,
                                         op,
                                     )
                                 {
@@ -2639,7 +2640,7 @@ impl Vm<'_> {
                         if let Some(o) = recv {
                             let ce = o.ce();
                             let cache_slot = op.ext & !crate::opcode::METHOD_NAME_LOWERCASE;
-                            let caller_scope = frame.scope;
+                            let caller_scope = frame.scope();
                             if !ce.has_internal_handlers
                                 && let Some(index) =
                                     oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)

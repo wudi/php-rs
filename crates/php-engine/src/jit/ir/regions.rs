@@ -207,7 +207,7 @@ impl Builder<'_, '_> {
                             None
                         };
                     let data = self.entry_guard(
-                        Kind::CursorData(iter, object, self.vm.frames[self.fi].scope),
+                        Kind::CursorData(iter, object, self.vm.frames[self.fi].scope()),
                         Type::Any,
                     );
                     let len = self.push(Kind::PackedLen(data), Type::Int, None);
@@ -383,7 +383,7 @@ impl Builder<'_, '_> {
             return None;
         }
         let obj = *self.slots.get(&Slot::BorrowedObject(cv))?;
-        let scope = self.vm.frames[self.fi].scope;
+        let scope = self.vm.frames[self.fi].scope();
         let slot = self.oa.property_cache.get(op.ext, ce, scope)?;
         let address = self.push(
             Kind::ObjectSlot(obj, slot.try_into().ok()?),

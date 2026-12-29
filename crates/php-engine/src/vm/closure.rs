@@ -340,7 +340,7 @@ impl Vm<'_> {
         let called_scope = fr
             .called_scope_entry()
             .or_else(|| this.as_ref().map(|o| o.ce().clone()));
-        let func = self.scoped_closure_func(f, fr.scope);
+        let func = self.scoped_closure_func(f, fr.scope());
         let statics = init(self, &func);
         self.allocate_closure(ClosureData {
             func,
@@ -579,14 +579,14 @@ impl Vm<'_> {
 
     pub(crate) fn setup_closure_frame(&mut self, f: &mut Frame, c: ZObj) {
         if let Extra::Closure(d) = &*c.extra.borrow() {
-            if f.scope.is_none() {
-                f.scope = d.scope.as_ref().map(|ce| ce.id);
+            if f.scope().is_none() {
+                f.set_scope(d.scope.as_ref().map(|ce| ce.id));
             }
             if f.this.is_none() {
                 f.this = d.this.clone();
             }
-            if f.called_scope.is_none() {
-                f.called_scope = d.called_scope.as_ref().map(|ce| ce.id);
+            if f.called_scope().is_none() {
+                f.set_called_scope(d.called_scope.as_ref().map(|ce| ce.id));
             }
         }
         f.closure = Some(c);

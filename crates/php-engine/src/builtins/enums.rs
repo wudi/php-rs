@@ -166,7 +166,7 @@ pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> 
 fn called_enum(vm: &Vm) -> Option<Rc<ClassEntry>> {
     vm.frames
         .last()
-        .and_then(|f| f.called_scope.or(f.func.scope).map(class_by_id))
+        .and_then(|f| f.called_scope().or(f.func.scope).map(class_by_id))
 }
 
 fn cases(vm: &mut Vm, _args: &mut CallArgs) -> Zval {

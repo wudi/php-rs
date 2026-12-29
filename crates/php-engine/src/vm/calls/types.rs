@@ -135,7 +135,7 @@ impl Vm<'_> {
         let frame = &self.frames[fi];
         let oa = frame.oa().unwrap();
         if op.jmp != 0
-            && let Some(value) = Self::cached_parameter_default(oa, frame.scope, op)
+            && let Some(value) = Self::cached_parameter_default(oa, frame.scope(), op)
         {
             return Some(value);
         }
@@ -192,18 +192,20 @@ impl Vm<'_> {
         }
         if op.code == Opcode::RecvVariadic && frame.named_extra().is_none() {
             let param = &frame.func.params[i];
+            let empty = crate::args::Arguments::new();
+            let args = frame.args().unwrap_or(&empty);
             // Exact positional values need no coercion snapshot. Copy their
             // handles straight into the array, retaining the frame arguments
             // for func_get_args and backtraces. A miss leaves every slot intact.
             if param.ty.as_ref().is_none_or(|ty| {
                 let cache = frame.oa().unwrap().param_ce_cache.get(i);
-                let count = frame.args.len();
+                let count = args.len();
                 !param.by_ref
-                    && frame.args.matching_prefix(count, |value| {
+                    && args.matching_prefix(count, |value| {
                         accepts_plain_value_cached(ty, value, cache)
                     }) == count
             }) {
-                let values = frame.args.to_packed_array();
+                let values = args.to_packed_array();
                 self.frames[fi].slots[i] = Zval::arr(values);
                 return;
             }
@@ -256,7 +258,10 @@ impl Vm<'_> {
             _ => {
                 // variadic: collect the remaining args. The frame keeps them
                 // too, like PHP's extra-arg slots (`func_get_args` reads them).
-                let extra = self.frames[fi].args.to_values();
+                let extra = self.frames[fi]
+                    .args()
+                    .map(|args| args.to_values())
+                    .unwrap_or_default();
                 // keep the names on the frame so backtraces still list them
                 let named = self.frames[fi].named_extra().cloned();
                 let mut arr = ZArray::with_capacity(extra.len());
@@ -273,7 +278,7 @@ impl Vm<'_> {
                             // PHP checks the frame slot in place. Argument
                             // inspection must see the coerced scalar too.
                             if checked.ty() != before {
-                                drop(self.frames[fi].args.replace(k, checked.clone()));
+                                drop(self.frames[fi].args().unwrap().replace(k, checked.clone()));
                             }
                             checked
                         }
