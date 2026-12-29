@@ -341,9 +341,8 @@ impl super::ArrayHandle {
         self.clone()
     }
 
-    /// A separating assignment preserves bucket offsets. Probe before
-    /// consuming the RHS, then use that position or reserve the new bucket
-    /// while copying. The producer can only copy or move a plain operand.
+    /// Probe before consuming the RHS, then replace or insert while copying.
+    /// The producer can only copy or move a plain operand.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -377,19 +376,28 @@ impl super::ArrayHandle {
             CopyPurpose::PreserveKeys
         };
         let value = produce();
-        let assign = |table: &mut ArrayBody| match probe {
-            Ok(pos) => {
-                table.note_val(&value);
-                Some(table.val_slot_mut_known(pos).replace_live(value))
-            }
-            Err(vacant) => {
-                table.insert_probed(key, value, vacant);
-                None
+        let generation = body.generation;
+        let assign = |table: &mut ArrayBody| {
+            // A compact copy has new bucket offsets and probe chains.
+            let probe = if table.generation == generation {
+                probe
+            } else {
+                table.probe_write(&key)
+            };
+            match probe {
+                Ok(pos) => {
+                    table.note_val(&value);
+                    Some(table.val_slot_mut_known(pos).replace_live(value))
+                }
+                Err(vacant) => {
+                    table.insert_probed(key, value, vacant);
+                    None
+                }
             }
         };
         let displaced = if Self::strong_count(self) > 1 {
             // Keep the source borrowed until its buckets and index have been
-            // duplicated. The copy can consume the original probe directly.
+            // duplicated. An unchanged layout can reuse the original probe.
             let mut old = None;
             let copy = self.copy_with(|| {
                 let mut copy = body.copy(Self::as_ptr(self), purpose);
@@ -465,7 +473,10 @@ impl super::ArrayHandle {
         {
             return false;
         }
-        if body.next_free == 1 && body.next_free_present && body.ip == 0 && !body.has_duplicate_keys
+        if body.next_free == 1
+            && body.next_free_present
+            && body.ip == 0
+            && !body.has_duplicate_keys()
         {
             drop(body);
             *self = Self::empty_next_free_1();
@@ -559,7 +570,7 @@ impl ZArray {
     scalar_queries! {
         len -> usize, is_empty -> bool, next_index -> i64,
         generation -> u32, foreach_epoch -> u32, foreach_offset -> i64,
-        iter_id -> u64, copy_src -> Option<usize>, shrink_gen -> u32,
+        copy_src -> Option<usize>, shrink_gen -> u32,
         shrink_to -> u32, splice_gen -> u32, is_packed -> bool,
         used -> usize, ip -> usize, is_list -> bool,
     }
@@ -614,8 +625,24 @@ impl ZArray {
     pub fn contains_key(&self, key: &Key) -> bool {
         self.body.borrow().contains_key(key)
     }
+
+    /// A by-reference foreach can keep its offset through later separations,
+    /// even when the last visited key has since been deleted.
+    #[inline]
+    pub fn iter_id(&self) -> u64 {
+        let body = self.body.borrow();
+        body.note_layout(ArrayBody::FOREACH_OFFSETS);
+        body.iter_id()
+    }
+
     pub fn find_pos(&self, key: &Key) -> Option<usize> {
-        self.body.borrow().find_pos(key)
+        let body = self.body.borrow();
+        let pos = body.find_pos(key)?;
+        // unset can carry this offset through make_mut to remove_at.
+        if body.len() != body.used() && !body.is_packed() {
+            body.note_layout(ArrayBody::EXPORTED_POSITION);
+        }
+        Some(pos)
     }
     pub fn find_str_pos(&self, key: &[u8]) -> Option<usize> {
         self.body.borrow().find_str_pos(key)
@@ -731,7 +758,7 @@ impl ZArray {
             // and ordinary lookup finds the one appended last.
             if body.find_pos(&key).is_some() {
                 body.convert_to_hash();
-                body.has_duplicate_keys = true;
+                body.note_layout(ArrayBody::DUPLICATE_KEYS);
                 body.hash_insert_new(key, value);
             } else {
                 body.set(key, value);
@@ -1016,33 +1043,42 @@ impl ZArray {
         {
             return None;
         }
-        let (pos, Some(slot), _) = body.find_zstr_entry(key)? else {
-            return None;
-        };
-        let limit = body.bucket_capacity();
-        let ArrayData::Hash(buckets, index) = &mut body.data else {
+        let ArrayData::Hash(buckets, _) = &body.data else {
             return None;
         };
         let end = buckets.len();
-        if pos + 1 == end || end >= limit || end == buckets.capacity() {
+        if end < 2 || end >= body.bucket_capacity() || end == buckets.capacity() {
             return None;
         }
-        let bucket = &mut buckets[pos];
-        let value = match &*bucket.val {
+        let (pos, Some(slot), bucket) = body.find_nonempty_zstr_entry(key)? else {
+            return None;
+        };
+        if pos + 1 == end {
+            return None;
+        }
+        let value = match bucket.val.indexed_value() {
             v @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null | Zval::Str(_)) => {
                 v.clone()
             }
             _ => return None,
         };
-        // Reinsert the caller's key owner even when the old key compared
-        // equal. Leave a hole at the old offset for by-reference cursors.
-        bucket.key = crate::array_storage::ArraySlot::new(Key::Int(0));
-        let val = std::mem::replace(&mut bucket.val, crate::array_storage::ArraySlot::hole());
-        buckets.push(super::Bucket {
-            key: crate::array_storage::ArraySlot::new(Key::Str(key.clone())),
-            val,
-        });
+        // Move the key owner too when the caller has the same string view.
+        // Interning and UTF-8 flags can differ even on the same allocation.
+        let stored = bucket.key.inline_string_key()?;
+        let same_view = ZStr::ptr_eq(stored, key)
+            && stored.is_interned() == key.is_interned()
+            && stored.is_valid_utf8() == key.is_valid_utf8();
+        let replacement = (!same_view).then(|| key.clone());
+        let ArrayData::Hash(buckets, index) = &mut body.data else {
+            unreachable!()
+        };
+        // Detach shared probe storage before moving either owner.
         index.relocate(slot, pos as u32, end as u32);
+        let mut moved = std::mem::replace(&mut buckets[pos], super::Bucket::hole());
+        if let Some(key) = replacement {
+            moved.key = ArraySlot::new(Key::Str(key));
+        }
+        buckets.push(moved);
         if body.ip as usize == pos {
             // Unsetting the current bucket advances past any following
             // holes. The appended bucket is also the old end position.
@@ -2484,6 +2520,39 @@ mod scalar_tests {
         ));
         assert_eq!((copy.ip(), copy.find_str_pos(b"first")), (2, Some(4)));
         assert_eq!(table.ip(), 0);
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn reinsert_preserves_the_callers_view_and_rejects_full_storage() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::new_valid_utf8(b"shared key".to_vec());
+        let view = ZStr::interned(key.rc());
+        let mut table = ZArray::from_unique_str_keys(4, []);
+        assert!(!table.has_bucket_allocation());
+        table.set(Key::Str(key.clone()), Zval::Str(key.clone()));
+        assert!(table.has_bucket_allocation());
+        table.set(Key::Int(7), Zval::Null);
+        table.set(Key::from("tail"), Zval::Bool(true));
+        assert!(table.try_reinsert_zstr(&"missing".into()).is_none());
+        let count = key.rc_count();
+        let value = table.try_reinsert_zstr(&view);
+        assert!(matches!(&value, Some(Zval::Str(s)) if ZStr::ptr_eq(s, &key)));
+        assert_eq!(key.rc_count(), count + 1);
+        drop(value);
+        assert_eq!(key.rc_count(), count);
+        assert_eq!(table.find_zstr_pos(&key), Some(3));
+        assert_eq!(
+            table.query_entry_at(3, |k, _| matches!(k, Key::Str(s)
+                if s.is_interned() && !s.is_valid_utf8())),
+            Some(true)
+        );
+        assert!(table.try_reinsert_zstr(&"tail".into()).is_none());
+        assert_eq!(table.find_str_pos(b"tail"), Some(2));
+        assert_eq!((table.ip(), table.used(), table.len()), (1, 4, 3));
     }
 
     #[test]

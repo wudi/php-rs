@@ -900,6 +900,19 @@ fn retain_inline_bucket(bucket: &crate::array::Bucket) {
     std::mem::forget(key);
 }
 
+/// A compacting copy of an unpromoted scalar table retains only its keys.
+#[inline(always)]
+pub(crate) fn clone_scalar_bucket(bucket: crate::array::ScalarBucket<'_>) -> crate::array::Bucket {
+    let bucket = bucket.get();
+    debug_assert!(inert_slot(&bucket.val));
+    if let Some(key) = bucket.key.counted_string_key() {
+        key.retain();
+    }
+    // SAFETY: the scalar table invariant excludes shared versions and
+    // owning values. The only possible owner just acquired its count.
+    unsafe { ptr::read(bucket) }
+}
+
 /// Copy a complete slot after obtaining the same owner as `Zval::clone`.
 /// This keeps scalar tags and payloads together when filling a property table.
 #[inline(always)]
