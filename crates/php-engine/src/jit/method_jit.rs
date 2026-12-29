@@ -973,6 +973,13 @@ fn emit_method_code(
                 ip += 1;
             }
 
+            Opcode::IssetIsEmptyCv | Opcode::IssetIsEmptyThis => {
+                ip = scalar_ops.isset(&mut a, &mut slow_sites, ip);
+            }
+            Opcode::JmpNull => {
+                scalar_ops.nullsafe(&mut a, &mut slow_sites, ip);
+                ip += 1;
+            }
             Opcode::TypeCheck => {
                 ip = scalar_ops.type_check(&mut a, &mut slow_sites, ip);
             }
@@ -1266,6 +1273,7 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
             | Opcode::JmpZEx
             | Opcode::JmpNzEx
             | Opcode::JmpSet
+            | Opcode::JmpNull
             | Opcode::Coalesce
             | Opcode::FeResetR
             | Opcode::FeResetRw

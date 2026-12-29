@@ -2,14 +2,15 @@
 
 use super::{
     ARG0, ARG1, ARG2, Assembler, CALL_TMP, ClassId, Cond, FuncRef, InMask, Label, MJ_SCR0, MJ_SCR1,
-    MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_VM, Opcode, Operand, OutsideMask, PinnedTables, RET0,
-    RET1, ReturnOperand, ScalarOps, SlowSite, Vm, Zval, ZvalAbi, bind_fused_interior,
-    emit_called_class, emit_drop_slot_already_guarded, emit_guard_safe_overwrite_or_str,
-    emit_guard_scalar_slot, emit_guard_static_return, emit_guard_typed_operand,
-    emit_inline_return_operand, emit_load_operand_tag, emit_operand_ptr, emit_read_owned_value,
-    emit_store_bool_const, emit_store_undef, emit_subtype_check, fetch_class, is_readable_op,
-    jit_instanceof_ce, jit_instanceof_dynamic, jit_type_check_slow, load_out_ret, make_slow, mask,
-    plain_tag_mask, resolve_single_type_class_id, returns, typecheck_fast_tag_mask,
+    MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_THIS, MJ_VM, Opcode, Operand, OutsideMask,
+    PinnedTables, RET0, RET1, ReturnOperand, ScalarOps, SlowSite, Vm, Zval, ZvalAbi,
+    bind_fused_interior, emit_called_class, emit_drop_slot_already_guarded,
+    emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot, emit_guard_static_return,
+    emit_guard_typed_operand, emit_inline_return_operand, emit_load_operand_tag, emit_operand_ptr,
+    emit_read_owned_value, emit_store_bool_const, emit_store_undef, emit_subtype_check,
+    fetch_class, is_readable_op, jit_instanceof_ce, jit_instanceof_dynamic, jit_type_check_slow,
+    load_out_ret, make_slow, mask, plain_tag_mask, resolve_single_type_class_id, returns,
+    typecheck_fast_tag_mask,
 };
 use crate::jit::abi;
 
@@ -61,6 +62,55 @@ impl ScalarOps<'_> {
             bind_fused_interior(a, self.mode, slow_sites, self.labels, ip + 1..ip + 2);
         }
         ip + 1 + usize::from(fused)
+    }
+
+    /// Both predicates borrow their operand. An undefined local is silent
+    /// here, while references still need the VM's dereferencing read.
+    pub(super) fn isset(
+        &self,
+        a: &mut Assembler,
+        slow_sites: &mut Vec<SlowSite>,
+        ip: usize,
+    ) -> usize {
+        let abi = ZvalAbi::get();
+        let op = &self.oa.ops[ip];
+        let Operand::Tmp(dst) = op.result else {
+            self.slow(a, ip);
+            return ip + 1;
+        };
+        let slow = make_slow(a, slow_sites, ip, ip + 1);
+        let fused = self.fuses_type_branch(ip) && !self.targets[ip + 1];
+        if !fused {
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
+        }
+        let empty = op.ext & crate::compile::expr::ISEMPTY != 0;
+        let present = a.label();
+        let absent = a.label();
+        if op.code == Opcode::IssetIsEmptyThis {
+            a.cbz(MJ_THIS, absent);
+        } else if let Operand::Cv(src) = op.op1 {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+            if empty {
+                a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+                a.b_cond(Cond::Eq, absent);
+                super::scalar::emit_loaded_truth_branch(a, abi, src, None, present, absent, slow);
+            } else {
+                a.cmp_w_imm(MJ_SCR0, abi.tag_ref.into());
+                a.b_cond(Cond::Eq, slow);
+                let missing = (1 << abi.tag_null) | (1 << abi.tag_undef);
+                a.branch_tag(MJ_SCR0, missing, MJ_SCR1, InMask(absent));
+            }
+        } else {
+            a.b(slow);
+        }
+        self.finish_type_test(
+            a,
+            slow_sites,
+            ip,
+            dst,
+            [(present, !empty), (absent, empty)],
+            fused,
+        )
     }
 
     pub(super) fn type_check(

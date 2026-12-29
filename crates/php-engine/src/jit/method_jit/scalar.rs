@@ -229,12 +229,13 @@ pub(super) fn emit_truth_branch(
             return;
         }
     };
-    emit_slot_truth_branch(a, abi, slot, drop_tmp, lbl_true, lbl_false, slow);
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+    emit_loaded_truth_branch(a, abi, slot, drop_tmp, lbl_true, lbl_false, slow);
 }
 
-/// A borrowed test leaves the slot intact on both edges. A consuming test
+/// MJ_SCR0 holds the slot tag. A borrowed test leaves the slot intact. A consuming test
 /// releases the temporary once its truth value is known.
-pub(super) fn emit_slot_truth_branch(
+pub(super) fn emit_loaded_truth_branch(
     a: &mut Assembler,
     abi: &ZvalAbi,
     slot_idx: u32,
@@ -243,8 +244,6 @@ pub(super) fn emit_slot_truth_branch(
     lbl_false: Label,
     slow: Label,
 ) {
-    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot_idx, MJ_SCR3);
-
     let lbl_not_bool = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
     a.b_cond(Cond::Ne, lbl_not_bool);

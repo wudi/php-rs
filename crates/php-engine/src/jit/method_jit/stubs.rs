@@ -7,7 +7,7 @@ use super::{
     FE_ITER_STRIDE, FRAME_RAW_END, InMask, OFF_CALL_TARGET, OFF_CALLEE_ENTRY, OFF_CALLEE_THIS,
     OFF_FE_ITERS, OFF_SAVED_SP, emit_store_undef,
 };
-use crate::class::cflags;
+use crate::class::ClassEntryData;
 use crate::jit::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_arr_is_nonempty,
     jit_assign_ref_slot, jit_fe_free_inline, jit_prepare_method_call, jit_reset_frameless_slots,
@@ -676,12 +676,13 @@ fn emit_non_bool_truth_branch(
         a.cmp_imm(MJ_SCR2, 1);
         a.b_cond(Cond::Eq, slow);
     }
-    // User classes never have custom `(bool)` cast handlers and are always truthy.
+    // A user subclass can inherit a boolean cast. Match pure_truthy by
+    // testing the handler flag relative to the probed class ID.
+    let data = abi.ce_rc_id_off - std::mem::offset_of!(ClassEntryData, id) as u32;
+    let handlers = data + std::mem::offset_of!(ClassEntryData, has_internal_handlers) as u32;
     a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
-    a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_flags_off);
-    a.mov_imm64(MJ_SCR3, cflags::INTERNAL as u64);
-    a.tst_w(MJ_SCR2, MJ_SCR3);
-    a.b_cond(Cond::Ne, slow);
+    a.ldrb(MJ_SCR2, MJ_SCR2, handlers);
+    a.cbnz_w(MJ_SCR2, slow);
     if let Some(lbl_stub_drop) = drop_tmp {
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
         a.bl(lbl_stub_drop);

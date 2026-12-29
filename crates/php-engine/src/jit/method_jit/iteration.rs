@@ -159,6 +159,7 @@ impl Iteration<'_, '_> {
                 next: op_labels[next],
             }
             .emit_receiver_fetch(a, iter, dst, op_labels[op.jmp as usize], slow);
+            return None;
         }
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);

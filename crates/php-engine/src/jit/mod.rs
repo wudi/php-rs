@@ -659,33 +659,37 @@ impl OpArrayJit {
     /// bridge and child materialization save a resume IP in the caller.
     /// An unchanged IP suggests a native run, but is only a heuristic:
     /// the republished entry still checks every guard on the next call.
+    #[inline(always)]
     fn observe_framed_return(&self, vm: &Vm<'_>, fi: usize, start_ip: usize) {
-        let frame = &vm.frames[fi];
-        if start_ip > frame.func.num_params() {
-            return;
-        }
         let remaining = self.frameless_pause.get();
-        if frame.ip as usize != start_ip {
-            // Count a bridged call against two native returns. A periodic
-            // miss should not erase all progress in a mostly native loop.
-            // Preserve longer delays from unsuccessful probes.
-            self.frameless_pause.set(
-                remaining
-                    .saturating_add(2)
-                    .min(method_hot_threshold(vm))
-                    .max(remaining),
-            );
+        if remaining == 0 {
             return;
         }
-        if remaining == 1 {
-            // Eager compilation can precede the first concrete receiver.
-            // A native framed run may have succeeded precisely because its
-            // property guards were compiled with the subclass layout.
-            if !self.refresh_inherited_entry(vm, frame) {
-                self.retry_frameless();
+        let frame = &vm.frames[fi];
+        if frame.ip as usize != start_ip {
+            // A bridged call costs two native returns. At or above the
+            // initial delay it cannot change the countdown, so avoid even
+            // chasing the function's parameter metadata on that path.
+            let limit = method_hot_threshold(vm);
+            if remaining < limit && (start_ip == 0 || start_ip <= frame.func.num_params()) {
+                self.frameless_pause.set((remaining + 2).min(limit));
             }
-        } else {
-            self.frameless_pause.set(remaining - 1);
+        } else if start_ip == 0 || start_ip <= frame.func.num_params() {
+            if remaining == 1 {
+                self.resume_frameless(vm, frame);
+            } else {
+                self.frameless_pause.set(remaining - 1);
+            }
+        }
+    }
+
+    #[cold]
+    fn resume_frameless(&self, vm: &Vm<'_>, frame: &crate::vm::Frame) {
+        // Eager compilation can precede the first concrete receiver.
+        // A native framed run may have succeeded precisely because its
+        // property guards were compiled with the subclass layout.
+        if !self.refresh_inherited_entry(vm, frame) {
+            self.retry_frameless();
         }
     }
 
@@ -1154,9 +1158,7 @@ impl OpArrayJit {
                 );
                 TEST_FRAMED_TAILS.set(TEST_FRAMED_TAILS.get() + 1);
             }
-            if self.frameless_pause.get() != 0 {
-                self.observe_framed_return(vm, fi, start_ip);
-            }
+            self.observe_framed_return(vm, fi, start_ip);
             Some(MethodRunOutcome::Returned(out_ret))
         } else if exit.next_ip_or_status == abi::METHOD_EXIT_FRAME_DONE {
             Some(MethodRunOutcome::FrameDone)
@@ -4203,6 +4205,34 @@ mod tests {
             panic!("missing native entry");
         };
         assert_eq!(f.meta.exit_score.get(), 0);
+    }
+
+    #[test]
+    fn paused_returns_only_adjust_the_delay_for_full_calls() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        let func = vm.find_function(b"strlen").unwrap();
+        let resumed = func.num_params() + 1;
+        let fi = vm.frames.len();
+        vm.frames.push(crate::vm::Frame::new(func, None));
+        let jit = super::OpArrayJit::for_ops(&[]);
+        let limit = super::method_hot_threshold(&vm);
+        for remaining in [0, 2, limit - 1, limit, u16::MAX] {
+            jit.frameless_pause.set(remaining);
+            vm.frames[fi].ip = resumed as u32;
+            jit.observe_framed_return(&vm, fi, resumed);
+            assert_eq!(jit.frameless_pause.get(), remaining);
+            jit.observe_framed_return(&vm, fi, 0);
+            let bridged = if remaining == 0 {
+                0
+            } else {
+                remaining.saturating_add(2).min(limit).max(remaining)
+            };
+            assert_eq!(jit.frameless_pause.get(), bridged);
+            vm.frames[fi].ip = 0;
+            jit.observe_framed_return(&vm, fi, 0);
+            assert_eq!(jit.frameless_pause.get(), bridged.saturating_sub(1));
+        }
     }
 
     #[test]

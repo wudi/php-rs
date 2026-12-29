@@ -2,8 +2,8 @@
 //! The cursor is committed only after both the bucket and key are valid.
 
 use super::{
-    ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3,
-    MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, OFF_ARGV, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP,
+    ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2,
+    MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP,
     Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_quiet_release,
     emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
 };
@@ -38,54 +38,42 @@ impl Pair {
     }
 }
 
-// Keep the cursor's native tuple intact. The emitter reads its fields by
-// offset and installs the value before committing the key assignment.
-type Entry = (Zval, Zval);
-
 #[repr(usize)]
 enum Step {
     Fetched = 0,
     End = 1,
     Retry = 2,
+    Assign = 3,
 }
 
-/// A framed array or SPL cursor owns its storage. Only borrow it for one
-/// callback-free step, so mutations between iterations remain visible.
-/// Only Fetched transfers an entry. Retry never advances the cursor.
-extern "C" fn next_pair(
-    vm: &mut Vm<'_>,
-    iter: u32,
-    out: &mut std::mem::MaybeUninit<Entry>,
-) -> Step {
+/// Keep the cursor in the executing frame across calls and side exits.
+/// A successful step installs the receiver directly, then either binds the
+/// key or hands its owner to ASSIGN. Retry leaves all three slots untouched.
+extern "C" fn next_pair(vm: &mut Vm<'_>, iter: u32, dst: u32, cv: u32, tmp: u32) -> Step {
+    use crate::jit::abi::{overwrite_scalar_slot, release_guarded_slot};
+    use crate::vm::execute::{can_release_slot, slot_is_safe_overwrite};
     use crate::vm::iter::FeIter;
 
-    // The executing frame is the top frame. A bridge that leaves a child
-    // installed exits native dispatch before reaching another fetch.
-    let Some((id, cursor)) = vm
-        .frames
-        .last_mut()
-        .and_then(|frame| frame.cold.as_deref_mut())
-        .and_then(|c| c.iters.last_mut())
-    else {
+    let Some(frame) = vm.frames.last_mut() else {
         return Step::Retry;
     };
-    if *id != iter {
+    let Some((id, cursor)) = frame.cold.as_deref_mut().and_then(|c| c.iters.last_mut()) else {
+        return Step::Retry;
+    };
+    let slots = &mut *frame.slots;
+    if *id != iter || !slots[tmp as usize].is_undef() || !can_release_slot(&slots[dst as usize]) {
         return Step::Retry;
     }
-    match cursor {
+    // Neither cursor can run PHP. Keep the live SPL cursor, including its
+    // first-fetch flag, under the same borrow as the bucket lookup.
+    let (key, value) = match cursor {
         FeIter::SplArr {
             obj,
             first,
             by_ref: false,
             ..
         } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
-            Some(Some(entry)) => {
-                let (_, value) = out.write(entry);
-                // Only SPL returns reference wrappers.
-                if value.is_ref() {
-                    unwrap_spl_reference(value);
-                }
-            }
+            Some(Some((key, value))) => (key, value.unref()),
             Some(None) => return Step::End,
             None => return Step::Retry,
         },
@@ -94,19 +82,27 @@ extern "C" fn next_pair(
                 return Step::End;
             };
             *pos = next;
-            out.write((key, value));
+            (key, value)
         }
         _ => return Step::Retry,
-    }
+    };
     #[cfg(test)]
     OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
-    Step::Fetched
-}
 
-// Keep the reference borrow and release off the ordinary object path.
-#[cold]
-fn unwrap_spl_reference(value: &mut Zval) {
-    *value = std::mem::take(value).unref();
+    // The bucket has already retained the new owner, even if both handles
+    // denote the same receiver. The old object is shared and buffered.
+    match (&mut slots[dst as usize], value) {
+        (Zval::Obj(old), Zval::Obj(new)) => std::mem::replace(old, new).drop_borrow(),
+        (old, new) => release_guarded_slot(std::mem::replace(old, new)),
+    }
+    let key_dst = &mut slots[cv as usize];
+    if slot_is_safe_overwrite(key_dst) {
+        overwrite_scalar_slot(key_dst, key);
+        Step::Fetched
+    } else {
+        slots[tmp as usize] = key;
+        Step::Assign
+    }
 }
 
 #[cfg(test)]
@@ -115,9 +111,8 @@ thread_local! {
 }
 
 impl Pair {
-    /// In loops calling a method on the fetched value, the previous receiver
-    /// is usually still owned by the collection. Release that buffered owner
-    /// in registers. The cursor helper cannot run PHP or remove an owner.
+    /// The next call checks the live request state on both the direct edge
+    /// and the edge through an ordinary key assignment.
     pub(super) fn emit_receiver_fetch(
         self,
         a: &mut Assembler,
@@ -126,58 +121,17 @@ impl Pair {
         end: Label,
         slow: Label,
     ) {
-        let abi = ZvalAbi::get();
-        let ordinary = a.label();
-        a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-        a.uxtb(MJ_SCR0, MJ_SCR0);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
-        a.b_cond(Cond::Ne, ordinary);
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, self.tmp, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
-        a.b_cond(Cond::Ne, slow);
-        a.ldr_w(MJ_SCR0, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-        a.cbz_w(MJ_SCR0, slow);
-        a.ldr(MJ_SCR0, MJ_SCR1, 0);
-        a.cmp_imm(MJ_SCR0, 1);
-        a.b_cond(Cond::Ls, slow);
-
-        // No outgoing argument packet is live at a framed FE_FETCH_R.
-        const _: () = {
-            assert!(size_of::<Entry>() <= 40);
-            assert!(align_of::<Entry>() <= 8 && OFF_ARGV.is_multiple_of(8));
-        };
-        const KEY: i32 = OFF_ARGV as i32 + std::mem::offset_of!(Entry, 0) as i32;
-        const VALUE: i32 = OFF_ARGV as i32 + std::mem::offset_of!(Entry, 1) as i32;
-        let no_entry = a.label();
         a.mov(ARG0, MJ_VM);
         a.mov_imm64(ARG1, iter as u64);
-        a.add_imm(ARG2, SP, OFF_ARGV as u16);
+        a.mov_imm64(ARG2, dst as u64);
+        a.mov_imm64(ARG3, self.cv as u64);
+        a.mov_imm64(ARG4, self.tmp as u64);
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
-        a.cmp_imm(RET0, Step::End as u16);
-        a.b_cond(Cond::Hs, no_entry);
-
-        // Reload the count because the fetched value may be the same object.
-        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-        a.ldr(MJ_SCR3, MJ_SCR1, 0);
-        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
-        a.str(MJ_SCR3, MJ_SCR1, 0);
-        a.ldp(MJ_SCR1, MJ_SCR2, SP, VALUE);
-        a.stp_slot(MJ_SCR1, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
-        a.ldp(RET1, MJ_SCR5, SP, KEY);
-        let assign = a.label();
-        emit_quiet_release::<true>(a, abi, MJ_SLOTS, self.cv, assign);
-        a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.cv, MJ_SCR3);
-        // Reuse the next call's live request guard after both writes.
-        // A key assignment that enters PHP must also run that guard.
-        a.b(self.next);
-        a.bind(assign);
-        a.stp_slot(RET1, MJ_SCR5, MJ_SLOTS, self.tmp, MJ_SCR3);
+        a.cbz(RET0, self.next);
+        a.cmp_imm(RET0, Step::Retry as u16);
+        a.b_cond(Cond::Lo, end);
+        a.b_cond(Cond::Eq, slow);
         a.b(self.assign);
-        a.bind(no_entry);
-        // The comparison above also distinguishes exhaustion from retry.
-        a.b_cond(Cond::Eq, end);
-        a.b(slow);
-        a.bind(ordinary);
     }
 }
 
@@ -430,7 +384,7 @@ mod tests {
     use crate::zval::{ZRef, Zval};
 
     #[test]
-    fn a_cursor_miss_preserves_position_and_a_leaf_miss_commits_once() {
+    fn a_cursor_miss_preserves_position_and_a_key_alias_commits_once() {
         use crate::array::ZArray;
         use crate::vm::{Frame, iter::FeIter};
         let _request = crate::RequestGuard::begin();
@@ -443,15 +397,19 @@ mod tests {
             .cold_mut()
             .iters
             .push((7, FeIter::Arr { arr, pos: 0 }));
+        frame.slots.resize_undef(3);
+        frame.slots[0] = Zval::Ref(ZRef::new(Zval::Null));
         vm.frames.push(frame);
-        vm.error_handler_call = true;
-        let mut out = std::mem::MaybeUninit::uninit();
-        assert!(matches!(next_pair(&mut vm, 8, &mut out), Step::Retry));
-        assert!(matches!(next_pair(&mut vm, 7, &mut out), Step::Fetched));
-        // SAFETY: Fetched transfers one initialized key and value to the caller.
-        let pair = unsafe { out.assume_init_read() };
-        assert!(matches!(pair, (Zval::Long(0), Zval::Long(42))));
-        assert!(matches!(next_pair(&mut vm, 7, &mut out), Step::End));
+        assert!(matches!(next_pair(&mut vm, 8, 0, 1, 2), Step::Retry));
+        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::Retry));
+        vm.frames[0].slots.swap(0, 1);
+        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::Assign));
+        assert!(matches!(
+            &*vm.frames[0].slots,
+            [Zval::Long(42), Zval::Ref(_), Zval::Long(0)]
+        ));
+        vm.frames[0].slots[2] = Zval::Undef;
+        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::End));
     }
 
     #[test]

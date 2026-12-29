@@ -1,10 +1,10 @@
 //! Control flow, short-circuit tests and forwarding value branches.
 
 use super::{
-    Assembler, Cond, MJ_SCR0, MJ_SCR3, MJ_SLOTS, MJ_TIMEOUT, Opcode, Operand, RET0, RET1,
+    Assembler, Cond, MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SLOTS, MJ_TIMEOUT, Opcode, Operand, RET0, RET1,
     ScalarOps, SlowSite, ZvalAbi, emit_drop_slot_already_guarded, emit_guard_scalar_slot,
     emit_read_owned_value, emit_store_bool_const, emit_store_undef, emit_truth_branch,
-    is_readable_op, make_slow, scalar::emit_slot_truth_branch,
+    is_readable_op, make_slow, scalar::emit_loaded_truth_branch,
 };
 
 impl ScalarOps<'_> {
@@ -152,6 +152,63 @@ impl ScalarOps<'_> {
         }
     }
 
+    /// A non-null receiver stays live for the following access. Only the
+    /// short-circuit edge consumes a temporary and writes the chain result.
+    pub(super) fn nullsafe(&self, a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, ip: usize) {
+        use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
+        let op = &self.oa.ops[ip];
+        // An implicit receiver always continues to the access itself.
+        if op.op1.is_unused() {
+            return;
+        }
+        let target = op.jmp as usize;
+        let (Operand::Cv(src) | Operand::Tmp(src), Operand::Tmp(dst)) = (op.op1, op.result) else {
+            self.slow(a, ip);
+            return;
+        };
+        if target <= ip || target >= self.labels.len() {
+            self.slow(a, ip);
+            return;
+        }
+        let abi = ZvalAbi::get();
+        let slow = make_slow(a, slow_sites, ip, ip + 1);
+        let null = a.label();
+        let live = a.label();
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_null.into());
+        a.b_cond(Cond::Eq, null);
+        if op.ext != SC_EXPR || matches!(op.op1, Operand::Tmp(_)) {
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+            a.b_cond(Cond::Eq, null);
+        }
+        // The VM's temporary receiver read can register a GC root. Leave
+        // that first release, undefined-variable warnings and refs to it.
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
+        a.b_cond(Cond::Ne, slow);
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
+        a.ldr_w(MJ_SCR0, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+        a.cbnz_w(MJ_SCR0, live);
+        a.b(slow);
+        a.bind(null);
+        // Null and Undef have no owner. With a reused TMP the result
+        // store below also consumes the old value.
+        if src != dst {
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
+            if matches!(op.op1, Operand::Tmp(_)) {
+                emit_store_undef(a, abi, MJ_SLOTS, src);
+            }
+        }
+        let words = match op.ext & 3 {
+            SC_ISSET => abi.raw_bool_false,
+            SC_EMPTY => abi.raw_bool_true,
+            _ => abi.raw_null,
+        };
+        a.slot_addr(MJ_SCR3, MJ_SLOTS, dst);
+        a.store_constant_pair(MJ_SCR3, 0, words);
+        a.b(self.labels[target]);
+        a.bind(live);
+    }
+
     pub(super) fn forward(&self, a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, ip: usize) {
         let abi = ZvalAbi::get();
         let op = &self.oa.ops[ip];
@@ -167,7 +224,8 @@ impl ScalarOps<'_> {
             if op.code == Opcode::JmpSet {
                 // Unlike ??, ?: must warn on an undefined local.
                 let taken = a.label();
-                emit_slot_truth_branch(a, abi, src, None, taken, fallback, slow);
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                emit_loaded_truth_branch(a, abi, src, None, taken, fallback, slow);
                 a.bind(taken);
             } else {
                 a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
@@ -194,6 +252,65 @@ impl ScalarOps<'_> {
             }
         } else {
             self.slow(a, ip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::jit::FramelessState;
+
+    #[test]
+    fn silent_local_tests_and_nullsafe_chains_stay_frameless() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Field { function __construct(public $value) {} }
+                function check($x) {
+                    if (isset($missing)) return 9;
+                    if (!isset($x)) return 0;
+                    if (empty($x)) return 1;
+                    return 2;
+                }
+                function missing() { return empty($missing); }
+                function readField($x) { return $x?->value; }
+                function skipped($x) { return $x?->value?->read(throw new Exception); }
+                function present($x) { return isset($x?->value); }
+                function blank($x) { return empty($x?->value); }
+                $obj = new Field(4);
+                $sum = 0;
+                for ($i = 0; $i < 120; ++$i) {
+                    $sum += check(null) + check('0') + check('x');
+                    $sum += readField($obj) + (readField(null) ?? 0);
+                    $a = missing();
+                    $b = skipped(null);
+                    $c = present(null);
+                    $d = blank(null);
+                }
+                echo $sum, ':', (int)$a, (int)is_null($b), (int)$c, (int)$d;
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"840:1101");
+        for name in [
+            "check",
+            "missing",
+            "readfield",
+            "skipped",
+            "present",
+            "blank",
+        ] {
+            let jit = vm.functions[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let FramelessState::Compiled(f) = &*state else {
+                panic!("{name}")
+            };
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
         }
     }
 }
