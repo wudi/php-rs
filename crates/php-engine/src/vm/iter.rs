@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::generator::GenState;
 use crate::array::Key;
-use crate::object::{IterHandle, ZObj};
+use crate::object::{Extra, IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -225,6 +225,55 @@ impl Vm<'_> {
         self.set_iter_with(fi, slot, || it);
     }
 
+    /// Direct generators and those returned by IteratorAggregate rewind
+    /// identically. End the borrow before raising errors or running PHP.
+    fn reset_generator(&mut self, fi: usize, op: &Op, slot: u32, obj: ZObj) {
+        let (state, advanced, bad_ref) = {
+            let Extra::Generator(g) = &*obj.extra.borrow() else {
+                unreachable!()
+            };
+            (
+                g.state,
+                g.advanced,
+                op.code == Opcode::FeResetRw && !g.func.as_ref().is_some_and(|f| f.returns_ref()),
+            )
+        };
+        if bad_ref {
+            self.throw_error(
+                "Exception",
+                "You can only iterate a generator by-reference if it declared that it yields by-reference",
+            );
+            return;
+        }
+        if state == GenState::Finished {
+            self.throw_error("Exception", "Cannot traverse an already closed generator");
+            return;
+        }
+        // generator_get_iterator allocates before rewind can resume PHP.
+        let h = IterHandle::take();
+        if state == GenState::Created {
+            self.gen_resume(&obj, None, None);
+            if self.exception.is_some() {
+                return;
+            }
+            if Self::gen_state(&obj) == GenState::Finished {
+                self.frames[fi].ip = op.jmp;
+                return;
+            }
+        } else if advanced {
+            self.throw_error(
+                "Exception",
+                "Cannot rewind a generator that was already run",
+            );
+            return;
+        }
+        self.set_iter_with(fi, slot, || FeIter::Gen {
+            obj,
+            first: true,
+            h,
+        });
+    }
+
     pub(crate) fn op_fe_reset(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(slot) = op.result else {
             return;
@@ -345,50 +394,7 @@ impl Vm<'_> {
                     return;
                 }
                 if native && Self::is_generator(&o) {
-                    // generator_get_iterator: by-ref iteration needs the
-                    // generator function itself to yield by reference
-                    if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
-                        self.throw_error(
-                            "Exception",
-                            "You can only iterate a generator by-reference if it declared that it yields by-reference",
-                        );
-                        return;
-                    }
-                    // rewind is legal while the generator is still at its first
-                    // yield; `advanced` is set only by next/send/throw
-                    if Self::gen_state(&o) == GenState::Finished {
-                        self.throw_error(
-                            "Exception",
-                            "Cannot traverse an already closed generator",
-                        );
-                        return;
-                    }
-                    let h = IterHandle::take();
-                    if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced_peek(&o)
-                    {
-                        self.throw_error(
-                            "Exception",
-                            "Cannot rewind a generator that was already run",
-                        );
-                        return;
-                    }
-                    self.gen_ensure_initialized(&o);
-                    if self.exception.is_some() {
-                        return;
-                    }
-                    if Self::gen_state(&o) == GenState::Finished {
-                        self.frames[fi].ip = op.jmp;
-                        return;
-                    }
-                    self.set_iter(
-                        fi,
-                        slot,
-                        FeIter::Gen {
-                            obj: o,
-                            first: true,
-                            h,
-                        },
-                    );
+                    self.reset_generator(fi, op, slot, o);
                     return;
                 }
                 if native && crate::builtins::classobj::is_weakmap(&o) {
@@ -512,49 +518,8 @@ impl Vm<'_> {
                     };
                     // An aggregate may return an iterator of a different class.
                     let native = it.ce().has_internal_handlers;
-                    // generator_get_iterator: a generator must declare
-                    // by-reference yields to be iterated by reference
                     if native && Self::is_generator(&it) {
-                        if by_ref && !Self::gen_yields_by_ref(&it) {
-                            self.throw_error(
-                                "Exception",
-                                "You can only iterate a generator by-reference if it declared that it yields by-reference",
-                            );
-                            return;
-                        }
-                        if Self::gen_state(&it) == GenState::Finished {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot traverse an already closed generator",
-                            );
-                            return;
-                        }
-                        // generator_get_iterator allocates before rewind
-                        // can resume the generator and create its first value.
-                        let h = IterHandle::take();
-                        if Self::gen_state(&it) != GenState::Created
-                            && Self::gen_mark_advanced_peek(&it)
-                        {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot rewind a generator that was already run",
-                            );
-                            return;
-                        }
-                        self.gen_ensure_initialized(&it);
-                        if Self::gen_state(&it) == GenState::Finished {
-                            self.frames[fi].ip = op.jmp;
-                            return;
-                        }
-                        self.set_iter(
-                            fi,
-                            slot,
-                            FeIter::Gen {
-                                obj: it,
-                                first: true,
-                                h,
-                            },
-                        );
+                        self.reset_generator(fi, op, slot, it);
                         return;
                     }
                     if native && crate::builtins::classes::native_iter_spl_array(&it) {
@@ -1589,15 +1554,21 @@ impl Vm<'_> {
                 h: _,
             } => crate::builtins::classobj::iter_fetch(obj, pos, *by_ref),
             FeIter::Gen { obj, first, h: _ } => {
-                let o = obj.clone();
+                // The detached iterator owns the generator across reentry.
                 if !*first {
-                    return self.gen_next_and_current(&o, !_no_key);
+                    return self.gen_next_and_current(obj, !_no_key);
                 }
                 *first = false;
-                if Self::gen_state(&o) == GenState::Finished {
-                    return None;
+                if let Extra::Generator(g) = &*obj.extra.borrow() {
+                    if g.state == GenState::Finished {
+                        return None;
+                    }
+                    if g.child.is_none() {
+                        let key = if _no_key { Zval::Null } else { g.key.clone() };
+                        return Some((key, g.value.clone()));
+                    }
                 }
-                let (v, k) = Self::gen_current_opt(&o, !_no_key);
+                let (v, k) = Self::gen_current_opt(obj, !_no_key);
                 Some((k, v))
             }
         }

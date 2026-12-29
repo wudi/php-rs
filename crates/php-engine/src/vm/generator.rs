@@ -105,19 +105,85 @@ fn plain(v: &Zval) -> bool {
     )
 }
 
-/// Inspect an array snapshot without moving its cursor or cloning an object
-/// on a failed guard. A reference must go through the ordinary fetch.
-fn plain_entry(arr: &ArrayHandle, pos: usize, keyed: bool) -> Option<(usize, Zval, Zval)> {
-    let next = arr.valid_pos(pos);
-    arr.query_entry_at(next, |key, value| {
-        plain(value).then(|| {
-            (
-                next + 1,
-                if keyed { key.to_zval() } else { Zval::Undef },
-                value.clone(),
-            )
-        })
-    })?
+/// Evaluate a short chain ending in the yield key. Each temporary is
+/// consumed by the next instruction, so no intermediate slot stays live.
+/// The fetch has not committed yet. Read its new key and never read the
+/// previous iteration's value CV.
+fn computed_array_key(
+    frame: &Frame,
+    mut ip: usize,
+    key_cv: Operand,
+    value_cv: Operand,
+    key: &Key,
+) -> Option<(usize, i64)> {
+    let (Operand::Cv(_), Key::Int(index)) = (key_cv, key) else {
+        return None;
+    };
+    let oa = frame.oa.as_ref()?;
+    let mut input = key_cv;
+    let mut number = *index;
+    let fetch = oa.ops.get(ip)?;
+    if fetch.code == Opcode::FetchObjR {
+        let (Operand::Unused, Operand::Const(_), Operand::Tmp(dst)) =
+            (fetch.op1, fetch.op2, fetch.result)
+        else {
+            return None;
+        };
+        let object = frame.this.as_ref()?;
+        if !frame.slots[dst as usize].is_undef()
+            || object.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
+        {
+            return None;
+        }
+        let scope = frame.scope.as_ref().map(|ce| ce.id);
+        let slot = oa.property_cache.get(fetch.ext, object.ce().id, scope)?;
+        let Zval::Long(base) = object.props.borrow()[slot] else {
+            return None;
+        };
+        input = fetch.result;
+        number = base;
+        ip += 1;
+    }
+    for _ in 0..2 {
+        let op = oa.ops.get(ip)?;
+        let (Opcode::Add | Opcode::Sub, Operand::Tmp(dst)) = (op.code, op.result) else {
+            return None;
+        };
+        if !frame.slots[dst as usize].is_undef() {
+            return None;
+        }
+        let other = if op.op1 == input {
+            op.op2
+        } else if op.op2 == input {
+            op.op1
+        } else {
+            return None;
+        };
+        let rhs = if other == key_cv {
+            *index
+        } else if other == value_cv {
+            return None;
+        } else {
+            super::execute::local_or_literal_int(&frame.slots, &oa.literals, other)?
+        };
+        number = match op.code {
+            Opcode::Add => number.checked_add(rhs)?,
+            _ if op.op1 == input => number.checked_sub(rhs)?,
+            _ => rhs.checked_sub(number)?,
+        };
+        ip += 1;
+        input = op.result;
+        let next = oa.ops.get(ip)?;
+        if next.code == Opcode::Yield && next.op2 == input {
+            return Some((ip, number));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARKED_ARRAY_YIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl GeneratorData {
@@ -146,7 +212,8 @@ impl GeneratorData {
     fn yield_parked(&mut self) -> bool {
         if self.forced_close
             || self.pending_throw.is_some()
-            || !plain(&self.value)
+            || !(plain(&self.value)
+                || matches!(&self.value, Zval::Obj(o) if o.is_buffered_and_shared()))
             || !plain(&self.key)
         {
             return false;
@@ -157,12 +224,16 @@ impl GeneratorData {
         if let Some(Delegate::Array { arr, pos }) = &mut self.delegate {
             // YIELD_FROM leaves ip at the following instruction until the
             // delegate is exhausted. Keep its snapshot and cursor in place.
-            let Some((next, key, value)) = plain_entry(arr, *pos, true) else {
+            let next = arr.valid_pos(*pos);
+            let Some(Some((key, value))) = arr.query_entry_at(next, |key, value| {
+                (plain(value) || matches!(value, Zval::Obj(_)))
+                    .then(|| (key.to_zval(), value.clone()))
+            }) else {
                 return false;
             };
             self.key = key;
             self.value = value;
-            *pos = next;
+            *pos = next + 1;
             return true;
         }
         if self.delegate.is_some() {
@@ -331,8 +402,8 @@ impl GeneratorData {
         true
     }
 
-    /// Recognize a back edge to a by-value array fetch followed immediately
-    /// by a yield of its value and optional key. Validate the entire step
+    /// Recognize a back edge to a by-value array fetch followed by a
+    /// yield of its value and optional key. Validate the entire step
     /// before committing the iterator position, CVs or suspension point.
     fn yield_array_loop(&mut self, fetch_ip: usize, free: Option<usize>) -> bool {
         let frame = self.frame.as_mut().unwrap();
@@ -345,7 +416,12 @@ impl GeneratorData {
         else {
             return false;
         };
-        if !plain(&frame.slots[value_cv as usize]) {
+        // The CV and the previous yield may release two owners of the
+        // same object. Leave final releases and GC registration to the VM.
+        let old = &frame.slots[value_cv as usize];
+        if !(plain(old)
+            || matches!(old, Zval::Obj(o) if o.is_buffered_and_shared() && o.refcount() > 2))
+        {
             return false;
         }
         let mut ip = fetch_ip + 1;
@@ -372,45 +448,68 @@ impl GeneratorData {
             }
             _ => return false,
         };
-        let Some(op) = ops.get(ip) else { return false };
-        if op.code != Opcode::Yield || op.ext & 1 != 0 || op.op1 != fetch.op2 || op.op2 != key_cv {
-            return false;
-        }
-        let result = match op.result {
-            Operand::Unused => None,
-            Operand::Tmp(i) if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) => {
-                Some(i as usize)
-            }
-            _ => return false,
-        };
-        let Some((slot, super::iter::FeIter::Arr { arr, pos })) =
-            frame.cold.as_deref_mut().and_then(|c| c.iters.last_mut())
-        else {
+        let Some((slot, super::iter::FeIter::Arr { arr, pos })) = frame.iters().last() else {
             return false;
         };
         if *slot != iter {
             return false;
         }
-        let Some((next, key, value)) = plain_entry(arr, *pos, !key_cv.is_unused()) else {
+        let next = arr.valid_pos(*pos);
+        let Some(Some((ip, result, key, yielded, value))) =
+            arr.query_entry_at(next, |key, value| {
+                if !plain(value) && !matches!(value, Zval::Obj(_)) {
+                    return None;
+                }
+                let (ip, yielded) = if ops.get(ip)?.code == Opcode::Yield {
+                    if ops[ip].op2 != key_cv {
+                        return None;
+                    }
+                    (ip, (!key_cv.is_unused()).then(|| key.to_zval()))
+                } else {
+                    let (ip, number) = computed_array_key(frame, ip, key_cv, fetch.op2, key)?;
+                    (ip, Some(Zval::Long(number)))
+                };
+                let op = &ops[ip];
+                if op.ext & 1 != 0 || op.op1 != fetch.op2 {
+                    return None;
+                }
+                let result = match op.result {
+                    Operand::Unused => None,
+                    Operand::Tmp(i)
+                        if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) =>
+                    {
+                        Some(i as usize)
+                    }
+                    _ => return None,
+                };
+                // Clone an object only after every guard has succeeded.
+                let key = (!key_cv.is_unused()).then(|| key.to_zval());
+                Some((ip, result, key, yielded, value.clone()))
+            })
+        else {
             return false;
         };
-        *pos = next;
+        let target = ops[ip].result;
+        let super::iter::FeIter::Arr { pos, .. } =
+            &mut frame.cold_mut().iters.last_mut().unwrap().1
+        else {
+            unreachable!()
+        };
+        *pos = next + 1;
         if let Some(i) = free {
             frame.slots[i] = Zval::Undef;
         }
         frame.slots[value_cv as usize] = value.clone();
-        let key = if let Operand::Cv(i) = key_cv {
-            frame.slots[i as usize] = key.clone();
-            Some(key)
-        } else {
-            None
-        };
+        if let (Operand::Cv(i), Some(key)) = (key_cv, key) {
+            frame.slots[i as usize] = key;
+        }
         if let Some(i) = result {
             frame.slots[i] = Zval::Null;
         }
         frame.ip = ip as u32 + 1;
-        let target = op.result;
-        self.publish_yield(key, value, target);
+        #[cfg(test)]
+        PARKED_ARRAY_YIELDS.set(PARKED_ARRAY_YIELDS.get() + 1);
+        self.publish_yield(yielded, value, target);
         true
     }
 
@@ -1704,8 +1803,12 @@ impl Vm<'_> {
             self.frames.pop();
             return;
         };
-        let forced = with_gen(&g, |gd| gd.forced_close).unwrap_or(false);
-        if forced {
+        let mut extra = g.extra.borrow_mut();
+        let Extra::Generator(gd) = &mut *extra else {
+            unreachable!()
+        };
+        if gd.forced_close {
+            drop(extra);
             self.plain_error("Cannot yield from finally in a force-closed generator");
             return;
         }
@@ -1715,10 +1818,8 @@ impl Vm<'_> {
         if let Operand::Tmp(i) | Operand::Cv(i) = op.result {
             frame.slots[i as usize] = Zval::Null;
         }
-        with_gen(&g, |gd| {
-            gd.frame = self.frames.pop();
-            gd.publish_yield(key, value, op.result);
-        });
+        gd.frame = self.frames.pop();
+        gd.publish_yield(key, value, op.result);
     }
 
     /// Releasing an old ReflectionGenerator can destroy its already
@@ -2423,5 +2524,136 @@ impl Vm<'_> {
     }
 }
 
-#[allow(dead_code)]
-fn _key(_: Key) {}
+#[cfg(test)]
+mod tests {
+    use super::PARKED_ARRAY_YIELDS;
+
+    fn run(source: &str) -> String {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let status = vm.run_stdin_source(source.as_bytes());
+        let output = String::from_utf8(vm.take_output()).unwrap();
+        assert_eq!(status, 0, "{output}");
+        output
+    }
+
+    #[test]
+    fn resumed_generator_keeps_its_frame_across_calls_and_delegation() {
+        let out = run(r#"<?php
+            class Steps {
+                function twice($n) { return $n * 2; }
+                function walk($values) {
+                    $sum = 0;
+                    try {
+                        foreach ($values as $i => $n) {
+                            try {
+                                $sent = yield $i => $this->twice($n);
+                                $sum += $sent ?? $n;
+                            } catch (RuntimeException $e) {
+                                yield 'caught' => $e->getMessage();
+                            }
+                        }
+                        yield from ['tail' => $sum];
+                        return $sum + 1;
+                    } finally { echo 'F'; }
+                }
+            }
+            function relay($it) { return yield from $it; }
+            $steps = new Steps;
+            $g = $steps->walk(range(1, 48));
+            foreach ($g as $k => $v) {
+                if (is_int($k) && $v !== 2 * ($k + 1)) echo 'bad';
+            }
+            echo $g->getReturn(), '|';
+            $g = relay($steps->walk([2, 3, 4]));
+            echo $g->current(), $g->send(10), $g->throw(new RuntimeException('x')), $g->key();
+            echo $g->send(9);
+            $g->next();
+            echo $g->key(), $g->current();
+            $g->next();
+            echo $g->getReturn(), '|';
+            $g = $steps->walk([5]);
+            echo $g->current();
+            unset($g);
+        "#);
+        assert_eq!(out, "F1177|46xcaught8tail14F15|10F");
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if crate::jit::enabled() {
+            assert!(super::super::execute::GENERATOR_JIT_RESUMES.get() > 1);
+        }
+    }
+
+    #[test]
+    fn parked_array_keys_use_live_offsets_and_fetched_indices() {
+        let before = PARKED_ARRAY_YIELDS.get();
+        let out = run(r#"<?php
+            class Rows {
+                public int $base = 5;
+                function rows($a) {
+                    foreach ($a as $i => $v) yield $this->base + $i + 1 => $v;
+                    yield $i;
+                }
+            }
+            function rows($a, $base) {
+                foreach ($a as $i => $v) yield $base - $i + 2 => $v;
+            }
+            $rows = new Rows;
+            foreach ($rows->rows([2=>'a', 6=>'b', 9=>'c']) as $k => $v) {
+                echo "$k:$v ";
+                ++$rows->base;
+            }
+            foreach (rows([4, 5, 6], 10) as $k => $v) echo "$k:$v ";
+        "#);
+        assert_eq!(out, "8:a 13:b 17:c 18:9 12:4 11:5 10:6 ");
+        assert_eq!(PARKED_ARRAY_YIELDS.get() - before, 4);
+    }
+
+    #[test]
+    fn parked_objects_keep_identity_and_release_in_order() {
+        let before = PARKED_ARRAY_YIELDS.get();
+        let out = run(r#"<?php
+            class Item {
+                function __construct(public int $id) {}
+                function __destruct() { echo "drop$this->id "; }
+            }
+            function items($a) {
+                foreach ($a as $i => $v) yield $i + 1 => $v;
+            }
+            $one = new Item(1);
+            $two = new Item(2);
+            $a = [0, $one, $one, $two];
+            $it = items($a);
+            foreach ($it as $k => $v) {
+                if ($v !== $a[$k - 1]) echo 'bad';
+                echo $k;
+            }
+            unset($a, $one, $two);
+            echo '|';
+            unset($v);
+        "#);
+        assert_eq!(out, "1234drop1 |drop2 ");
+        assert!(PARKED_ARRAY_YIELDS.get() > before);
+    }
+
+    #[test]
+    fn parked_array_misses_replay_the_unconsumed_fetch() {
+        let out = run(r#"<?php
+            function rows($a, $base) {
+                foreach ($a as $i => $v) yield $base + $i => $v;
+            }
+            $a = [0=>'a', 1=>'b', -1=>'c', 'bad'=>'d'];
+            try {
+                foreach (rows($a, PHP_INT_MAX) as $k => $v) echo gettype($k), $v;
+            } catch (TypeError $e) { echo 'caught'; }
+            function values($a) {
+                foreach ($a as $i => $v) yield $i + $v => $v;
+            }
+            foreach (values([1, 5, 7]) as $k => $v) echo "$k:$v ";
+        "#);
+        assert_eq!(out, "integeradoublebintegerccaught1:1 6:5 9:7 ");
+    }
+}

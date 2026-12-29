@@ -16,6 +16,15 @@ use crate::zval::{ZStr, Zval};
 /// Initialized enum cases instead address the request's singleton table.
 const ENUM_CASE_INDEX: usize = 1 << (usize::BITS - 1);
 
+#[cfg(all(
+    test,
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+thread_local! {
+    pub(super) static GENERATOR_JIT_RESUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum OpcodeContinuation {
     RunTail,
     NextCatch,
@@ -2421,12 +2430,21 @@ impl Vm<'_> {
             ))]
             let has_loops = !PARKED && oa.jit().has_loops();
 
+            // RECVs precede GENERATOR_CREATE, so a nonzero IP alone does
+            // not identify a resume. Only a lifted frame owns a generator.
+            // Its YIELD and GENERATOR_RETURN handlers must pop the real frame.
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let method_frame = !oa.is_generator || self.frames[fi].flags & fflags::GENERATOR != 0;
+
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
             if !PARKED
-                && !oa.is_generator
+                && method_frame
                 && !self.jit_has_local_events()
                 && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
                 && self.frames[fi].flags
@@ -2438,7 +2456,8 @@ impl Vm<'_> {
                     == 0
                 && self.frames[fi].calls.is_empty()
             {
-                let can_inline_ret = (fi > 0 || self.frames[fi].flags & fflags::NESTED != 0)
+                let can_inline_ret = !oa.is_generator
+                    && (fi > 0 || self.frames[fi].flags & fflags::NESTED != 0)
                     && !self.frames[fi].func.returns_ref();
                 if let Some(outcome) = oa.jit().try_method_jit(
                     self,
@@ -2448,6 +2467,14 @@ impl Vm<'_> {
                     can_inline_ret,
                     &mut timeout_countdown,
                 ) {
+                    #[cfg(test)]
+                    if oa.is_generator {
+                        GENERATOR_JIT_RESUMES.set(GENERATOR_JIT_RESUMES.get() + 1);
+                        assert!(!matches!(
+                            outcome,
+                            crate::jit::MethodRunOutcome::Returned(_)
+                        ));
+                    }
                     match outcome {
                         crate::jit::MethodRunOutcome::Returned(output) => {
                             let val = output.value;
@@ -2553,7 +2580,7 @@ impl Vm<'_> {
                         }
                         continue;
                     }
-                    if !oa.is_generator
+                    if method_frame
                         && !self.main_finished
                         && self.frames[fi].calls.is_empty()
                         && self.frames[fi].flags
@@ -2626,15 +2653,18 @@ impl Vm<'_> {
                         not(target_os = "wasi"),
                         any(target_arch = "aarch64", target_arch = "x86_64")
                     ))]
+                    // A looping generator's first resume is already past
+                    // the parameter prefix. Warm its framed method at a
+                    // backedge once the dedicated loop JIT has declined it.
                     let allow_method_osr = has_loops
+                        && state.frames[fi].flags & (fflags::MAIN | fflags::GENERATOR) != 0
                         && state.frames[fi].flags
-                            & (fflags::MAIN
-                                | fflags::SHARED_SYMBOLS
+                            & (fflags::SHARED_SYMBOLS
                                 | fflags::ATTACHED
                                 | fflags::EVAL
                                 | fflags::INCLUDE)
-                            == fflags::MAIN
-                        && !oa.is_generator
+                            == 0
+                        && method_frame
                         && !state.main_finished
                         && state.frames[fi].calls.is_empty();
                     // Keep ip at the first unconsumed instruction until
@@ -5425,6 +5455,11 @@ impl Vm<'_> {
         }
         if cursor.fast_pure {
             return (self.frames[fi].ip as usize, 0);
+        }
+        // YIELD can move the whole frame back to its generator. There
+        // is no caller continuation or call tail at this depth anymore.
+        if self.frames.len() <= fi {
+            return (0, 2);
         }
         // A completed opcode with no child or pending call cannot fuse a
         // call tail. Use the published IP (including jumps and OP_DATA) and
