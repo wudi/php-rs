@@ -31,35 +31,33 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 /// collector's suppression flag. A nonfinal object or reference release
 /// under suppression consumes just one count, like a read handle. Check
 /// each count immediately before release, including repeated aliases.
-#[inline]
+#[inline(always)]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Permanent strings have no owner. Interned views of counted
-        // strings still need their ordinary release.
-        if matches!(
-            slot,
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-        ) || matches!(slot, Zval::Str(s) if s.counted().is_none())
-        {
-            std::mem::forget(std::mem::take(slot));
-            continue;
-        }
-        // Leave the first final owner that can run user cleanup in
-        // place. Dispatch counted payloads directly after the guard.
-        match slot {
-            Zval::Str(_) => {}
-            Zval::Obj(o) if o.refcount() > 1 => {}
-            Zval::Ref(r) if r.refcount() > 1 => {}
-            Zval::Arr(a)
-                if crate::array::ArrayHandle::strong_count(a) > 1 || a.has_only_scalars() => {}
-            _ => return &mut values[i..],
-        }
+        // Clear even inert slots: stack reservations are reused as Undef.
+        // Dispatch the moved payload once. A string handle knows whether
+        // its view is permanent or still needs a counted release.
         match std::mem::take(slot) {
+            scalar @ (Zval::Undef
+            | Zval::Null
+            | Zval::Bool(_)
+            | Zval::Long(_)
+            | Zval::Double(_)) => {
+                std::mem::forget(scalar);
+            }
             Zval::Str(s) => drop(s),
-            Zval::Arr(a) => drop(a),
-            Zval::Obj(o) => o.drop_borrow(),
-            Zval::Ref(r) => r.drop_borrow(),
-            _ => unreachable!(),
+            Zval::Arr(a)
+                if crate::array::ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() =>
+            {
+                drop(a)
+            }
+            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
+            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
+            owner => {
+                // Restore the first guarded owner before retiring the suffix.
+                std::mem::forget(std::mem::replace(slot, owner));
+                return &mut values[i..];
+            }
         }
     }
     &mut []
@@ -68,7 +66,7 @@ fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
 /// A final owner (often a temporary closure) needs guarded destruction.
 /// Start there instead of handing the entire reservation back to the
 /// stack destructor for another scan. Both paths leave every slot Undef.
-#[inline(never)]
+#[inline]
 pub(crate) fn clear_builtin_values(values: &mut [Zval]) -> bool {
     if values.len() > 8 {
         return false;
@@ -109,26 +107,21 @@ struct Storage {
 
 impl Storage {
     #[inline]
-    fn release_backing<const FRAMED: bool>(&mut self) {
+    fn release_backing(&mut self) {
         // Retire handles before the unpromoted tail. Only the prefix has
         // already been cleared in the backing when stable slots exist.
         let mut backing = std::mem::take(&mut self.backing);
-        if self.slots.is_empty() && FRAMED && clear_builtin_values(&mut backing) {
+        if self.slots.is_empty() && clear_builtin_values(&mut backing) {
             backing.clamp_frame_len(0);
             drop(backing);
         } else {
-            let release = || {
+            crate::vm::gc::suppress_roots(|| {
                 if self.slots.len() == backing.len() {
                     backing.clamp_frame_len(0);
                 }
                 self.slots.clear();
                 drop(backing);
-            };
-            if FRAMED {
-                crate::vm::gc::suppress_roots(release);
-            } else {
-                release();
-            }
+            });
         }
     }
 
@@ -308,7 +301,7 @@ impl Arguments {
         }
     }
 
-    /// A framed handler may have replaced a value or exported a view.
+    /// A builtin handler may have replaced a value or exported a view.
     /// Check exclusivity once, then inspect the live backing without a
     /// RefCell borrow. Shared stores must keep their identity and contents.
     #[inline]
@@ -316,34 +309,21 @@ impl Arguments {
         if self.storage.is_none() {
             return;
         }
-        if pool.len() < 16 && self.clear_exclusive::<true>() {
+        if pool.len() < 16 && self.clear_for_pool() {
             pool.push(self);
         } else {
             crate::vm::gc::suppress_roots(|| drop(self));
         }
     }
 
-    // Direct JIT calls already suppress GC roots around argument release.
-    #[cfg(any(
-        test,
-        all(
-            not(target_os = "wasi"),
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )
-    ))]
     #[inline]
-    pub(crate) fn clear_for_pool(&mut self) -> bool {
-        self.clear_exclusive::<false>()
-    }
-
-    #[inline]
-    fn clear_exclusive<const FRAMED: bool>(&mut self) -> bool {
+    fn clear_for_pool(&mut self) -> bool {
         let Some(storage) = self.storage.as_mut().and_then(KernelRc::get_mut) else {
             return false;
         };
         let storage = storage.get_mut();
         if storage.backing.capacity() != 0 {
-            storage.release_backing::<FRAMED>();
+            storage.release_backing();
         }
         storage.pooled = true;
         self.start = 0;
@@ -1230,6 +1210,23 @@ mod tests {
         assert!(clear_builtin_values(&mut values));
         assert!(values.iter().all(Zval::is_undef));
         assert_eq!(counted.rc_count(), 1);
+    }
+
+    #[test]
+    fn builtin_cleanup_resets_short_mixed_buffers_and_releases_each_handle() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        let array = crate::array::ArrayHandle::new(crate::array::ZArray::new());
+        let mut values = [
+            Zval::Arr(array.clone()),
+            Zval::Long(7),
+            Zval::Str(text.clone()),
+            Zval::Arr(array.clone()),
+        ];
+        assert!(clear_builtin_values(&mut values));
+        assert!(values.iter().all(Zval::is_undef));
+        assert_eq!(crate::array::ArrayHandle::strong_count(&array), 1);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

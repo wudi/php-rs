@@ -1811,6 +1811,7 @@ impl Vm<'_> {
     #[inline(never)]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
         let state: &mut super::VmState = self;
+        let top = state.frames.len() == fi + 1;
         let frame = &mut state.frames[fi];
         frame.release_borrowed_this();
         // The stack allocator must erase the extra slot on reuse too.
@@ -1823,9 +1824,12 @@ impl Vm<'_> {
         crate::vm_profile::retire(frame, used);
         // A call buffer alone need not send a stack frame through the slow path.
         frame.calls.recycle_into(&mut state.frame_pool.calls);
-        if frame.cold.is_none() && frame.slots.is_on_stack() {
+        // Internal frames normally have no slot allocation at all. Neither
+        // they nor stack reservations need to visit the heap buffer pool.
+        if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
+        {
             frame.slots.clamp_frame_len(used);
-            state.frames.truncate(fi);
+            state.frames.pop().unwrap().retire_plain();
             return;
         }
         self.recycle_frame_storage(fi, used);
@@ -2074,12 +2078,6 @@ impl Vm<'_> {
         let len = cursor.op.class_call_span();
         if len == 0
             || cursor.timeout_countdown <= len
-            || !self.can_fuse_next_op(fi, cursor)
-            || self.delayed_oom.is_some()
-            || self.exc_handler_call
-            || self.error_handler_call
-            || self.abandoning
-            || self.frames.len() >= MAX_FRAMES
             || ctor.flags
                 & (acc::PRIVATE
                     | acc::PROTECTED
@@ -2089,12 +2087,16 @@ impl Vm<'_> {
                     | acc::VARIADIC)
                 != 0
             || (len - 1) as usize > ctor.params.len()
+            || !oa.auto_globals.is_empty()
+            || !self.direct_call_context()
+            || self.delayed_oom.is_some()
+            || self.abandoning
+            || !self.can_fuse_next_op(fi, cursor)
         {
             return None;
         }
         let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
-        if !oa.auto_globals.is_empty()
-            || (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
+        if (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
         {
             return None;
@@ -2178,10 +2180,11 @@ impl Vm<'_> {
                 self.set(fi, op.result, Zval::Obj(o));
                 // `pass_function`: no constructor still evaluates the
                 // arguments. Zero arguments skip straight past DO_FCALL.
-                let next_is_call = cursor
-                    .ops
-                    .get(ip + 1)
-                    .is_some_and(|o| o.code == Opcode::DoFcall);
+                let next_is_call = op.class_call_span() == 1
+                    || cursor
+                        .ops
+                        .get(ip + 1)
+                        .is_some_and(|o| o.code == Opcode::DoFcall);
                 if next_is_call {
                     self.frames[fi].ip = op.jmp;
                 } else {
@@ -2205,15 +2208,20 @@ impl Vm<'_> {
                     cursor.op = call;
                     cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    if self
-                        .init_constructor_properties(
-                            fi,
-                            ctor,
-                            oa,
-                            &o,
-                            ConstructorArgs::Sends(sends),
-                        )
-                        .is_some()
+                    // A trivial initializer has one RECV and at most one
+                    // ASSIGN_OBJ/OP_DATA pair per send, then RETURN. Avoid
+                    // building the property plan for larger bodies.
+                    if sends.len() == ctor.params.len()
+                        && oa.ops.len() <= 3 * sends.len() + 1
+                        && self
+                            .init_constructor_properties(
+                                fi,
+                                ctor,
+                                oa,
+                                &o,
+                                ConstructorArgs::Sends(sends),
+                            )
+                            .is_some()
                     {
                         return;
                     }
@@ -3283,26 +3291,25 @@ impl Vm<'_> {
             matches!(dispatch, BuiltinDispatch::Frame(Some(_))) && !call.fill_reserved_defaults();
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         let idx = self.frames.len();
-        self.push_builtin_frame(fi, call, None, (op.line, unused), n);
+        let frame = self.push_builtin_frame(fi, call, None, (op.line, unused), n);
         let result = match dispatch {
-            BuiltinDispatch::Map(cb, input) => {
-                crate::builtins::array::map_single(self, [Zval::Obj(cb), Zval::Arr(input)])
-            }
-            BuiltinDispatch::Filter(input, cb, mode) => {
-                crate::builtins::array::filter_values(self, [Zval::Arr(input), Zval::Obj(cb)], mode)
-            }
-            BuiltinDispatch::Callback(plan) => self.invoke_positional_callback(idx, n, plan),
             BuiltinDispatch::Frame(checked) => {
                 if deferred_defaults {
-                    Self::fill_builtin_defaults(&mut self.frames[idx]);
+                    Self::fill_builtin_defaults(frame);
                 }
-                if checked != Some(n) && !self.finish_positional_checks(idx, checked, n) {
-                    self.frames.pop();
-                    return;
-                }
-                self.invoke_builtin_handler(idx, handler)
+                let mut args = if checked == Some(n) {
+                    // No conversion can move the frame before the handler.
+                    frame.args.share()
+                } else {
+                    if !self.finish_positional_checks(idx, checked, n) {
+                        self.frames.pop();
+                        return;
+                    }
+                    self.frames[idx].args.share()
+                };
+                handler(self, &mut args)
             }
-            BuiltinDispatch::Return(_) => unreachable!(),
+            callback => self.invoke_positional_callback(idx, n, callback),
         };
         self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
     }
@@ -3423,7 +3430,26 @@ impl Vm<'_> {
     /// No argument borrow survives a callback, even when it suspends
     /// or replaces a slot. The frame retains the original arguments.
     #[inline(never)]
-    fn invoke_positional_callback(&mut self, idx: usize, n: usize, plan: CallbackPlan) -> Zval {
+    fn invoke_positional_callback(
+        &mut self,
+        idx: usize,
+        n: usize,
+        dispatch: BuiltinDispatch,
+    ) -> Zval {
+        let plan = match dispatch {
+            BuiltinDispatch::Map(cb, input) => {
+                return crate::builtins::array::map_single(self, [Zval::Obj(cb), Zval::Arr(input)]);
+            }
+            BuiltinDispatch::Filter(input, cb, mode) => {
+                return crate::builtins::array::filter_values(
+                    self,
+                    [Zval::Arr(input), Zval::Obj(cb)],
+                    mode,
+                );
+            }
+            BuiltinDispatch::Callback(plan) => plan,
+            BuiltinDispatch::Return(_) | BuiltinDispatch::Frame(_) => unreachable!(),
+        };
         let args = &mut self.frames[idx].args;
         match plan {
             CallbackPlan::Map => {
@@ -7103,6 +7129,35 @@ mod adjacent_call_tests {
         vm.push_call(0, pending);
         vm.pop_or_recycle_frame();
         assert_eq!(weak.strong_count(), 0);
+        assert!(vm.frames.is_empty());
+    }
+
+    #[test]
+    fn plain_retirement_releases_extras_and_resets_the_stack_tail() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let func = vm.dummy_func();
+        let text = ZStr::from_slice(b"live");
+        let mut frame = Frame::with_slots_and_scope(
+            func.clone(),
+            None,
+            crate::value_buffer::ValueBuffer::undef(3),
+            None,
+        );
+        frame.slots[0] = Zval::Str(text.clone());
+        frame.slots[2] = Zval::Long(17);
+        frame.flags |= fflags::EXTRA_SCALAR;
+        vm.frames.push(frame);
+        vm.pop_or_recycle_frame_used(0, 1);
+        assert_eq!(text.rc_count(), 1);
+
+        let slots = crate::value_buffer::ValueBuffer::undef(3);
+        assert!(slots.iter().all(Zval::is_undef));
+        let mut frame = Frame::with_slots_and_scope(func, None, slots, None);
+        frame.args.push(Zval::Str(text.clone()));
+        vm.frames.push(frame);
+        vm.pop_or_recycle_frame_used(0, 0);
+        assert_eq!(text.rc_count(), 1);
         assert!(vm.frames.is_empty());
     }
 

@@ -987,13 +987,7 @@ fn direct_builtin_handler(
     }
     let mut call_args = direct_builtin_args(vm, args, &func.params[args.len()..]);
     let result = handler(vm, &mut call_args);
-    crate::vm::gc::suppress_roots(|| {
-        if vm.args_pool.len() < 16 && call_args.clear_for_pool() {
-            vm.args_pool.push(call_args);
-        } else {
-            drop(call_args);
-        }
-    });
+    call_args.retire_builtin(&mut vm.args_pool);
     Some(result)
 }
 
@@ -1355,24 +1349,45 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     };
     // The emitter installs an exhausted cursor on success. Any delimiter
     // needs a real packed array so subsequent iterations remain observable.
-    if s.len() > 128 || memchr::memchr(delimiter, s).is_some() {
+    let bytes = s.as_bytes();
+    let split = match bytes.len() {
+        0..8 => bytes.contains(&delimiter),
+        8..=128 => memchr::memchr(delimiter, bytes).is_some(),
+        _ => return 0,
+    };
+    if split {
         return 0;
     }
     let aliases_value = std::ptr::eq(input, value);
+    let aliases_remaining = std::ptr::eq(input, remaining);
     if (!aliases_value && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value }))
         || (!remaining.is_null()
-            && !std::ptr::eq(input, remaining)
+            && !aliases_remaining
             && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*remaining }))
         || !vm.can_inline_initializer()
     {
         return 0;
     }
-    let keep_value = aliases_value && !s.is_empty();
-    let piece = unsplit_piece(s);
-    unsafe {
+    let keep_value = aliases_value && !bytes.is_empty();
+    // When the split replaces its input, transfer that string directly to
+    // the snapshot. Empty fields still need the canonical interned string.
+    let piece = if aliases_remaining && !bytes.is_empty() {
+        let rest = Zval::Arr(ArrayHandle::empty_next_free_1());
+        let Zval::Str(piece) = std::mem::replace(unsafe { &mut *remaining }, rest) else {
+            unreachable!()
+        };
+        piece
+    } else {
+        let piece = unsplit_piece(s);
         if !remaining.is_null() {
-            overwrite_scalar_slot(&mut *remaining, Zval::Arr(ArrayHandle::empty_next_free_1()));
+            overwrite_scalar_slot(
+                unsafe { &mut *remaining },
+                Zval::Arr(ArrayHandle::empty_next_free_1()),
+            );
         }
+        piece
+    };
+    unsafe {
         if !keep_value {
             overwrite_scalar_slot(&mut *value, Zval::Str(piece.clone()));
         }
@@ -1666,6 +1681,10 @@ mod tests {
             b"\0",
             b"a\0\xff",
             b"\0b\0",
+            b"abcdef\0",
+            b"abcdefg",
+            b"abcdefg\0",
+            b"abcdefgh",
             b"\xff\0\0a\0b\0c\0d\0e\0f\0g\0",
         ] {
             let input = Zval::Str(ZStr::from_slice(bytes));

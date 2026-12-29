@@ -202,10 +202,9 @@ pub(in crate::jit) extern "C" fn jit_begin_pending(
     fi: usize,
     ip: usize,
 ) -> SlowOpResult {
-    let Some(init) = cached_pending_call(&mut vm.frames[fi], ip) else {
+    if !vm.try_push_resolved_call(fi, ip, |frame| cached_pending_call(frame, ip)) {
         return resume_slow_op(vm, fi, ip);
-    };
-    vm.push_resolved_call(fi, ip, init);
+    }
     if vm.jit_has_pending_events() {
         return finish_committed_op(vm, fi, ip);
     }
@@ -528,12 +527,12 @@ fn finish_pending_return(
     if frame.flags & crate::vm::fflags::CTOR != 0 {
         // NEW already holds the result and owns failed-construction cleanup.
         drop(output.value);
-        vm.pop_or_recycle_frame_used(fi, used);
+        vm.retire_compiled_frame(fi, used);
     } else if let Operand::Tmp(dst) = frame.ret_op {
         // A pending DO_FCALL returns to the preceding frame. Retire
         // only the live prefix, then publish the result before dtors.
         debug_assert_eq!(frame.flags & crate::vm::fflags::NESTED, 0);
-        vm.pop_or_recycle_frame_used(fi, used);
+        vm.retire_compiled_frame(fi, used);
         vm.frames[fi - 1].slots[dst as usize] = output.value;
     } else {
         // An unused return may run a destructor with the callee visible.
@@ -1283,6 +1282,22 @@ fn direct_heap_slots(vm: &mut Vm<'_>, count: usize) -> crate::value_buffer::Valu
     slots
 }
 
+/// Copy or transfer each send directly into fresh slots. The emitter
+/// supplies a distinct writable TMP for each set bit in the move mask.
+#[inline(always)]
+unsafe fn install_sends(slots: &mut [Zval], args: &[*const Zval], mut moves: u8) {
+    for (dst, &arg) in slots[..args.len()].iter_mut().zip(args) {
+        if moves & 1 != 0 {
+            let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
+            crate::jit::OpArrayJit::install_argument(dst, moved);
+        } else {
+            let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
+            crate::jit::OpArrayJit::install_argument(dst, copy);
+        }
+        moves >>= 1;
+    }
+}
+
 #[inline(always)]
 unsafe fn call_fixed(
     vm: &mut Vm<'_>,
@@ -1350,21 +1365,7 @@ unsafe fn call_fixed(
     crate::jit::TEST_SHORT_CALLS.set(crate::jit::TEST_SHORT_CALLS.get() + 1);
     let argc = args.len();
     let mut slots = direct_slots(vm, oa.num_slots as usize);
-    // Write straight to each fresh slot. Keep moved and copied arguments
-    // separate so neither needs a common intermediate Zval.
-    if argc != 0 {
-        let mut moves = site.moves;
-        for (dst, &arg) in slots[..argc].iter_mut().zip(args) {
-            if moves & 1 != 0 {
-                let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
-                crate::jit::OpArrayJit::install_argument(dst, moved);
-            } else {
-                let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
-                crate::jit::OpArrayJit::install_argument(dst, copy);
-            }
-            moves >>= 1;
-        }
-    }
+    unsafe { install_sends(&mut slots, args, site.moves) };
     let call = DirectCall {
         this,
         flags,
@@ -1468,12 +1469,9 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
-    let mut slots = vm.slot_pool.frame_with_args(
-        capacity,
-        argv.iter()
-            .enumerate()
-            .map(|(i, &p)| unsafe { target.take_argument(i, p) }),
-    );
+    let mut slots = direct_slots(vm, capacity);
+    let moves = (target.argc_and_resume >> 40) as u8;
+    unsafe { install_sends(&mut slots, argv, moves) };
     if extra {
         slots.swap(num_params, count);
     }
@@ -1731,7 +1729,7 @@ fn direct_frame_result(
             ..
         })) => {
             let used = (oa.num_slots - untouched) as usize;
-            vm.pop_or_recycle_frame_used(child_fi, used);
+            vm.retire_compiled_frame(child_fi, used);
             if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                 vm.run_dtors_safe();
             }

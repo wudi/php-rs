@@ -261,22 +261,38 @@ pub(in crate::jit) extern "C" fn jit_fe_fetch_list(
         return result;
     }
     let slots = &mut vm.frames[fi].slots;
-    // Keep the maximum-width staging array off the pair path.
-    let [a, b] = &*plan.columns else {
-        return fetch_list_columns(slots, plan);
-    };
     let Zval::Arr(row) = &slots[f.dst as usize] else {
         return 0;
     };
-    let Some(left) = read_list_column(slots, row, *a) else {
-        return 0;
+    let Some((ptr, len)) = row.jit_packed_slice_ptr() else {
+        return fetch_list_columns(slots, plan);
     };
-    let Some(right) = read_list_column(slots, row, *b) else {
-        return 0;
-    };
-    overwrite_scalar_slot(&mut slots[a.2 as usize], left);
-    overwrite_scalar_slot(&mut slots[b.2 as usize], right);
+    // SAFETY: the fetched row owns these packed slots until FREE. The
+    // projection cannot reenter PHP, and the destination guards exclude
+    // the row itself as well as any assignment through a reference.
+    let packed = unsafe { std::slice::from_raw_parts(ptr, len) };
+    for &(index, tmp, dst) in &plan.columns {
+        if !list_destination_ready(slots, tmp, dst)
+            || !packed
+                .get(index as usize)
+                .is_some_and(|v| !v.is_undef() && crate::vm::execute::slot_is_safe_overwrite(v))
+        {
+            return 0;
+        }
+    }
+    // No speculative owners or staging buffer. Each copy goes straight
+    // to its destination after the last possible projection miss.
+    for &(index, _, dst) in &plan.columns {
+        let value = crate::kernel::vec::clone_slot(&packed[index as usize]);
+        overwrite_scalar_slot(&mut slots[dst as usize], value);
+    }
     3
+}
+
+#[inline(always)]
+fn list_destination_ready(slots: &[Zval], tmp: u32, dst: u32) -> bool {
+    slots[tmp as usize].is_undef()
+        && crate::vm::execute::slot_is_safe_overwrite(&slots[dst as usize])
 }
 
 // A later miss must leave earlier destinations untouched. Only stage
@@ -288,11 +304,11 @@ fn read_list_column(
     (index, tmp, dst): (u32, u32, u32),
 ) -> Option<Zval> {
     use crate::vm::execute::slot_is_safe_overwrite;
-    if !slots[tmp as usize].is_undef() || !slot_is_safe_overwrite(&slots[dst as usize]) {
+    if !list_destination_ready(slots, tmp, dst) {
         return None;
     }
     row.query_int(i64::from(index), |v| {
-        (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| v.clone())
+        (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| crate::kernel::vec::clone_slot(v))
     })?
 }
 
@@ -790,6 +806,57 @@ mod tests {
             assert!(vm.frames[0].slots[0].is_undef());
             assert!(vm.frames[0].iters().is_empty());
         }
+    }
+
+    #[test]
+    fn list_fetch_commits_the_row_before_projecting_all_columns() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.find_function(b"strlen").unwrap(), None);
+        frame.slots.resize_undef(6);
+        let text = ZStr::from_slice(b"column");
+        let row = |second| Zval::arr(ZArray::from_list(vec![Zval::Str(text.clone()), second]));
+        let mut hash = ZArray::new();
+        hash.set(Key::Int(1), Zval::Long(9));
+        hash.set(Key::Int(0), Zval::Long(8));
+        let rows = ZArray::from_list(vec![
+            row(Zval::Ref(ZRef::new(Zval::Long(3)))),
+            row(Zval::Long(4)),
+            Zval::arr(hash),
+        ]);
+        frame.cold_mut().iters.push((
+            0,
+            FeIter::Arr {
+                arr: ArrayHandle::new(rows),
+                pos: 0,
+            },
+        ));
+        frame.slots[4] = Zval::Long(1);
+        frame.slots[5] = Zval::Long(2);
+        vm.frames.push(frame);
+        let plan = FetchList {
+            fetch: FirstFetch {
+                iter: 0,
+                dst: 1,
+                key: u32::MAX,
+                temporary: true,
+            },
+            columns: Box::new([(0, 2, 4), (1, 3, 5)]),
+        };
+        assert_eq!(jit_fe_fetch_list(&mut vm, 0, &plan), 0);
+        assert!(matches!(vm.frames[0].slots[1], Zval::Arr(_)));
+        assert!(matches!(vm.frames[0].slots[4], Zval::Long(1)));
+        assert!(matches!(vm.frames[0].slots[5], Zval::Long(2)));
+        assert_eq!(text.rc_count(), 3);
+        assert_eq!(jit_fe_fetch_list(&mut vm, 0, &plan), 3);
+        assert!(matches!(&vm.frames[0].slots[4], Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+        assert!(matches!(vm.frames[0].slots[5], Zval::Long(4)));
+        assert_eq!(text.rc_count(), 4);
+        assert_eq!(jit_fe_fetch_list(&mut vm, 0, &plan), 3);
+        assert!(matches!(vm.frames[0].slots[4], Zval::Long(8)));
+        assert!(matches!(vm.frames[0].slots[5], Zval::Long(9)));
+        assert_eq!(text.rc_count(), 3);
+        assert_eq!(jit_fe_fetch_list(&mut vm, 0, &plan), 1);
     }
 
     #[test]

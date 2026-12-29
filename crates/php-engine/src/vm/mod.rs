@@ -378,6 +378,19 @@ impl Frame {
         }
     }
 
+    /// Consume the detached top frame in declaration order. Moving the
+    /// leading owners separately lets the stack and empty-buffer cases
+    /// use the slot guards from the caller. Rust still drops the remaining
+    /// fields in order, including on unwind or when a call pool was full.
+    #[inline(always)]
+    fn retire_plain(self) {
+        debug_assert!(self.cold.is_none());
+        debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
+        drop(self.func);
+        drop(self.oa);
+        drop(self.slots);
+    }
+
     #[inline]
     pub fn ctor_this(&self) -> Option<&ZObj> {
         // A NEW frame already owns its receiver. A second owner here would
@@ -1992,12 +2005,32 @@ impl Vm<'_> {
     ))]
     #[inline(always)]
     pub(crate) fn push_resolved_call(&mut self, fi: usize, ip: usize, init: impl FnOnce() -> Call) {
+        self.try_push_resolved_call(fi, ip, |_| Some(init));
+    }
+
+    /// Resolve and publish through one caller borrow. On a cache miss the
+    /// original IP and pending call stack remain available for replay.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn try_push_resolved_call<F: FnOnce() -> Call>(
+        &mut self,
+        fi: usize,
+        ip: usize,
+        resolve: impl FnOnce(&mut Frame) -> Option<F>,
+    ) -> bool {
         let state: &mut VmState = self;
         let frame = &mut state.frames[fi];
+        let Some(init) = resolve(frame) else {
+            return false;
+        };
         frame.ip = ip as u32 + 1;
         frame
             .calls
             .push_pooled_with(&mut state.frame_pool.calls, init);
+        true
     }
 
     /// The prefix guard also checks pending interrupts. Use the combined
@@ -2017,7 +2050,7 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
         self.pop_or_recycle_frame_used(fi, used);
     }
