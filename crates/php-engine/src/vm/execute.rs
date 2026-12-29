@@ -3532,9 +3532,7 @@ impl Vm<'_> {
                                             && let Some(found) = {
                                                 let props = o.props.borrow();
                                                 match &props[slot] {
-                                                    array @ Zval::Arr(_) => {
-                                                        array_key_exists_fast(array, key)
-                                                    }
+                                                    Zval::Arr(array) => key_in_array(array, key),
                                                     _ => None,
                                                 }
                                             }
@@ -6394,7 +6392,7 @@ impl Vm<'_> {
             Opcode::ArrayKeyExists => {
                 let key = operand(consumer.op1);
                 self.query_cached_property(fi, read, |value| match value {
-                    Zval::Arr(_) => array_key_exists_fast(value, key).map(Zval::Bool),
+                    Zval::Arr(array) => key_in_array(array, key).map(Zval::Bool),
                     _ => None,
                 })
             }
@@ -8966,31 +8964,38 @@ pub(crate) fn query_plain_dimension<T>(
     })
 }
 
-#[inline]
+// Property readers already have an array handle. Keep the table probe
+// shared across those sites and inline only the subject check elsewhere.
+#[inline(always)]
 pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
-    let Zval::Arr(array) = subject else {
-        return indirect_key_exists(subject, key);
-    };
-    if let Zval::Str(name) = key {
-        return Some(array.contains_string_offset(name));
+    match subject {
+        Zval::Arr(array) => key_in_array(array, key),
+        Zval::Ref(reference) => referenced_key_exists(reference, key),
+        _ => None,
     }
+}
+
+#[inline(never)]
+fn key_in_array(array: &ArrayHandle, key: &Zval) -> Option<bool> {
     let index = match key {
+        Zval::Str(name) => return Some(array.contains_string_offset(name)),
         Zval::Long(index) => *index,
         Zval::Bool(value) => i64::from(*value),
-        _ => return indirect_key_exists(subject, key),
+        Zval::Ref(reference) => return referenced_key_in_array(array, reference),
+        _ => return None,
     };
     Some(array.contains_int(index))
 }
 
-// Keep reference guards off the direct probe. Resolve the subject first,
-// including when a non-array subject leaves the key entirely untouched.
-#[inline(never)]
-fn indirect_key_exists(subject: &Zval, key: &Zval) -> Option<bool> {
-    match (subject, key) {
-        (Zval::Ref(reference), _) => array_key_exists_fast(&reference.borrow(), key),
-        (Zval::Arr(_), Zval::Ref(reference)) => array_key_exists_fast(subject, &reference.borrow()),
-        _ => None,
-    }
+// Resolve the subject before borrowing a potentially aliased key.
+#[cold]
+fn referenced_key_exists(subject: &crate::zval::ZRef, key: &Zval) -> Option<bool> {
+    array_key_exists_fast(&subject.borrow(), key)
+}
+
+#[cold]
+fn referenced_key_in_array(array: &ArrayHandle, key: &crate::zval::ZRef) -> Option<bool> {
+    key_in_array(array, &key.borrow())
 }
 
 #[inline]
@@ -9029,5 +9034,54 @@ fn count_value(vm: &mut Vm, value: Zval, name: &str) -> Option<i64> {
             ));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod key_exists_tests {
+    use super::*;
+    use crate::array::{Key, ZArray};
+    use crate::zval::ZRef;
+
+    #[test]
+    fn direct_and_referenced_keys_preserve_decimal_offsets_and_nulls() {
+        let _request = crate::RequestGuard::begin();
+        let mut array = ZArray::new();
+        for index in [0, -1, 12, i64::MIN, i64::MAX] {
+            array.set(Key::Int(index), Zval::Null);
+        }
+        array.set(Key::from("01"), Zval::Bool(false));
+        array.set(Key::from("name"), Zval::Null);
+        let subject = Zval::arr(array);
+        let indirect = Zval::Ref(ZRef::new(subject.clone()));
+        for (key, expected) in [
+            (Zval::Long(-1), true),
+            (Zval::Bool(false), true),
+            (Zval::Bool(true), false),
+            (Zval::str("12"), true),
+            (Zval::str("-1"), true),
+            (Zval::str("01"), true),
+            (Zval::str("012"), false),
+            (Zval::str("+12"), false),
+            (Zval::str("-0"), false),
+            (Zval::str("9223372036854775807"), true),
+            (Zval::str("-9223372036854775808"), true),
+            (Zval::str("9223372036854775808"), false),
+            (Zval::str("name"), true),
+        ] {
+            if let Zval::Str(s) = &key {
+                let _ = s.array_hash();
+            }
+            assert_eq!(array_key_exists_fast(&subject, &key), Some(expected));
+            let key = Zval::Ref(ZRef::new(key));
+            assert_eq!(array_key_exists_fast(&indirect, &key), Some(expected));
+        }
+        assert_eq!(array_key_exists_fast(&subject, &Zval::Null), None);
+        let key = ZRef::new(Zval::Long(0));
+        let _guard = key.borrow_mut();
+        assert_eq!(
+            array_key_exists_fast(&Zval::Null, &Zval::Ref(key.clone())),
+            None
+        );
     }
 }

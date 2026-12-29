@@ -89,13 +89,20 @@ impl Pce {
         if !self.utf() {
             return PCRE2_NO_UTF_CHECK;
         }
-        // The same overlapping words select the match set. Together they
-        // cover the whole subject at these lengths, including both ends.
-        let ascii = if (8..=16).contains(&subject.len()) {
-            let [first, last] = subject_ends(subject);
-            (first | last) & 0x8080_8080_8080_8080 == 0
-        } else {
-            subject.is_ascii()
+        // Overlapping end loads cover every byte at these widths.
+        // Larger subjects still require a full scan of the interior.
+        let ascii = match subject.len() {
+            4..=7 => subject_word(subject) & 0x8080_8080_8080_8080 == 0,
+            8..=16 => {
+                let [first, last] = subject_ends(subject);
+                (first | last) & 0x8080_8080_8080_8080 == 0
+            }
+            17..=32 => {
+                let first = u128::from_ne_bytes(*subject.first_chunk().unwrap());
+                let last = u128::from_ne_bytes(*subject.last_chunk().unwrap());
+                (first | last) & u128::from_ne_bytes([0x80; 16]) == 0
+            }
+            _ => subject.is_ascii(),
         };
         if ascii { PCRE2_NO_UTF_CHECK } else { 0 }
     }
@@ -1465,7 +1472,12 @@ pub(crate) fn cached_literal_replace(
     replacement: &ZStr,
     subject: &ZStr,
 ) -> Option<(ZStr, usize)> {
-    if memchr::memchr2(b'\\', b'$', replacement).is_some() {
+    let special = match replacement.as_bytes() {
+        [] => false,
+        [byte] => matches!(*byte, b'\\' | b'$'),
+        bytes => memchr::memchr2(b'\\', b'$', bytes).is_some(),
+    };
+    if special {
         return replacement_misses(vm, regex, subject).then(|| (subject.clone(), 0));
     }
     let run = ReplacementSpans::<usize>::collect(vm, regex, subject, false, usize::MAX)?;
@@ -1483,12 +1495,25 @@ pub(crate) fn cached_literal_replace(
             1,
         ));
     }
-    let mut len = subject.len();
+    // Spans are disjoint, so the removed bytes cannot exceed the
+    // subject length. Check the total expansion only once.
+    let mut removed = 0;
+    let mut same_width = subject.len() <= CACHED_SUBJECT;
     for (start, end) in run.pairs() {
-        len = (len - (end - start)).checked_add(replacement.len())?;
+        removed += end - start;
+        same_width &= end - start == replacement.len();
     }
+    let len = (subject.len() - removed).checked_add(replacement.len().checked_mul(run.len)?)?;
     if !crate::mem::has_string_result_headroom(len) {
         return None;
+    }
+    if same_width {
+        let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        for (start, end) in run.pairs() {
+            super::string::copy_short_span(&mut bytes[start..end], replacement);
+        }
+        return Some((out, run.len));
     }
     let mut out = ZStr::with_capacity(len);
     let mut copied = 0;
@@ -1518,6 +1543,21 @@ pub(crate) fn cached_callback_replace(
     // fits in this scratch buffer. Allocate only the final PHP string.
     if subject.len() > SHORT_SUBJECT || !crate::mem::has_string_result_headroom(3 * SHORT_SUBJECT) {
         return None;
+    }
+    // ASCII case conversion preserves offsets. Apply it directly to
+    // the fresh result instead of emitting individual bytes into scratch.
+    use crate::func::FastBuiltin;
+    if matches!(builtin, FastBuiltin::Strtolower | FastBuiltin::Strtoupper) {
+        let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        for (start, end) in run.pairs() {
+            if builtin == FastBuiltin::Strtolower {
+                bytes[start..end].make_ascii_lowercase();
+            } else {
+                bytes[start..end].make_ascii_uppercase();
+            }
+        }
+        return Some((Zval::Str(out), run.len));
     }
     let mut out = [0; 3 * SHORT_SUBJECT];
     let mut len = 0;
@@ -2078,7 +2118,6 @@ fn capture_groups(
     } else {
         count
     };
-    let offsets = (0..len).map(|_| pairs.next().unwrap_or((PCRE2_UNSET, PCRE2_UNSET)));
     let value = |(a, b)| {
         if offset_capture {
             offset_pair(vm, s, a, b, unmatched_as_null)
@@ -2091,7 +2130,12 @@ fn capture_groups(
     // zero and any leading numeric groups never need to move from packed
     // storage. Count only published names, including unmatched nulls.
     let named = names.map_or(0, |names| names.published(len));
-    if named == 0 && mark.is_none() {
+    let packed = named == 0 && mark.is_none();
+    if packed && len == count {
+        return ZArray::from_exact_values(pairs.map(value));
+    }
+    let offsets = (0..len).map(|_| pairs.next().unwrap_or((PCRE2_UNSET, PCRE2_UNSET)));
+    if packed {
         return ZArray::from_exact_values(offsets.map(value));
     }
     // Named entries precede their numeric aliases. Duplicate names keep
@@ -3560,7 +3604,7 @@ mod tests {
         let mut vm = Vm::new();
         let regex = ZStr::from("~^.+$~u");
         get_compiled(&mut vm, &regex).unwrap();
-        for len in 7..=17 {
+        for len in 3..=33 {
             let mut bytes = vec![b'a'; len];
             assert!(matches!(
                 fast_preg_match_2(&vm, &regex, &bytes),
@@ -3597,6 +3641,85 @@ mod tests {
             assert_eq!(hits, count);
             assert_eq!(value.as_zstr().unwrap().as_bytes(), expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn repeated_replacements_keep_original_bytes_and_live_limits() {
+        use crate::func::FastBuiltin;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~[a-zA-Z]+~");
+        get_compiled(&mut vm, &regex).unwrap();
+        let subject = ZStr::from_slice(b"Ab\0cD\xffEF");
+        for _ in 0..2 {
+            for (rep, expected) in [
+                ("xy", b"xy\0xy\xffxy".as_slice()),
+                ("", b"\0\xff"),
+                ("z", b"z\0z\xffz"),
+                ("123", b"123\x00123\xff123"),
+            ] {
+                let (out, count) =
+                    cached_literal_replace(&vm, &regex, &ZStr::from(rep), &subject).unwrap();
+                assert_eq!(out.as_bytes(), expected);
+                assert_eq!(count, 3);
+            }
+            for rep in ["$", "\\", "$0"] {
+                assert!(cached_literal_replace(&vm, &regex, &ZStr::from(rep), &subject).is_none());
+            }
+            for (action, limit, expected, count) in [
+                (FastBuiltin::Strtoupper, 1, b"AB\0cD\xffEF", 1),
+                (FastBuiltin::Strtolower, -1, b"ab\0cd\xffef", 3),
+                (FastBuiltin::Strtolower, 0, b"Ab\0cD\xffEF", 0),
+            ] {
+                let (out, hits) =
+                    cached_callback_replace(&vm, &regex, &subject, action, limit).unwrap();
+                assert_eq!(hits, count);
+                assert_eq!(out.as_zstr().unwrap().as_bytes(), expected);
+                assert_eq!(ZStr::ptr_eq(out.as_zstr().unwrap(), &subject), hits == 0);
+            }
+            assert_eq!(subject.as_bytes(), b"Ab\0cD\xffEF");
+        }
+        let subject = ZStr::from("a,bbb");
+        let (out, hits) = cached_literal_replace(&vm, &regex, &ZStr::from("xy"), &subject).unwrap();
+        assert_eq!(hits, 2);
+        assert_eq!(out.as_bytes(), b"xy,xy");
+    }
+
+    #[test]
+    fn packed_offsets_keep_utf_boundaries_and_error_fallback() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~(x)?(é)~u");
+        get_compiled(&mut vm, &regex).unwrap();
+        let subject = "aé".as_bytes();
+        for jit in ["0", "1"] {
+            vm.ini.insert(ZStr::from_slice(JIT), ZStr::from(jit));
+            for flags in [
+                PREG_OFFSET_CAPTURE,
+                PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL,
+            ] {
+                let (_, row) = fast_preg_match_matches(&vm, &regex, subject, flags, 1).unwrap();
+                assert_eq!(row.len(), 3);
+                for (i, offset) in [(0, 1), (1, -1), (2, 1)] {
+                    let item = row.get_int(i).unwrap();
+                    let pair = item.as_arr().unwrap();
+                    assert!(matches!(*pair.get_int(1).unwrap(), Zval::Long(n) if n == offset));
+                    let text = pair.get_int(0).unwrap();
+                    if i != 1 {
+                        assert_eq!(text.as_zstr().unwrap().as_bytes(), &subject[1..]);
+                    } else if flags & PREG_UNMATCHED_AS_NULL != 0 {
+                        assert!(text.is_null());
+                    } else {
+                        assert!(text.as_zstr().unwrap().is_empty());
+                    }
+                }
+            }
+            assert!(fast_preg_match_matches(&vm, &regex, subject, 0, 2).is_none());
+        }
+        vm.ext.preg_last_error = PHP_PCRE_BAD_UTF8_ERROR;
+        assert!(fast_preg_match_matches(&vm, &regex, subject, 0, 1).is_none());
+        assert!(fast_preg_match_2(&vm, &regex, subject).is_none());
+        assert_eq!(vm.ext.preg_last_error, PHP_PCRE_BAD_UTF8_ERROR);
     }
 
     #[test]

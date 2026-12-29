@@ -99,9 +99,6 @@ impl<'a> Comparison<'a> {
 
     #[inline(always)]
     fn accepts(&self, v: &Zval) -> Option<bool> {
-        if !slot_is_safe_overwrite(v) || v.is_undef() {
-            return None;
-        }
         Some(match *self {
             Self::Truthy => match v {
                 Zval::Null => false,
@@ -111,13 +108,6 @@ impl<'a> Comparison<'a> {
                 Zval::Str(s) => !s.is_empty() && s.as_bytes() != b"0",
                 _ => return None,
             },
-            Self::IdenticalStr(s, expected) => matches!(v, Zval::Str(x) if x == s) == expected,
-            Self::IdenticalInt(n, expected) => matches!(v, Zval::Long(x) if *x == n) == expected,
-            Self::IdenticalBool(b, expected) => matches!(v, Zval::Bool(x) if *x == b) == expected,
-            Self::IdenticalFloat(d, expected) => {
-                matches!(v, Zval::Double(x) if *x == d) == expected
-            }
-            Self::IdenticalNull(expected) => matches!(v, Zval::Null) == expected,
             Self::OrderedInt {
                 bound,
                 reversed,
@@ -134,6 +124,16 @@ impl<'a> Comparison<'a> {
                 let Zval::Double(x) = v else { return None };
                 (if reversed { bound < *x } else { *x < bound }) || (inclusive && *x == bound)
             }
+            // Truth tests and ordered comparisons already checked the type.
+            // Only strict comparisons can accept a different scalar type.
+            _ if !slot_is_safe_overwrite(v) || v.is_undef() => return None,
+            Self::IdenticalStr(s, expected) => matches!(v, Zval::Str(x) if x == s) == expected,
+            Self::IdenticalInt(n, expected) => matches!(v, Zval::Long(x) if *x == n) == expected,
+            Self::IdenticalBool(b, expected) => matches!(v, Zval::Bool(x) if *x == b) == expected,
+            Self::IdenticalFloat(d, expected) => {
+                matches!(v, Zval::Double(x) if *x == d) == expected
+            }
+            Self::IdenticalNull(expected) => matches!(v, Zval::Null) == expected,
         })
     }
 }
@@ -309,21 +309,56 @@ enum ValueTest<'a> {
     Member(&'a ZArray, bool),
 }
 
+// The captured set was checked for scalar-only storage before the
+// traversal. Neither reference handling nor an owned search result is needed.
+#[inline(never)]
+fn contains_integer(array: &ZArray, needle: i64) -> bool {
+    array
+        .try_for_each_entry(|_, candidate| {
+            if matches!(candidate, Zval::Long(n) if *n == needle) {
+                Err(())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+}
+
+#[inline(never)]
+fn contains_bytes(array: &ZArray, needle: &[u8]) -> bool {
+    let first = needle.first();
+    array
+        .try_for_each_entry(|_, candidate| {
+            if let Zval::Str(s) = candidate
+                && s.len() == needle.len()
+                && s.first() == first
+                && s.as_bytes() == needle
+            {
+                return Err(());
+            }
+            Ok(())
+        })
+        .is_err()
+}
+
 impl ValueTest<'_> {
     #[inline(always)]
     fn scalar(&self, value: &Zval) -> Option<bool> {
         match self {
             Self::Compare(cmp) => cmp.accepts(value),
             Self::Member(array, expected) => {
-                if let Zval::Str(s) = value {
-                    return self.bytes(s);
-                }
-                if !slot_is_safe_overwrite(value) {
-                    return None;
-                }
-                let Zval::Bool(found) = super::strict_search(FastBuiltin::InArray, value, array)?
-                else {
-                    return None;
+                let found = match value {
+                    Zval::Str(s) => contains_bytes(array, s),
+                    Zval::Long(n) => contains_integer(array, *n),
+                    Zval::Null | Zval::Bool(_) | Zval::Double(_) => {
+                        let Zval::Bool(found) =
+                            super::strict_search(FastBuiltin::InArray, value, array)?
+                        else {
+                            return None;
+                        };
+                        found
+                    }
+                    _ => return None,
                 };
                 Some(found == *expected)
             }
@@ -333,18 +368,7 @@ impl ValueTest<'_> {
     #[inline(always)]
     fn bytes(&self, bytes: &[u8]) -> Option<bool> {
         match self {
-            Self::Member(array, expected) => {
-                let found = array
-                    .try_for_each_entry(|_, candidate| {
-                        if matches!(candidate, Zval::Str(s) if s.as_bytes() == bytes) {
-                            Err(())
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .is_err();
-                Some(found == *expected)
-            }
+            Self::Member(array, expected) => Some(contains_bytes(array, bytes) == *expected),
             Self::Compare(Comparison::IdenticalStr(s, expected)) => {
                 Some((s.as_bytes() == bytes) == *expected)
             }
@@ -572,6 +596,25 @@ impl Vm<'_> {
         }
     }
 
+    // Keep name resolution out of the repeated cached-site checks.
+    #[cold]
+    #[inline(never)]
+    fn resolve_filter_site(&mut self, oa: &OpArray, init: &Op) -> Option<FuncRef> {
+        let mut lookup = |operand| {
+            let Operand::Const(i) = operand else {
+                return None;
+            };
+            let Zval::Str(name) = &oa.literals[i as usize] else {
+                return None;
+            };
+            self.find_function(name)
+        };
+        lookup(init.op2).or_else(|| match init.code {
+            Opcode::InitNsFcallByName => lookup(init.op1),
+            _ => None,
+        })
+    }
+
     /// Only value-mode closures reach this path. Keep the closure's own
     /// static slots borrowed until the last pure test, never across fallback.
     pub(crate) fn filter_value_prefix(
@@ -612,22 +655,7 @@ impl Vm<'_> {
             if let Some(f) = oa.cached_function(ip) {
                 return split::checked_builtin(self, &f, nargs);
             }
-            let mut lookup = |operand| {
-                let Operand::Const(i) = operand else {
-                    return None;
-                };
-                let Zval::Str(name) = &oa.literals[i as usize] else {
-                    return None;
-                };
-                self.find_function(name)
-            };
-            let f = lookup(init.op2).or_else(|| {
-                if init.code == Opcode::InitNsFcallByName {
-                    lookup(init.op1)
-                } else {
-                    None
-                }
-            })?;
+            let f = self.resolve_filter_site(oa, init)?;
             let kind = split::checked_builtin(self, &f, nargs)?;
             cold.push((ip, f));
             Some(kind)
@@ -637,7 +665,7 @@ impl Vm<'_> {
         };
         let typed = func.params[0].ty.is_some();
         let pos = plan.run(self, input, out, typed);
-        if pos != Some(0) {
+        if !cold.is_empty() && pos != Some(0) {
             for (ip, f) in cold {
                 oa.set_cached_function(ip, f);
             }
@@ -669,13 +697,13 @@ impl Vm<'_> {
         // Each row probes its own table, but all probes share the literal hashes.
         plan.first.key.prepare();
         if let Some((skip, second)) = plan.short_circuit {
-            second.key.prepare();
             let first = plan.first;
             if first.key == second.key {
                 return self.run_filter_prefix(input, out, |value| {
                     first.test_same(value.as_arr()?, skip, &second.comparison)
                 });
             }
+            second.key.prepare();
             if let (&FieldKey::Name(lhs), &FieldKey::Name(rhs)) = (&first.key, &second.key) {
                 let (left, right) = (first.comparison, second.comparison);
                 return self.run_filter_prefix(input, out, |value| {
@@ -782,17 +810,36 @@ impl Vm<'_> {
             FAST_VALUES.set(FAST_VALUES.get() + 1);
             Some(keep)
         })?;
-        // next_valid_entry uses physical positions. Only a partial miss
-        // in a table with holes needs to translate the live count.
-        if processed == 0 || input.len() == input.used() {
-            return Some(processed);
-        }
-        let mut pos = 0;
-        for _ in 0..processed {
-            pos = input.valid_pos(pos) + 1;
-        }
-        Some(pos)
+        Some(filter_resume_position(input, processed))
     }
+}
+
+// Share the partial-traversal path across predicate specializations. Resume
+// just after the last tested bucket, including any following holes.
+#[inline(never)]
+fn filter_resume_position(input: &ZArray, processed: usize) -> usize {
+    if processed == 0 {
+        return 0;
+    }
+    let len = input.len();
+    let used = input.used();
+    if len == used {
+        return processed;
+    }
+    if processed > len / 2 {
+        let mut pos = used;
+        // Include the last processed entry to recover the position
+        // immediately after it, even if a gap follows.
+        for _ in processed..=len {
+            pos = input.prev_pos(pos).expect("processed live filter bucket");
+        }
+        return pos + 1;
+    }
+    let mut pos = 0;
+    for _ in 0..processed {
+        pos = input.valid_pos(pos) + 1;
+    }
+    pos
 }
 
 #[cfg(test)]
@@ -834,6 +881,51 @@ mod tests {
         vm.exception = None;
         assert_eq!(vm.run_filter_prefix(&input, &mut out, |_| Some(true)), None);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn membership_skips_holes_and_rejects_close_binary_and_numeric_values() {
+        check_filter(
+            r#"<?php
+            $set = ['gone', 'az', 'abc', "a\0b", 3, '', -2, '003'];
+            unset($set[0]);
+            $in = ['bz', 'aa', "a\0c", '3', 3, 3.0, '', -2, '003', "a\0b", 'abc'];
+            echo implode(',', array_keys(array_filter($in, fn($v) => in_array($v, $set, true)))), '/';
+            echo implode(',', array_keys(array_filter(['', 'ab', 'abc', 'abcd'], fn($s) => !in_array(strlen($s), $set, true))));
+            "#,
+            "4,6,7,8,9,10/0,1,3",
+            15,
+        );
+    }
+
+    #[test]
+    fn partial_filters_recover_the_same_physical_position_from_either_end() {
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        for mixed in [false, true] {
+            let mut input = ZArray::from_list((0..10).map(Zval::Long).collect());
+            if mixed {
+                input.set(Key::from("tail"), Zval::Long(10));
+            }
+            for i in [0, 2, 5, 6, 8] {
+                input.remove(&Key::Int(i));
+            }
+            for (processed, expected) in [0, 2, 4, 5, 8, 10]
+                .into_iter()
+                .enumerate()
+                .take(input.len())
+            {
+                let mut out = ZArray::new();
+                let count = std::cell::Cell::new(0);
+                let pos = vm.run_filter_prefix(&input, &mut out, |_| {
+                    let i = count.get();
+                    count.set(i + 1);
+                    (i != processed).then_some(true)
+                });
+                assert_eq!(pos, Some(expected));
+                assert_eq!(out.len(), processed);
+            }
+        }
     }
 
     #[test]

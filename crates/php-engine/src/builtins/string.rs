@@ -3289,19 +3289,17 @@ fn translate_small_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
         };
         return translate_multiple::<4>(src, map, rule, first, first + 1 + next);
     }
-    let table = byte_rule_index(keys);
-    let changed = |b| table[usize::from(b)] != 0;
-    let Some(first) = first_translation(src, changed) else {
+    // Defer the ordinal table until a second hit. A single hit needs
+    // just one lookup among the live keys.
+    let initials = InitialBytes::from_keys(keys);
+    let find = |bytes: &[u8]| first_translation(bytes, |b| initials.contains(b));
+    let Some(first) = find(src) else {
         return Some(Zval::Str(input.clone()));
     };
-    let Some(next) = first_translation(&src[first + 1..], changed) else {
-        return translate_single(
-            src,
-            map,
-            first,
-            usize::from(table[usize::from(src[first])]) - 1,
-        );
+    let Some(next) = find(&src[first + 1..]) else {
+        return translate_single(src, map, first, keys.iter().position(|&k| k == src[first])?);
     };
+    let table = byte_rule_index(keys);
     translate_multiple::<STRTR_LARGE_MAP>(
         src,
         map,
@@ -3321,11 +3319,16 @@ fn translate_prefixes(input: &ZStr, map: &ZArray, initials: &[u8]) -> Option<Zva
             continue;
         }
         if count == distinct.len() {
-            // The general translator already indexes dense maps by byte.
-            let index = byte_rule_index(initials);
-            return first_translation(input, |b| index[usize::from(b)] != 0)
-                .is_none()
-                .then(|| Zval::Str(input.clone()));
+            let index = InitialBytes::from_keys(initials);
+            let find = |bytes: &[u8]| first_translation(bytes, |b| index.contains(b));
+            let Some(first) = find(input) else {
+                return Some(Zval::Str(input.clone()));
+            };
+            // Keep larger dense maps on the length-indexed translator.
+            if map.len() > 8 || input.len() > 32 {
+                return None;
+            }
+            return translate_prefix_hits(input, map, first, find);
         }
         distinct[count] = byte;
         count += 1;
@@ -3349,6 +3352,33 @@ fn translate_prefix_hits(
     first: usize,
     find: impl Fn(&[u8]) -> Option<usize> + Clone,
 ) -> Option<Zval> {
+    // With only one possible start, select the longest matching rule
+    // in place. No sorting or retained key/value handles are needed.
+    if input.len() <= 32 && find(&input[first + 1..]).is_none() {
+        let rest = &input[first..];
+        let mut width = 0;
+        let mut rule = 0;
+        let mut ordinal = 0;
+        map.for_each_entry(|key, _| {
+            if let Key::Str(key) = key
+                && key.len() > width
+                && rest.starts_with(key)
+            {
+                width = key.len();
+                rule = ordinal;
+            }
+            ordinal += 1;
+        });
+        if width == 0 {
+            return Some(Zval::Str(input.clone()));
+        }
+        return map.query_nth_value(rule, |value| {
+            let replacement = value.as_zstr()?;
+            let len = (input.len() - width).checked_add(replacement.len())?;
+            crate::mem::has_string_result_headroom(len)
+                .then(|| Zval::Str(join_pair(&input[..first], replacement, &rest[width..], len)))
+        })?;
+    }
     let mut rules = smallvec::SmallVec::<[(ZStr, ZStr); 8]>::new();
     map.for_each_entry(|key, value| {
         let (Key::Str(key), Zval::Str(value)) = (key, value) else {
@@ -3478,6 +3508,14 @@ pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
 struct InitialBytes([u64; 4]);
 
 impl InitialBytes {
+    fn from_keys(keys: &[u8]) -> Self {
+        let mut initials = Self::default();
+        for &key in keys {
+            initials.insert(key);
+        }
+        initials
+    }
+
     fn insert(&mut self, byte: u8) {
         self.0[usize::from(byte >> 6)] |= 1 << (byte & 63);
     }
@@ -3947,11 +3985,14 @@ fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     // Reuse the resolved payload for both loads. Through 16 bytes, the
     // ends overlap by at most three bytes, even at the word boundary.
     match bytes.len() {
-        5..=8 => return translate_short::<4, 4>(input, bytes, map),
+        5..=7 => return translate_short::<4, 4>(input, bytes, map),
+        8 => return translate_exact::<8>(input, bytes, map),
         9..=12 => return translate_short::<8, 4>(input, bytes, map),
-        13..=16 => return translate_short::<8, 8>(input, bytes, map),
+        13..=15 => return translate_short::<8, 8>(input, bytes, map),
+        16 => return translate_exact::<16>(input, bytes, map),
         17..=24 => return translate_short::<16, 8>(input, bytes, map),
-        25..=32 => return translate_short::<16, 16>(input, bytes, map),
+        25..=31 => return translate_short::<16, 16>(input, bytes, map),
+        32 => return translate_exact::<32>(input, bytes, map),
         1 => return translate_exact::<1>(input, bytes, map),
         2 => return translate_exact::<2>(input, bytes, map),
         3 => return translate_exact::<3>(input, bytes, map),
@@ -6142,6 +6183,53 @@ mod hot_string_tests {
             assert_eq!(out.as_zstr().unwrap().as_bytes(), expected.as_bytes());
             let out = fast_strtr_map(&miss, &map).unwrap();
             assert!(ZStr::ptr_eq(&miss, out.as_zstr().unwrap()));
+        }
+    }
+
+    #[test]
+    fn dense_translation_initials_skip_holes_and_preserve_binary_prefixes() {
+        let _request = crate::RequestGuard::begin();
+        let mut map = ZArray::new();
+        map.set(Key::from("gone"), Zval::str("unused"));
+        for (i, b) in [0, 64, 128, 255].into_iter().enumerate() {
+            map.set(Key::Str(ZStr::from_slice(&[b])), Zval::str(i.to_string()));
+        }
+        map.remove(&Key::from("gone"));
+        let check = |map: &ZArray, input: &[u8], expected: &[u8]| {
+            let input = ZStr::from_slice(input);
+            let result = fast_strtr_map(&input, map).unwrap();
+            let out = result.as_zstr().unwrap();
+            assert_eq!(out.as_bytes(), expected);
+            if input.as_bytes() == expected {
+                assert!(ZStr::ptr_eq(&input, out));
+            }
+        };
+        check(&map, b"abc", b"abc");
+        check(&map, b"a\xffb", b"a3b");
+        check(&map, b"\x80@\0\xff", b"2103");
+        map.set(Key::from("@xy"), Zval::str("long"));
+        map.set(Key::from("@x"), Zval::str("short"));
+        check(&map, b"z@xyz", b"zlongz");
+        check(&map, b"z@xz", b"zshortz");
+        check(&map, b"@xy@x\xff", b"longshort3");
+        map.remove(&Key::from("@"));
+        check(&map, b"z@zz", b"z@zz");
+        map.set(Key::from(""), Zval::str("ignored"));
+        assert!(fast_strtr_map(&ZStr::from("abc"), &map).is_none());
+    }
+
+    #[test]
+    fn exact_translation_widths_keep_duplicate_order_and_binary_values() {
+        let _request = crate::RequestGuard::begin();
+        let map = translation_table(b"x\0x", b"y\xffz");
+        for len in [8, 16, 32] {
+            let mut input = vec![0; len];
+            input[0] = b'x';
+            input[len - 1] = b'x';
+            let out = translate_mapped(&ZStr::from_slice(&input), &map);
+            assert_eq!(out[0], b'z');
+            assert_eq!(out[len - 1], b'z');
+            assert!(out[1..len - 1].iter().all(|&b| b == 255));
         }
     }
 
