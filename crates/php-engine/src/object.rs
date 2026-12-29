@@ -653,6 +653,8 @@ pub(crate) struct ObjectState {
     free_head: Cell<[u32; 2]>,
     no_reuse: Cell<bool>,
     gc_pending: Cell<bool>,
+    // Check destructor suppression and enqueue under the same STORE lookup.
+    no_dtors: Cell<bool>,
     // Share the VM's interrupt word. Initializing it lazily keeps STORE const.
     #[cfg(any(
         test,
@@ -674,6 +676,7 @@ impl ObjectState {
             free_head: Cell::new([0; 2]),
             no_reuse: Cell::new(false),
             gc_pending: Cell::new(false),
+            no_dtors: Cell::new(false),
             #[cfg(any(
                 test,
                 all(
@@ -779,14 +782,18 @@ impl ObjectState {
     /// Let the kernel consume scalars, strings and buffered shared owners
     /// in one pass. Only an unbuffered or potentially final child needs the
     /// store. Recheck aliases after each preceding owner has been released.
-    fn release_property_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
+    #[inline]
+    fn release_property_prefix(&self, slots: &mut [Zval], depth: u8) -> usize {
+        let first = crate::kernel::vec::reset_property_prefix(slots);
+        if first == slots.len() {
+            return first;
+        }
+        first + self.release_child_prefix(&mut slots[first..], depth)
+    }
+
+    fn release_child_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
         let len = slots.len();
-        loop {
-            let consumed = crate::kernel::vec::reset_property_prefix(slots);
-            slots = &mut slots[consumed..];
-            let [Zval::Obj(child), ..] = slots else {
-                return len - slots.len();
-            };
+        while let [Zval::Obj(child), ..] = slots {
             if child.refcount() == 1 {
                 if depth == 0 || !self.release_plain_child(child, depth - 1) {
                     return len - slots.len();
@@ -802,7 +809,10 @@ impl ObjectState {
             };
             child.drop_borrow();
             slots = &mut slots[1..];
+            let consumed = crate::kernel::vec::reset_property_prefix(slots);
+            slots = &mut slots[consumed..];
         }
+        len - slots.len()
     }
 
     /// The slot still owns the last strong handle. Only consume a prefix
@@ -867,8 +877,6 @@ thread_local! {
     /// object was freed have released theirs. That nesting runs synchronously
     /// under `free_obj` in PHP, so such a value's handle is reused first.
     static DEFERRED_HANDLES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-    /// destructors are not queued during shutdown's final free
-    static NO_DTORS: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline]
@@ -921,7 +929,7 @@ impl Drop for ZObj {
             if f & oflags::DESTRUCTOR_CALLED == 0
                 && (self.0.ce.magic.dtor.is_some() || f & oflags::NATIVE_DTOR != 0)
             {
-                self.drop_last_cold();
+                self.drop_last_cold(f);
             }
         } else {
             self.note_possible_root();
@@ -932,26 +940,23 @@ impl Drop for ZObj {
 impl ZObj {
     #[cold]
     #[inline(never)]
-    fn drop_last_cold(&mut self) {
-        if !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
-            // objects_destroy_object: a lazy object has no destructor of
-            // its own; a proxy's real instance runs its own when released
-            && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
-        {
-            self.0
-                .flags
-                .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
-            let rc = self.0.clone();
-            if STORE
-                .try_with(|state| state.dtors.borrow_mut().push(rc))
-                .is_ok()
-            {
-                crate::safepoint::assign(crate::safepoint::DTORS, true);
-            }
+    fn drop_last_cold(&mut self, flags: u32) {
+        // objects_destroy_object: a lazy object has no destructor of
+        // its own. A proxy's real instance runs its own when released.
+        if flags & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
+            return;
         }
+        let _ = STORE.try_with(|state| {
+            if state.no_dtors.get() {
+                return;
+            }
+            self.0.flags.set(flags | oflags::DESTRUCTOR_CALLED);
+            state.dtors.borrow_mut().push(self.0.clone());
+            crate::safepoint::assign(crate::safepoint::DTORS, true);
+        });
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn note_possible_root(&self) {
         crate::vm::gc::possible_root(&self.0);
     }
@@ -1576,10 +1581,13 @@ pub(crate) fn take_dtor_queue() -> Vec<FlexRc<ZObject, Zval>> {
 /// destructor queue has been drained.
 pub fn flush_deferred_handles() {
     let hs = DEFERRED_HANDLES.with(|d| std::mem::take(&mut *d.borrow_mut()));
-    if hs.is_empty() || no_reuse() {
+    if hs.is_empty() {
         return;
     }
     let _ = STORE.try_with(|s| {
+        if s.no_reuse.get() {
+            return;
+        }
         let len = s.objects.borrow().len();
         for h in hs {
             if (h as usize) < len {
@@ -1590,12 +1598,12 @@ pub fn flush_deferred_handles() {
 }
 
 pub fn set_no_dtors(v: bool) {
-    NO_DTORS.with(|n| n.set(v));
+    STORE.with(|s| s.no_dtors.set(v));
 }
 
 /// True during shutdown's final free, where nothing is queued any more.
 pub fn no_dtors() -> bool {
-    NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
+    STORE.try_with(|s| s.no_dtors.get()).unwrap_or(true)
 }
 
 /// Request teardown: a fresh `Vm` on a reused thread must number its first
@@ -1606,8 +1614,10 @@ pub fn reset_store() {
     // At this point the request's Vm is gone and user destructors have run.
     // Hold all objects while dismantling them, then drop native state outside
     // every RefCell borrow (native destructors can release other objects).
-    set_no_dtors(true);
-    set_no_reuse(true);
+    STORE.with(|state| {
+        state.no_dtors.set(true);
+        state.no_reuse.set(true);
+    });
     crate::vm::gc::release_request_references();
     let objects = live_objects();
     let mut extras = Vec::with_capacity(objects.len());
@@ -1634,7 +1644,7 @@ pub fn reset_store() {
     });
     drop(take_dtor_queue());
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
-    NO_DTORS.with(|n| n.set(false));
+    set_no_dtors(false);
     crate::safepoint::assign(crate::safepoint::DTORS, false);
 }
 
@@ -2516,6 +2526,26 @@ mod tests {
         drop(object);
         drop(reference);
         assert_eq!(crate::vm::gc::status().3, 0);
+    }
+
+    #[test]
+    fn destructor_suppression_ends_with_the_release_batch() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        object.set_flag(oflags::NATIVE_DTOR);
+        let handle = object.handle();
+        set_no_dtors(true);
+        drop(object);
+        set_no_dtors(false);
+        assert!(take_dtor_queue().is_empty());
+        let next = bare_object();
+        assert_eq!(next.handle(), handle);
+        next.set_flag(oflags::NATIVE_DTOR);
+        drop(next);
+        assert!(dtors_pending());
+        let queue = take_dtor_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].handle, handle);
     }
 
     #[test]

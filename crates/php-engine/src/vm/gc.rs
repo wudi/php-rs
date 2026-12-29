@@ -42,7 +42,7 @@ struct FastGcNode {
     // Trial count after discounting the collector hold and visited edges.
     // White nodes reuse it for the remaining edges during ordered release.
     remaining: u32,
-    // Private mutable leaves follow their sole owner's color.
+    // Private mutable array trees follow their sole owner's color.
     scalar_arrays: u32,
     color: Color,
     // The grey walk appends adjacency lists in dense index order.
@@ -415,7 +415,7 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
-#[inline]
+#[inline(always)]
 pub(crate) fn possible_root(o: &FlexRc<ZObject, Zval>) {
     if o.gc_idx.get() != 0 || o.flags.get() & oflags::FREE_CALLED != 0 {
         return;
@@ -1133,6 +1133,48 @@ fn plain_properties(object: &ZObject) -> bool {
     object.flags.get() & (oflags::FREE_CALLED | oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
         && object.dyn_props.borrow().is_none()
         && matches!(*object.extra.borrow(), Extra::None)
+}
+
+/// A private tree has no incoming edges except its owning slot and no
+/// outgoing edges to the object graph. Count its mutable tables without
+/// taking any additional owners. As in value_key, collection runs after
+/// bucket writes have ended. Depth limits the number of table scans.
+#[inline]
+fn private_scalar_array_count(array: &ArrayHandle, depth: usize) -> Option<u32> {
+    if array.is_immutable() {
+        return Some(0);
+    }
+    if ArrayHandle::strong_count(array) != 1 || ArrayHandle::weak_count(array) != 0 {
+        return None;
+    }
+    if array.has_only_scalars() {
+        return Some(1);
+    }
+    let next = depth.checked_sub(1)?;
+    let mut count = 1u32;
+    array
+        .try_for_each_entry(|_, value| {
+            match value {
+                Zval::Arr(child) => {
+                    let child_count = private_scalar_array_count(child, next).ok_or(())?;
+                    count = count.checked_add(child_count).ok_or(())?;
+                }
+                // A resource is opaque to value_key, but a stream can own
+                // a user wrapper. Preserve mixed-pass teardown for these.
+                Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_) => {
+                    return Err(());
+                }
+                Zval::Undef
+                | Zval::Null
+                | Zval::Bool(_)
+                | Zval::Long(_)
+                | Zval::Double(_)
+                | Zval::Str(_) => {}
+            }
+            Ok(())
+        })
+        .ok()?;
+    Some(count)
 }
 
 // The mixed walks inspect WeakMap roles before tracing strong edges. Use
@@ -2569,7 +2611,7 @@ impl Vm<'_> {
     }
 
     /// Fast cycle collector for plain objects with object edges and optional
-    /// private scalar array leaves. Uses intrusive `ZObject::gc_mark`
+    /// private scalar array trees. Uses intrusive `ZObject::gc_mark`
     /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
     /// borrow. Falls back cleanly to the general collector on any non-plain node.
     fn try_gc_run_plain_objects(&mut self, carry: &[ZObj], scratch: &mut GcScratch) -> PlainPass {
@@ -2653,17 +2695,16 @@ impl Vm<'_> {
                         }
                         edges.push(key);
                     }
-                    Zval::Arr(array) if array.is_immutable() => {}
-                    // Arrays have no root slots or intrusive marks. A private
-                    // scalar table adds no edges and dies with this property.
-                    Zval::Arr(array)
-                        if ArrayHandle::strong_count(array) == 1
-                            && ArrayHandle::weak_count(array) == 0
-                            && array.has_only_scalars() =>
-                    {
-                        nodes[k].scalar_arrays += 1;
+                    Zval::Arr(array) => {
+                        let Some(total) = private_scalar_array_count(array, 8)
+                            .and_then(|count| nodes[k].scalar_arrays.checked_add(count))
+                        else {
+                            mixed = true;
+                            break;
+                        };
+                        nodes[k].scalar_arrays = total;
                     }
-                    Zval::Arr(_) | Zval::Ref(_) => {
+                    Zval::Ref(_) => {
                         mixed = true;
                         break;
                     }
@@ -3147,7 +3188,7 @@ mod request_reset_tests {
                     $this->self = $this;
                     $this->empty = [$id];
                     unset($this->empty[0]);
-                    $this->items = ['k' => (string) $id];
+                    $this->items = ['k' => [(string) $id], 'empty' => []];
                 }
             }
             class FinalLeaf extends Leaf {
@@ -3169,7 +3210,49 @@ mod request_reset_tests {
             "#,
         );
         assert_eq!(exit, 0);
-        assert_eq!(vm.take_output(), b"/6/6/1/0/11\n21/6/6/2/0/11\n");
+        assert_eq!(vm.take_output(), b"/8/8/1/0/11\n21/8/8/2/0/11\n");
+    }
+
+    #[test]
+    fn linked_nodes_with_nested_data_use_plain_collection() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let exit = vm.run_direct(
+            r#"
+            class Data {
+                public $data;
+                function __construct($value) {
+                    $this->data = ['attributes' => $value === null ? [] : ['class' => $value]];
+                }
+            }
+            class Node {
+                public $parent, $child, $prev, $next, $data;
+                function __construct($value) {
+                    $this->data = new Data($value);
+                }
+            }
+            gc_collect_cycles();
+            $root = new Node(null);
+            $a = new Node("code");
+            $b = new Node(null);
+            $root->child = $a;
+            $a->parent = $b->parent = $root;
+            $a->next = $b;
+            $b->prev = $a;
+            unset($root, $a, $b);
+            $before = gc_status();
+            $count = gc_collect_cycles();
+            $after = gc_status();
+            echo $count, "/", $after["collected"] - $before["collected"],
+                "/", $after["runs"] - $before["runs"], "/", $after["roots"], "\n";
+            "#,
+        );
+        assert_eq!(exit, 0);
+        // Three nodes, three data objects, three outer arrays and one
+        // mutable inner array. Both empty array literals are immutable.
+        assert_eq!(vm.take_output(), b"10/10/1/0\n");
+        assert_eq!(vm.gc_scratch.fast_release.len(), 6);
     }
 
     #[test]
@@ -3178,6 +3261,8 @@ mod request_reset_tests {
         let mut vm = Vm::new();
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
         assert_eq!(size_of::<FastGcNode>(), 16);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<ZObject>(), 112);
         for force_mixed in [false, true] {
             reset();
             vm.gc_scratch = GcScratch::default();
@@ -3189,7 +3274,11 @@ mod request_reset_tests {
             let text = crate::zval::ZStr::from_slice(b"owned string");
             let root = ZObj::new(
                 ce.clone(),
-                vec![Zval::Null, Zval::arr(emptied), Zval::Arr(literal)],
+                vec![
+                    Zval::Null,
+                    nested(Zval::arr(emptied), 1),
+                    nested(Zval::Arr(literal), 2),
+                ],
                 Extra::None,
             );
             let child = ZObj::new(
@@ -3197,10 +3286,13 @@ mod request_reset_tests {
                 vec![
                     Zval::Obj(root.clone()),
                     Zval::new_arr(),
-                    Zval::arr(ZArray::from_list(vec![
-                        Zval::Long(1),
-                        Zval::Str(text.clone()),
-                    ])),
+                    nested(
+                        Zval::arr(ZArray::from_list(vec![
+                            Zval::Long(1),
+                            Zval::Str(text.clone()),
+                        ])),
+                        2,
+                    ),
                 ],
                 Extra::None,
             );
@@ -3212,8 +3304,9 @@ mod request_reset_tests {
             if force_mixed {
                 possible_ref_root(&reference.0);
             }
-            assert_eq!(vm.gc_collect_cycles(), 5);
-            assert_eq!(status(), (1, 5, THRESHOLD_DEFAULT, 0));
+            // Two objects and 2 + 2 + 1 + 3 mutable array tables.
+            assert_eq!(vm.gc_collect_cycles(), 10);
+            assert_eq!(status(), (1, 10, THRESHOLD_DEFAULT, 0));
             assert_eq!(text.rc_count(), 1);
             assert_eq!(
                 vm.gc_scratch.fast_release.len(),
@@ -3225,6 +3318,10 @@ mod request_reset_tests {
         }
     }
 
+    fn nested(value: Zval, levels: usize) -> Zval {
+        (0..levels).fold(value, |v, _| Zval::arr(ZArray::from_list(vec![v])))
+    }
+
     #[test]
     fn plain_collection_excludes_live_scalar_arrays_and_immutable_literals() {
         let _request = crate::RequestGuard::begin();
@@ -3233,7 +3330,11 @@ mod request_reset_tests {
         let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
         let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(42)]));
         let ptr = ArrayHandle::as_ptr(&array);
-        let live = ZObj::new(ce.clone(), vec![Zval::Null, Zval::Arr(array)], Extra::None);
+        let live = ZObj::new(
+            ce.clone(),
+            vec![Zval::Null, nested(Zval::Arr(array), 1)],
+            Extra::None,
+        );
         live.props.borrow_mut()[0] = Zval::Obj(live.clone());
         live.note_possible_root();
         let literal = ArrayHandle::new(ZArray::new());
@@ -3248,12 +3349,21 @@ mod request_reset_tests {
         ));
         assert_eq!(status(), (1, 1, THRESHOLD_DEFAULT, 0));
         assert_eq!(live.gc_mark.get(), u32::MAX);
-        assert!(matches!(&live.props.borrow()[1], Zval::Arr(a)
-            if ArrayHandle::as_ptr(a) == ptr && matches!(a.nth_entry(0), Some((_, Zval::Long(42))))));
+        {
+            let props = live.props.borrow();
+            let Zval::Arr(outer) = &props[1] else {
+                panic!("lost outer array");
+            };
+            let Some((_, Zval::Arr(inner))) = outer.nth_entry(0) else {
+                panic!("lost inner array");
+            };
+            assert_eq!(ArrayHandle::as_ptr(&inner), ptr);
+            assert!(matches!(inner.nth_entry(0), Some((_, Zval::Long(42)))));
+        }
         drop(live);
-        assert_eq!(vm.gc_collect_cycles(), 2);
+        assert_eq!(vm.gc_collect_cycles(), 3);
         assert_eq!(vm.gc_scratch.fast_release.len(), 1);
-        assert_eq!(status(), (2, 3, THRESHOLD_DEFAULT, 0));
+        assert_eq!(status(), (2, 4, THRESHOLD_DEFAULT, 0));
     }
 
     #[test]
@@ -3287,11 +3397,20 @@ mod request_reset_tests {
         let held = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(4)]));
         check(|_| (Zval::Arr(held.clone()), Zval::Null), 2);
         check(|_| (Zval::Arr(held.native_alias()), Zval::Null), 2);
+        check(|_| (nested(Zval::Arr(held.clone()), 1), Zval::Null), 3);
+        check(
+            |_| (nested(Zval::Arr(held.native_alias()), 1), Zval::Null),
+            3,
+        );
         assert_eq!(ArrayHandle::strong_count(&held), 1);
         assert!(matches!(held.nth_entry(0), Some((_, Zval::Long(4)))));
         let array = ArrayHandle::new(ZArray::new());
         let weak = ArrayHandle::downgrade(&array);
         check(|_| (Zval::Arr(array), Zval::Null), 3);
+        assert!(weak.upgrade().is_none());
+        let array = ArrayHandle::new(ZArray::new());
+        let weak = ArrayHandle::downgrade(&array);
+        check(|_| (nested(Zval::Arr(array), 1), Zval::Null), 4);
         assert!(weak.upgrade().is_none());
         check(
             |_| {
@@ -3300,23 +3419,17 @@ mod request_reset_tests {
             },
             3,
         );
+        check(|o| (nested(Zval::Obj(o.clone()), 1), Zval::Null), 3);
+        check(|o| (nested(Zval::Obj(o.clone()), 2), Zval::Null), 4);
         check(
-            |_| {
-                (
-                    Zval::arr(ZArray::from_list(vec![Zval::new_arr()])),
-                    Zval::Null,
-                )
-            },
+            |_| (nested(Zval::Ref(ZRef::new(Zval::Long(1))), 2), Zval::Null),
             4,
         );
+        check(|_| (nested(Zval::new_arr(), 9), Zval::Null), 12);
+        let resource = crate::resource::Resource::new(1, crate::resource::ResourceKind::Closed);
         check(
-            |o| {
-                (
-                    Zval::arr(ZArray::from_list(vec![Zval::Obj(o.clone())])),
-                    Zval::Null,
-                )
-            },
-            3,
+            |_| (nested(Zval::Resource(resource.into()), 2), Zval::Null),
+            4,
         );
     }
 
