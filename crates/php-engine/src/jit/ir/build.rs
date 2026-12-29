@@ -406,21 +406,23 @@ impl Builder<'_, '_> {
             .then(|| self.entry_guard(Kind::Property(ip, 0), ty))
     }
 
-    fn unary(&mut self, code: Opcode, x: ValueId) -> Option<ValueId> {
+    fn unary(&mut self, code: Opcode, x: ValueId, state: Option<Snapshot>) -> Option<ValueId> {
         use Opcode::*;
-        let ty = match (code, self.graph.ty(x)) {
-            (BwNot, Type::Int) => Type::Int,
-            (Bool | BoolNot, Type::Int | Type::Bool | Type::Byte | Type::Float) => Type::Bool,
+        let (ty, guard) = match (code, self.graph.ty(x)) {
+            (BwNot, Type::Int) => (Type::Int, None),
+            (Bool | BoolNot, Type::Int | Type::Bool | Type::Byte) => (Type::Bool, None),
+            // PHP 8.5 emits a warning when coercing NAN to bool.
+            (Bool | BoolNot, Type::Float) => (Type::Bool, Some(state?)),
             _ => return None,
         };
-        Some(self.push(Kind::Unary(code, x), ty, None))
+        Some(self.push(Kind::Unary(code, x), ty, guard))
     }
 
     fn cast(&mut self, op: &Op, state: Snapshot) -> Option<ValueId> {
         let x = self.operand(op.op1)?;
         let ty = self.graph.ty(x);
         match (op.ext, ty) {
-            (CAST_BOOL, _) => self.unary(Opcode::Bool, x),
+            (CAST_BOOL, _) => self.unary(Opcode::Bool, x, Some(state)),
             (CAST_LONG, Type::Int) | (CAST_DOUBLE, Type::Float) => Some(x),
             (CAST_LONG, Type::Float | Type::Bool | Type::Byte) => {
                 let guard = (ty == Type::Float).then_some(state);
@@ -447,7 +449,7 @@ impl Builder<'_, '_> {
                 if op.ext & mask::MIXED == 0 {
                     match op.ext & mask::BOOL {
                         mask::TRUE => return Some(x),
-                        mask::FALSE => return self.unary(Opcode::BoolNot, x),
+                        mask::FALSE => return self.unary(Opcode::BoolNot, x, None),
                         _ => {}
                     }
                 }
@@ -541,7 +543,7 @@ impl Builder<'_, '_> {
             return if code == IsIdentical {
                 Some(eq)
             } else {
-                self.unary(BoolNot, eq)
+                self.unary(BoolNot, eq, None)
             };
         }
         if !strict {
@@ -549,12 +551,12 @@ impl Builder<'_, '_> {
                 (Type::Bool, Type::Int)
                     if matches!(code, IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual) =>
                 {
-                    y = self.unary(Bool, y)?
+                    y = self.unary(Bool, y, None)?
                 }
                 (Type::Int, Type::Bool)
                     if matches!(code, IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual) =>
                 {
-                    x = self.unary(Bool, x)?
+                    x = self.unary(Bool, x, None)?
                 }
                 (Type::Float, Type::Int) => y = self.push(Kind::ToFloat(y), Type::Float, None),
                 (Type::Int, Type::Float) => x = self.push(Kind::ToFloat(x), Type::Float, None),
@@ -656,7 +658,7 @@ impl Builder<'_, '_> {
                     let test = if self.graph.ty(x) == Type::Bool {
                         x
                     } else {
-                        self.unary(Bool, x)?
+                        self.unary(Bool, x, Some(state))?
                     };
                     let extended = matches!(op.code, JmpZEx | JmpNzEx);
                     if extended {
@@ -748,7 +750,7 @@ impl Builder<'_, '_> {
                 TypeCheck => self.type_check(op)?,
                 Bool | BoolNot | BwNot => {
                     let x = self.operand(op.op1)?;
-                    self.unary(op.code, x)?
+                    self.unary(op.code, x, Some(state))?
                 }
                 Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual
                 | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual => {
@@ -886,7 +888,7 @@ impl Builder<'_, '_> {
                             if op.code == Strlen {
                                 self.length(x)?
                             } else {
-                                self.unary(op.code, x)?
+                                self.unary(op.code, x, Some(state.clone()))?
                             }
                         }
                     };
@@ -1031,7 +1033,7 @@ impl Builder<'_, '_> {
                 Some(state.clone()),
             );
             let result = if cmp.code == IsIdentical {
-                self.unary(BoolNot, found)?
+                self.unary(BoolNot, found, None)?
             } else {
                 found
             };

@@ -1084,6 +1084,11 @@ fn typed_casts_and_float_bailouts() {
         vm.frames[fi].slots[0] = Zval::Long(0);
         vm.frames[fi].slots[1] = Zval::Double(x);
         let exit = enter(&mut vm, fi, &oa, entry, 5);
+        if x.is_nan() {
+            assert_eq!(oa.ops[exit.next_ip].code, Opcode::Bool);
+            assert!(matches!(vm.frames[fi].slots[0], Zval::Long(1)));
+            continue;
+        }
         assert!(matches!(vm.frames[fi].slots[2], Zval::Bool(b) if b == (x != 0.0)));
         if x.abs() <= 2.0 {
             assert_eq!(exit.next_ip, end + 1);
@@ -1092,6 +1097,7 @@ fn typed_casts_and_float_bailouts() {
             );
         } else {
             assert_eq!(oa.ops[exit.next_ip].code, Opcode::Cast);
+            assert_eq!(oa.ops[exit.next_ip].ext, crate::compile::expr::CAST_LONG);
             assert!(matches!(vm.frames[fi].slots[0], Zval::Long(1)));
         }
     }

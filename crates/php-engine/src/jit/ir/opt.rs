@@ -38,7 +38,13 @@ fn simplify(kind: Kind, values: &[Value]) -> Kind {
             (Bool | BoolNot, Kind::Const(n)) => {
                 let falsy = match value(x).ty {
                     Type::Byte => n == u64::from(b'0'),
-                    Type::Float => f64::from_bits(n) == 0.0,
+                    Type::Float => {
+                        let v = f64::from_bits(n);
+                        if v.is_nan() {
+                            return kind;
+                        }
+                        v == 0.0
+                    }
                     _ => n == 0,
                 };
                 Kind::Const(u64::from(falsy == (op == BoolNot)))

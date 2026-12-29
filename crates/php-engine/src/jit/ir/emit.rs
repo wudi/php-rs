@@ -619,8 +619,13 @@ impl<'a> Emitter<'a> {
                 if op == Opcode::BwNot {
                     a.mvn(A, A);
                 } else if self.g.ty(src) == Type::Float {
-                    // Discard the sign bit so both zeros are false and NaN is true.
+                    // Discard the sign bit so ±0.0 are 0, ±Inf are 0xFFE0..., and
+                    // any NaN is strictly greater and replays PHP 8.5's warning.
                     a.adds(A, A, A);
+                    a.mov_imm64(B, 0xFFE0_0000_0000_0000);
+                    a.cmp(A, B);
+                    a.b_cond(Cond::Hi, slow.unwrap());
+                    a.cmp_imm(A, 0);
                     a.cset(
                         A,
                         if op == Opcode::Bool {
