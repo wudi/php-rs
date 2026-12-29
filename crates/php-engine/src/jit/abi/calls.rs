@@ -1196,9 +1196,7 @@ unsafe fn jit_call_user_framed_must_complete(
 #[inline(always)]
 fn can_push_direct_frame(vm: &Vm<'_>) -> bool {
     vm.can_enter_direct_call()
-        && !vm.exiting
-        && !vm.bailout
-        && !vm.abandoning
+        && !(vm.exiting | vm.bailout | vm.abandoning)
         && (vm.stack_limit == 0 || crate::vm::stack_position() > vm.stack_limit)
 }
 
@@ -1378,7 +1376,7 @@ unsafe fn call_fixed(
     let target = DirectFrame {
         func: &site.func,
         oa,
-        scope: site.scope.clone(),
+        scope: site.scope.as_ref().map(Cow::Borrowed),
         entry: site.entry,
         line: site.line,
     };
@@ -1489,7 +1487,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let frame = DirectFrame {
         func,
         oa,
-        scope,
+        scope: scope.map(Cow::Owned),
         entry: func.positional_entry(argc as u32),
         line: target.call_line,
     };
@@ -1507,12 +1505,12 @@ fn install_extra_argument(frame: &mut crate::vm::Frame, count: usize) {
     }
 }
 
-/// Both packet and fixed calls transfer one lexical class handle directly
-/// into the frame. The receiver independently supplies the called class.
+/// A fixed site pins its lexical class through native entry. Only a real
+/// frame needs a clone. Packet calls transfer their resolved handle.
 struct DirectFrame<'a> {
     func: &'a crate::func::FuncRef,
     oa: &'a crate::opcode::OpArrayRef,
-    scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+    scope: Option<Cow<'a, std::rc::Rc<crate::class::ClassEntry>>>,
     entry: u32,
     line: u32,
 }
@@ -1559,8 +1557,9 @@ impl DirectCall {
         // Pass `self` by value into the cold helper so the hot framed path
         // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
         let call = if oa.jit().frameless_entry.get() != 0 && !self.extra {
-            match unsafe { self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_ref(), out) }
-            {
+            match unsafe {
+                self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
+            } {
                 Ok(status) => return status,
                 Err(call) => call,
             }
@@ -1575,7 +1574,7 @@ impl DirectCall {
                     func.clone(),
                     Some(oa.clone()),
                     call.slots,
-                    scope,
+                    scope.map(Cow::into_owned),
                 );
                 frame.called_scope = match &call.this {
                     Some(receiver) => Some(receiver.ce().clone()),
@@ -1776,12 +1775,7 @@ fn resume_direct_frame(vm: &mut Vm<'_>, child_fi: usize, ip: Option<usize>) {
 unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval) -> usize {
     // These are all local fields. Combine the stop flags before branching
     // so every successful return has a single publication point.
-    let stopped = vm.exception.is_some()
-        | vm.exiting
-        | vm.bailout
-        | vm.abandoning
-        | vm.delayed_oom.is_some()
-        | (vm.frames.len() != fi + 1);
+    let stopped = super::slots::return_interrupted(vm) | (vm.frames.len() != fi + 1);
     if stopped {
         return discard_direct_result(value);
     }
@@ -2082,9 +2076,11 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
     {
         return 0;
     }
+    // SAFETY: the emitter guarded all count destinations as non-owning
+    // scalars. No callback can change them between validation and commit.
     let slots = unsafe { std::slice::from_raw_parts_mut(dst, count) };
     for (slot, value) in slots.iter_mut().zip(values) {
-        *slot = value.clone();
+        install_capture(slot, value);
     }
     1
 }
@@ -2192,28 +2188,39 @@ pub(crate) unsafe extern "C" fn jit_bind_static_frameless(
 
 #[inline(always)]
 fn bind_static(obj: &ZObject, idx: usize, dst: &mut Zval, bind_ref: bool) -> usize {
-    let Ok(extra) = obj.extra.try_borrow() else {
+    // SAFETY: the caller pins the closure on this thread. These two reads
+    // end at the slot copy, which only retains a handle and writes a scalar
+    // destination. No callback, mutation of either cell or displaced-value
+    // destruction can intervene. Existing writers still force a miss.
+    let Ok(extra) = (unsafe { obj.extra.try_borrow_unguarded() }) else {
         return 0;
     };
-    let crate::object::Extra::Closure(data) = &*extra else {
+    let crate::object::Extra::Closure(data) = extra else {
         return 0;
     };
-    let Ok(statics) = data.statics.try_borrow() else {
+    // SAFETY: same read-only interval as the closure payload above.
+    let Ok(statics) = (unsafe { data.statics.try_borrow_unguarded() }) else {
         return 0;
     };
     let Some(value) = statics.get(idx) else {
         return 0;
     };
-    if value.is_undef() || (bind_ref && !value.is_ref()) {
+    if value.is_undef() | (bind_ref & !value.is_ref()) {
         return 0;
     }
-    // Both emitters guard the destination as a non-owning scalar.
+    install_capture(dst, value);
+    1
+}
+
+#[inline(always)]
+fn install_capture(dst: &mut Zval, value: &Zval) {
     debug_assert!(matches!(
         dst,
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
     ));
-    std::mem::forget(std::mem::replace(dst, value.clone()));
-    1
+    // SAFETY: dst is exclusively borrowed and both emitters exclude owners.
+    // The cloned slot holds its own count before the destination is written.
+    unsafe { std::ptr::write(dst, crate::kernel::vec::clone_slot(value)) };
 }
 
 /// Resolved frameless closure/method call descriptor.
@@ -2355,6 +2362,59 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call_pic(
         };
     }
     1
+}
+
+#[test]
+fn static_captures_respect_writers_and_retain_the_original_owners() {
+    use crate::zval::ZRef;
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let closure = vm.create_closure_static(vm.dummy_func(), None);
+    let statics = Vm::closure_data(&closure, |data| data.statics.clone()).unwrap();
+    let text = ZStr::from_slice(b"capture");
+    let alias = ZRef::new(Zval::Long(7));
+    {
+        let mut values = statics.borrow_mut();
+        values.push(Zval::Str(text.clone()));
+        values.push(Zval::Ref(alias.clone()));
+        values.push(Zval::Undef);
+    }
+    let mut dst = Zval::Long(42);
+    {
+        let _writer = closure.extra.borrow_mut();
+        assert_eq!(bind_static(&closure, 0, &mut dst, false), 0);
+    }
+    {
+        let _writer = statics.borrow_mut();
+        assert_eq!(bind_static(&closure, 0, &mut dst, false), 0);
+    }
+    assert_eq!(bind_static(&closure, 0, &mut dst, true), 0);
+    assert_eq!(bind_static(&closure, 2, &mut dst, false), 0);
+    assert_eq!(bind_static(&closure, 3, &mut dst, false), 0);
+    assert!(matches!(dst, Zval::Long(42)));
+
+    vm.active_closure_obj = closure.as_ptr() as usize;
+    // SAFETY: closure stays pinned and dst is a distinct scalar local.
+    assert_eq!(unsafe { jit_bind_static_frameless(&vm, 0, &mut dst, 0) }, 1);
+    vm.active_closure_obj = 0;
+    assert!(matches!(&dst, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+    assert_eq!(text.rc_count(), 3);
+    drop(dst);
+    assert_eq!(text.rc_count(), 2);
+
+    let mut frame = crate::vm::Frame::new(vm.dummy_func(), None);
+    frame.closure = Some(closure);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let mut dst = Zval::Undef;
+    // SAFETY: fi owns the closure and dst is a separate, empty local.
+    assert_eq!(
+        unsafe { jit_bind_static_closure(&vm, fi, 1, &mut dst, 1) },
+        1
+    );
+    assert!(matches!(&dst, Zval::Ref(r) if ZRef::ptr_eq(r, &alias)));
+    assert!(statics.try_borrow_mut().is_ok());
 }
 
 #[test]

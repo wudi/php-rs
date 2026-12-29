@@ -1813,23 +1813,27 @@ impl Vm<'_> {
         let state: &mut super::VmState = self;
         let top = state.frames.len() == fi + 1;
         let frame = &mut state.frames[fi];
-        frame.release_borrowed_this();
-        // The stack allocator must erase the extra slot on reuse too.
+        // Read both retirement flags before releasing the receiver. The
+        // stack allocator must erase an extra scalar on reuse too.
         let used = if frame.flags & fflags::EXTRA_SCALAR != 0 {
             frame.slots.len()
         } else {
             used
         };
+        frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        // A call buffer alone need not send a stack frame through the slow path.
-        frame.calls.recycle_into(&mut state.frame_pool.calls);
+        // A leaf has no payload. Keep the pool and pending-call cleanup
+        // off its return path, even when the pool is full.
+        if frame.calls.capacity() != 0 {
+            frame.calls.recycle_into(&mut state.frame_pool.calls);
+        }
         // Internal frames normally have no slot allocation at all. Neither
         // they nor stack reservations need to visit the heap buffer pool.
         if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
         {
-            frame.slots.clamp_frame_len(used);
-            state.frames.pop().unwrap().retire_plain();
+            let frame = state.frames.pop().unwrap();
+            frame.retire_plain(used);
             return;
         }
         self.recycle_frame_storage(fi, used);
@@ -7130,6 +7134,37 @@ mod adjacent_call_tests {
         vm.pop_or_recycle_frame();
         assert_eq!(weak.strong_count(), 0);
         assert!(vm.frames.is_empty());
+    }
+
+    #[test]
+    fn plain_retirement_with_a_full_call_pool_releases_pending_owners() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let func = vm.dummy_func();
+        let receiver = ZObj::from_defaults(&vm.find_class(b"stdClass").unwrap());
+        // Fill the pool without borrowing a buffer back on the next push.
+        for _ in 0..32 {
+            let mut frame = Frame::new(func.clone(), None);
+            frame.calls.push(Call::new(func.clone()));
+            frame.calls.drop_last();
+            vm.frames.push(frame);
+            vm.pop_or_recycle_frame();
+        }
+        assert_eq!(vm.frame_pool.calls.len(), 32);
+        let mut frame = Frame::new(func.clone(), None);
+        frame.flags = fflags::BORROWED_THIS | fflags::EXTRA_SCALAR;
+        frame.this = Some(receiver.clone());
+        frame.slots = crate::value_buffer::ValueBuffer::undef(1);
+        frame.slots[0] = Zval::Long(5);
+        let mut pending = Call::new(func);
+        pending.this = Some(receiver.clone());
+        frame.calls.push(pending);
+        vm.frames.push(frame);
+        vm.pop_or_recycle_frame_used(0, 0);
+        assert_eq!(receiver.refcount(), 1);
+        assert_eq!(vm.frame_pool.calls.len(), 32);
+        assert!(vm.frames.is_empty());
+        assert!(crate::value_buffer::ValueBuffer::undef(1)[0].is_undef());
     }
 
     #[test]

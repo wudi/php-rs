@@ -27,13 +27,7 @@ pub(crate) unsafe extern "C" fn jit_zval_drop_raw_framed(
     let vm = unsafe { &mut *vm };
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
-        return usize::from(
-            vm.exception.is_some()
-                || vm.exiting
-                || vm.bailout
-                || vm.abandoning
-                || vm.delayed_oom.is_some(),
-        );
+        return usize::from(return_interrupted(vm));
     }
     0
 }
@@ -351,6 +345,14 @@ pub(crate) unsafe extern "C" fn jit_free_vm_stack_slots_slow(slots: *mut Zval, c
     }
 }
 
+/// The safepoint word only mirrors destructor requests and heap overflow.
+/// Combine the independent return flags even when the word is clear: a
+/// queued delayed OOM has already consumed its overflow bit.
+#[inline(always)]
+pub(super) fn return_interrupted(vm: &Vm<'_>) -> bool {
+    vm.exception.is_some() | vm.exiting | vm.bailout | vm.abandoning | vm.delayed_oom.is_some()
+}
+
 /// Cleanup remaining non-scalar `Zval`s in `slots[0..count]` back to `Zval::Undef`
 /// on frameless return and drain any queued PHP destructors.
 /// Returns `0` on clean exit, `1` if a destructor raised an exception/bailout.
@@ -367,13 +369,45 @@ pub(crate) unsafe extern "C" fn jit_reset_frameless_slots(
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
     }
-    usize::from(
-        vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some(),
-    )
+    usize::from(return_interrupted(vm))
+}
+
+#[test]
+fn frameless_reset_observes_each_stop_flag_without_a_safepoint() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let reset = |vm: &mut Vm<'_>| {
+        let mut slots = [
+            Zval::Long(1),
+            Zval::Str(crate::zval::ZStr::from_slice(b"live")),
+        ];
+        assert_eq!(vm.safepoint.get(), 0);
+        // SAFETY: the local array owns every slot for the duration of reset.
+        let result = unsafe { jit_reset_frameless_slots(vm, slots.as_mut_ptr(), slots.len()) };
+        assert!(slots.iter().all(Zval::is_undef));
+        result
+    };
+    assert_eq!(reset(&mut vm), 0);
+    vm.exiting = true;
+    assert_eq!(reset(&mut vm), 1);
+    vm.exiting = false;
+    vm.bailout = true;
+    assert_eq!(reset(&mut vm), 1);
+    vm.bailout = false;
+    vm.abandoning = true;
+    assert_eq!(reset(&mut vm), 1);
+    vm.abandoning = false;
+    vm.delayed_oom = Some(crate::mem::DelayedOom {
+        tried: 1,
+        limit: 1,
+        file: crate::zval::ZStr::empty(),
+        line: 1,
+    });
+    assert_eq!(reset(&mut vm), 1);
+    vm.delayed_oom = None;
+    vm.exception = Some(ZObj::from_defaults(&vm.find_class(b"Exception").unwrap()));
+    assert_eq!(reset(&mut vm), 1);
+    vm.exception = None;
 }
 
 /// Stack-allocated shadow link for nested Frameless-to-Frameless direct calls.

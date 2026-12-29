@@ -378,14 +378,21 @@ impl Frame {
         }
     }
 
-    /// Consume the detached top frame in declaration order. Moving the
-    /// leading owners separately lets the stack and empty-buffer cases
-    /// use the slot guards from the caller. Rust still drops the remaining
-    /// fields in order, including on unwind or when a call pool was full.
+    /// Clamp the detached descriptor without writing the retired frame back
+    /// to the VM stack. A full pool can leave an owning call buffer behind.
     #[inline(always)]
-    fn retire_plain(self) {
+    fn retire_plain(mut self, used: usize) {
         debug_assert!(self.cold.is_none());
         debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
+        self.slots.clamp_frame_len(used);
+        if self.calls.capacity() != 0 {
+            return drop(self);
+        }
+        // A zero-capacity buffer owns neither calls nor an allocation.
+        // Remove it from both normal and unwind cleanup before dropping
+        // the leading owners. Rust drops this, scopes, args and closure in
+        // declaration order, including if a slot destructor unwinds.
+        std::mem::forget(self.calls);
         drop(self.func);
         drop(self.oa);
         drop(self.slots);

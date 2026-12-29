@@ -359,21 +359,27 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     1
 }
 
-/// Share the VM's single-borrow string and integer read, including
-/// numeric string conversion and dereferencing on a hit. Return
-/// 0 for an unsupported key, 1 for a hit and 2 for the missing branch.
+enum DimensionCopy {
+    Hit,
+    Missing,
+    ReferenceKey,
+    Unsupported,
+}
+
+/// Classify the key once. Only an ordinary fetch can retry a reference
+/// key through the VM's query rules. A guarded read must replay its test.
 #[inline(always)]
 fn copy_dimension<const ISSET: bool>(
     array: &ZArray,
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
-) -> usize {
+) -> DimensionCopy {
     let mut copy = |value: &Zval| {
         if ISSET && value.is_null() {
-            return 2;
+            return DimensionCopy::Missing;
         }
         out.write(value.clone());
-        1
+        DimensionCopy::Hit
     };
     let project = |value: &Zval| match value {
         Zval::Ref(reference) => copy(&reference.borrow()),
@@ -382,9 +388,10 @@ fn copy_dimension<const ISSET: bool>(
     match key {
         Zval::Str(name) => array.query_string_offset(name, project),
         Zval::Long(index) => array.query_int(*index, project),
-        _ => return 0,
+        Zval::Ref(_) => return DimensionCopy::ReferenceKey,
+        _ => return DimensionCopy::Unsupported,
     }
-    .unwrap_or(2)
+    .unwrap_or(DimensionCopy::Missing)
 }
 
 /// Read a dimension without observable side effects. List reads require an array.
@@ -397,13 +404,13 @@ pub(crate) extern "C" fn jit_fetch_dim_r(
 ) -> usize {
     if let Zval::Arr(array) = container {
         return match copy_dimension::<false>(array, key, out) {
-            0 if key.is_ref() => fetch_other_dimension(container, key, out, flags),
-            2 if flags & 1 != 0 => {
+            DimensionCopy::Hit => 1,
+            DimensionCopy::ReferenceKey => fetch_other_dimension(container, key, out, flags),
+            DimensionCopy::Missing if flags & 1 != 0 => {
                 out.write(Zval::Null);
                 1
             }
-            2 => 0,
-            status => status,
+            DimensionCopy::Missing | DimensionCopy::Unsupported => 0,
         };
     }
     fetch_other_dimension(container, key, out, flags)
@@ -472,7 +479,11 @@ pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
     let Zval::Arr(array) = container else {
         return 0;
     };
-    copy_dimension::<ISSET>(array, key, out)
+    match copy_dimension::<ISSET>(array, key, out) {
+        DimensionCopy::Hit => 1,
+        DimensionCopy::Missing => 2,
+        DimensionCopy::ReferenceKey | DimensionCopy::Unsupported => 0,
+    }
 }
 
 /// Missing keys produce false and null-valued entries produce true.
@@ -1070,6 +1081,13 @@ fn dimension_offsets_keep_exact_strings_distinct_from_decimal_keys() {
     assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 1);
     assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(15)));
     let indirect = Zval::Ref(ZRef::new(key));
+    assert_eq!(jit_guarded_dim::<false>(&container, &indirect, &mut out), 0);
     assert_eq!(jit_fetch_dim_r(&container, &indirect, &mut out, 0), 1);
     assert!(matches!(unsafe { out.assume_init() }, Zval::Long(15)));
+    let missing = Zval::Ref(ZRef::new(Zval::Long(99)));
+    let mut out = MaybeUninit::new(Zval::Long(-1));
+    assert_eq!(jit_fetch_dim_r(&container, &missing, &mut out, 2), 0);
+    assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(-1)));
+    assert_eq!(jit_fetch_dim_r(&container, &missing, &mut out, 1), 1);
+    assert!(matches!(unsafe { out.assume_init() }, Zval::Null));
 }
