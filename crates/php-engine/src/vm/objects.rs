@@ -4367,16 +4367,22 @@ pub(crate) enum MethodLookup {
 /// Both cast paths have ruled out a custom property order and dynamic
 /// properties. Preserve the declared capacity even for uninitialized slots.
 pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArray {
+    let keys = ce.declared_cast_keys.get_or_init(|| {
+        ce.slots
+            .iter()
+            .map(|info| (info.slot, mangle_prop_name(info)))
+            .collect()
+    });
     ZArray::from_unique_str_keys(
-        ce.slots.len(),
-        ce.slots.iter().filter_map(|info| {
+        keys.len(),
+        keys.iter().filter_map(|(slot, key)| {
             // Even a full-width table can contain unset or uninitialized slots.
-            let value = match &props[info.slot as usize] {
+            let value = match &props[*slot as usize] {
                 Zval::Undef => return None,
                 value @ Zval::Ref(_) => Vm::separate_clone_prop(value),
                 value => crate::kernel::vec::clone_slot(value),
             };
-            Some((mangle_prop_name(info), value))
+            Some((key.clone(), value))
         }),
     )
 }
@@ -4395,23 +4401,18 @@ pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
 // Only the first lookup needs the declaring class and a name buffer.
 #[cold]
 fn build_mangled_name(info: &PropInfo) -> ZStr {
-    let s = if info.flags & acc::PRIVATE != 0 {
-        let c = crate::class::class_by_id(info.ce);
-        let cname = c.name.as_bytes();
-        let pname = info.name.as_bytes();
-        let mut buf = Vec::with_capacity(2 + cname.len() + pname.len());
-        buf.push(0);
-        buf.extend_from_slice(cname);
-        buf.push(0);
-        buf.extend_from_slice(pname);
-        ZStr::from_slice(&buf)
+    let class;
+    let scope = if info.flags & acc::PRIVATE != 0 {
+        class = crate::class::class_by_id(info.ce);
+        class.name.as_bytes()
     } else {
-        let pname = info.name.as_bytes();
-        let mut buf = Vec::with_capacity(3 + pname.len());
-        buf.extend_from_slice(b"\0*\0");
-        buf.extend_from_slice(pname);
-        ZStr::from_slice(&buf)
+        b"*"
     };
+    let mut s = ZStr::with_capacity(2 + scope.len() + info.name.len());
+    s.extend_from_slice(b"\0");
+    s.extend_from_slice(scope);
+    s.extend_from_slice(b"\0");
+    s.extend_from_slice(info.name.as_bytes());
     let _ = s.array_hash();
     s
 }
@@ -4442,4 +4443,57 @@ fn allows_dynamic(ce: &ClassEntry) -> bool {
         c = x.parent.as_deref();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_cast_reuses_shadowed_keys_but_reads_current_slots_and_aliases() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class BaseRecord {
+                private $key = 1;
+                protected $count = 2;
+                public $visible = 3;
+                public int $unset;
+            }
+            class Record extends BaseRecord {
+                private $key = 4;
+                public $shared = 5;
+                public $sole = 6;
+            }
+            $r = new Record;
+            $alias =& $r->shared;
+            $sole =& $r->sole;
+            unset($sole);
+            foreach ([1, 2] as $pass) {
+                $a = (array) $r;
+                foreach ($a as $k => $v) echo str_replace("\0", "/", $k), "=", $v, ";";
+                echo "\n";
+                $a["shared"]++;
+                $a["sole"]++;
+                unset($r->visible);
+                $r->unset = 7;
+            }
+            echo $alias, "/", $r->sole;
+        "#,
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"/BaseRecord/key=1;/*/count=2;visible=3;/Record/key=4;shared=5;sole=6;\n\
+              /BaseRecord/key=1;/*/count=2;unset=7;/Record/key=4;shared=6;sole=6;\n7/6"
+        );
+        assert_eq!(status, 0);
+        let ce = &vm.classes[b"record".as_slice()];
+        let keys = ce.declared_cast_keys.get().unwrap();
+        assert_eq!(keys.len(), ce.slots.len());
+        assert_eq!(keys[0].1.as_bytes(), b"\0BaseRecord\0key");
+        assert_eq!(keys[1].1.as_bytes(), b"\0*\0count");
+        assert_eq!(keys[4].1.as_bytes(), b"\0Record\0key");
+    }
 }

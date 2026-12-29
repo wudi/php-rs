@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::{ClassEntry, DefaultKind, PropInfoRef};
 use crate::kernel::rc::{
-    FlexRc, FlexWeak, ObjectSlots, ObjectTailEpoch, ObjectTailSlot, STORE, TailCell, TailRef,
+    FlexRc, FlexWeak, ObjectSlot, ObjectSlots, ObjectTailEpoch, ObjectTailSlot, STORE, TailCell,
+    TailRef,
 };
 use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
@@ -592,6 +593,10 @@ impl ObjectIdentity {
     }
 
     pub(crate) fn resolve(self) -> Option<ReadPin<ZObj>> {
+        self.resolve_object().map(ZObj::into_read_pin)
+    }
+
+    pub(crate) fn resolve_object(self) -> Option<ZObj> {
         STORE.with(|state| {
             let store = state.handles.borrow();
             if store.serials.get(self.handle as usize) != Some(&self.serial) {
@@ -604,7 +609,6 @@ impl ObjectIdentity {
                 .upgrade()
                 .filter(|object| object.flags.get() & oflags::HAS_IDENTITY != 0)
                 .map(ZObj::from_rc)
-                .map(ZObj::into_read_pin)
         })
     }
 }
@@ -675,6 +679,15 @@ pub(crate) fn warm_store() {
 // new roots or queue destructors while its parent's handle is reserved.
 pub(crate) struct ObjectState {
     roots: RefCell<RootBuffer>,
+    // Share the VM's interrupt word. Initializing it lazily keeps STORE const.
+    #[cfg(any(
+        test,
+        all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    safepoint: std::cell::OnceCell<crate::safepoint::Flags>,
     // Clearing a raw slot must never depend on borrowing the free list.
     objects: ObjectSlots,
     // Keep the hot LIFO pair and pool flags directly in Cells so common
@@ -690,6 +703,14 @@ impl ObjectState {
     pub(crate) const fn new(objects: ObjectSlots) -> Self {
         Self {
             roots: RefCell::new(RootBuffer::new()),
+            #[cfg(any(
+                test,
+                all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )
+            ))]
+            safepoint: std::cell::OnceCell::new(),
             objects,
             free_head: Cell::new([0; 2]),
             no_reuse: Cell::new(false),
@@ -886,6 +907,11 @@ pub(crate) fn with_roots<T>(f: impl FnOnce(&RefCell<RootBuffer>) -> T) -> T {
     STORE.with(|state| f(&state.roots))
 }
 
+/// Collector scans retain live owners before running any payload code.
+pub(crate) fn with_root_slots<T>(f: impl FnOnce(&mut RootBuffer, &[ObjectSlot]) -> T) -> T {
+    STORE.with(|state| f(&mut state.roots.borrow_mut(), &state.objects.borrow()))
+}
+
 #[inline]
 pub(crate) fn try_with_roots<T>(
     f: impl FnOnce(&RefCell<RootBuffer>) -> T,
@@ -1071,6 +1097,11 @@ impl Drop for ZObject {
                 defer: false,
             };
             let object = &mut *retire.object;
+            // Unlink before any weak notification or native cleanup can
+            // reenter the store or unwind, including for retired handles.
+            if object.gc_idx.get() != 0 {
+                RootBuffer::remove_object(&state.roots, object);
+            }
             if flags & oflags::HANDLE_RELEASED != 0 {
                 object.props.retire_slots();
                 return;
@@ -1081,9 +1112,6 @@ impl Drop for ZObject {
                 && object.dyn_props.get_mut().is_none()
                 && matches!(*object.extra.get_mut(), Extra::None)
             {
-                if object.gc_idx.get() != 0 {
-                    RootBuffer::remove_object(&state.roots, object);
-                }
                 object.release_final_slots(Some(state))
             } else {
                 object.release_special_properties(state, check_handle)
@@ -1091,7 +1119,7 @@ impl Drop for ZObject {
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            self.release_properties(None);
+            self.release_properties();
         }
     }
 }
@@ -1106,15 +1134,14 @@ impl ZObject {
         }
         // Even a slotless closure can queue a destructor through its
         // captures. Keep the handle reserved across all drops.
-        state.queued_during(|| self.release_properties(Some(state)))
+        state.queued_during(|| self.release_properties())
     }
 
     #[inline(never)]
-    fn release_properties(&mut self, state: Option<&ObjectState>) {
+    fn release_properties(&mut self) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
-        let has_gc = self.gc_idx.get() != 0;
         // The collector has already purged the batch's map entries before
         // dismantling it. A second pass would buffer live maps again when
         // the temporary lookup handles drop outside the collecting phase.
@@ -1125,14 +1152,6 @@ impl ZObject {
         // about to be reused, so its lazy state must not linger
         if had_lazy {
             crate::builtins::lazy::del_handle(self.handle);
-        }
-        // `objects_store_del` removes the object from the GC root buffer
-        if has_gc {
-            if let Some(state) = state {
-                RootBuffer::remove_object(&state.roots, self);
-            } else {
-                crate::vm::gc::remove_object_root(self);
-            }
         }
         // object_std_dtor destroys dynamic properties first, then removes
         // each typed source immediately before releasing its declared slot.
@@ -1291,10 +1310,12 @@ impl ZObj {
             any(target_arch = "aarch64", target_arch = "x86_64")
         )
     ))]
+    #[inline]
     fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
         STORE.with(|state| {
             let obj = Self::allocate_with(ce, slots, extra, Some(state));
-            if !crate::safepoint::test(crate::safepoint::OVERFLOW)
+            let flags = state.safepoint.get_or_init(crate::safepoint::handle);
+            if flags.get() & crate::safepoint::OVERFLOW == 0
                 && state.roots.borrow_mut().buffer_object(obj.rc())
             {
                 crate::vm::gc::defer_object_root(obj.rc());
@@ -1627,6 +1648,7 @@ pub fn reset_store() {
         drop(objects);
         drop(take_dtor_queue());
     });
+    crate::vm::gc::clear_roots();
     STORE.with(|s| {
         s.objects.clear();
         s.free_head.set([0; 2]);
@@ -1767,6 +1789,7 @@ mod tests {
                     assert!(slot.upgrade().is_none());
                 });
                 assert!(object_by_handle(self.handle).is_none());
+                assert_eq!(crate::vm::gc::status().3, 0);
                 assert_ne!(bare_object().handle(), self.handle);
                 self.ran.set(true);
                 if self.unwind {
@@ -1779,6 +1802,9 @@ mod tests {
         for unwind in [false, true] {
             let object = bare_object();
             let handle = object.handle();
+            assert_eq!(FlexRc::weak_count(object.rc()), 0);
+            object.note_possible_root();
+            assert_eq!(crate::vm::gc::status().3, 1);
             assert_eq!(FlexRc::weak_count(object.rc()), 0);
             let lookup = object_by_handle(handle).unwrap();
             assert!(ZObj::ptr_eq(&lookup, &object));
@@ -1871,6 +1897,29 @@ mod tests {
                 assert_eq!(usage_now(), before, "released count={count}");
             }
         }
+    }
+
+    #[test]
+    fn store_reset_retires_roots_before_reusing_a_static_owners_handle() {
+        let _request = crate::RequestGuard::begin();
+        let old = bare_object();
+        old.note_possible_root();
+        let old_index = old.gc_idx.get();
+        assert_ne!(old_index, 0);
+        reset_store();
+        assert_eq!(old.gc_idx.get(), 0);
+        assert_eq!(crate::vm::gc::status().3, 0);
+        let new = bare_object();
+        new.note_possible_root();
+        assert_eq!(new.handle(), old.handle());
+        assert_eq!(new.gc_idx.get(), old_index);
+        old.note_possible_root();
+        assert_eq!(old.gc_idx.get(), 0);
+        drop(old);
+        assert_eq!(crate::vm::gc::status().3, 1);
+        assert_eq!(FlexRc::weak_count(new.rc()), 0);
+        drop(new);
+        assert_eq!(crate::vm::gc::status().3, 0);
     }
 
     #[test]

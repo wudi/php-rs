@@ -306,11 +306,11 @@ impl<H: 'static, T> FlexHandleSlot<H, T> {
     }
 
     #[inline(always)]
-    pub(crate) fn ptr_eq(&self, header: &H) -> bool {
+    pub(crate) fn ptr_eq(&self, header: *const H) -> bool {
         // Compare addresses only. Never access the prefix through a pointer
         // derived from a header reference, whose provenance excludes it.
         let offset = std::mem::offset_of!(FlexRcInner<H, T>, header);
-        let base = ptr::from_ref(header).wrapping_byte_sub(offset).cast();
+        let base = header.wrapping_byte_sub(offset).cast();
         let entry = self.0.get().map_or(ptr::null_mut(), NonNull::as_ptr);
         ptr::eq(entry, base)
     }
@@ -324,7 +324,34 @@ impl<H: 'static, T> FlexHandleSlot<H, T> {
     }
 }
 
-type ObjectSlot = FlexHandleSlot<ZObject, Zval>;
+pub(crate) type ObjectSlot = FlexHandleSlot<ZObject, Zval>;
+
+/// Non-owning identity in a GC entry. The handle is stored beside the enum
+/// discriminant so each entry still fits in two words. A detached root can
+/// outlive the object, even on unwind. Never dereference this saved address:
+/// only the live object table can supply a pointer with valid provenance.
+pub(crate) struct RootObjectSlot(*const ZObject);
+
+impl RootObjectSlot {
+    #[inline]
+    pub(crate) fn new(object: &ZObject) -> Self {
+        Self(ptr::from_ref(object))
+    }
+
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const ZObject {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) fn upgrade(&self, slots: &[ObjectSlot], handle: u32) -> Option<KernelRc<ZObject>> {
+        let slot = slots.get(handle as usize)?;
+        if !slot.ptr_eq(self.0) {
+            return None;
+        }
+        slot.upgrade()
+    }
+}
 
 /// The only published table belongs to the thread's ObjectState. Structural
 /// writes never invoke payload code. A reset can forget every slot at once.
@@ -1313,6 +1340,37 @@ mod tests {
             drop(weak);
             assert_eq!(crate::mem::usage_now(), before);
         }
+    }
+
+    #[test]
+    fn root_slots_upgrade_only_through_live_object_handles() {
+        use crate::object::{Extra, ZObj};
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::ClassEntry::shared(crate::class::ClassEntry::placeholder(
+            0,
+            "root".into(),
+        ));
+        assert!(!std::mem::needs_drop::<RootObjectSlot>());
+        assert_eq!(size_of::<RootObjectSlot>(), size_of::<usize>());
+        let object = ZObj::new_empty(ce.clone(), Extra::None);
+        let handle = object.handle();
+        let slot = RootObjectSlot::new(&object);
+        let upgrade = || STORE.with(|state| slot.upgrade(&state.objects().borrow(), handle));
+        let hold = upgrade().unwrap();
+        assert!(FlexRc::ptr_eq(&hold, object.rc()));
+        assert_eq!((object.refcount(), FlexRc::weak_count(&hold)), (2, 0));
+        drop(hold);
+        // Keep the original slab reserved to test a different address at
+        // exactly the same handle. Graph marks separately cover slab reuse.
+        let weak = object.downgrade();
+        drop(object);
+        assert!(upgrade().is_none());
+        let replacement = ZObj::new_empty(ce, Extra::None);
+        assert_eq!(replacement.handle(), handle);
+        assert!(upgrade().is_none());
+        drop(weak);
+        assert!(upgrade().is_none());
+        assert_eq!(replacement.refcount(), 1);
     }
 
     #[test]

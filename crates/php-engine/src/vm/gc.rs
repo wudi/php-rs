@@ -10,8 +10,10 @@
 
 use crate::array::ZArray;
 use crate::array::{ArrayHandle, BoxArray, FastHashMap, FastHashSet, WeakArray};
-use crate::kernel::rc::{FlexRc, KernelRc, KernelWeak};
-use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags, try_with_roots, with_roots};
+use crate::kernel::rc::{FlexRc, KernelRc, KernelWeak, RootObjectSlot, STORE};
+use crate::object::{
+    Extra, ObjectIdentity, ZObj, ZObject, oflags, try_with_roots, with_root_slots, with_roots,
+};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
 use std::cell::{Cell, RefCell};
@@ -120,7 +122,7 @@ impl GcScratch {
                 NodeKind::Obj,
                 FlexRc::strong_count(owner) as isize - 1,
             )));
-            entries.push(Some(WeakNode::Obj(WeakZObj::from_rc(owner))));
+            entries.push(Some(WeakNode::object(owner)));
         }
         nodes
     }
@@ -175,15 +177,20 @@ fn get_flag(bit: u8) -> bool {
     GC_FLAGS.with(|f| f.get() & bit != 0)
 }
 
-/// A buffer entry. PHP keeps the bare `refcounted*`, and the owner
-/// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`). Weak handles
-/// express that non-owning lifetime without recovering an Rc from an address.
-/// Removal leaves a hole because `gc_compact` walks holes from both ends.
-/// Each hole stores the previous free-list head in place of the weak owner.
+/// An object unlinks its slot on final release. Retain only its handle
+/// and address for validation against the store. References have no store
+/// and still need a counted weak. Holes form a LIFO list until compaction.
 enum Root {
-    Obj(WeakZObj),
+    Obj(u32, RootObjectSlot),
     Ref(KernelWeak<Reference>),
     Unused(usize),
+}
+
+impl Root {
+    #[inline]
+    fn object(object: &ZObject) -> Self {
+        Self::Obj(object.handle, RootObjectSlot::new(object))
+    }
 }
 
 pub(crate) struct RootBuffer {
@@ -220,7 +227,7 @@ impl RootBuffer {
         {
             roots.remove(
                 index,
-                |root| matches!(root, Root::Obj(weak) if std::ptr::eq(weak.as_ptr(), object)),
+                |root| matches!(root, Root::Obj(_, slot) if std::ptr::eq(slot.as_ptr(), object)),
             );
         }
     }
@@ -248,9 +255,7 @@ impl RootBuffer {
         if self.at_threshold(self.flags) {
             return true;
         }
-        object
-            .gc_idx
-            .set(self.push(Root::Obj(WeakZObj::from_rc(object))));
+        object.gc_idx.set(self.push(Root::object(object)));
         false
     }
 
@@ -305,12 +310,6 @@ impl RootBuffer {
         self.first_unused = 0;
         self.unused = 0;
         self.references = 0;
-    }
-
-    fn take_slots(&mut self) -> Vec<Root> {
-        let slots = std::mem::take(&mut self.slots);
-        self.clear();
-        slots
     }
 }
 
@@ -397,7 +396,7 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 #[inline]
 pub(crate) fn possible_root(o: &FlexRc<ZObject, Zval>) {
-    if o.gc_idx.get() != 0 {
+    if o.gc_idx.get() != 0 || o.flags.get() & oflags::FREE_CALLED != 0 {
         return;
     }
     let full = try_with_roots(|roots| roots.borrow_mut().buffer_object(o));
@@ -464,7 +463,7 @@ fn drain_overflow() {
         match item {
             Overflow::Obj(o) => {
                 if o.rc().gc_idx.get() == 0 && FlexRc::strong_count(o.rc()) > 1 {
-                    let idx = push_root(Root::Obj(o.downgrade()));
+                    let idx = push_root(Root::object(&o));
                     o.rc().gc_idx.set(idx);
                 }
                 // release the ADDREF. Already buffered, so this does not
@@ -493,17 +492,9 @@ pub fn remove_root(idx: &Cell<u32>) {
     // A free during thread-local teardown may find the buffer already gone.
     let _ = try_with_roots(|roots| {
         if let Ok(mut roots) = roots.try_borrow_mut() {
-            roots.remove(i, |root| !matches!(root, Root::Unused(_)));
+            roots.remove(i, |root| matches!(root, Root::Ref(_)));
         }
     });
-}
-
-/// Validate the weak owner where the index is consumed. An old index must
-/// never unlink a later occupant, even across a request reset.
-pub(crate) fn remove_object_root(object: &ZObject) {
-    if try_with_roots(|roots| RootBuffer::remove_object(roots, object)).is_err() {
-        object.gc_idx.set(0);
-    }
 }
 
 pub fn register_immutable(a: &ArrayHandle) {
@@ -547,9 +538,32 @@ pub fn is_pending() -> bool {
     get_flag(GC_FLAG_PENDING)
 }
 
+/// Surviving owners (for example class statics) must not carry an index
+/// into a fresh buffer. Run before the object table itself is reset.
+pub(crate) fn clear_roots() {
+    with_root_slots(|roots, objects| {
+        for entry in &roots.slots {
+            match entry {
+                Root::Obj(handle, slot) => {
+                    if let Some(owner) = slot.upgrade(objects, *handle) {
+                        owner.gc_idx.set(0);
+                    }
+                }
+                Root::Ref(weak) => {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.gc_idx.set(0);
+                    }
+                }
+                Root::Unused(_) => {}
+            }
+        }
+        roots.clear();
+    });
+}
+
 /// `gc_reset`: request startup restores the collector's globals. A worker
 /// thread runs many requests, so the previous request's roots and stats must
-/// not carry over. Root entries are weak; deferred overflow entries own
+/// not carry over. Root entries are non-owning; deferred overflow entries own
 /// references and must be drained without registering new roots.
 pub fn reset() {
     // Deferred roots own values. Their Drop must neither reenter OVERFLOW's
@@ -557,10 +571,7 @@ pub fn reset() {
     suppress_roots(|| {
         let overflow = OVERFLOW.with(|q| std::mem::take(&mut *q.borrow_mut()));
         drop(overflow);
-        with_roots(|roots| {
-            let mut roots = roots.borrow_mut();
-            roots.clear();
-        });
+        clear_roots();
     });
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
     with_roots(|r| r.borrow_mut().threshold = THRESHOLD_DEFAULT);
@@ -584,7 +595,7 @@ pub(crate) fn release_request_references() {
             .iter()
             .filter_map(|root| match root {
                 Root::Ref(reference) => reference.upgrade(),
-                Root::Obj(_) | Root::Unused(_) => None,
+                Root::Obj(..) | Root::Unused(_) => None,
             })
             .collect()
     });
@@ -726,7 +737,7 @@ impl Node {
 }
 
 enum WeakNode {
-    Obj(WeakZObj),
+    Obj(u32, RootObjectSlot),
     Arr(WeakArray),
     Ref(KernelWeak<Reference>),
 }
@@ -738,9 +749,22 @@ enum StrongNode {
 }
 
 impl WeakNode {
+    fn object(object: &ZObject) -> Self {
+        Self::Obj(object.handle, RootObjectSlot::new(object))
+    }
+
+    // A tracer can release a temporary and immediately reuse both the
+    // handle and the slab address. Only the original node has this mark.
+    // After callbacks we query only garbage protected by typed holds.
+    fn marked_object(handle: u32, slot: &RootObjectSlot, mark: u32) -> Option<KernelRc<ZObject>> {
+        STORE
+            .with(|state| slot.upgrade(&state.objects().borrow(), handle))
+            .filter(|object| object.gc_mark.get() == mark)
+    }
+
     fn identity(&self) -> Identity {
         match self {
-            Self::Obj(value) => Identity::Obj(value.as_ptr()),
+            Self::Obj(_, slot) => Identity::Obj(slot.as_ptr()),
             Self::Arr(value) => Identity::Arr(value.as_ptr()),
             Self::Ref(value) => Identity::Ref(value.as_ptr()),
         }
@@ -748,27 +772,33 @@ impl WeakNode {
 
     fn kind(&self) -> NodeKind {
         match self {
-            Self::Obj(_) => NodeKind::Obj,
+            Self::Obj(..) => NodeKind::Obj,
             Self::Arr(_) => NodeKind::Arr,
             Self::Ref(_) => NodeKind::Ref,
         }
     }
 
-    fn strong_count(&self) -> isize {
+    fn strong_count(&self, mark: u32) -> isize {
         match self {
-            Self::Obj(value) => value.strong_count() as isize,
+            Self::Obj(handle, slot) => Self::marked_object(*handle, slot, mark)
+                .map_or(0, |owner| FlexRc::strong_count(&owner) as isize - 1),
             Self::Arr(value) => value.strong_count() as isize,
             Self::Ref(value) => value.strong_count() as isize,
         }
     }
 
-    fn trial_node(&self) -> Node {
-        Node::new(self.kind(), self.strong_count())
+    fn trial_node(&self, key: Key) -> Node {
+        Node::new(
+            self.kind(),
+            self.strong_count(key.try_into().unwrap_or(u32::MAX)),
+        )
     }
 
-    fn upgrade(&self) -> Option<StrongNode> {
+    fn upgrade(&self, mark: u32) -> Option<StrongNode> {
         match self {
-            Self::Obj(value) => value.upgrade().map(StrongNode::Obj),
+            Self::Obj(handle, slot) => {
+                Self::marked_object(*handle, slot, mark).map(StrongNode::Obj)
+            }
             Self::Arr(value) => value.upgrade().map(StrongNode::Arr),
             Self::Ref(value) => value.upgrade().map(StrongNode::Ref),
         }
@@ -839,10 +869,10 @@ impl Graph {
         if registry.after_callbacks || key >= u32::MAX as usize {
             drop(registry);
             return self.remember(Identity::Obj(FlexRc::as_ptr(value)), || {
-                WeakNode::Obj(WeakZObj::from_rc(value))
+                WeakNode::object(value)
             });
         }
-        registry.insert_object(value, WeakZObj::from_rc(value))
+        registry.insert_object(value)
     }
 
     fn array(&self, value: &ArrayHandle) -> Key {
@@ -859,14 +889,16 @@ impl Graph {
 
     #[inline]
     fn strong_count(&self, key: Key) -> isize {
-        self.registry.borrow().entries[key]
+        let registry = self.registry.borrow();
+        registry.entries[key]
             .as_ref()
-            .map_or(0, WeakNode::strong_count)
+            .map_or(0, |node| node.strong_count(registry.mark(key)))
     }
 
     #[inline]
     fn upgrade(&self, key: Key) -> Option<StrongNode> {
-        self.registry.borrow().entries[key].as_ref()?.upgrade()
+        let registry = self.registry.borrow();
+        registry.entries[key].as_ref()?.upgrade(registry.mark(key))
     }
 
     fn holds_object(&self, object: &ZObj) -> bool {
@@ -902,24 +934,39 @@ impl Graph {
 
 impl Registry {
     #[inline]
-    fn insert_object(&mut self, object: &ZObject, weak: WeakZObj) -> Key {
+    fn mark(&self, key: Key) -> u32 {
+        if self.after_callbacks {
+            u32::MAX
+        } else {
+            key.try_into().unwrap_or(u32::MAX)
+        }
+    }
+
+    #[inline]
+    fn insert_object(&mut self, object: &ZObject) -> Key {
         let key = self.entries.len();
         debug_assert!(!self.after_callbacks && key < u32::MAX as usize);
         debug_assert_eq!(object.gc_mark.get(), u32::MAX);
-        self.entries.push(Some(WeakNode::Obj(weak)));
+        self.entries.push(Some(WeakNode::object(object)));
         object.gc_mark.set(key as u32);
         key
     }
 
     fn clear_handles(&mut self) {
-        for handle in &mut self.entries {
-            if !self.after_callbacks
-                && let Some(WeakNode::Obj(weak)) = handle
-                && let Some(object) = weak.upgrade()
-            {
-                object.gc_mark.set(u32::MAX);
-            }
-            *handle = None;
+        if self.after_callbacks {
+            self.entries.fill_with(|| None);
+        } else if !self.entries.is_empty() {
+            STORE.with(|state| {
+                let objects = state.objects().borrow();
+                for (key, entry) in self.entries.iter_mut().enumerate() {
+                    if let Some(WeakNode::Obj(handle, slot)) = entry.take()
+                        && let Some(object) = slot.upgrade(&objects, handle)
+                        && object.gc_mark.get() as usize == key
+                    {
+                        object.gc_mark.set(u32::MAX);
+                    }
+                }
+            });
         }
         self.after_callbacks = true;
     }
@@ -1419,11 +1466,12 @@ impl Collector {
     fn seed_roots(&mut self) {
         let entries = &self.graph.registry.get_mut().entries;
         debug_assert!(self.nodes.is_empty());
-        self.nodes.extend(entries.iter().map(|entry| {
-            let mut node = entry.as_ref().expect("registered GC root").trial_node();
-            node.rc -= 1;
-            Some(node)
-        }));
+        self.nodes
+            .extend(entries.iter().enumerate().map(|(key, entry)| {
+                let mut node = entry.as_ref().expect("registered GC root").trial_node(key);
+                node.rc -= 1;
+                Some(node)
+            }));
     }
 
     #[inline]
@@ -1439,7 +1487,7 @@ impl Collector {
         self.nodes[k].get_or_insert_with(|| {
             let registry = self.graph.registry.borrow();
             let handle = registry.entries[k].as_ref().expect("registered GC node");
-            handle.trial_node()
+            handle.trial_node(k)
         })
     }
 
@@ -1956,7 +2004,16 @@ impl Vm<'_> {
         if active() {
             return 0;
         }
+        // A native tracer or destructor can unwind through the pass. Let
+        // graph and scratch owners retire before enabling new collections.
+        struct Collection;
+        impl Drop for Collection {
+            fn drop(&mut self) {
+                set_flag(GC_FLAG_ACTIVE | GC_FLAG_COLLECTING, false);
+            }
+        }
         set_flag(GC_FLAG_ACTIVE, true);
+        let collection = Collection;
         let start = hrtime();
         let mut total = 0;
         let mut roots_scanned = 0u64;
@@ -1978,7 +2035,7 @@ impl Vm<'_> {
             }
             break;
         }
-        set_flag(GC_FLAG_ACTIVE, false);
+        drop(collection);
         let elapsed = hrtime().saturating_sub(start);
         STATS.with(|s| s.borrow_mut().collector_ns += elapsed);
         crate::metrics::record_gc_run(automatic, total as u64, roots_scanned, elapsed);
@@ -2004,7 +2061,6 @@ impl GcScratch {
         slots.clear();
         let mut root_count = 0;
         for o in carry {
-            o.gc_idx.set(0);
             let key = graph.object(o.rc());
             if key == root_count {
                 root_count += 1;
@@ -2012,84 +2068,73 @@ impl GcScratch {
                 roots.push(Some(o.rc().clone()));
             }
         }
-        // Upgrade weak entries to the same temporary strong holds counted by
-        // trial deletion below. Expired entries remain holes for compaction.
-        let (mut buffered, live) = with_roots(|roots| {
-            let mut roots = roots.borrow_mut();
-            let live = roots.len();
+        // Take trial holds in place. This phase cannot run tracers or
+        // destructors. The buffer is available again before graph traversal.
+        with_root_slots(|buffer, objects| {
+            let live = buffer.len();
             if live == 0 {
-                roots.clear();
-                (Vec::new(), 0)
-            } else {
-                (roots.take_slots(), live)
+                buffer.clear();
+                return;
             }
+            graph.reserve(live);
+            nodes.reserve(live);
+            slots.reserve(buffer.slots.len());
+            roots.reserve(live);
+            refs.reserve(buffer.references);
+            for (index, r) in buffer.slots.drain(..).enumerate() {
+                match r {
+                    Root::Unused(_) => slots.push(None),
+                    Root::Obj(handle, slot) => {
+                        let Some(rc) = slot
+                            .upgrade(objects, handle)
+                            .filter(|rc| rc.gc_idx.get() as usize == index + 1)
+                        else {
+                            slots.push(None);
+                            continue;
+                        };
+                        rc.gc_idx.set(0);
+                        // Repeated roots (including carry) share the first mark.
+                        let k = if rc.gc_mark.get() == u32::MAX && root_count < u32::MAX as usize {
+                            graph.registry.get_mut().insert_object(&rc)
+                        } else {
+                            graph.object(&rc)
+                        };
+                        slots.push(Some(k));
+                        if k == root_count {
+                            if seed {
+                                nodes.push(Some(Node::new(
+                                    NodeKind::Obj,
+                                    FlexRc::strong_count(&rc) as isize - 1,
+                                )));
+                            }
+                            root_count += 1;
+                            roots.push(Some(rc));
+                        }
+                    }
+                    Root::Ref(weak) => {
+                        let Some(rc) = weak.upgrade() else {
+                            slots.push(None);
+                            continue;
+                        };
+                        rc.gc_idx.set(0);
+                        let k = graph.reference(&rc);
+                        slots.push(Some(k));
+                        if k == root_count {
+                            if seed {
+                                nodes.push(Some(Node::new(
+                                    NodeKind::Ref,
+                                    KernelRc::strong_count(&rc) as isize - 1,
+                                )));
+                            }
+                            root_count += 1;
+                            roots.push(None);
+                            refs.push(rc);
+                        }
+                    }
+                }
+            }
+            buffer.clear();
         });
-        if root_count == 0 && live == 0 {
-            return 0;
-        }
-        graph.reserve(live);
-        nodes.reserve(live);
-        slots.reserve(buffered.len());
-        roots.reserve(live);
-        for r in buffered.drain(..) {
-            match r {
-                Root::Unused(_) => slots.push(None),
-                Root::Obj(weak) => {
-                    let Some(rc) = weak.upgrade() else {
-                        slots.push(None);
-                        continue;
-                    };
-                    rc.gc_idx.set(0);
-                    // Transfer the existing weak handle into the registry.
-                    // Repeated roots (including carry) share the first mark.
-                    let k = if rc.gc_mark.get() == u32::MAX && root_count < u32::MAX as usize {
-                        graph.registry.get_mut().insert_object(&rc, weak)
-                    } else {
-                        graph.object(&rc)
-                    };
-                    slots.push(Some(k));
-                    if k == root_count {
-                        if seed {
-                            nodes.push(Some(Node::new(
-                                NodeKind::Obj,
-                                FlexRc::strong_count(&rc) as isize - 1,
-                            )));
-                        }
-                        root_count += 1;
-                        roots.push(Some(rc));
-                    }
-                }
-                Root::Ref(weak) => {
-                    let Some(rc) = weak.upgrade() else {
-                        slots.push(None);
-                        continue;
-                    };
-                    rc.gc_idx.set(0);
-                    let k = graph.reference(&rc);
-                    slots.push(Some(k));
-                    if k == root_count {
-                        if seed {
-                            nodes.push(Some(Node::new(
-                                NodeKind::Ref,
-                                KernelRc::strong_count(&rc) as isize - 1,
-                            )));
-                        }
-                        root_count += 1;
-                        roots.push(None);
-                        refs.push(rc);
-                    }
-                }
-            }
-        }
-        // Reuse the persistent buffer without displacing any new roots.
-        if buffered.capacity() != 0 {
-            with_roots(|roots| {
-                let mut roots = roots.borrow_mut();
-                if roots.slots.is_empty() && roots.slots.capacity() < buffered.capacity() {
-                    roots.slots = buffered;
-                }
-            });
-        }
         root_count
     }
 }
@@ -2280,7 +2325,9 @@ impl Vm<'_> {
             let dtor_objs: Vec<_> = held_objs
                 .iter()
                 .filter(|o| needs_dtor(o.inner()))
-                .map(|o| (c.graph.object(o.rc()), o.downgrade()))
+                // Earlier destructors can release a later object and reuse
+                // its address and handle. Use the store's generation here.
+                .map(|o| (c.graph.object(o.rc()), ObjectIdentity::capture(o)))
                 .collect();
             for o in &held_objs {
                 if !needs_dtor(o.inner()) {
@@ -2329,8 +2376,8 @@ impl Vm<'_> {
             let on_fiber = !self.ext.fiber_chain.is_empty();
             let mut dtor_list: Vec<ZObj> = Vec::new();
             let dtor_start = hrtime();
-            for (_, w) in dtor_objs {
-                let Some(o) = w.upgrade().map(ZObj::from_rc) else {
+            for (_, identity) in dtor_objs {
+                let Some(o) = identity.and_then(ObjectIdentity::resolve_object) else {
                     continue;
                 };
                 if o.flags() & oflags::DESTRUCTOR_CALLED == 0 {
@@ -2509,10 +2556,9 @@ impl Vm<'_> {
         let edges = &mut scratch.fast_edges;
         let stack = &mut scratch.fast_stack;
         debug_assert!(objs.is_empty() && stack.is_empty() && scratch.slots.is_empty());
-        // Upgrading a weak root and moving the hold into scratch cannot
-        // invoke PHP. Drain in place to keep the persistent allocation.
-        let taken = with_roots(|roots| {
-            let mut roots = roots.borrow_mut();
+        // Pin roots under one shared handle-table borrow. No payload
+        // callbacks can run while moving these holds into scratch.
+        let taken = with_root_slots(|roots, objects| {
             let live = roots.len();
             if live == 0 || roots.references != 0 {
                 return false;
@@ -2521,9 +2567,16 @@ impl Vm<'_> {
             edges.clear();
             objs.reserve(live);
             nodes.reserve(live);
-            for entry in compact_roots(roots.slots.drain(..), |r| matches!(r, Root::Obj(_))) {
-                let Root::Obj(weak) = entry else { continue };
-                if let Some(rc) = weak.upgrade()
+            // Check the original index even when compacting from the back.
+            // A stale entry must not select a new occupant of the same slab.
+            for (index, entry) in compact_roots(roots.slots.drain(..).enumerate(), |(_, r)| {
+                matches!(r, Root::Obj(..))
+            }) {
+                let Root::Obj(handle, slot) = entry else {
+                    continue;
+                };
+                if let Some(rc) = slot.upgrade(objects, handle)
+                    && rc.gc_idx.get() as usize == index + 1
                     && rc.gc_mark.get() == u32::MAX
                 {
                     rc.gc_mark.set(objs.len() as u32);
@@ -2903,6 +2956,135 @@ mod request_reset_tests {
     }
 
     #[test]
+    fn object_roots_and_mixed_graph_never_acquire_weak_counts() {
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let o = ZObj::new_with_root_from_iter(ce, [Zval::Null].into_iter(), Extra::None);
+        assert_eq!(size_of::<Root>(), 2 * size_of::<usize>());
+        assert_eq!(FlexRc::weak_count(o.rc()), 0);
+        assert_ne!(o.gc_idx.get(), 0);
+        reset();
+        assert_eq!(o.gc_idx.get(), 0);
+        drop(o.clone());
+        let r = ZRef::new(Zval::new_arr());
+        possible_ref_root(&r.0);
+        assert_eq!(status().3, 2);
+        assert_eq!(FlexRc::weak_count(o.rc()), 0);
+        let mut graph = Graph::default();
+        let mut scratch = GcScratch::default();
+        assert_eq!(scratch.gather_roots(&mut graph, &[]), 2);
+        assert_eq!(o.gc_idx.get(), 0);
+        assert_eq!(FlexRc::weak_count(o.rc()), 0);
+        assert_eq!(graph.strong_count(0), 2);
+        assert_eq!(status().3, 0);
+        drop(graph);
+        drop(scratch);
+        assert_eq!(o.refcount(), 1);
+        assert_eq!(o.gc_mark.get(), u32::MAX);
+    }
+
+    #[test]
+    fn graph_never_resolves_a_reused_handle_as_a_tracer_temporary() {
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let graph = Graph::default();
+        let first = ZObj::new_empty(ce.clone(), Extra::None);
+        let handle = first.handle();
+        let old_key = graph.object(first.rc());
+        drop(first);
+        let next = ZObj::new_empty(ce, Extra::None);
+        assert_eq!(next.handle(), handle);
+        assert!(graph.upgrade(old_key).is_none());
+        let key = graph.object(next.rc());
+        assert_ne!(key, old_key);
+        assert_eq!(graph.strong_count(old_key), 0);
+        assert_eq!(graph.strong_count(key), 1);
+        assert_eq!(FlexRc::weak_count(next.rc()), 0);
+        drop(graph);
+        assert_eq!(next.gc_mark.get(), u32::MAX);
+    }
+
+    #[test]
+    fn stale_root_cannot_select_a_replacement_without_the_matching_index() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        for mixed in [false, true] {
+            let object = ZObj::new_empty(ce.clone(), Extra::None);
+            // Model handle and slab reuse after a removal missed its borrow.
+            push_root(Root::object(&object));
+            let reference = ZRef::new(Zval::new_arr());
+            if mixed {
+                possible_ref_root(&reference.0);
+            }
+            let runs = status().0;
+            assert_eq!(vm.gc_collect_cycles(), 0);
+            assert_eq!(status().0 - runs, i64::from(mixed));
+            assert_eq!(status().3, 0);
+            assert_eq!(object.gc_mark.get(), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn native_tracer_unwind_retires_marks_and_allows_new_roots() {
+        struct PanicOnce(Cell<bool>);
+        impl crate::object::NativeData for PanicOnce {
+            fn trace(&self, _: &mut dyn FnMut(&Zval)) {
+                if self.0.replace(false) {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            }
+        }
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let o = ZObj::new_empty(ce, Extra::None);
+        o.attach_native(PanicOnce(Cell::new(true))).unwrap();
+        o.note_possible_root();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.gc_collect_cycles()));
+        assert!(result.is_err());
+        assert!(!active());
+        assert_eq!(o.gc_mark.get(), u32::MAX);
+        assert_eq!(o.gc_idx.get(), 0);
+        assert_eq!(FlexRc::weak_count(o.rc()), 0);
+        o.note_possible_root();
+        assert_eq!(status().3, 1);
+        assert_eq!(vm.gc_collect_cycles(), 0);
+        assert_eq!(status().3, 0);
+    }
+
+    #[test]
+    fn collecting_destructor_can_drop_and_buffer_new_objects_for_the_rerun() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class Cycle {
+                public $self;
+                public function __destruct() {
+                    echo "dtor/", gc_collect_cycles(), "/";
+                    $temp = new stdClass;
+                    $copy = $temp;
+                    unset($copy, $temp);
+                    $other = new stdClass;
+                    $other->self = $other;
+                }
+            }
+            $o = new Cycle;
+            $o->self = $o;
+            $weak = WeakReference::create($o);
+            unset($o);
+            echo gc_collect_cycles(), "/", (int) is_null($weak->get()), "/", gc_collect_cycles();
+        "#,
+        );
+        assert_eq!(vm.take_output(), b"dtor/0/2/1/0");
+        assert_eq!(status, 0);
+    }
+
+    #[test]
     fn root_buffer_is_nonowning_and_last_owner_removes_its_entry() {
         reset();
         let reference = ZRef::new(Zval::new_arr());
@@ -2975,21 +3157,25 @@ mod request_reset_tests {
     }
 
     #[test]
-    fn reference_count_tracks_hole_reuse_and_buffer_transfer() {
+    fn reference_count_tracks_hole_reuse_and_buffer_clear() {
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let object = ZObj::new_empty(ce, Extra::None);
         let mut roots = RootBuffer::new();
-        roots.push(Root::Obj(WeakZObj::new()));
+        roots.push(Root::object(&object));
         roots.push(Root::Ref(KernelWeak::new()));
         assert_eq!(roots.references, 1);
         roots.remove(2, |_| false);
         assert_eq!(roots.references, 1);
         roots.remove(2, |_| true);
         assert_eq!(roots.references, 0);
-        assert_eq!(roots.push(Root::Obj(WeakZObj::new())), 2);
+        assert_eq!(roots.push(Root::object(&object)), 2);
         assert_eq!(roots.references, 0);
         roots.remove(1, |_| true);
         assert_eq!(roots.push(Root::Ref(KernelWeak::new())), 1);
         assert_eq!(roots.references, 1);
-        assert_eq!(roots.take_slots().len(), 2);
+        assert_eq!(roots.slots.len(), 2);
+        roots.clear();
         assert_eq!(roots.references, 0);
     }
 
@@ -3070,6 +3256,11 @@ mod request_reset_tests {
                 Extra::None,
             )
         };
+        crate::safepoint::assign(crate::safepoint::OVERFLOW, true);
+        let overflowed = allocate();
+        crate::safepoint::assign(crate::safepoint::OVERFLOW, false);
+        assert_eq!(overflowed.gc_idx.get(), 0);
+        drop(overflowed);
         let suppressed = suppress_roots(allocate);
         assert_eq!(suppressed.gc_idx.get(), 0);
         let handle = suppressed.handle();
@@ -3092,6 +3283,7 @@ mod request_reset_tests {
         assert_eq!(first.gc_idx.get(), 0);
         assert_eq!(next.gc_idx.get(), 1);
         assert_eq!(next.refcount(), 1);
+        assert_eq!(FlexRc::weak_count(next.rc()), 0);
         drop((first, next));
         assert_eq!(status().3, 0);
         assert!(object_by_handle(handle).is_none());

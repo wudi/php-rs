@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use crate::array::FastIndexMap as IndexMap;
@@ -63,7 +63,7 @@ pub struct PropInfo {
     /// class that literally declared this property (see `ClassConst::origin`)
     pub origin: ClassId,
     /// Cached mangled property name (`\0*\0name` / `\0Class\0name`) for `(array)$obj`.
-    pub mangled_name: std::cell::OnceCell<ZStr>,
+    pub mangled_name: OnceCell<ZStr>,
 }
 
 const PROP_INFO_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<PropInfo>());
@@ -241,6 +241,8 @@ pub struct ClassEntry {
     /// remaining interfaces, class names and declared aliases.
     interface_slots: [u8; INTERFACE_BUCKETS],
     pub(crate) default_kind: DefaultKind,
+    /// Instance slots in declaration order, including shadowed private names.
+    pub(crate) declared_cast_keys: OnceCell<Box<[(u32, ZStr)]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,6 +345,7 @@ impl ClassEntry {
             _allocation: allocation,
             interface_slots,
             default_kind,
+            declared_cast_keys: OnceCell::new(),
         };
         entry.plain_instantiation = entry.builtin.is_none()
             && entry.flags & cflags::NOT_INSTANTIABLE == 0
