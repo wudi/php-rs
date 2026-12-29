@@ -239,6 +239,7 @@ impl StorePlan {
         (ce.id != 0 && self.accepted_class.get() == ce.id) || self.accepts_uncached(ce)
     }
 
+    #[cold]
     #[inline(never)]
     fn accepts_uncached(&self, ce: &ClassEntry) -> bool {
         // Cache only the intersection. A parameter hit alone says nothing
@@ -340,13 +341,26 @@ fn backing_path(
     .then_some(guard)
 }
 
-// Match the displaced owner once. Like-kind writes can replace the handle
-// directly. A string handle includes per-view flags even for a shared buffer.
+// Keep the full retain and release dispatch out of scalar and string stores.
+// Copy the complete string handle even when two views share their buffer.
 #[inline(always)]
 fn store_slot(old: &mut Zval, value: &Zval) -> bool {
+    use crate::vm::execute::slot_is_safe_overwrite;
+    if slot_is_safe_overwrite(old) && slot_is_safe_overwrite(value) {
+        super::abi::overwrite_scalar_slot(old, value.clone());
+        true
+    } else {
+        store_owned_slot(old, value)
+    }
+}
+
+// Check the displaced owner before cloning the source. Retaining an alias
+// must not make a final release appear safe.
+#[cold]
+#[inline(never)]
+fn store_owned_slot(old: &mut Zval, value: &Zval) -> bool {
     use crate::kernel::vec::clone_slot;
     match (old, value) {
-        (Zval::Str(dst), Zval::Str(src)) => *dst = src.clone(),
         (Zval::Arr(dst), Zval::Arr(src)) => {
             if !ArrayHandle::ptr_eq(dst, src) {
                 if ArrayHandle::strong_count(dst) == 1 {
@@ -362,9 +376,6 @@ fn store_slot(old: &mut Zval, value: &Zval) -> bool {
             if !ZObj::ptr_eq(dst, src) {
                 std::mem::replace(dst, src.clone()).drop_borrow();
             }
-        }
-        (dst, _) if crate::vm::execute::slot_is_safe_overwrite(dst) => {
-            super::abi::overwrite_scalar_slot(dst, clone_slot(value));
         }
         (dst, _) if can_release_slot(dst) => {
             super::abi::release_guarded_slot(std::mem::replace(dst, clone_slot(value)));
@@ -440,6 +451,61 @@ mod tests {
         assert_eq!(vm.run_direct(src), 0);
         assert_eq!(String::from_utf8(vm.take_output()).unwrap(), expected);
         TEST_STORES.get() - before
+    }
+
+    #[test]
+    fn scalar_overwrites_copy_string_views_and_release_exactly_one_owner() {
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared bytes");
+        let mut slot = Zval::Long(1);
+        assert!(store_slot(&mut slot, &Zval::Str(text.clone())));
+        assert_eq!(text.rc_count(), 2);
+        let view = Zval::Str(ZStr::interned(text.rc()));
+        assert!(store_slot(&mut slot, &view));
+        assert!(matches!(&slot, Zval::Str(s) if ZStr::ptr_eq(s, &text) && s.is_interned()));
+        assert_eq!(text.rc_count(), 3);
+        assert!(store_slot(&mut slot, &Zval::Bool(false)));
+        assert_eq!(text.rc_count(), 2);
+        assert!(matches!(slot, Zval::Bool(false)));
+        assert!(store_slot(&mut slot, &Zval::Str(ZStr::one_byte(0xff))));
+        assert!(store_slot(&mut slot, &Zval::Double(-0.0)));
+        assert!(matches!(slot, Zval::Double(x) if x.is_sign_negative()));
+    }
+
+    #[test]
+    fn displaced_owners_require_sharing_and_object_buffering() {
+        use crate::object::Extra;
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run_direct("class Item {}"), 0);
+        let class = vm.classes[b"item".as_slice()].clone();
+        let first = ZObj::new(class.clone(), vec![], Extra::None);
+        let second = ZObj::new(class, vec![], Extra::None);
+        let mut slot = Zval::Obj(first.clone());
+        let value = Zval::Obj(second.clone());
+        assert!(!store_slot(&mut slot, &value));
+        assert_eq!((first.refcount(), second.refcount()), (2, 2));
+        first.note_possible_root();
+        let root = first.gc_idx.get();
+        assert_ne!(root, 0);
+        assert!(store_slot(&mut slot, &value));
+        assert_eq!((first.refcount(), second.refcount()), (1, 3));
+        assert_eq!((first.gc_idx.get(), second.gc_idx.get()), (root, 0));
+        second.note_possible_root();
+        drop(value);
+        drop(second);
+        assert!(!store_slot(&mut slot, &Zval::Null));
+        assert!(matches!(&slot, Zval::Obj(o) if o.refcount() == 1));
+
+        let mut array = Zval::new_arr();
+        assert!(!store_slot(&mut array, &Zval::new_arr()));
+        let other = array.clone();
+        assert!(store_slot(&mut array, &other));
+        assert!(store_slot(&mut array, &Zval::Long(7)));
+        assert!(matches!(&other, Zval::Arr(a) if ArrayHandle::strong_count(a) == 1));
     }
 
     #[test]

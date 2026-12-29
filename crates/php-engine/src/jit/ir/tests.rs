@@ -1913,3 +1913,182 @@ fn early_probe_accepts_integer_remainder_and_shifts() {
     );
     assert!(probe_candidate(&oa.ops[header..=end]));
 }
+
+#[test]
+fn packed_spans_clamp_signed_ranges_and_hoist_invariants() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let bytes = b"aaaaaaaaaaaaaaaaa\0\xffab";
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $off, $len, $n) {
+            do {
+                $n += strspn($s, "aa", $off, $len);
+                $n += strspn($s, "a\0a", $off, $len);
+                $n += strspn($s, "\xff\0aa", $off, $len);
+                $n += strcspn($s, "\xff", $off, $len);
+                $n += strcspn($s, "\0\xff", $off, $len);
+                $n += strcspn($s, "ba\xff", $off, $len);
+                $n += strspn($s, "a\0\xffb", $off, $len);
+                $n += strspn($s, "", $off, $len);
+            } while ($n < 0);
+        }
+        probe("abc", 0, 3, 0);"#,
+        vec![text(bytes), Zval::Long(0), Zval::Long(0), Zval::Long(0)],
+    );
+    let mut graph = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut graph);
+    let mut scans = [0; 3];
+    for &id in &graph.entry.body {
+        let v = &graph.values[id.0];
+        match v.kind {
+            Kind::Scan(Search::AcceptBytes, ..) => scans[0] += 1,
+            Kind::Scan(Search::StopBytes, ..) => scans[1] += 1,
+            Kind::Scan(Search::Span { .. }, ..) => {
+                scans[2] += 1;
+                continue;
+            }
+            _ => continue,
+        }
+        assert!(v.exit.is_none());
+    }
+    assert_eq!(scans, [3, 3, 2]);
+    let entry = emit::emit(&graph, &regalloc::allocate(&graph).unwrap()).unwrap();
+    for off in [i64::MIN, -22, -4, -1, 0, 1, 9, 17, 18, 21, i64::MAX] {
+        for len in [i64::MIN, -4, -1, 0, 1, 7, 8, 16, i64::MAX] {
+            let mut expected = 0;
+            for (mask, accept) in [
+                (&b"aa"[..], true),
+                (b"a\0a", true),
+                (b"\xff\0aa", true),
+                (b"\xff", false),
+                (b"\0\xff", false),
+                (b"ba\xff", false),
+                (b"a\0\xffb", true),
+                (b"", true),
+            ] {
+                expected += crate::builtins::string::byte_span(bytes, mask, off, Some(len), accept);
+            }
+            vm.frames[fi].slots[1] = Zval::Long(off);
+            vm.frames[fi].slots[2] = Zval::Long(len);
+            vm.frames[fi].slots[3] = Zval::Long(0);
+            assert_eq!(enter(&mut vm, fi, &oa, entry, 2).next_ip, end + 1);
+            assert!(
+                matches!(vm.frames[fi].slots[3], Zval::Long(n) if n == expected as i64),
+                "offset {off}, length {len}"
+            );
+        }
+    }
+    vm.frames[fi].slots[2] = Zval::Null;
+    let miss = enter(&mut vm, fi, &oa, entry, 2);
+    assert_eq!((miss.next_ip, miss.timeout_remaining), (header, 2));
+}
+
+#[test]
+fn byte_needle_replays_invalid_offset_and_false_before_increment() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $bytes, $off, $n) {
+            do {
+                $n += strpos($s, $bytes[0], $off++);
+                if (strpos($s, "\0", $off) === false) ++$n;
+            } while ($n < 0);
+        }
+        probe("abc", "a", 0, 0);"#,
+        vec![
+            text(b"\xff\0\xff"),
+            text(b"\xff"),
+            Zval::Long(-1),
+            Zval::Long(0),
+        ],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for (off, expected) in [(-3, 0), (-1, 2), (0, 0), (1, 3), (2, 3)] {
+        vm.frames[fi].slots[2] = Zval::Long(off);
+        vm.frames[fi].slots[3] = Zval::Long(0);
+        assert_eq!(enter(&mut vm, fi, &oa, entry, 2).next_ip, end + 1);
+        assert!(matches!(vm.frames[fi].slots[2], Zval::Long(n) if n == off + 1));
+        assert!(matches!(vm.frames[fi].slots[3], Zval::Long(n) if n == expected));
+    }
+    for off in [i64::MIN, -4, 3, 4] {
+        vm.frames[fi].slots[2] = Zval::Long(off);
+        let miss = enter(&mut vm, fi, &oa, entry, 2);
+        assert_eq!(oa.ops[miss.next_ip].code, Opcode::InitFcallByName);
+        assert!(matches!(vm.frames[fi].slots[2], Zval::Long(n) if n == off));
+        assert!(matches!(vm.frames[fi].slots[3], Zval::Long(3)));
+    }
+}
+
+#[test]
+fn early_probe_publishes_property_and_literal_scans_alongside_methods() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"class Input { public string $s = "a"; }
+        function probe($o) {
+            static $calls = 0;
+            ++$calls;
+            $i = $n = 0;
+            while ($i < strlen($o->s)) {
+                $n += strspn($o->s, "ab", $i);
+                $n += ord($o->s[$i]);
+                ++$i;
+            }
+            return $n;
+        }
+        $o = new Input;
+        for ($i = 0; $i < 6; ++$i) echo probe($o), "/";
+        $o->s = "bc";
+        echo probe($o);"#,
+        b"98/98/98/98/98/98/198",
+    );
+    let f = vm.find_function(b"probe").unwrap();
+    let oa = f.op_array().unwrap();
+    let jit = oa.jit();
+    let loops = jit.loops.borrow();
+    let slot = &loops[0];
+    let ops = &oa.ops[slot.header_ip as usize..=slot.backedge_ip as usize];
+    assert!(probe_candidate(ops), "{ops:#?}");
+    assert!(matches!(slot.state, LoopState::Ir(_)));
+    assert!(slot.hits < crate::jit::LOOP_HOT_THRESHOLD);
+    assert_ne!(jit.method_entry.get(), 0);
+    assert!(!jit.has_compiled_loop.get());
+}
+
+#[test]
+fn early_probe_requires_simple_positional_scans_and_rechecks_callees() {
+    let _request = crate::RequestGuard::begin();
+    for (body, candidate) in [
+        ("$n += strpos($s, 'b', $i);", true),
+        ("$n += substr_compare($s, 'a', $i, 1);", true),
+        ("$n += (int)substr($s, $i, 1);", true),
+        ("$n += ord($s[$i]);", true),
+        ("$n += strpos($s, needle: 'a');", false),
+        ("$n += $s->$i;", false),
+        ("other($s, 'a');", false),
+    ] {
+        let mut vm = Vm::new();
+        let src = format!("function probe($s, $i, $n) {{ do {{ {body} ++$i; }} while ($i < 2); }}");
+        let (oa, _, header, end) = fixture(&mut vm, &src, vec![]);
+        let ops = &oa.ops[header..=end];
+        assert_eq!(probe_candidate(ops), candidate, "{body}: {ops:#?}");
+    }
+
+    // The prefilter has only opcodes. A lookalike user call must fail
+    // during lowering, before publishing any code for this loop.
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function other($s, $v) { return 1; }
+        function probe($s, $i) {
+            do { $i += other($s, 'a'); } while ($i < 2);
+        }
+        probe('ab', 0);"#,
+        vec![text(b"ab"), Zval::Long(0)],
+    );
+    assert!(probe_candidate(&oa.ops[header..=end]));
+    assert!(build::build(&vm, fi, &oa, header, end).is_none());
+}

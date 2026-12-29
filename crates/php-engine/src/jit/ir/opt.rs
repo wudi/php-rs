@@ -255,18 +255,23 @@ pub(super) fn optimize(g: &mut Graph) {
                 Kind::Slice(s, start, len) => {
                     invariant[s.0] && invariant[start.0] && len.is_none_or(|x| invariant[x.0])
                 }
-                Kind::Scan(Search::Span { .. } | Search::StopBytes, s, mask, off, len)
-                    if invariant[s.0]
-                        && invariant[mask.0]
-                        && off.is_none_or(|x| invariant[x.0])
-                        && len.is_none_or(|x| invariant[x.0]) =>
+                Kind::Scan(
+                    Search::Span { .. } | Search::AcceptBytes | Search::StopBytes,
+                    s,
+                    mask,
+                    off,
+                    len,
+                ) if invariant[s.0]
+                    && invariant[mask.0]
+                    && off.is_none_or(|x| invariant[x.0])
+                    && len.is_none_or(|x| invariant[x.0]) =>
                 {
                     // Inputs are exact strings and integers. Even a defensive
                     // ABI miss here must restart before any loop effects.
-                    v.exit = Some(Snapshot {
-                        ip: g.poll.ip,
-                        slots: vec![],
-                    });
+                    if let Some(exit) = &mut v.exit {
+                        exit.ip = g.poll.ip;
+                        exit.slots.clear();
+                    }
                     true
                 }
                 Kind::LoadSlot(_)

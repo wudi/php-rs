@@ -1140,9 +1140,14 @@ impl Builder<'_, '_> {
                 (Search::Compare { insensitive }, *pattern)
             }
             FastBuiltin::Strpos
-                if numeric.len() <= 1 && self.graph.ty(*pattern) == Type::StrPtr =>
+                if numeric.len() <= 1
+                    && matches!(self.graph.ty(*pattern), Type::StrPtr | Type::Byte) =>
             {
-                (Search::Position, *pattern)
+                let needle = match self.byte_literal(*pattern) {
+                    Some(byte) => self.constant(u64::from(byte), Type::Byte),
+                    None => *pattern,
+                };
+                (Search::Position, needle)
             }
             FastBuiltin::Strspn | FastBuiltin::Strcspn if numeric.len() <= 2 => {
                 let Kind::Literal(c) = self.graph.values[pattern.0].kind else {
@@ -1165,12 +1170,13 @@ impl Builder<'_, '_> {
                         count += 1;
                     }
                 }
-                if builtin == FastBuiltin::Strcspn && (1..=3).contains(&count) {
-                    // The memchr helper takes up to three stops and their count.
-                    (
-                        Search::StopBytes,
-                        self.constant(packed | (count << 24), Type::Any),
-                    )
+                if (1..=3).contains(&count) {
+                    let search = if builtin == FastBuiltin::Strspn {
+                        Search::AcceptBytes
+                    } else {
+                        Search::StopBytes
+                    };
+                    (search, self.constant(packed | (count << 24), Type::Any))
                 } else {
                     (
                         Search::Span {
@@ -1214,6 +1220,10 @@ impl Builder<'_, '_> {
             numeric.first().copied(),
             numeric.get(1).copied(),
         );
-        Some((ip, self.push(kind, Type::Int, Some(state.clone()))))
+        // The packed span helpers take unboxed integers and clamp every
+        // offset and length. Only the entry guards can fail for these scans.
+        let exit =
+            (!matches!(search, Search::AcceptBytes | Search::StopBytes)).then(|| state.clone());
+        Some((ip, self.push(kind, Type::Int, exit)))
     }
 }

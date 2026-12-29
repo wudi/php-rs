@@ -12,26 +12,89 @@ mod regalloc;
 mod tests;
 
 use super::{abi::ZvalAbi, loop_jit::LoopEntryFn};
-use crate::{opcode::OpArray, vm::Vm};
+use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::vm::Vm;
 
-/// Early OSR has less evidence than a hot backedge. Restrict it to simple
-/// scalar loops without calls, cursor state or effectful arms that would
-/// immediately return to the interpreter. Normal OSR still sees every loop.
-pub(super) fn probe_candidate(ops: &[crate::opcode::Op]) -> bool {
+/// A short positional call with a literal pattern, offset or length, or a
+/// unary call on an indexed byte. Only the builder has the resolved callee
+/// and can verify builtin identity, types and the property cache.
+fn probe_call(ops: &[Op]) -> Option<usize> {
+    use Opcode::*;
+    // The compiler marks adjacent sends in jmp and property sends in ext.
+    // An indexed path is unmarked, so recognize just the unary form here.
+    let init = &ops[0];
+    let end = if (3..=6).contains(&init.jmp) {
+        init.jmp as usize
+    } else if ops.get(1)?.code == PathBegin {
+        let field = ops.get(2)?;
+        match field.code {
+            PathDim => 4,
+            PathObj if field.jmp != 0 => {
+                if ops.get(3)?.code == PathDim {
+                    5
+                } else if (5..=8).contains(&init.ext) {
+                    init.ext as usize
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let call = ops.get(end)?;
+    if call.code != DoFcall || call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+        return None;
+    }
+    let args = &ops[1..end];
+    let scan = match args {
+        [.., dim, send] if dim.code == PathDim => {
+            send.code == SendVarEx && send.op1 == Operand::Path && send.op2.is_unused()
+        }
+        _ => args
+            .iter()
+            .skip(1)
+            .any(|op| op.code == SendVal && matches!(op.op1, Operand::Const(_))),
+    };
+    scan.then_some(end + 1)
+}
+
+/// Early OSR has less evidence than a hot backedge. Avoid cursor state and
+/// effectful arms that would immediately return to the interpreter.
+pub(super) fn probe_candidate(mut ops: &[Op]) -> bool {
+    use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
     use crate::opcode::{FUSE_NEXT_BRANCH, Opcode::*};
-    ops.iter().all(|op| match op.code {
-        Nop | Free | Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | PreInc | PostInc | PreDec
-        | PostDec | Assign | QmAssign | CopyTmp | Case | CaseStrict | TypeCheck | Bool
-        | BoolNot | BwNot | Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual
-        | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual | Strlen
-        | Count | FetchDimR => true,
-        AssignOp => matches!(
-            crate::vm::paths::opcode_from_ext(op.ext),
-            Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor
-        ),
-        IssetIsEmptyDimObj => matches!(op.ext, 0 | FUSE_NEXT_BRANCH),
-        _ => false,
-    })
+    while let Some((op, rest)) = ops.split_first() {
+        match op.code {
+            Nop | Free | Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | PreInc | PostInc | PreDec
+            | PostDec | Assign | QmAssign | CopyTmp | Case | CaseStrict | TypeCheck | Bool
+            | BoolNot | BwNot | Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor
+            | IsEqual | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller
+            | IsSmallerOrEqual | Strlen | Count | FetchDimR => {}
+            AssignOp
+                if matches!(
+                    crate::vm::paths::opcode_from_ext(op.ext),
+                    Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor
+                ) => {}
+            Cast if matches!(op.ext, CAST_BOOL | CAST_DOUBLE | CAST_LONG) => {}
+            IssetIsEmptyDimObj if matches!(op.ext, 0 | FUSE_NEXT_BRANCH) => {}
+            FetchObjR
+                if op.ext != 0
+                    && matches!(op.op1, Operand::Unused | Operand::Cv(_))
+                    && matches!(op.op2, Operand::Const(_)) => {}
+            InitFcallByName | InitNsFcallByName => {
+                let Some(span) = probe_call(ops) else {
+                    return false;
+                };
+                ops = &ops[span..];
+                continue;
+            }
+            _ => return false,
+        }
+        ops = rest;
+    }
+    true
 }
 
 pub(super) fn compile_loop(

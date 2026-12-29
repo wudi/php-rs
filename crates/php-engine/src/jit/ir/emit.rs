@@ -39,15 +39,10 @@ extern "C" fn subslice(src: &Slice, start: i64, length: i64, out: *mut Slice) ->
     slice_range(src.source, bytes, src.start, start, length, out)
 }
 
-fn slice_range(
-    src: *const Zval,
-    bytes: &[u8],
-    base: i64,
-    start: i64,
-    length: i64,
-    out: *mut Slice,
-) -> *mut Slice {
-    let n = bytes.len() as i64;
+// Both substr and the span functions clamp signed offsets and lengths.
+#[inline]
+fn window(n: usize, start: i64, length: i64) -> std::ops::Range<usize> {
+    let n = n as i64;
     let start = if start < 0 {
         (n + start).max(0)
     } else {
@@ -58,7 +53,20 @@ fn slice_range(
     } else {
         start.saturating_add(length).min(n)
     };
-    let bytes = &bytes[start as usize..end as usize];
+    start as usize..end as usize
+}
+
+fn slice_range(
+    src: *const Zval,
+    bytes: &[u8],
+    base: i64,
+    start: i64,
+    length: i64,
+    out: *mut Slice,
+) -> *mut Slice {
+    let range = window(bytes.len(), start, length);
+    let start = range.start as i64;
+    let bytes = &bytes[range];
     // SAFETY: the allocator reserved one aligned descriptor for this definition.
     unsafe {
         out.write(Slice {
@@ -69,6 +77,60 @@ fn slice_range(
         })
     };
     out
+}
+
+extern "C" fn short_span<const ACCEPT: bool>(
+    src: &Zval,
+    packed: u64,
+    offset: i64,
+    length: i64,
+) -> usize {
+    let Zval::Str(s) = src else { unreachable!() };
+    let bytes = &s.as_bytes()[window(s.len(), offset, length)];
+    let [a, b, c, count, ..] = packed.to_le_bytes();
+    match (ACCEPT, count) {
+        (false, 1) => memchr::memchr(a, bytes).unwrap_or(bytes.len()),
+        (false, 2) => memchr::memchr2(a, b, bytes).unwrap_or(bytes.len()),
+        (false, 3) => memchr::memchr3(a, b, c, bytes).unwrap_or(bytes.len()),
+        (true, 1) => {
+            let word = u64::from_le_bytes([a; 8]);
+            let (chunks, tail) = bytes.as_chunks::<8>();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let diff = u64::from_le_bytes(*chunk) ^ word;
+                if diff != 0 {
+                    return i * 8 + diff.trailing_zeros() as usize / 8;
+                }
+            }
+            chunks.len() * 8 + tail.iter().take_while(|&&x| x == a).count()
+        }
+        (true, 2) => bytes.iter().take_while(|&&x| x == a || x == b).count(),
+        (true, 3) => bytes
+            .iter()
+            .take_while(|&&x| x == a || x == b || x == c)
+            .count(),
+        _ => unreachable!(),
+    }
+}
+
+// Negative results replay INIT. A strict false comparison can consume a
+// missing match directly, but an invalid offset must always raise in PHP.
+extern "C" fn byte_position<const FOUND: bool>(src: &Zval, byte: u64, offset: i64) -> i64 {
+    let Zval::Str(s) = src else { unreachable!() };
+    let bytes = s.as_bytes();
+    let start = if offset < 0 {
+        bytes.len() as i64 + offset
+    } else {
+        offset
+    };
+    let Some(rest) = bytes.get(start as usize..) else {
+        return -1;
+    };
+    let pos = memchr::memchr(byte as u8, rest);
+    if FOUND {
+        i64::from(pos.is_some())
+    } else {
+        pos.map_or(-1, |p| start + p as i64)
+    }
 }
 
 extern "C" fn restore_slice(dst: &mut MaybeUninit<Zval>, view: &Slice) {
@@ -720,9 +782,37 @@ impl<'a> Emitter<'a> {
                 // or spills. No argument register can destroy a later input.
                 read(a, ARG0, loc[s.0]);
                 read(a, ARG1, loc[pattern.0]);
-                numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                 match search {
+                    Search::AcceptBytes | Search::StopBytes => {
+                        read(a, ARG2, offset.map_or(Loc::Imm(0), |x| loc[x.0]));
+                        read(
+                            a,
+                            ARG3,
+                            length.map_or(Loc::Imm(i64::MAX as u64), |x| loc[x.0]),
+                        );
+                        let helper = if search == Search::AcceptBytes {
+                            short_span::<true> as *const ()
+                        } else {
+                            short_span::<false> as *const ()
+                        };
+                        a.call_abs(CALL_TMP, helper as usize);
+                        write(a, dst, RET0);
+                        return;
+                    }
+                    Search::Position | Search::Found if self.g.ty(pattern) == Type::Byte => {
+                        read(a, ARG2, offset.map_or(Loc::Imm(0), |x| loc[x.0]));
+                        let helper = if search == Search::Found {
+                            byte_position::<true> as *const ()
+                        } else {
+                            byte_position::<false> as *const ()
+                        };
+                        a.call_abs(CALL_TMP, helper as usize);
+                        a.tbnz(RET0, 63, slow.unwrap());
+                        write(a, dst, RET0);
+                        return;
+                    }
                     Search::Position | Search::Found => {
+                        numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                         a.add_imm(ARG3, SP, OUTPUT as u16);
                         a.call_abs(CALL_TMP, abi::jit_strpos as *const () as usize);
                         a.cbz(RET0, slow.unwrap());
@@ -738,6 +828,7 @@ impl<'a> Emitter<'a> {
                         a.b_cond(Cond::Ne, slow.unwrap());
                     }
                     Search::Compare { insensitive } => {
+                        numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                         numeric_arg(a, ARG3, LENGTH, length.map(|x| loc[x.0]));
                         if let Some(flag) = insensitive {
                             a.mov_imm64(A, abi.raw_bool_false[0]);
@@ -753,13 +844,8 @@ impl<'a> Emitter<'a> {
                         a.call_abs(CALL_TMP, abi::jit_substr_compare as *const () as usize);
                         a.cbz(RET0, slow.unwrap());
                     }
-                    Search::StopBytes => {
-                        numeric_arg(a, ARG3, LENGTH, length.map(|x| loc[x.0]));
-                        a.add_imm(ARG4, SP, OUTPUT as u16);
-                        a.call_abs(CALL_TMP, abi::jit_strcspn_memchr as *const () as usize);
-                        a.cbz(RET0, slow.unwrap());
-                    }
                     Search::Span { accept } => {
+                        numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                         numeric_arg(a, ARG3, LENGTH, length.map(|x| loc[x.0]));
                         a.mov_imm64(ARG4, u64::from(accept));
                         a.add_imm(ARG5, SP, OUTPUT as u16);

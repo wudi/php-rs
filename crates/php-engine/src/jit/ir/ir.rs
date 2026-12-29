@@ -50,6 +50,8 @@ pub(super) enum Search {
     Compare {
         insensitive: Option<ValueId>,
     },
+    /// One to three distinct literal bytes packed with their count.
+    AcceptBytes,
     StopBytes,
     Span {
         accept: bool,
