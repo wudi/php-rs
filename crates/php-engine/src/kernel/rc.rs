@@ -603,6 +603,31 @@ impl ObjectTailSlot {
         slot
     }
 
+    /// A scalar declaration can still contain counted strings or an owner
+    /// installed by reevaluation. Check the current tags as a group before
+    /// copying, and retain owners through the usual guarded initializer.
+    #[inline]
+    pub(crate) fn from_scalar_defaults(values: &[Zval]) -> Self {
+        let plain = values.iter().fold(true, |plain, value| {
+            plain
+                & matches!(
+                    value,
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                )
+        });
+        if !plain {
+            return Self::from_slice(values, super::vec::clone_default_slot);
+        }
+        let mut slot = Self::reserve(values.len(), true);
+        // SAFETY: the fresh tail is disjoint and has exactly this capacity.
+        // All checked variants are owner-free and the source stays borrowed.
+        unsafe {
+            ptr::copy_nonoverlapping(values.as_ptr(), slot.values.ptr.as_ptr(), values.len());
+        }
+        slot.values.init = values.len();
+        slot
+    }
+
     #[inline(always)]
     pub(crate) fn from_iter(values: impl ExactSizeIterator<Item = crate::zval::Zval>) -> Self {
         let len = values.len();
@@ -637,24 +662,23 @@ impl ObjectTailSlot {
         if let Some(state) = state {
             let slots = state.objects();
             let free_head = state.free_head();
-            // Fast path: reuse a cached free handle in a single RefCell borrow.
-            if free_head.get()[0] != 0 {
+            // Try just the newest cached handle inline. The reservation
+            // path validates any remaining entries after a stale head.
+            let [head, older] = free_head.get();
+            if head != 0 {
                 let entries = slots.0.borrow();
-                while free_head.get()[0] != 0 {
-                    let [head, older] = free_head.get();
-                    free_head.set([older, 0]);
-                    if let Some(slot) = entries.get(head as usize)
-                        && slot.is_empty()
-                    {
-                        // SAFETY: the first owner has not escaped. Neither operation can
-                        // unwind. No header reference is used to derive the slot pointer.
-                        unsafe { (*owner.ptr.as_ptr()).header.handle = head };
-                        slot.0.set(Some(owner.ptr));
-                        return owner;
-                    }
+                free_head.set([older, 0]);
+                if let Some(slot) = entries.get(head as usize)
+                    && slot.is_empty()
+                {
+                    // SAFETY: the first owner has not escaped. Neither operation can
+                    // unwind. No header reference is used to derive the slot pointer.
+                    unsafe { (*owner.ptr.as_ptr()).header.handle = head };
+                    slot.0.set(Some(owner.ptr));
+                    return owner;
                 }
             }
-            let handle = state.reserve_handle_slow();
+            let handle = state.reserve_handle();
             let entries = slots.0.borrow();
             let slot = &entries[handle as usize];
             debug_assert!(slot.is_empty());

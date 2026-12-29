@@ -41,7 +41,9 @@ pub struct GcStats {
 struct FastGcNode {
     // Trial count after discounting the collector hold and visited edges.
     // White nodes reuse it for the remaining edges during ordered release.
-    remaining: usize,
+    remaining: u32,
+    // Private mutable leaves follow their sole owner's color.
+    scalar_arrays: u32,
     color: Color,
     // The grey walk appends adjacency lists in dense index order.
     edge_end: u32,
@@ -50,7 +52,10 @@ struct FastGcNode {
 impl FastGcNode {
     fn new(remaining: usize) -> Self {
         Self {
-            remaining,
+            // The plain walk admits fewer than u32::MAX edges, so a
+            // saturated trial count always retains an external owner.
+            remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
+            scalar_arrays: 0,
             color: Color::White,
             edge_end: 0,
         }
@@ -415,6 +420,12 @@ pub(crate) fn possible_root(o: &FlexRc<ZObject, Zval>) {
     if o.gc_idx.get() != 0 || o.flags.get() & oflags::FREE_CALLED != 0 {
         return;
     }
+    buffer_object_root(o);
+}
+
+// Keep TLS access behind the eligibility check, even in slot cleanup loops.
+#[inline(never)]
+fn buffer_object_root(o: &FlexRc<ZObject, Zval>) {
     let full = try_with_roots(|roots| roots.borrow_mut().buffer_object(o));
     if matches!(full, Ok(true)) {
         defer_object_root(o);
@@ -2557,9 +2568,8 @@ impl Vm<'_> {
         (count, root_count, zombies)
     }
 
-    /// Zero-HashMap, zero-allocation fast cycle collector for graphs consisting
-    /// solely of plain `ZObject`s (no maps or collectable array/reference edges, no
-    /// lazy/dynamic/extra state, no destructors). Uses intrusive `ZObject::gc_mark`
+    /// Fast cycle collector for plain objects with object edges and optional
+    /// private scalar array leaves. Uses intrusive `ZObject::gc_mark`
     /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
     /// borrow. Falls back cleanly to the general collector on any non-plain node.
     fn try_gc_run_plain_objects(&mut self, carry: &[ZObj], scratch: &mut GcScratch) -> PlainPass {
@@ -2614,10 +2624,14 @@ impl Vm<'_> {
         // The dense holds are also the grey work queue. Move the current
         // hold out while appending children so growth needs no extra clone
         // or staging vector. Restore it even on a mixed-graph exit.
+        // Each edge can discover at most one additional dense object key.
+        let edge_limit = (u32::MAX as usize).saturating_sub(root_count);
         let mut k = 0;
         while k < objs.len() {
             let obj = objs[k].take().unwrap();
-            if !plain_properties(&obj) {
+            // Bound both the dense edge offsets and the trial decrements
+            // before visiting this object's slots.
+            if !plain_properties(&obj) || obj.props.len() >= edge_limit - edges.len() {
                 objs[k] = Some(obj);
                 return PlainPass::Mixed(root_count);
             }
@@ -2640,6 +2654,15 @@ impl Vm<'_> {
                         edges.push(key);
                     }
                     Zval::Arr(array) if array.is_immutable() => {}
+                    // Arrays have no root slots or intrusive marks. A private
+                    // scalar table adds no edges and dies with this property.
+                    Zval::Arr(array)
+                        if ArrayHandle::strong_count(array) == 1
+                            && ArrayHandle::weak_count(array) == 0
+                            && array.has_only_scalars() =>
+                    {
+                        nodes[k].scalar_arrays += 1;
+                    }
                     Zval::Arr(_) | Zval::Ref(_) => {
                         mixed = true;
                         break;
@@ -2693,6 +2716,7 @@ impl Vm<'_> {
         // collect_white.
         let garbage = &mut scratch.fast_garbage;
         garbage.clear();
+        let mut scalar_arrays = 0;
         for &start in starts.iter() {
             if !nodes[start as usize].color.take_white() {
                 continue;
@@ -2708,7 +2732,11 @@ impl Vm<'_> {
                 }
                 // The graph is still unchanged. Every real owner of a white
                 // node is an incoming edge, including repeated and self edges.
-                nodes[ku as usize].remaining = FlexRc::strong_count(obj) - 1;
+                let node = &mut nodes[ku as usize];
+                let incoming = FlexRc::strong_count(obj) - 1;
+                debug_assert!(incoming <= edges.len());
+                node.remaining = incoming as u32;
+                scalar_arrays += node.scalar_arrays as usize;
                 garbage.push(ku);
                 let children = FastGcNode::children(nodes, edges, ku as usize);
                 next = next_white(children, stack, |child| {
@@ -2719,18 +2747,18 @@ impl Vm<'_> {
         }
 
         STATS.with(|s| s.borrow_mut().runs += 1);
-        let count = garbage.len();
+        let collected = garbage.len() + scalar_arrays;
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
         release_order.clear();
         debug_assert!(rel_stack.is_empty());
-        if count == 1 {
+        if garbage.len() == 1 {
             release_order.push(garbage[0]);
         } else {
             // As in snapshot_release_order, descend in slot order only
             // when the last incoming edge is released. Save one cursor
             // per active parent instead of pushing each edge in reverse.
-            release_order.reserve(count);
+            release_order.reserve(garbage.len());
             for &root in starts.iter().chain(garbage.iter()) {
                 if nodes[root as usize].color != Color::Dead {
                     continue;
@@ -2753,13 +2781,13 @@ impl Vm<'_> {
                         }
                     }
                 }
-                if release_order.len() == count {
+                if release_order.len() == garbage.len() {
                     break;
                 }
             }
         }
 
-        debug_assert_eq!(release_order.len(), count);
+        debug_assert_eq!(release_order.len(), garbage.len());
 
         // Clear every mark before any drop can reenter the VM. Only dead
         // members need finalization flags or can prevent batch release.
@@ -2809,9 +2837,9 @@ impl Vm<'_> {
         STATS.with(|s| {
             let mut s = s.borrow_mut();
             s.free_ns += free_ns;
-            s.collected += count as i64;
+            s.collected += collected as i64;
         });
-        PlainPass::Collected(count, root_count)
+        PlainPass::Collected(collected, root_count)
     }
 }
 
@@ -3104,6 +3132,192 @@ mod request_reset_tests {
         );
         assert_eq!(vm.take_output(), b"dtor/0/2/1/0");
         assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn scalar_array_cycles_preserve_weak_references_and_destructor_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let exit = vm.run_direct(
+            r#"
+            class Leaf {
+                public $self, $empty, $items;
+                public function __construct(public $id) {
+                    $this->self = $this;
+                    $this->empty = [$id];
+                    unset($this->empty[0]);
+                    $this->items = ['k' => (string) $id];
+                }
+            }
+            class FinalLeaf extends Leaf {
+                public function __destruct() { echo $this->id; }
+            }
+            gc_collect_cycles();
+            function collectLeaves($class) {
+                $a = WeakReference::create(new $class(1));
+                $b = WeakReference::create(new $class(2));
+                $before = gc_status();
+                $count = gc_collect_cycles();
+                $after = gc_status();
+                echo "/", $count, "/", $after['collected'] - $before['collected'],
+                    "/", $after['runs'] - $before['runs'], "/", $after['roots'],
+                    "/", (int) is_null($a->get()), (int) is_null($b->get()), "\n";
+            }
+            collectLeaves(Leaf::class);
+            collectLeaves(FinalLeaf::class);
+            "#,
+        );
+        assert_eq!(exit, 0);
+        assert_eq!(vm.take_output(), b"/6/6/1/0/11\n21/6/6/2/0/11\n");
+    }
+
+    #[test]
+    fn private_scalar_arrays_follow_white_owners_in_both_collectors() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
+        assert_eq!(size_of::<FastGcNode>(), 16);
+        for force_mixed in [false, true] {
+            reset();
+            vm.gc_scratch = GcScratch::default();
+            let mut emptied = ZArray::from_list(vec![Zval::Long(7)]);
+            emptied.remove_at(0);
+            assert!(emptied.is_empty() && !emptied.is_immutable());
+            let literal = ArrayHandle::new(ZArray::from_list(vec![Zval::new_arr()]));
+            register_immutable(&literal);
+            let text = crate::zval::ZStr::from_slice(b"owned string");
+            let root = ZObj::new(
+                ce.clone(),
+                vec![Zval::Null, Zval::arr(emptied), Zval::Arr(literal)],
+                Extra::None,
+            );
+            let child = ZObj::new(
+                ce.clone(),
+                vec![
+                    Zval::Obj(root.clone()),
+                    Zval::new_arr(),
+                    Zval::arr(ZArray::from_list(vec![
+                        Zval::Long(1),
+                        Zval::Str(text.clone()),
+                    ])),
+                ],
+                Extra::None,
+            );
+            let handles = (root.handle(), child.handle());
+            root.props.borrow_mut()[0] = Zval::Obj(child);
+            drop(root);
+            // An unrelated live reference forces the same graph through gc_run.
+            let reference = ZRef::new(Zval::new_arr());
+            if force_mixed {
+                possible_ref_root(&reference.0);
+            }
+            assert_eq!(vm.gc_collect_cycles(), 5);
+            assert_eq!(status(), (1, 5, THRESHOLD_DEFAULT, 0));
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(
+                vm.gc_scratch.fast_release.len(),
+                if force_mixed { 0 } else { 2 }
+            );
+            let first = ZObj::new_empty(ce.clone(), Extra::None);
+            let second = ZObj::new_empty(ce.clone(), Extra::None);
+            assert_eq!((first.handle(), second.handle()), handles);
+        }
+    }
+
+    #[test]
+    fn plain_collection_excludes_live_scalar_arrays_and_immutable_literals() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        reset();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(42)]));
+        let ptr = ArrayHandle::as_ptr(&array);
+        let live = ZObj::new(ce.clone(), vec![Zval::Null, Zval::Arr(array)], Extra::None);
+        live.props.borrow_mut()[0] = Zval::Obj(live.clone());
+        live.note_possible_root();
+        let literal = ArrayHandle::new(ZArray::new());
+        register_immutable(&literal);
+        let dead = ZObj::new(ce, vec![Zval::Null, Zval::Arr(literal)], Extra::None);
+        dead.props.borrow_mut()[0] = Zval::Obj(dead.clone());
+        drop(dead);
+        let mut scratch = GcScratch::default();
+        assert!(matches!(
+            vm.try_gc_run_plain_objects(&[], &mut scratch),
+            PlainPass::Collected(1, 2)
+        ));
+        assert_eq!(status(), (1, 1, THRESHOLD_DEFAULT, 0));
+        assert_eq!(live.gc_mark.get(), u32::MAX);
+        assert!(matches!(&live.props.borrow()[1], Zval::Arr(a)
+            if ArrayHandle::as_ptr(a) == ptr && matches!(a.nth_entry(0), Some((_, Zval::Long(42))))));
+        drop(live);
+        assert_eq!(vm.gc_collect_cycles(), 2);
+        assert_eq!(vm.gc_scratch.fast_release.len(), 1);
+        assert_eq!(status(), (2, 3, THRESHOLD_DEFAULT, 0));
+    }
+
+    #[test]
+    fn shared_and_complex_arrays_transfer_intact_to_mixed_collection() {
+        fn check(make: impl FnOnce(&ZObj) -> (Zval, Zval), expected: i64) {
+            let mut vm = Vm::new();
+            reset();
+            let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"node".into()));
+            let o = ZObj::new(ce, vec![Zval::Null; 4], Extra::None);
+            let weak = o.downgrade();
+            let (a, b) = make(&o);
+            // Visit a private leaf before the fallback. It must count only once.
+            {
+                let mut props = o.props.borrow_mut();
+                props[0] = Zval::Obj(o.clone());
+                props[1] = Zval::new_arr();
+                props[2] = a;
+                props[3] = b;
+            }
+            drop(o);
+            assert_eq!(vm.gc_collect_cycles(), expected);
+            // Only PlainPass::Mixed visits a plain node and then builds the
+            // mixed graph, leaving no plain release order in fresh scratch.
+            assert_eq!(vm.gc_scratch.fast_nodes.len(), 1);
+            assert!(vm.gc_scratch.fast_release.is_empty());
+            assert!(vm.gc_scratch.mixed_nodes.capacity() > 0);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(status(), (1, expected, THRESHOLD_DEFAULT, 0));
+        }
+        let _request = crate::RequestGuard::begin();
+        let held = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(4)]));
+        check(|_| (Zval::Arr(held.clone()), Zval::Null), 2);
+        check(|_| (Zval::Arr(held.native_alias()), Zval::Null), 2);
+        assert_eq!(ArrayHandle::strong_count(&held), 1);
+        assert!(matches!(held.nth_entry(0), Some((_, Zval::Long(4)))));
+        let array = ArrayHandle::new(ZArray::new());
+        let weak = ArrayHandle::downgrade(&array);
+        check(|_| (Zval::Arr(array), Zval::Null), 3);
+        assert!(weak.upgrade().is_none());
+        check(
+            |_| {
+                let a = Zval::arr(ZArray::from_list(vec![Zval::Long(4)]));
+                (a.clone(), a)
+            },
+            3,
+        );
+        check(
+            |_| {
+                (
+                    Zval::arr(ZArray::from_list(vec![Zval::new_arr()])),
+                    Zval::Null,
+                )
+            },
+            4,
+        );
+        check(
+            |o| {
+                (
+                    Zval::arr(ZArray::from_list(vec![Zval::Obj(o.clone())])),
+                    Zval::Null,
+                )
+            },
+            3,
+        );
     }
 
     #[test]

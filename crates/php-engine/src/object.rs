@@ -701,7 +701,19 @@ impl ObjectState {
     }
 
     #[inline(never)]
-    pub(crate) fn reserve_handle_slow(&self) -> u32 {
+    pub(crate) fn reserve_handle(&self) -> u32 {
+        while self.free_head.get()[0] != 0 {
+            let [head, older] = self.free_head.get();
+            self.free_head.set([older, 0]);
+            if self
+                .objects
+                .borrow()
+                .get(head as usize)
+                .is_some_and(|slot| slot.is_empty())
+            {
+                return head;
+            }
+        }
         let mut pool = self.handles.borrow_mut();
         while let Some(handle) = pool.free.pop() {
             if self
@@ -715,23 +727,6 @@ impl ObjectState {
             }
         }
         self.objects.append_empty()
-    }
-
-    #[inline]
-    fn reserve_handle(&self) -> u32 {
-        while self.free_head.get()[0] != 0 {
-            let [head, older] = self.free_head.get();
-            self.free_head.set([older, 0]);
-            if self
-                .objects
-                .borrow()
-                .get(head as usize)
-                .is_some_and(|slot| slot.is_empty())
-            {
-                return head;
-            }
-        }
-        self.reserve_handle_slow()
     }
 
     #[inline(always)]
@@ -928,7 +923,7 @@ impl Drop for ZObj {
             {
                 self.drop_last_cold();
             }
-        } else if self.0.gc_idx.get() == 0 && self.0.flags.get() & oflags::FREE_CALLED == 0 {
+        } else {
             self.note_possible_root();
         }
     }
@@ -938,9 +933,7 @@ impl ZObj {
     #[cold]
     #[inline(never)]
     fn drop_last_cold(&mut self) {
-        if self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
-            && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
-            && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
+        if !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
             // objects_destroy_object: a lazy object has no destructor of
             // its own; a proxy's real instance runs its own when released
             && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
@@ -958,9 +951,7 @@ impl ZObj {
         }
     }
 
-    // Keep the root buffer and overflow TLS lookups inside the conditional
-    // notification. Inlining can hoist both out of a slot cleanup loop.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn note_possible_root(&self) {
         crate::vm::gc::possible_root(&self.0);
     }
@@ -1345,10 +1336,8 @@ impl ZObj {
         let slots = match kind {
             DefaultKind::Undef => ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef),
             DefaultKind::Null => ObjectTailSlot::repeat(ce.slots.len(), Zval::Null),
-            // Reevaluation can install an owner even in a scalar declaration.
-            // The kernel copies scalar tags directly and retains every other
-            // current value, including shared reference sources.
-            DefaultKind::Scalar | DefaultKind::General => {
+            DefaultKind::Scalar => ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow()),
+            DefaultKind::General => {
                 ObjectTailSlot::from_slice(&ce.defaults.borrow(), clone_default_slot)
             }
         };
@@ -1731,6 +1720,23 @@ mod tests {
         });
     }
 
+    #[test]
+    fn rooted_publication_skips_stale_heads_without_losing_the_next_handle() {
+        let _request = crate::RequestGuard::begin();
+        let live = bare_object();
+        let free = bare_object();
+        let handle = free.handle();
+        drop(free);
+        STORE.with(|state| state.push_free(live.handle()));
+        let next = ZObj::new_with_root_from_iter(live.ce.clone(), [].into_iter(), Extra::None);
+        assert_eq!(next.handle(), handle);
+        assert_ne!(next.gc_idx.get(), 0);
+        assert!(ZObj::ptr_eq(
+            &object_by_handle(live.handle()).unwrap(),
+            &live
+        ));
+    }
+
     struct NativeCycle {
         object: ZObj,
         drops: Rc<Cell<usize>>,
@@ -1882,6 +1888,7 @@ mod tests {
     fn exact_object_usage_with_and_without_weak_references() {
         use crate::mem::{calibrate, usage_now};
 
+        assert_eq!(size_of::<ZObject>(), 112);
         let _request = crate::RequestGuard::begin();
         let ce = ClassEntry::shared(ClassEntry::placeholder(0, "usage".into()));
         warm_store();
@@ -2045,6 +2052,14 @@ mod tests {
             ] if prefix.is_empty() && text.as_bytes() == b"abc"
         ));
         let text = ZStr::from_slice(b"replacement");
+        ce.defaults.borrow_mut()[5] = Zval::Long(-1);
+        ce.defaults.borrow_mut()[6] = Zval::Double(-0.0);
+        let scalars = ZObj::from_defaults(&ce);
+        assert!(matches!(
+            &scalars.props.borrow()[..],
+            [Zval::Undef, Zval::Null, Zval::Long(3), Zval::Bool(true),
+             Zval::Double(1.5), Zval::Long(-1), Zval::Double(n)] if n.is_sign_negative()
+        ));
         ce.defaults.borrow_mut()[5] = Zval::Str(ZStr::interned_empty());
         ce.defaults.borrow_mut()[6] = Zval::Str(text.clone());
         let reference = ZRef::new(Zval::Long(9));
