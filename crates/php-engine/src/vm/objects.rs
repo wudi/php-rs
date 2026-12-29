@@ -4374,11 +4374,12 @@ pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArr
     ZArray::from_unique_str_keys(
         ce.slots.len(),
         ce.slots.iter().filter_map(|info| {
-            let value = &props[info.slot as usize];
-            if value.is_undef() {
-                return None;
-            }
-            let value = Vm::separate_clone_prop(value);
+            // Even a full-width table can contain unset or uninitialized slots.
+            let value = match &props[info.slot as usize] {
+                Zval::Undef => return None,
+                value @ Zval::Ref(_) => Vm::separate_clone_prop(value),
+                value => crate::kernel::vec::clone_slot(value),
+            };
             Some((mangle_prop_name(info), value))
         }),
     )

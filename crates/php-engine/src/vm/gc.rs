@@ -39,8 +39,24 @@ pub struct GcStats {
 struct FastGcNode {
     rc: isize,
     color: Color,
-    edge_start: u32,
-    edge_len: u32,
+    // The grey walk appends adjacency lists in dense index order.
+    edge_end: u32,
+}
+
+impl FastGcNode {
+    fn new(rc: isize) -> Self {
+        Self {
+            rc,
+            color: Color::White,
+            edge_end: 0,
+        }
+    }
+
+    #[inline]
+    fn children<'a>(nodes: &[Self], edges: &'a [u32], k: usize) -> &'a [u32] {
+        let start = if k == 0 { 0 } else { nodes[k - 1].edge_end };
+        &edges[start as usize..nodes[k].edge_end as usize]
+    }
 }
 
 #[derive(Default)]
@@ -60,7 +76,6 @@ pub(crate) struct GcScratch {
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
     fast_rel_stack: Vec<u64>,
-    fast_newly_found: Vec<KernelRc<ZObject>>,
 }
 
 enum PlainPass {
@@ -385,7 +400,7 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
 
 // Keep the overflow queue's TLS lookup out of ordinary object releases.
 #[cold]
-fn defer_object_root(o: &KernelRc<ZObject>) {
+pub(crate) fn defer_object_root(o: &KernelRc<ZObject>) {
     if OVERFLOW.try_with(|_| ()).is_ok() {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
     }
@@ -2477,163 +2492,91 @@ impl Vm<'_> {
         if !carry.is_empty() || crate::builtins::classobj::has_registered_maps() {
             return PlainPass::Skipped;
         }
-        let Some((mut buffered, live)) = with_roots(|roots| {
-            let mut roots = roots.borrow_mut();
-            let live = roots.len();
-            (live != 0 && roots.references == 0).then(|| (roots.take_slots(), live))
-        }) else {
-            return PlainPass::Skipped;
-        };
-
         let objs = &mut scratch.fast_objs;
         let nodes = &mut scratch.fast_nodes;
         let edges = &mut scratch.fast_edges;
         let stack = &mut scratch.fast_stack;
-        let starts = &mut scratch.fast_starts;
-        let garbage = &mut scratch.fast_garbage;
-        let release_order = &mut scratch.fast_release;
-        let rel_stack = &mut scratch.fast_rel_stack;
-        let newly_found = &mut scratch.fast_newly_found;
-
-        objs.clear();
-        nodes.clear();
-        edges.clear();
-        stack.clear();
-        starts.clear();
-        garbage.clear();
-        release_order.clear();
-        rel_stack.clear();
-        newly_found.clear();
-
-        objs.reserve(live);
-        nodes.reserve(live);
-
-        // Roots occupy a dense prefix in compacted buffer order.
-        debug_assert!(scratch.slots.is_empty());
-        let mut root_count = 0usize;
-        for entry in compact_roots(buffered.drain(..), |r| matches!(r, Root::Obj(_))) {
-            let Root::Obj(weak) = entry else {
-                continue;
-            };
-            let Some(rc) = weak.upgrade() else {
-                continue;
-            };
-            let existing = rc.gc_mark.get();
-            if existing == u32::MAX {
-                let k = root_count;
-                root_count += 1;
-                rc.gc_mark.set(k as u32);
-                // Strong count includes our newly upgraded hold.
-                let heap_rc = KernelRc::strong_count(&rc) as isize - 1;
-                nodes.push(FastGcNode {
-                    rc: heap_rc,
-                    color: Color::Black,
-                    edge_start: 0,
-                    edge_len: 0,
-                });
-                objs.push(Some(rc));
+        debug_assert!(objs.is_empty() && stack.is_empty() && scratch.slots.is_empty());
+        // Upgrading a weak root and moving the hold into scratch cannot
+        // invoke PHP. Drain in place to keep the persistent allocation.
+        let taken = with_roots(|roots| {
+            let mut roots = roots.borrow_mut();
+            let live = roots.len();
+            if live == 0 || roots.references != 0 {
+                return false;
             }
-        }
-        // Return the backing allocation of `buffered` to the root buffer.
-        if buffered.capacity() != 0 {
-            with_roots(|roots| {
-                let mut roots = roots.borrow_mut();
-                if roots.slots.is_empty() && roots.slots.capacity() < buffered.capacity() {
-                    roots.slots = buffered;
+            nodes.clear();
+            edges.clear();
+            objs.reserve(live);
+            nodes.reserve(live);
+            for entry in compact_roots(roots.slots.drain(..), |r| matches!(r, Root::Obj(_))) {
+                let Root::Obj(weak) = entry else { continue };
+                if let Some(rc) = weak.upgrade()
+                    && rc.gc_mark.get() == u32::MAX
+                {
+                    rc.gc_mark.set(objs.len() as u32);
+                    // Discount the root hold acquired by upgrade.
+                    nodes.push(FastGcNode::new(KernelRc::strong_count(&rc) as isize - 1));
+                    objs.push(Some(rc));
                 }
-            });
+            }
+            roots.clear();
+            true
+        });
+        if !taken {
+            return PlainPass::Skipped;
         }
+        let root_count = objs.len();
         if root_count == 0 {
             return PlainPass::Collected(0, 0);
         }
 
-        // Phase 1: mark_grey over plain objects, bailing out cleanly if any
-        // non-plain object or Array/Ref edge is discovered. Also track whether
-        // any visited object has weak/lazy flags or a destructor so we avoid
-        // extra passes later.
-        let mut ok = true;
+        // The dense holds are also the grey work queue. Move the current
+        // hold out while appending children so growth needs no extra clone
+        // or staging vector. Restore it even on a mixed-graph exit.
         let mut any_dtor = false;
         let mut any_weak_or_lazy = false;
-        'grey: for root in 0..root_count {
-            if nodes[root].color == Color::Grey {
-                continue;
+        let mut k = 0;
+        while k < objs.len() {
+            let obj = objs[k].take().unwrap();
+            if !plain_properties(&obj) {
+                objs[k] = Some(obj);
+                return PlainPass::Mixed(root_count);
             }
-            stack.push(root as u32);
-            while let Some(ku) = stack.pop() {
-                let k = ku as usize;
-                if nodes[k].color == Color::Grey {
-                    continue;
-                }
-                nodes[k].color = Color::Grey;
-                let edge_start = edges.len() as u32;
-                newly_found.clear();
-                {
-                    let obj = objs[k].as_ref().unwrap();
-                    let flags = obj.flags.get();
-                    if !plain_properties(obj) {
-                        ok = false;
-                        break 'grey;
-                    }
-                    if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0 {
-                        any_weak_or_lazy = true;
-                    }
-                    // Plain objects (extra == Extra::None) only need a dtor when ce.magic.dtor is Some or NATIVE_DTOR is set.
-                    if obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0 {
-                        any_dtor = true;
-                    }
-                    let props = obj.props.borrow();
-                    for v in props.iter() {
-                        match v {
-                            Zval::Obj(child) => {
-                                let mut ck = child.gc_mark.get();
-                                if ck == u32::MAX {
-                                    ck = (objs.len() + newly_found.len()) as u32;
-                                    child.gc_mark.set(ck);
-                                    let heap_rc = KernelRc::strong_count(child.rc()) as isize;
-                                    nodes.push(FastGcNode {
-                                        rc: heap_rc - 1,
-                                        color: Color::Black,
-                                        edge_start: 0,
-                                        edge_len: 0,
-                                    });
-                                    newly_found.push(child.rc().clone());
-                                    stack.push(ck);
-                                } else {
-                                    let cku = ck as usize;
-                                    nodes[cku].rc -= 1;
-                                    if nodes[cku].color != Color::Grey {
-                                        stack.push(ck);
-                                    }
-                                }
-                                edges.push(ck);
-                            }
-                            // Immutable arrays are excluded by value_key in
-                            // the general collector as well.
-                            Zval::Arr(array) if array.is_immutable() => {}
-                            Zval::Arr(_) | Zval::Ref(_) => {
-                                ok = false;
-                                break;
-                            }
-                            _ => {}
+            let flags = obj.flags.get();
+            any_weak_or_lazy |= flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0;
+            any_dtor |= obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0;
+            let mut mixed = false;
+            for value in obj.props.borrow().iter() {
+                match value {
+                    Zval::Obj(child) => {
+                        let mut key = child.gc_mark.get();
+                        if key == u32::MAX {
+                            key = objs.len() as u32;
+                            child.gc_mark.set(key);
+                            // Read the count before acquiring the trial hold.
+                            nodes
+                                .push(FastGcNode::new(KernelRc::strong_count(child.rc()) as isize));
+                            objs.push(Some(child.rc().clone()));
                         }
+                        // Every slot owns an edge, including repeated and self edges.
+                        nodes[key as usize].rc -= 1;
+                        edges.push(key);
                     }
-                }
-                if !newly_found.is_empty() {
-                    for child_rc in newly_found.drain(..) {
-                        objs.push(Some(child_rc));
+                    Zval::Arr(array) if array.is_immutable() => {}
+                    Zval::Arr(_) | Zval::Ref(_) => {
+                        mixed = true;
+                        break;
                     }
+                    _ => {}
                 }
-                if !ok {
-                    break 'grey;
-                }
-                let edge_end = edges.len();
-                nodes[k].edge_start = edge_start;
-                nodes[k].edge_len = (edge_end - edge_start as usize) as u32;
             }
-        }
-
-        if !ok {
-            return PlainPass::Mixed(root_count);
+            objs[k] = Some(obj);
+            if mixed {
+                return PlainPass::Mixed(root_count);
+            }
+            nodes[k].edge_end = edges.len() as u32;
+            k += 1;
         }
 
         // As in scan_snapshot, the only live nodes are external owners
@@ -2643,14 +2586,10 @@ impl Vm<'_> {
             if node.rc > 0 {
                 node.color = Color::Black;
                 stack.push(key as u32);
-            } else {
-                node.color = Color::White;
             }
         }
         while let Some(key) = stack.pop() {
-            let node = nodes[key as usize];
-            let start = node.edge_start as usize;
-            for &child in &edges[start..start + node.edge_len as usize] {
+            for &child in FastGcNode::children(nodes, edges, key as usize) {
                 let child_node = &mut nodes[child as usize];
                 if child_node.color == Color::White {
                     child_node.color = Color::Black;
@@ -2668,24 +2607,26 @@ impl Vm<'_> {
             return PlainPass::Mixed(root_count);
         }
 
-        // Phase 3: use the same compaction order as the mixed pass.
+        // Use the same compaction order as the mixed pass.
+        let starts = &mut scratch.fast_starts;
+        starts.clear();
         starts.extend(
             compact_roots(0..root_count, |&k| nodes[k].color == Color::White).map(|k| k as u32),
         );
 
-        // Phase 4: collect_white.
+        // collect_white.
+        let garbage = &mut scratch.fast_garbage;
+        garbage.clear();
         for &start in starts.iter() {
             if !nodes[start as usize].color.take_white() {
                 continue;
             }
             let mut next = Some(start);
             while let Some(ku) = next {
-                let node = &mut nodes[ku as usize];
-                node.rc = 0;
+                nodes[ku as usize].rc = 0;
                 garbage.push(ku);
-                let s = node.edge_start as usize;
-                let e = s + node.edge_len as usize;
-                next = next_white(&edges[s..e], stack, |child| {
+                let children = FastGcNode::children(nodes, edges, ku as usize);
+                next = next_white(children, stack, |child| {
                     nodes[child as usize].color.take_white()
                 })
                 .or_else(|| stack.pop());
@@ -2706,7 +2647,11 @@ impl Vm<'_> {
         STATS.with(|s| s.borrow_mut().runs += 1);
         let count = garbage.len();
 
-        // Phase 5: object_release_order (encoded u64: bit 63 = Finish, bit 62 = Edge, low 32 = k).
+        // object_release_order (encoded u64: bit 63 = Finish, bit 62 = Edge, low 32 = k).
+        let release_order = &mut scratch.fast_release;
+        let rel_stack = &mut scratch.fast_rel_stack;
+        release_order.clear();
+        debug_assert!(rel_stack.is_empty());
         const REL_FINISH: u64 = 1 << 63;
         const REL_EDGE: u64 = 1 << 62;
         if count > 1 {
@@ -2739,18 +2684,21 @@ impl Vm<'_> {
                     }
                     nodes[k].color = Color::Done;
                     rel_stack.push(REL_FINISH | (ku as u64));
-                    let s = nodes[k].edge_start as usize;
-                    let e = s + nodes[k].edge_len as usize;
-                    for &cku in edges[s..e].iter().rev() {
-                        rel_stack.push(REL_EDGE | (cku as u64));
+                    for &cku in FastGcNode::children(nodes, edges, k).iter().rev() {
+                        if nodes[cku as usize].color == Color::Dead {
+                            rel_stack.push(REL_EDGE | (cku as u64));
+                        }
                     }
+                }
+                if release_order.len() == count {
+                    break;
                 }
             }
         } else if count == 1 {
             release_order.push(garbage[0]);
         }
 
-        // Phase 6: dismantle garbage properties and batch-release handles.
+        // Dismantle garbage properties and batch-release handles.
         // As in the mixed pass, only surviving children can become roots.
         let free_start = hrtime();
         crate::object::set_no_dtors(true);
@@ -3112,6 +3060,47 @@ mod request_reset_tests {
         assert_eq!(child.refcount(), 1);
         drop(graph);
         assert_eq!((a.gc_mark.get(), b.gc_mark.get()), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn rooted_allocation_respects_suppression_and_defers_overflow() {
+        use crate::object::{ObjectProps, object_by_handle};
+        let mut vm = Vm::new();
+        reset();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"root".into()));
+        let allocate = || {
+            ZObj::new_owned_with_root(
+                ce.clone(),
+                ObjectProps::from_two(Zval::Null, Zval::Long(8)),
+                Extra::None,
+            )
+        };
+        let suppressed = suppress_roots(allocate);
+        assert_eq!(suppressed.gc_idx.get(), 0);
+        let handle = suppressed.handle();
+        drop(suppressed);
+
+        THRESHOLD.with(|t| t.set(2));
+        with_roots(|roots| roots.borrow_mut().threshold = 2);
+        let first = allocate();
+        assert_eq!(first.handle(), handle);
+        assert_eq!(first.gc_idx.get(), 1);
+        assert!(ZObj::ptr_eq(&first, &object_by_handle(handle).unwrap()));
+        assert_eq!(first.refcount(), 1);
+        assert_eq!(status().3, 1);
+        let next = allocate();
+        assert!(is_pending());
+        assert_eq!(next.gc_idx.get(), 0);
+        assert_eq!(next.refcount(), 2);
+        vm.gc_safepoint();
+        assert!(!is_pending());
+        assert_eq!(first.gc_idx.get(), 0);
+        assert_eq!(next.gc_idx.get(), 1);
+        assert_eq!(next.refcount(), 1);
+        drop((first, next));
+        assert_eq!(status().3, 0);
+        assert!(object_by_handle(handle).is_none());
+        reset();
     }
 
     #[test]

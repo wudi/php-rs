@@ -80,6 +80,10 @@ pub struct PropInfoRef(Rc<SharedPropInfo>);
 
 impl PropInfoRef {
     pub(crate) fn new(property: PropInfo) -> Self {
+        // Public instance names are also the keys of the cast array.
+        if !property.is_static() && property.visibility() == crate::func::acc::PUBLIC {
+            let _ = property.name.array_hash();
+        }
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedPropInfo {
@@ -243,6 +247,7 @@ pub struct ClassEntry {
 pub(crate) enum DefaultKind {
     Null,
     Undef,
+    Scalar,
     General,
 }
 
@@ -253,23 +258,28 @@ impl DefaultKind {
         {
             return Self::General;
         }
-        let classify = |p: &PropInfoRef| {
-            if p.ty.is_none() && !p.is_virtual() {
+        let mut kind = None;
+        for property in &data.slots {
+            let slot = if property.has_default {
+                // A consumed inherited literal or a constant expression
+                // cannot establish a scalar declaration here.
+                match &*property.default.borrow() {
+                    Some(CExpr::Lit(
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
+                    )) => Self::Scalar,
+                    _ => return Self::General,
+                }
+            } else if property.ty.is_none() && !property.is_virtual() {
                 Self::Null
             } else {
                 Self::Undef
-            }
-        };
-        let kind = classify(&data.slots[0]);
-        if data
-            .slots
-            .iter()
-            .all(|p| !p.has_default && classify(p) == kind)
-        {
-            kind
-        } else {
-            Self::General
+            };
+            kind = Some(match kind {
+                Some(previous) if previous != slot => Self::Scalar,
+                _ => slot,
+            });
         }
+        kind.unwrap_or(Self::General)
     }
 }
 

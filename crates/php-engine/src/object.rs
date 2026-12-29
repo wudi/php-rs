@@ -331,7 +331,7 @@ impl ObjectProps {
         Self::Two([a, b])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
         Self::map_slice(slice, copy_property::<false>)
     }
@@ -348,6 +348,18 @@ impl ObjectProps {
                 }
                 DefaultKind::Null => {
                     return Self::Heap(OwnedVec::from_exact_iter(slots.map(|_| Zval::Null)));
+                }
+                DefaultKind::Scalar => {
+                    // Read the current table, including after cache resets.
+                    // Keep owner handling off the scalar loop's hot path.
+                    return Self::map_slice(&ce.defaults.borrow(), |value| match value {
+                        Zval::Undef
+                        | Zval::Null
+                        | Zval::Bool(_)
+                        | Zval::Long(_)
+                        | Zval::Double(_) => clone_slot(value),
+                        _ => copy_other_property::<false>(value),
+                    });
                 }
                 DefaultKind::General => {}
             }
@@ -789,10 +801,17 @@ impl Store {
         }
         *slot = None;
         if defer_dtor || self.gc_pending {
-            let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
+            Self::defer_handle(h);
         } else if !self.no_reuse {
             self.push_free(h);
         }
+    }
+
+    // Keep deferred-list TLS out of ordinary final releases.
+    #[cold]
+    #[inline(never)]
+    fn defer_handle(h: u32) {
+        let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
     }
 
     #[inline]
@@ -1328,13 +1347,19 @@ impl ZObj {
 
     /// Property builders mark shared sources during the copy. Any later
     /// replacement must also mark a reference before installing the table.
+    #[inline]
     pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
+        Self::check_shared_sources(&props);
+        Self::allocate(ce, props, extra)
+    }
+
+    #[inline]
+    fn check_shared_sources(props: &ObjectProps) {
         debug_assert!(
             props.iter().all(|value| {
                 !matches!(value, Zval::Ref(r) if !r.0.allocation.may_share_source())
             })
         );
-        Self::allocate(ce, props, extra)
     }
 
     /// Allocate an unregistered probe object for JIT ABI layout detection without
@@ -1370,9 +1395,34 @@ impl ZObj {
     ))]
     #[inline]
     pub(crate) fn new_two_plain_with_root(ce: Rc<ClassEntry>, v0: Zval, v1: Zval) -> ZObj {
-        let obj = Self::allocate(ce, ObjectProps::from_two(v0, v1), Extra::None);
-        obj.note_possible_root();
-        obj
+        Self::new_owned_with_root(ce, ObjectProps::from_two(v0, v1), Extra::None)
+    }
+
+    /// Register and buffer a new owner with one store lookup. The handle
+    /// borrow ends before publishing the root, and overflow can only take
+    /// an additional owner after the root-buffer borrow ends.
+    #[cfg(any(
+        test,
+        all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    pub(crate) fn new_owned_with_root(
+        ce: Rc<ClassEntry>,
+        props: ObjectProps,
+        extra: Extra,
+    ) -> ZObj {
+        Self::check_shared_sources(&props);
+        STORE.with(|state| {
+            let obj = Self::allocate_with(ce, props, extra, |weak| {
+                state.handles.borrow_mut().insert_handle(Some(weak))
+            });
+            if state.roots.borrow_mut().buffer_object(obj.rc()) {
+                crate::vm::gc::defer_object_root(obj.rc());
+            }
+            obj
+        })
     }
 
     // A copied property table can carry references directly into a new
@@ -1415,8 +1465,18 @@ impl ZObj {
 
     #[inline]
     fn allocate(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
+        Self::allocate_with(ce, props, extra, Self::register_handle)
+    }
+
+    #[inline(always)]
+    fn allocate_with(
+        ce: Rc<ClassEntry>,
+        props: ObjectProps,
+        extra: Extra,
+        register: impl FnOnce(KernelWeak<ZObject>) -> u32,
+    ) -> ZObj {
         let obj = KernelRc::new_cyclic(|weak| {
-            let handle = Self::register_handle(weak);
+            let handle = register(weak);
             ZObject {
                 handle,
                 ce,
@@ -1847,6 +1907,42 @@ mod tests {
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
         }
+    }
+
+    #[test]
+    fn scalar_declarations_copy_current_slots_and_prehash_public_keys() {
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                "class Fields { public int $missing; public $empty; public int $number = 3;
+                public bool $enabled = true; public float $ratio = 1.5; } new Fields;"
+            ),
+            0
+        );
+        let ce = vm.find_class(b"Fields").unwrap();
+        assert!(ce.default_kind == DefaultKind::Scalar);
+        assert!(
+            ce.slots
+                .iter()
+                .all(|info| info.name.cached_array_hash() != 0)
+        );
+        let copy = ObjectProps::from_defaults(&ce);
+        assert!(matches!(
+            &copy[..],
+            [
+                Zval::Undef,
+                Zval::Null,
+                Zval::Long(3),
+                Zval::Bool(true),
+                Zval::Double(1.5)
+            ]
+        ));
+        let reference = ZRef::new(Zval::Long(9));
+        ce.defaults.borrow_mut()[1] = Zval::Ref(reference.clone());
+        let changed = ObjectProps::from_defaults(&ce);
+        assert!(matches!(changed[1], Zval::Ref(_)));
+        assert!(reference.0.allocation.may_share_source());
+        assert_eq!(reference.refcount(), 3);
     }
 
     #[test]
