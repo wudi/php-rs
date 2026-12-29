@@ -346,21 +346,24 @@ pub(super) unsafe fn slab_accounting<T>(
     }
 }
 
-/// A slab's chunk header locates the free list and accounting independently.
-#[inline(always)]
-pub(crate) unsafe fn free_storage_and_unaccount_slab(
+/// Share buffer retirement across element types. Classify the allocation
+/// before decoding the ticket so a slab return has no large-buffer state.
+/// SAFETY: ptr exclusively owns the backing allocation for this ticket.
+#[inline(never)]
+pub(super) unsafe fn release_buffer(
     ptr: NonNull<u8>,
     bin: u8,
     bytes: usize,
-    free_info: Option<(u64, usize, bool)>,
+    ticket: &crate::heap_allocation::SlabAllocation,
 ) {
     // This test also bounds the free-list index. Large allocations and
     // retired chunks never access the active heap's bins.
     if (bin as usize) < NUM_BINS {
         let header = unsafe { chunk_header(ptr) };
         if !header.heap.is_null() {
+            let charge = ticket.unpack_free(ptr.as_ptr() as usize, bytes);
             unsafe { (*header.heap).free_bin(ptr.as_ptr(), bin as usize) };
-            if let Some((epoch, size, raw)) = free_info {
+            if let Some((epoch, size, raw)) = charge {
                 // SAFETY: the accounting key outlives every slab on this thread.
                 unsafe {
                     (*header.accounting).note_tracked_buffer_free_on(
@@ -374,10 +377,7 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
             return;
         }
     }
-    // Pass the charge by value so an ordinary bin return need not spill a
-    // ticket or preserve its fields across a call to the retired heap.
-    let (epoch, size, raw) = free_info.unwrap_or_default();
-    unsafe { release_unpooled_buffer(ptr, bin, bytes, epoch, size, raw) };
+    unsafe { release_unpooled_buffer(ptr, bin, bytes, ticket) };
 }
 
 // SAFETY: ptr owns either a large allocation of the requested byte size
@@ -388,18 +388,17 @@ unsafe fn release_unpooled_buffer(
     ptr: NonNull<u8>,
     bin: u8,
     bytes: usize,
-    epoch: u64,
-    size: usize,
-    raw: bool,
+    ticket: &crate::heap_allocation::SlabAllocation,
 ) {
     let address = ptr.as_ptr() as usize;
+    let charge = ticket.unpack_free(address, bytes);
     if bin == LARGE_BIN {
         unsafe { free_large(ptr, bytes.next_multiple_of(8)) };
     } else {
         debug_assert!((bin as usize) < NUM_BINS);
         free_retired_slot();
     }
-    if epoch != 0 {
+    if let Some((epoch, size, raw)) = charge {
         // The destructor-free key still identifies this thread's accounting.
         crate::mem::with_heap(|heap| heap.note_buffer_free_on(epoch, address, size, raw));
     }

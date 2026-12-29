@@ -841,6 +841,39 @@ fn try_array_element(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
     true
 }
 
+/// Borrow a disjoint suffix while consuming a temporary prefix. If both
+/// operands name the same slot, keep both reads live until concat finishes.
+#[inline]
+fn concat_operands(slots: &mut [Zval], literals: &[Zval], op: &Op) -> Option<ZStr> {
+    if let Operand::Tmp(i) = op.op1 {
+        let pair = match op.op2 {
+            Operand::Const(j) => Some((&mut slots[i as usize], &literals[j as usize])),
+            Operand::Cv(j) | Operand::Tmp(j) => slots
+                .get_disjoint_mut([i as usize, j as usize])
+                .ok()
+                .map(|[left, right]| (left, &*right)),
+            _ => None,
+        };
+        if let Some((left @ Zval::Str(_), Zval::Str(suffix))) = pair {
+            let Zval::Str(mut text) = std::mem::take(left) else {
+                unreachable!()
+            };
+            text.append(suffix);
+            return Some(text);
+        }
+    }
+    let read = |operand| match operand {
+        Operand::Const(i) => Some(&literals[i as usize]),
+        Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
+        _ => None,
+    };
+    let result = super::ops::plain_concat(read(op.op1)?, read(op.op2)?)?;
+    if let Operand::Tmp(i) = op.op1 {
+        write_slot_fast(&mut slots[i as usize], Zval::Undef);
+    }
+    Some(result)
+}
+
 /// Interpolation evaluates each part in order. Extend the existing
 /// accumulator only for parts that cannot issue conversion diagnostics.
 fn try_rope(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
@@ -4589,41 +4622,13 @@ impl Vm<'_> {
                                         continue;
                                     }
                                 }
-                                let read = |operand| match operand {
-                                    Operand::Const(i) => Some(&literals[i as usize]),
-                                    Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
-                                    _ => None,
-                                };
                                 if let Operand::Tmp(dst) = op.result
                                     && slot_is_safe_overwrite(&slots[dst as usize])
-                                    && let (Some(a), Some(b)) = (read(op.op1), read(op.op2))
                                 {
                                     let _infallible = crate::mem::infallible();
-                                    let result =
-                                        if let (Operand::Tmp(ti), Zval::Str(_), Zval::Str(rhs)) =
-                                            (op.op1, a, b)
-                                            && op.op1 != op.op2
-                                        {
-                                            let rhs = rhs.clone();
-                                            let Zval::Str(mut lhs) = std::mem::replace(
-                                                &mut slots[ti as usize],
-                                                Zval::Undef,
-                                            ) else {
-                                                unreachable!()
-                                            };
-                                            lhs.append(&rhs);
-                                            Some(lhs)
-                                        } else {
-                                            super::ops::plain_concat(a, b)
-                                        };
-                                    if let Some(result) = result {
-                                        for operand in [op.op1, op.op2] {
-                                            if let Operand::Tmp(i) = operand {
-                                                write_slot_fast(
-                                                    &mut slots[i as usize],
-                                                    Zval::Undef,
-                                                );
-                                            }
+                                    if let Some(result) = concat_operands(slots, literals, op) {
+                                        if let Operand::Tmp(i) = op.op2 {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
                                         }
                                         // Preserve the allocating opcode's location. The
                                         // ordinary loop reports the queued OOM at the next
@@ -5198,13 +5203,13 @@ impl Vm<'_> {
     ))]
     #[inline]
     pub(crate) fn jit_has_pending_events(&self) -> bool {
-        self.exception.is_some()
-            || self.exiting
-            || self.bailout
-            || self.abandoning
-            || self.delayed_oom.is_some()
-            || self.safepoint.get() != 0
-            || crate::builtins::pcntl::interrupt_requested()
+        // Test the local flags together. Keep the asynchronous poll last.
+        let stopping = self.exception.is_some()
+            | self.exiting
+            | self.bailout
+            | self.abandoning
+            | self.delayed_oom.is_some();
+        stopping || self.safepoint.get() != 0 || crate::builtins::pcntl::interrupt_requested()
     }
 
     /// An isolated positional SEND can fill an existing argument slot without
@@ -5601,9 +5606,9 @@ impl Vm<'_> {
             // before a SEND. Only look ahead for a pending call on fallthrough.
             let frame = &self.frames[fi];
             let next_ip = frame.ip as usize;
-            if !frame.calls.is_empty()
+            if next_ip == cursor.ip + 1
                 && cursor.timeout_countdown > 1
-                && next_ip == cursor.ip + 1
+                && !frame.calls.is_empty()
                 && let Some(next) = cursor.ops.get(next_ip)
                 && matches!(
                     next.code,

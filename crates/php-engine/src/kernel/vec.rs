@@ -17,8 +17,7 @@ use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
 use super::heap::{
-    LARGE_BIN, alloc_charged_on, alloc_storage_from, free_bytes, free_storage_and_unaccount_slab,
-    slab_accounting,
+    LARGE_BIN, alloc_charged_on, alloc_storage_from, free_bytes, release_buffer, slab_accounting,
 };
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
@@ -42,15 +41,15 @@ pub(crate) struct KernelVec<T> {
 const UNALLOCATED_BIN: u8 = 0xFE;
 const STACK_BIN: u8 = 0xFD;
 
-// A new PHP packed table reserves at least eight slots. Keep this common
-// request constant through bin selection, charging and free-list access.
-const MIN_PACKED_BYTES: usize = 8 * size_of::<crate::array_storage::ArraySlot<Zval>>();
+// Eight packed slots and the first four mixed buckets use the same
+// physical slab. Keep their different logical charges through allocation.
+const INITIAL_TABLE_BYTES: usize = 8 * size_of::<crate::array_storage::ArraySlot<Zval>>();
 
 #[inline(never)]
-fn first_packed_slab(heap: &crate::mem::HeapAccounting) -> (NonNull<u8>, u64) {
-    // SAFETY: the packed slots fit the slab alignment and size limits.
-    const { assert!(MIN_PACKED_BYTES <= super::heap::MAX_SMALL_SIZE) };
-    let (ptr, _, _, epoch) = unsafe { alloc_charged_on(heap, MIN_PACKED_BYTES, true, true) };
+fn first_table_slab<const PACKED: bool>(heap: &crate::mem::HeapAccounting) -> (NonNull<u8>, u64) {
+    // SAFETY: callers require at most 8-byte alignment and this size fits a slab.
+    const { assert!(INITIAL_TABLE_BYTES <= super::heap::MAX_SMALL_SIZE) };
+    let (ptr, _, _, epoch) = unsafe { alloc_charged_on(heap, INITIAL_TABLE_BYTES, PACKED, PACKED) };
     (ptr, epoch)
 }
 
@@ -63,15 +62,22 @@ fn first_buffer(
     source: Option<&crate::mem::HeapAccounting>,
 ) -> (NonNull<u8>, u8, SlabAllocation) {
     let raw = crate::mem::take_slab_raw();
-    let (ptr, bin, epoch) = if packed && bytes == MIN_PACKED_BYTES {
-        // Copies can use the same constant bin and charge as new arrays.
+    let (ptr, bin, epoch) = if bytes == INITIAL_TABLE_BYTES && (packed || !raw) {
+        // Ordinary raw allocations must retain their one-shot charge below.
+        let allocate = |heap: &crate::mem::HeapAccounting| {
+            if packed {
+                first_table_slab::<true>(heap)
+            } else {
+                first_table_slab::<false>(heap)
+            }
+        };
         let (ptr, epoch) = match source {
-            Some(heap) => first_packed_slab(heap),
-            None => crate::mem::with_heap(first_packed_slab),
+            Some(heap) => allocate(heap),
+            None => crate::mem::with_heap(allocate),
         };
         (
             ptr,
-            super::heap::size_to_bin(MIN_PACKED_BYTES).unwrap(),
+            super::heap::size_to_bin(INITIAL_TABLE_BYTES).unwrap(),
             epoch,
         )
     } else {
@@ -727,23 +733,24 @@ impl KernelVec<crate::array::Bucket> {
                 .iter()
                 .all(|b| b.val.is_hole() || inert_slot(&b.val))
         );
-        let release_key = |key: Option<super::string::CountedString<'_>>| {
-            if let Some(key) = key {
+        let release_key = |bucket: &crate::array::Bucket| {
+            if let Some(key) = bucket.key.counted_string_key() {
                 // SAFETY: the detached bucket owns this count and will
                 // never run drop glue. Other keys retain their own counts.
                 unsafe { key.release() };
             }
         };
-        // Consume a key as soon as its tag is known. A final release
-        // need not preserve the other handles across the allocator call.
-        let (groups, tail) = buckets.as_chunks::<4>();
-        for group in groups {
+        // Advance one slice cursor. Short tables enter the tail directly,
+        // and full groups need no separate end pointer for the remainder.
+        let mut rest = buckets;
+        while let Some((group, tail)) = rest.split_first_chunk::<4>() {
             for bucket in group {
-                release_key(bucket.key.counted_string_key());
+                release_key(bucket);
             }
+            rest = tail;
         }
-        for bucket in tail {
-            release_key(bucket.key.counted_string_key());
+        for bucket in rest {
+            release_key(bucket);
         }
     }
 
@@ -917,10 +924,9 @@ macro_rules! take_slot_owner {
     }};
 }
 
-/// Retire the prefix that needs neither destruction nor GC notification.
+/// Retire the prefix that needs no PHP callbacks or GC notification.
 /// Check each count at its turn: two arguments may be the last two owners
-/// of the same payload. Leave the first final owner and the entire suffix
-/// to the unwind guard. Moved tails belong to the reservation owner.
+/// of the same payload. Moved tails belong to the reservation owner.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let owners = reset_stack_prefix(slots);
@@ -944,16 +950,19 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         _ => slots,
     };
     while let Some(slot) = live.first_mut() {
-        // Release before writing the tag so the decrement can reuse the
-        // count just checked. Only non-final, callback-free releases may
-        // run here. The guarded suffix clears each tag before destruction.
         // Permanent string tags adjoin the scalar range. Neither needs
         // a payload load, even when interleaved with counted strings.
         if !inert_slot(slot) {
             match slot {
-                Zval::Str(text) if text.rc_count() > 1 => {
-                    // SAFETY: this counted string retains another owner.
-                    unsafe { ptr::drop_in_place(text) };
+                Zval::Str(text) => {
+                    // Even the last string cannot reenter PHP. Clear its slot
+                    // first and protect the suffix across allocator cleanup.
+                    let owner = take_slot_owner!(slot, text);
+                    live = &mut live[1..];
+                    let remaining = Remaining(live.iter_mut());
+                    drop(owner);
+                    std::mem::forget(remaining);
+                    continue;
                 }
                 Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
                     // SAFETY: another owner keeps the array alive.
@@ -1021,6 +1030,17 @@ pub(crate) fn reset_property_prefix(live: &mut [Zval]) -> usize {
     live.len()
 }
 
+// An unwind must leave every unvisited slot ready for reuse.
+struct Remaining<'a>(slice::IterMut<'a, Zval>);
+
+impl Drop for Remaining<'_> {
+    fn drop(&mut self) {
+        for slot in self.0.by_ref() {
+            drop(std::mem::take(slot));
+        }
+    }
+}
+
 /// Clear in slot order, taking ownership before running any destructor.
 /// Give a property table its slot index before releasing a reference owner.
 /// On unwind, release every remaining owner and restore stack slots to Undef.
@@ -1029,16 +1049,6 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     slots: &mut [Zval],
     mut before_ref: impl FnMut(usize, &crate::zval::ZRef),
 ) {
-    struct Remaining<'a>(slice::IterMut<'a, Zval>);
-
-    impl Drop for Remaining<'_> {
-        fn drop(&mut self) {
-            for slot in self.0.by_ref() {
-                drop(std::mem::take(slot));
-            }
-        }
-    }
-
     // Heap buffers initialize each slot on growth. Only stack reservations
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
@@ -1125,8 +1135,8 @@ unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize, flags:
     }
     // SAFETY: an untouched tail is already Undef, even after clamping.
     let live = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-    let owners = reset_stack_prefix(live);
     let reservation = StackFreeGuard { ptr, cap };
+    let owners = reset_stack_prefix(live);
     if !owners.is_empty() {
         reset_stack_owners(owners, Some(reservation));
     }
@@ -1201,14 +1211,6 @@ impl<T> Drop for HeapBacking<'_, T> {
             unsafe { release_buffer(self.ptr.cast(), self.bin, bytes, self.allocation) };
         }
     }
-}
-
-/// Share slab retirement across element types, just like first_buffer.
-/// SAFETY: ptr is the exclusively owned backing allocation for this ticket.
-#[inline(never)]
-unsafe fn release_buffer(ptr: NonNull<u8>, bin: u8, bytes: usize, ticket: &SlabAllocation) {
-    let free_info = ticket.unpack_free(ptr.as_ptr() as usize, bytes);
-    unsafe { free_storage_and_unaccount_slab(ptr, bin, bytes, free_info) };
 }
 
 impl<T> Deref for KernelVec<T> {
@@ -2064,6 +2066,32 @@ mod tests {
             slots.resize_undef(6, true);
             assert!(slots.iter().all(Zval::is_undef));
         }
+    }
+
+    #[test]
+    fn stack_prefix_retires_even_the_last_string_before_a_guarded_owner() {
+        use crate::zval::{ZRef, ZStr};
+
+        let _request = crate::RequestGuard::begin();
+        let shared = ZStr::from_slice(b"shared");
+        let repeated = ZStr::from_slice(b"last two");
+        let large = vec![0; crate::kernel::heap::MAX_SMALL_SIZE];
+        let mut slots = [
+            Zval::Str(shared.clone()),
+            Zval::Str(repeated.clone()),
+            Zval::Str(repeated),
+            Zval::Str(ZStr::new(vec![0; 40])),
+            Zval::Str(ZStr::from_slice(&large)),
+            Zval::Ref(ZRef::new(Zval::Long(1))),
+            Zval::Str(shared.clone()),
+            Zval::Undef,
+        ];
+        let owners = reset_stack_prefix(&mut slots);
+        assert!(matches!(owners, [Zval::Ref(_), Zval::Str(_)]));
+        assert_eq!(shared.rc_count(), 2);
+        reset_stack_values(owners);
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(shared.rc_count(), 1);
     }
 
     #[test]
