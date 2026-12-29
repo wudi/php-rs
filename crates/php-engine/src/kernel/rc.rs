@@ -554,14 +554,38 @@ impl ObjectTailSlot {
             })
         };
         if let Some(state) = state {
-            let (handle, slots) = state.reserve_handle();
-            let entries = slots.0.borrow();
-            let slot = &entries[handle as usize];
-            debug_assert!(slot.is_empty());
-            // SAFETY: the first owner has not escaped. Neither operation can
-            // unwind. No header reference is used to derive the slot pointer.
-            unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
-            slot.0.set(Some(owner.ptr));
+            let slots = state.objects();
+            let free_head = state.free_head();
+            // Fast path: reuse a cached free handle in a single RefCell borrow.
+            let published = {
+                let entries = slots.0.borrow();
+                let mut found = false;
+                while free_head.get()[0] != 0 {
+                    let [head, older] = free_head.get();
+                    free_head.set([older, 0]);
+                    if let Some(slot) = entries.get(head as usize)
+                        && slot.is_empty()
+                    {
+                        // SAFETY: the first owner has not escaped. Neither operation can
+                        // unwind. No header reference is used to derive the slot pointer.
+                        unsafe { (*owner.ptr.as_ptr()).header.handle = head };
+                        slot.0.set(Some(owner.ptr));
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !published {
+                let handle = state.reserve_handle_slow();
+                let entries = slots.0.borrow();
+                let slot = &entries[handle as usize];
+                debug_assert!(slot.is_empty());
+                // SAFETY: the first owner has not escaped. Neither operation can
+                // unwind. No header reference is used to derive the slot pointer.
+                unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
+                slot.0.set(Some(owner.ptr));
+            }
         }
         owner
     }

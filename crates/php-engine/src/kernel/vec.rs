@@ -776,6 +776,45 @@ impl KernelVec<crate::array::Bucket> {
         out
     }
 
+    /// Bulk-copy a scalar-valued hash table while omitting bucket `skip`,
+    /// preserving bucket indices with a hole at `skip` and never retaining
+    /// the deleted key.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn clone_hash_scalars_removing(&self, capacity: usize, skip: usize) -> Self {
+        debug_assert!(skip < self.len);
+        let mut out = Self::new();
+        out.reserve_exact_from(capacity.max(self.len), Some(self));
+        // SAFETY: the reservation covers the slice. Copy all bytes in one bulk
+        // copy and install the hole at `skip` before publishing retained slots.
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len);
+            ptr::write(out.ptr.as_ptr().add(skip), crate::array::Bucket::hole());
+        }
+        let slice = self.as_slice();
+        for bucket in &slice[..skip] {
+            if let crate::array::Key::Str(text) = bucket.key.inline_key()
+                && let Some(key) = text.counted()
+            {
+                key.retain();
+            }
+            out.len += 1;
+        }
+        out.len += 1;
+        for bucket in &slice[skip + 1..] {
+            if let crate::array::Key::Str(text) = bucket.key.inline_key()
+                && let Some(key) = text.counted()
+            {
+                key.retain();
+            }
+            out.len += 1;
+        }
+        out
+    }
+
     /// Owning buckets already require a pass over both slots. Copy each
     /// bucket as we retain it, keeping the key owned until its value is
     /// ready. On unwind extend_exact publishes only the completed prefix.
@@ -789,23 +828,6 @@ impl KernelVec<crate::array::Bucket> {
         }));
         out
     }
-}
-
-/// The private witness comes from the table's no-owner flag. Copy the
-/// whole representation, including holes and permanent string views.
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-#[inline(always)]
-pub(crate) fn copy_scalar_slot(
-    scalar: crate::array::ScalarSlot<'_>,
-) -> crate::array_storage::ArraySlot<Zval> {
-    let slot = scalar.slot();
-    debug_assert!(slot.is_hole() || inert_slot(slot));
-    // SAFETY: the source slot is initialized and owns neither a read
-    // version nor a counted payload. Both copies may be dropped independently.
-    unsafe { ptr::read(slot) }
 }
 
 /// Copy a complete slot after obtaining the same owner as `Zval::clone`.

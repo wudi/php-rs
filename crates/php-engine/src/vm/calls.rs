@@ -640,49 +640,6 @@ fn pass_func() -> FuncRef {
 }
 
 impl super::FramePool {
-    #[inline]
-    fn recycle_frame_in_place(
-        &mut self,
-        frame: &mut Frame,
-        slots: &mut crate::value_buffer::SlotPool,
-    ) {
-        // Completed calls retain their empty buffer at the same depth.
-        // Pending sends must release their owners before the locals.
-        if !frame.calls.is_empty() {
-            frame.calls.recycle_into(&mut self.calls);
-            frame.calls.clear();
-        }
-        if let Some(cold) = frame.cold.take() {
-            self.recycle_cold_frame(cold);
-        }
-        frame.func = self
-            .empty_func
-            .get_or_insert_with(|| {
-                // The sentinel is VM bookkeeping, never a PHP declaration.
-                let _metadata = crate::mem::pause();
-                pass_func()
-            })
-            .clone();
-        frame.oa = None;
-        let heap_slots = if frame.slots.is_on_stack() {
-            frame.slots = Default::default();
-            None
-        } else {
-            Some(std::mem::take(&mut frame.slots))
-        };
-        frame.this = None;
-        frame.scope = None;
-        frame.called_scope = None;
-        frame.args = Arguments::new();
-        frame.closure = None;
-        // Heap locals retire after the receiver and extra arguments.
-        if let Some(buffer) = heap_slots
-            && buffer.capacity() != 0
-        {
-            slots.recycle(buffer);
-        }
-    }
-
     #[inline(never)]
     fn recycle_cold_frame(&mut self, mut cold: Box<super::FrameCold>) {
         if self.cold.len() < 32 && cold.prev.is_none() {
@@ -1809,7 +1766,11 @@ impl Vm<'_> {
             }
         };
         let Some(closure) = call.closure else {
-            configure(self.frames.push_scoped(call.func, Some(oa), slots, scope));
+            self.frames.push_with(|| {
+                let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
+                configure(&mut f);
+                f
+            });
             return;
         };
         let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
@@ -1850,7 +1811,7 @@ impl Vm<'_> {
     #[inline(never)]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
         let state: &mut super::VmState = self;
-        let frame = state.frames.detach_top(fi);
+        let frame = &mut state.frames[fi];
         frame.release_borrowed_this();
         // The stack allocator must erase the extra slot on reuse too.
         let used = if frame.flags & fflags::EXTRA_SCALAR != 0 {
@@ -1860,10 +1821,29 @@ impl Vm<'_> {
         };
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        frame.slots.clamp_frame_len(used);
-        state
-            .frame_pool
-            .recycle_frame_in_place(frame, &mut state.slot_pool);
+        // A call buffer alone need not send a stack frame through the slow path.
+        frame.calls.recycle_into(&mut state.frame_pool.calls);
+        if frame.cold.is_none() && frame.slots.is_on_stack() {
+            frame.slots.clamp_frame_len(used);
+            state.frames.truncate(fi);
+            return;
+        }
+        self.recycle_frame_storage(fi, used);
+    }
+
+    #[inline(never)]
+    fn recycle_frame_storage(&mut self, fi: usize, used: usize) {
+        if let Some(cold) = self.frames[fi].cold.take() {
+            self.frame_pool.recycle_cold_frame(cold);
+        }
+        self.frames[fi].slots.clamp_frame_len(used);
+        if self.frames[fi].slots.is_on_stack() {
+            self.frames.truncate(fi);
+            return;
+        }
+        let slots = std::mem::take(&mut self.frames[fi].slots);
+        self.frames.truncate(fi);
+        self.slot_pool.recycle(slots);
     }
 
     pub(crate) fn op_init_method_call(&mut self, fi: usize, op: &Op) {
@@ -2245,19 +2225,22 @@ impl Vm<'_> {
                     let scope = ctor
                         .scope
                         .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce)));
-                    let frame = self.frames.push_scoped(ctor, Some(oa), slots, scope);
-                    frame.num_args = len - 1;
-                    if frame.num_args != 0 {
-                        frame.ip = frame.func.positional_entry(frame.num_args);
-                    }
-                    frame.this = Some(o);
-                    frame.called_scope = Some(ce);
-                    frame.flags |= fflags::CTOR;
-                    frame.ret_op = call.result;
-                    frame.call_line = call.line;
-                    if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-                        frame.flags |= fflags::RESULT_UNUSED;
-                    }
+                    self.frames.push_with(|| {
+                        let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
+                        frame.num_args = len - 1;
+                        if frame.num_args != 0 {
+                            frame.ip = frame.func.positional_entry(frame.num_args);
+                        }
+                        frame.this = Some(o);
+                        frame.called_scope = Some(ce);
+                        frame.flags |= fflags::CTOR;
+                        frame.ret_op = call.result;
+                        frame.call_line = call.line;
+                        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                            frame.flags |= fflags::RESULT_UNUSED;
+                        }
+                        frame
+                    });
                     return;
                 }
                 let ctor = ctor.clone();
@@ -4130,14 +4113,15 @@ impl Vm<'_> {
         } else {
             args.into()
         };
-        let frame = self
-            .frames
-            .push_scoped(func, None, Default::default(), scope);
-        frame.flags = flags;
-        frame.num_args = num_args;
-        frame.args = args;
-        frame.call_line = call_line;
-        frame
+        self.frames.push_with(|| {
+            let mut frame = Frame::with_slots_and_scope(func, None, Default::default(), scope);
+            frame.flags = flags;
+            frame.num_args = num_args;
+            frame.args = args;
+            frame.call_line = call_line;
+            frame
+        });
+        self.frames.last_mut().unwrap()
     }
 
     #[inline]
@@ -7090,14 +7074,16 @@ mod adjacent_call_tests {
         assert!(vm.frames.is_empty());
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(vm.frame_pool.cold.len(), 1);
-        assert!(vm.frames.storage[0].scope.is_none());
-        assert!(vm.frames.storage[0].called_scope.is_none());
-        assert!(vm.frames.storage[0].cold.is_none());
+        assert_eq!(vm.frame_pool.calls.len(), 1);
+        assert_eq!(vm.frame_pool.calls[0].capacity(), capacity);
 
-        vm.frames
-            .push_scoped(func.clone(), None, Default::default(), None);
+        vm.frames.push(Frame::with_slots_and_scope(
+            func.clone(),
+            None,
+            Default::default(),
+            None,
+        ));
         assert_eq!(vm.frames.as_ptr(), address);
-        assert_eq!(vm.frame().calls.capacity(), capacity);
         assert!(vm.frame().calls.is_empty());
         assert!(vm.frame().args.is_empty());
         assert!(vm.frame().slots.is_empty());
@@ -7117,7 +7103,7 @@ mod adjacent_call_tests {
         vm.push_call(0, pending);
         vm.pop_or_recycle_frame();
         assert_eq!(weak.strong_count(), 0);
-        assert!(vm.frames.storage[0].calls.is_empty());
+        assert!(vm.frames.is_empty());
     }
 
     #[test]

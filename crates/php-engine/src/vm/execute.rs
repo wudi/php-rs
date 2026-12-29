@@ -5536,7 +5536,7 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    #[inline(never)]
+    #[inline]
     fn run_jit_child(&mut self, fi: usize) {
         use crate::jit::MethodRunOutcome;
 

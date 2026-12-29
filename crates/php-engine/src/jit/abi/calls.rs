@@ -1543,13 +1543,12 @@ impl DirectCall {
     /// The output is the caller's write-only return scratch through reentry.
     #[inline(always)]
     unsafe fn run(
-        mut self,
+        self,
         vm: &mut Vm<'_>,
         fi: usize,
         target: DirectFrame<'_>,
         out: *mut Zval,
     ) -> usize {
-        use crate::jit::FramelessCallOutcome;
         use crate::vm::fflags;
 
         let DirectFrame {
@@ -1559,51 +1558,21 @@ impl DirectCall {
             entry,
             line,
         } = target;
-        let is_ctor = self.flags & fflags::CTOR != 0;
         // Materialization reconstructs the called scope from the receiver
         // or declaration. Failed construction with a destructor needs NEW's
         // live range and the ordinary frame cleanup.
-        if oa.jit().frameless_entry.get() != 0
-            && !self.extra
-            && vm.frames.len() < vm.frames.capacity()
-            && !func.is_closure()
-            && (self.this.is_some() || scope.is_none() || func.is_static())
-            && (!is_ctor
-                || self
-                    .this
-                    .as_ref()
-                    .is_some_and(|o| o.ce().magic.dtor.is_none()))
-        {
-            match oa.jit().try_call_reserved(
-                vm,
-                func,
-                oa,
-                scope.as_deref(),
-                &mut self.this,
-                self.flags & fflags::BORROWED_THIS != 0,
-                is_ctor,
-                &mut self.slots,
-                self.argc,
-            ) {
-                FramelessCallOutcome::Skipped(()) => {}
-                FramelessCallOutcome::Unwound => return METHOD_EXIT_FRAME_DONE,
-                FramelessCallOutcome::Returned(value) => {
-                    #[cfg(test)]
-                    {
-                        DIRECT_ENTRIES.set(DIRECT_ENTRIES.get() + 1);
-                        if self.must_complete {
-                            crate::jit::TEST_COMMITTED_ENTRIES
-                                .set(crate::jit::TEST_COMMITTED_ENTRIES.get() + 1);
-                        }
-                    }
-                    drop(self.slots);
-                    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-                        vm.run_dtors_safe();
-                    }
-                    return unsafe { finish_direct_call(vm, fi, out, value) };
-                }
+        // Pass `self` by value into the cold helper so the hot framed path
+        // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
+        let call = if oa.jit().frameless_entry.get() != 0 && !self.extra {
+            match unsafe {
+                self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
+            } {
+                Ok(status) => return status,
+                Err(call) => call,
             }
-        }
+        } else {
+            self
+        };
 
         vm.frames.push_with(
             #[inline(always)]
@@ -1611,25 +1580,81 @@ impl DirectCall {
                 let mut frame = crate::vm::Frame::with_slots_and_scope(
                     func.clone(),
                     Some(oa.clone()),
-                    self.slots,
+                    call.slots,
                     scope.map(Cow::into_owned),
                 );
-                frame.called_scope = match &self.this {
+                frame.called_scope = match &call.this {
                     Some(receiver) => Some(receiver.ce().clone()),
                     None => frame.scope.clone(),
                 };
                 frame.ip = entry;
-                frame.num_args = self.argc as u32;
-                frame.this = self.this;
-                frame.flags = fflags::NESTED | self.flags;
+                frame.num_args = call.argc as u32;
+                frame.this = call.this;
+                frame.flags = fflags::NESTED | call.flags;
                 frame.call_line = line;
                 frame
             },
         );
-        if self.extra {
+        if call.extra {
             install_extra_argument(&mut vm.frames[fi + 1], oa.num_slots as usize);
         }
         unsafe { run_direct_frame(vm, fi, oa, entry, func.scope, out) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn try_run_frameless_reserved(
+        mut self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        func: &crate::func::FuncRef,
+        oa: &crate::opcode::OpArrayRef,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        out: *mut Zval,
+    ) -> Result<usize, Self> {
+        use crate::jit::FramelessCallOutcome;
+        use crate::vm::fflags;
+        let is_ctor = self.flags & fflags::CTOR != 0;
+        if vm.frames.len() >= vm.frames.capacity()
+            || func.is_closure()
+            || (self.this.is_none() && scope.is_some() && !func.is_static())
+            || (is_ctor
+                && !self
+                    .this
+                    .as_ref()
+                    .is_some_and(|o| o.ce().magic.dtor.is_none()))
+        {
+            return Err(self);
+        }
+        match oa.jit().try_call_reserved(
+            vm,
+            func,
+            oa,
+            scope,
+            &mut self.this,
+            self.flags & fflags::BORROWED_THIS != 0,
+            is_ctor,
+            &mut self.slots,
+            self.argc,
+        ) {
+            FramelessCallOutcome::Skipped(()) => Err(self),
+            FramelessCallOutcome::Unwound => Ok(METHOD_EXIT_FRAME_DONE),
+            FramelessCallOutcome::Returned(value) => {
+                #[cfg(test)]
+                {
+                    DIRECT_ENTRIES.set(DIRECT_ENTRIES.get() + 1);
+                    if self.must_complete {
+                        crate::jit::TEST_COMMITTED_ENTRIES
+                            .set(crate::jit::TEST_COMMITTED_ENTRIES.get() + 1);
+                    }
+                }
+                drop(self.slots);
+                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    vm.run_dtors_safe();
+                }
+                Ok(unsafe { finish_direct_call(vm, fi, out, value) })
+            }
+        }
     }
 }
 
@@ -2363,7 +2388,7 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
     );
     let caller = vm.find_function(b"strlen").unwrap();
     let fi = vm.frames.len();
-    vm.frames.reserve_exact(2);
+    vm.frames.reserve(2);
     vm.frames.push(crate::vm::Frame::new(caller, None));
     for (argc, name) in ["zero", "one", "two", "three"].into_iter().enumerate() {
         let func = vm.find_function(name.as_bytes()).unwrap();

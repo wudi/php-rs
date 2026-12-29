@@ -671,22 +671,26 @@ impl Drop for SignalScope {
 /// Compare an empty stack with a nonempty one. Only the length and
 /// capacity are zero in the empty header. Never probe uninitialized slots.
 #[cfg(target_arch = "aarch64")]
-pub(super) fn frame_offsets(frames: &crate::vm::FrameStack) -> Option<(u32, u32)> {
-    use crate::vm::FrameStack;
+pub(super) fn frame_offsets(
+    frames: &crate::owned_vec::OwnedVec<crate::vm::Frame>,
+) -> Option<(u32, u32)> {
+    use crate::owned_vec::OwnedVec;
+    use crate::vm::Frame;
     static OFFSETS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     if let Some(offsets) = OFFSETS.get() {
         return Some(*offsets);
     }
-    if frames.is_empty() || frames.len() >= frames.capacity() || size_of::<FrameStack>() != 32 {
+    if frames.is_empty() || frames.len() >= frames.capacity() || size_of::<OwnedVec<Frame>>() != 32
+    {
         return None;
     }
-    let words = |stack: &FrameStack| {
+    let words = |stack: &OwnedVec<Frame>| {
         // SAFETY: OwnedVec contains only KernelVec. Its pointer, two
         // usize fields, two flag bytes and six-byte allocation ticket
         // occupy all 32 bytes, including in a new, unallocated stack.
         unsafe { std::ptr::from_ref(stack).cast::<[usize; 4]>().read() }
     };
-    let empty = words(&FrameStack::new());
+    let empty = words(&OwnedVec::new());
     let live = words(frames);
     if empty.iter().filter(|&&v| v == 0).count() != 2 || !live.contains(&frames.as_ptr().addr()) {
         return None;

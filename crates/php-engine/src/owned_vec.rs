@@ -211,6 +211,17 @@ impl OwnedVec<crate::array::Bucket> {
         }
     }
 
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn clone_hash_scalars_removing(&self, capacity: usize, skip: usize) -> Self {
+        Self {
+            values: self.values.clone_hash_scalars_removing(capacity, skip),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
         Self {

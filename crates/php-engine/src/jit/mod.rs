@@ -2098,13 +2098,20 @@ impl OpArrayJit {
                         self.published(vm, oa);
                         // Both tiers live in the request arena. The IR embeds no
                         // pointers to its compilation graph or to frame storage.
-                        loops[slot_idx].state = if ir_entry.is_some() {
-                            LoopState::Ir(f)
+                        // Keep whole-method and frameless compilation eligible
+                        // alongside SSA OSR loops so frequently called methods
+                        // with short inner loops never fall back to run_ops.
+                        if ir_entry.is_some() {
+                            loops[slot_idx].state = LoopState::Ir(f);
+                            if self.method_unsupported.get() {
+                                self.has_compiled_loop.set(true);
+                                self.method_entry.set(0);
+                            }
                         } else {
-                            LoopState::Compiled(f)
-                        };
-                        self.has_compiled_loop.set(true);
-                        self.method_entry.set(0);
+                            loops[slot_idx].state = LoopState::Compiled(f);
+                            self.has_compiled_loop.set(true);
+                            self.method_entry.set(0);
+                        }
                         f
                     }
                     None => {

@@ -828,7 +828,7 @@ impl Vm<'_> {
     ) -> ZArray {
         let saved = std::mem::take(&mut self.frames);
         let delegation = self.active_delegation.take();
-        self.frames = super::FrameStack::from_exact_iter(stack.iter().cloned());
+        self.frames = crate::owned_vec::OwnedVec::from_exact_iter(stack.iter().cloned());
         let out = self.debug_backtrace_inner(0, provide_object, ignore_args);
         self.frames = saved;
         self.active_delegation = delegation;

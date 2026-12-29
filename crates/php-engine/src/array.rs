@@ -360,30 +360,11 @@ pub struct Bucket {
 
 impl Bucket {
     #[inline(always)]
-    fn hole() -> Self {
+    pub(crate) fn hole() -> Self {
         Self {
             key: ArraySlot::new(Key::Int(0)),
             val: ArraySlot::hole(),
         }
-    }
-}
-
-/// A value from an unpromoted table with no counted value owners.
-/// Only the table copy can certify this without inspecting each tag.
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-pub(crate) struct ScalarSlot<'a>(&'a ArraySlot<Zval>);
-
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-impl<'a> ScalarSlot<'a> {
-    #[inline(always)]
-    pub(crate) fn slot(self) -> &'a ArraySlot<Zval> {
-        self.0
     }
 }
 
@@ -679,10 +660,7 @@ impl ArrayBody {
         let flags = self.flags.get();
         let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
         let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
-            Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
-                key: ArraySlot::new(bucket.key.inline_key().clone()),
-                val: crate::kernel::vec::copy_scalar_slot(ScalarSlot(&bucket.val)),
-            })
+            buckets.clone_hash_scalars_removing(capacity, pos)
         } else if self.can_copy_inline() {
             Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
                 key: ArraySlot::new(bucket.key.inline_key().clone()),

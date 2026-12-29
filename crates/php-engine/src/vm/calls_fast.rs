@@ -3885,28 +3885,30 @@ impl Vm<'_> {
             init.code == Opcode::InitMethodCall && init.op1.is_unused() && !callee.oa.is_generator;
         self.frames[fi].ip = (ip + site.len()) as u32;
 
-        let f = self
-            .frames
-            .push_scoped(callee.func, Some(callee.oa), slots, callee.scope);
-        f.ip = entry;
-        f.called_scope = callee.called_scope;
-        f.this = callee.this;
-        if implicit_this {
-            f.flags |= fflags::BORROWED_THIS;
-        }
-        f.num_args = sends.len() as u32;
-        if EXTRA {
-            f.flags |= fflags::EXTRA_SCALAR;
-        }
-        f.ret_op = call.result;
-        f.call_line = call.line;
-        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-            f.flags |= fflags::RESULT_UNUSED;
-        }
-        if dynamic {
-            f.flags |= fflags::DYNAMIC;
-        }
-        f.closure = callee.closure;
+        self.frames.push_with(|| {
+            let mut f =
+                Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);
+            f.ip = entry;
+            f.called_scope = callee.called_scope;
+            f.this = callee.this;
+            if implicit_this {
+                f.flags |= fflags::BORROWED_THIS;
+            }
+            f.num_args = sends.len() as u32;
+            if EXTRA {
+                f.flags |= fflags::EXTRA_SCALAR;
+            }
+            f.ret_op = call.result;
+            f.call_line = call.line;
+            if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                f.flags |= fflags::RESULT_UNUSED;
+            }
+            if dynamic {
+                f.flags |= fflags::DYNAMIC;
+            }
+            f.closure = callee.closure;
+            f
+        });
     }
 
     #[inline]

@@ -546,11 +546,11 @@ impl ZObject {
 
 /// Enter or leave the shutdown destructor sweep.
 pub fn set_no_reuse(v: bool) {
-    STORE.with(|s| s.handles.borrow_mut().no_reuse = v);
+    STORE.with(|s| s.no_reuse.set(v));
 }
 
 pub fn no_reuse() -> bool {
-    STORE.with(|s| s.handles.borrow().no_reuse)
+    STORE.with(|s| s.no_reuse.get())
 }
 
 /// Owner-free identity for a particular object allocation. Handles alone are
@@ -612,36 +612,15 @@ impl ObjectIdentity {
 struct HandlePool {
     // Additional identity metadata is uncharged.
     serials: Vec<u64>,
-    // Keep both handles of a release pair in the pool itself.
-    // Replacing a temporary and then its owner need not touch the spill vector.
-    free_head: [u32; 2],
     free: Vec<u32>,
-    // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `objects_store_call_destructors`
-    // a freed handle is NOT put back on the free list.
-    no_reuse: bool,
-    /// Mirror of `GC_FLAG_PENDING` so `ZObject::drop` checks it without a second TLS lookup.
-    gc_pending: bool,
 }
 
 #[inline]
 pub(crate) fn set_store_gc_pending(v: bool) {
-    let _ = STORE.try_with(|s| {
-        if let Ok(mut s) = s.handles.try_borrow_mut() {
-            s.gc_pending = v;
-        }
-    });
+    let _ = STORE.try_with(|s| s.gc_pending.set(v));
 }
 
 impl HandlePool {
-    #[inline]
-    fn recycle(&mut self, h: u32, defer_dtor: bool) {
-        if defer_dtor || self.gc_pending {
-            Self::defer_handle(h);
-        } else if !self.no_reuse {
-            self.push_free(h);
-        }
-    }
-
     // Keep deferred-list TLS out of ordinary final releases.
     #[cold]
     #[inline(never)]
@@ -649,56 +628,23 @@ impl HandlePool {
         let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
     }
 
-    #[inline]
-    fn push_free(&mut self, h: u32) {
-        debug_assert_ne!(h, 0);
-        let [head, older] = self.free_head;
-        self.free_head = [h, head];
-        if older != 0 {
-            self.free.push(older);
-        }
-    }
-
-    // A late release from an earlier request can leave a stale handle on
-    // either free list. Consume the inline pair before touching the spill.
-    #[inline]
-    fn insert_handle(&mut self, objects: &ObjectSlots) -> u32 {
-        while self.free_head[0] != 0 {
-            let [head, older] = self.free_head;
-            self.free_head = [older, 0];
-            if objects
-                .borrow()
-                .get(head as usize)
-                .is_some_and(|slot| slot.is_empty())
-            {
-                return head;
-            }
-        }
-        // The vector already sends growth to a cold path. Only spills
-        // and the initial reservation of handle zero need special handling.
-        if self.free.is_empty() && !objects.borrow().is_empty() {
-            return objects.append_empty();
-        }
-        self.insert_uncached_handle(objects)
-    }
-
     // Refill both inline slots in LIFO order. They are checked for stale
-    // entries by insert_handle, just like individually released handles.
+    // entries by publish_cached, just like individually released handles.
     #[inline]
-    fn refill_free_head(&mut self) {
-        self.free_head = [self.free.pop().unwrap_or(0), self.free.pop().unwrap_or(0)];
+    fn refill_free_head(&mut self, free_head: &Cell<[u32; 2]>) {
+        free_head.set([self.free.pop().unwrap_or(0), self.free.pop().unwrap_or(0)]);
     }
 
     // Keep spill lookup and initial setup off the inline reuse path.
     #[inline(never)]
-    fn insert_uncached_handle(&mut self, objects: &ObjectSlots) -> u32 {
+    fn insert_uncached_handle(&mut self, free_head: &Cell<[u32; 2]>, objects: &ObjectSlots) -> u32 {
         while let Some(handle) = self.free.pop() {
             if objects
                 .borrow()
                 .get(handle as usize)
                 .is_some_and(|slot| slot.is_empty())
             {
-                self.refill_free_head();
+                self.refill_free_head(free_head);
                 return handle;
             }
         }
@@ -731,6 +677,11 @@ pub(crate) struct ObjectState {
     roots: RefCell<RootBuffer>,
     // Clearing a raw slot must never depend on borrowing the free list.
     objects: ObjectSlots,
+    // Keep the hot LIFO pair and pool flags directly in Cells so common
+    // alloc/release paths need only a single RefCell borrow of `objects`.
+    free_head: Cell<[u32; 2]>,
+    no_reuse: Cell<bool>,
+    gc_pending: Cell<bool>,
     handles: RefCell<HandlePool>,
     dtors: RefCell<Vec<FlexRc<ZObject, Zval>>>,
 }
@@ -740,21 +691,71 @@ impl ObjectState {
         Self {
             roots: RefCell::new(RootBuffer::new()),
             objects,
+            free_head: Cell::new([0; 2]),
+            no_reuse: Cell::new(false),
+            gc_pending: Cell::new(false),
             handles: RefCell::new(HandlePool {
                 serials: Vec::new(),
-                free_head: [0; 2],
                 free: Vec::new(),
-                no_reuse: false,
-                gc_pending: false,
             }),
             dtors: RefCell::new(Vec::new()),
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn free_head(&self) -> &Cell<[u32; 2]> {
+        &self.free_head
+    }
+
+    #[inline(always)]
+    pub(crate) fn objects(&self) -> &ObjectSlots {
+        &self.objects
+    }
+
+    #[inline(never)]
+    pub(crate) fn reserve_handle_slow(&self) -> u32 {
+        let mut pool = self.handles.borrow_mut();
+        if pool.free.is_empty() && !self.objects.borrow().is_empty() {
+            return self.objects.append_empty();
+        }
+        pool.insert_uncached_handle(&self.free_head, &self.objects)
+    }
+
     #[inline]
-    pub(crate) fn reserve_handle(&self) -> (u32, &ObjectSlots) {
-        let handle = self.handles.borrow_mut().insert_handle(&self.objects);
-        (handle, &self.objects)
+    fn reserve_handle(&self) -> u32 {
+        while self.free_head.get()[0] != 0 {
+            let [head, older] = self.free_head.get();
+            self.free_head.set([older, 0]);
+            if self
+                .objects
+                .borrow()
+                .get(head as usize)
+                .is_some_and(|slot| slot.is_empty())
+            {
+                return head;
+            }
+        }
+        self.reserve_handle_slow()
+    }
+
+    #[inline(always)]
+    fn push_free(&self, h: u32) {
+        debug_assert_ne!(h, 0);
+        let [head, older] = self.free_head.get();
+        self.free_head.set([h, head]);
+        if older != 0 {
+            self.spill_free(older);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_free(&self, older: u32) {
+        if let Ok(mut pool) = self.handles.try_borrow_mut() {
+            pool.free.push(older);
+        } else {
+            HandlePool::defer_handle(older);
+        }
     }
 
     #[inline]
@@ -768,10 +769,10 @@ impl ObjectState {
     #[inline]
     fn release_handle(&self, object: &ZObject, defer: bool) {
         if self.objects.remove(object) {
-            if let Ok(mut pool) = self.handles.try_borrow_mut() {
-                pool.recycle(object.handle, defer);
-            } else {
+            if defer || self.gc_pending.get() {
                 HandlePool::defer_handle(object.handle);
+            } else if !self.no_reuse.get() {
+                self.push_free(object.handle);
             }
         }
     }
@@ -1348,7 +1349,7 @@ impl ZObj {
         Self::allocate(ce, slots, create())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn allocate(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
         STORE.with(|state| Self::allocate_with(ce, slots, extra, Some(state)))
     }
@@ -1524,36 +1525,36 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
     if order.len() == 0 {
         return;
     }
-    let _ = STORE.try_with(|s| {
-        let objects = &s.objects;
-        if let Ok(mut s) = s.handles.try_borrow_mut() {
-            if s.gc_pending {
-                return;
-            }
-            let reuse = !s.no_reuse;
+    let _ = STORE.try_with(|state| {
+        if state.gc_pending.get() {
+            return;
+        }
+        let objects = &state.objects;
+        if let Ok(mut pool) = state.handles.try_borrow_mut() {
+            let reuse = !state.no_reuse.get();
             // Append the batch directly. Rotate the inline pair only once
             // at each boundary instead of spilling one older handle per object.
             if reuse {
-                s.free.reserve(order.len() + 2);
-                let [head, older] = std::mem::take(&mut s.free_head);
+                pool.free.reserve(order.len() + 2);
+                let [head, older] = state.free_head.replace([0; 2]);
                 if older != 0 {
-                    s.free.push(older);
+                    pool.free.push(older);
                 }
                 if head != 0 {
-                    s.free.push(head);
+                    pool.free.push(head);
                 }
             }
             for obj in order {
                 let h = obj.handle;
                 if objects.remove(obj) {
                     if reuse {
-                        s.free.push(h);
+                        pool.free.push(h);
                     }
                     obj.flags.set(obj.flags.get() | oflags::HANDLE_RELEASED);
                 }
             }
             if reuse {
-                s.refill_free_head();
+                pool.refill_free_head(&state.free_head);
             }
         }
     });
@@ -1584,11 +1585,9 @@ pub fn flush_deferred_handles() {
     }
     let _ = STORE.try_with(|s| {
         let len = s.objects.borrow().len();
-        if let Ok(mut s) = s.handles.try_borrow_mut() {
-            for h in hs {
-                if (h as usize) < len {
-                    s.push_free(h);
-                }
+        for h in hs {
+            if (h as usize) < len {
+                s.push_free(h);
             }
         }
     });
@@ -1630,11 +1629,11 @@ pub fn reset_store() {
     });
     STORE.with(|s| {
         s.objects.clear();
+        s.free_head.set([0; 2]);
+        s.no_reuse.set(false);
         let mut s = s.handles.borrow_mut();
         s.serials.clear();
-        s.free_head = [0; 2];
         s.free.clear();
-        s.no_reuse = false;
     });
     drop(take_dtor_queue());
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
@@ -1649,7 +1648,7 @@ pub struct IterHandle(u32);
 
 impl IterHandle {
     pub fn take() -> IterHandle {
-        IterHandle(STORE.with(|s| s.reserve_handle().0))
+        IterHandle(STORE.with(|s| s.reserve_handle()))
     }
 }
 
@@ -1670,9 +1669,7 @@ impl Drop for IterHandle {
             return;
         }
         let _ = STORE.try_with(|s| {
-            if (h as usize) < s.objects.borrow().len()
-                && let Ok(mut s) = s.handles.try_borrow_mut()
-            {
+            if (h as usize) < s.objects.borrow().len() {
                 s.push_free(h);
             }
         });
@@ -1714,11 +1711,14 @@ mod tests {
         let second = bare_object();
         drop(first);
         STORE.with(|state| {
-            let mut pool = state.handles.borrow_mut();
-            pool.push_free(468);
-            assert_eq!(pool.insert_handle(&state.objects), 1);
-            pool.free.extend([second.handle(), 467]);
-            assert_eq!(pool.insert_handle(&state.objects), 3);
+            state.push_free(468);
+            assert_eq!(state.reserve_handle(), 1);
+            state
+                .handles
+                .borrow_mut()
+                .free
+                .extend([second.handle(), 467]);
+            assert_eq!(state.reserve_handle(), 3);
             assert!(state.owns_handle(&second));
         });
     }

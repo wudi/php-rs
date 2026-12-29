@@ -235,39 +235,54 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
     if bytes.is_empty() || bit(bytes[0]) != u64::from(accept) {
         return 0;
     }
-    let count = mask.iter().map(|word| word.count_ones()).sum::<u32>();
-    if count == 0 || count == 256 {
-        return bytes.len();
+    // Avoid mask population counts until a span extends past the first chunk.
+    let expected = if accept { 0b1111 } else { 0 };
+    let Some(&[a, b, c, d]) = bytes.first_chunk::<4>() else {
+        return 1 + bytes[1..]
+            .iter()
+            .take_while(|&&b| bit(b) == u64::from(accept))
+            .count();
+    };
+    let bits = bit(a) | (bit(b) << 1) | (bit(c) << 2) | (bit(d) << 3);
+    let diff = bits ^ expected;
+    if diff != 0 {
+        return diff.trailing_zeros() as usize;
     }
-    if count == 1 || (!accept && count <= 3) {
-        let mut small = [0; 3];
-        let mut n = 0;
-        for (i, &word) in mask.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                small[n] = (i * 64) as u8 + bits.trailing_zeros() as u8;
-                n += 1;
-                bits &= bits - 1;
-            }
+    let rest = &bytes[4..];
+    if rest.len() >= 8 {
+        let count = mask.iter().map(|word| word.count_ones()).sum::<u32>();
+        if count == 0 || count == 256 {
+            return bytes.len();
         }
-        return if accept {
-            repeated_span(bytes, small[0])
-        } else {
-            stop_span(bytes, &small[..n])
-        };
+        if count == 1 || (!accept && count <= 3) {
+            let mut small = [0; 3];
+            let mut n = 0;
+            for (i, &word) in mask.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    small[n] = (i * 64) as u8 + bits.trailing_zeros() as u8;
+                    n += 1;
+                    bits &= bits - 1;
+                }
+            }
+            return 4 + if accept {
+                repeated_span(rest, small[0])
+            } else {
+                stop_span(rest, &small[..n])
+            };
+        }
     }
 
     // Pack four independent membership tests into one mismatch bitmap.
-    let expected = if accept { 0b1111 } else { 0 };
-    let (groups, tail) = bytes.as_chunks::<4>();
+    let (groups, tail) = rest.as_chunks::<4>();
     for (i, &[a, b, c, d]) in groups.iter().enumerate() {
         let bits = bit(a) | (bit(b) << 1) | (bit(c) << 2) | (bit(d) << 3);
         let diff = bits ^ expected;
         if diff != 0 {
-            return i * 4 + diff.trailing_zeros() as usize;
+            return 4 + i * 4 + diff.trailing_zeros() as usize;
         }
     }
-    groups.len() * 4
+    4 + groups.len() * 4
         + tail
             .iter()
             .take_while(|&&b| bit(b) == u64::from(accept))
