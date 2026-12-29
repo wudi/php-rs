@@ -21,8 +21,8 @@ pub(super) struct Plan {
     pub scratch: u32,
 }
 
-// Fixed stack packet for the four entry arguments, two numeric search
-// arguments and one result Zval. All remaining slots are allocator-owned.
+// Fixed stack packet for entry arguments, search inputs, result and budget.
+// All remaining slots are allocator-owned.
 pub(super) const VM: u32 = LOOP_SAVE_BYTES;
 pub(super) const LITERALS: u32 = VM + 8;
 pub(super) const OA: u32 = VM + 16;
@@ -30,16 +30,18 @@ pub(super) const FI: u32 = VM + 24;
 pub(super) const OFFSET: u32 = VM + 32;
 pub(super) const LENGTH: u32 = OFFSET + 16;
 pub(super) const OUTPUT: u32 = LENGTH + 16;
+pub(super) const CASE_FLAG: u32 = OUTPUT + 16;
+pub(super) const ENTRY_BUDGET: u32 = CASE_FLAG + 16;
 
 pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut order = Vec::new();
     let mut calls = Vec::new();
     let mut last = vec![0; g.values.len()];
     let mut pos = 0;
-    let mut scratch_words = 1;
+    let mut scratch_slots = 1;
     let mut note = |s: &Snapshot| {
-        scratch_words =
-            scratch_words.max(s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
+        scratch_slots =
+            scratch_slots.max(s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
     };
     note(&g.poll);
     for block in std::iter::once(&g.entry).chain(&g.blocks) {
@@ -74,7 +76,7 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut active = Vec::<(usize, Loc)>::new();
     let mut free = Vec::new();
     let mut area = vec![0; g.values.len()];
-    let mut next = OUTPUT + 16;
+    let mut next = ENTRY_BUDGET + 8;
     for (id, start) in order {
         let v = &g.values[id.0];
         match v.kind {
@@ -82,12 +84,14 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 loc[id.0] = Loc::Imm(bits);
                 continue;
             }
-            Kind::VerifyCall(..) | Kind::GuardTag(..) => continue,
+            Kind::VerifyCall(..) | Kind::GuardTag(..) | Kind::GuardWritable(_) => continue,
             Kind::Mask(_) => {
                 area[id.0] = next;
                 next += 32;
             }
-            Kind::Slice(..) => {
+            _ if v.ty == Type::Slice
+                && (matches!(v.kind, Kind::Slice(..)) || g.blocks[0].params.contains(&id)) =>
+            {
                 area[id.0] = next;
                 next += std::mem::size_of::<super::emit::Slice>() as u32;
             }
@@ -139,7 +143,7 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
         loc[id.0] = place;
         active.push((end, place));
     }
-    let frame = align_frame_size(next + 8 * scratch_words as u32);
+    let frame = align_frame_size(next + 16 * scratch_slots as u32);
     (frame < 4080).then_some(Plan {
         loc,
         frame,

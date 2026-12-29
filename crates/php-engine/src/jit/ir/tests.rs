@@ -891,3 +891,322 @@ fn property_byte_path_and_boolean_comparisons() {
     let func = &vm.classes[b"reader".as_slice()].methods[b"read".as_slice()];
     assert_ir(func.op_array().unwrap());
 }
+
+fn text(bytes: &[u8]) -> Zval {
+    Zval::Str(ZStr::from_slice(bytes))
+}
+
+#[test]
+fn ascii_case_and_byte_casts_cover_all_inputs() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $i) {
+            while ($i < strlen($s)) {
+                $ch = $s[$i++];
+                $up = strtoupper($ch);
+                $lo = strtolower($ch);
+                $int = (int)$ch;
+                $real = (float)$ch;
+                $truth = (bool)$ch;
+            }
+        }
+        probe('a', 0);
+        "#,
+        vec![text(&(0..=255).collect::<Vec<u8>>()), Zval::Long(0)],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for byte in 0..=255u8 {
+        let exit = enter(&mut vm, fi, &oa, entry, 1);
+        assert_eq!(exit.next_ip, if byte == 255 { end + 1 } else { header });
+        let slots = &vm.frames[fi].slots;
+        for (slot, expected) in
+            slots[2..5]
+                .iter()
+                .zip([byte, byte.to_ascii_uppercase(), byte.to_ascii_lowercase()])
+        {
+            assert!(matches!(slot, Zval::Str(s) if s.as_bytes() == [expected]));
+        }
+        let number = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            0
+        };
+        assert!(matches!(slots[5], Zval::Long(n) if n == i64::from(number)));
+        assert!(matches!(slots[6], Zval::Double(n) if n == f64::from(number)));
+        assert!(matches!(slots[7], Zval::Bool(b) if b == (byte != b'0')));
+    }
+}
+
+#[test]
+fn overwritten_cvs_preserve_owners_and_previous_values_on_exits() {
+    use crate::zval::ZRef;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $i, $ch, $piece, $copy) {
+            while ($i < 10) {
+                $ch = strtoupper($s[$i++]);
+                $piece = substr(substr($s, $i - 1, 4), 0, -1);
+                $copy = $s;
+            }
+        }
+        probe('abcdefghiJ', 0, '', '', '');
+        "#,
+        vec![
+            text(b"abcdef"),
+            Zval::Long(6),
+            text(b"old"),
+            Zval::Undef,
+            Zval::Null,
+        ],
+    );
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    assert!(g.previous.iter().all(|id| g.blocks[0].params.contains(id)));
+    let entry = emit::emit(&g, &regalloc::allocate(&g).unwrap()).unwrap();
+    let poll = enter(&mut vm, fi, &oa, entry, 0);
+    assert_eq!((poll.next_ip, poll.timeout_remaining), (header, 0));
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+    assert!(
+        matches!(&vm.frames[fi].slots[1..5], [Zval::Long(6), Zval::Str(c), Zval::Undef, Zval::Null] if c.as_bytes() == b"old")
+    );
+    vm.frames[fi].slots[1] = Zval::Long(0);
+    let poll = enter(&mut vm, fi, &oa, entry, 2);
+    assert_eq!((poll.next_ip, poll.timeout_remaining), (header, 0));
+    assert!(
+        matches!(&vm.frames[fi].slots[1..5], [Zval::Long(2), Zval::Str(c), Zval::Str(p), Zval::Str(copy)] if c.as_bytes() == b"B" && p.as_bytes() == b"bcd" && copy.as_bytes() == b"abcdef")
+    );
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(miss.next_ip, exit.next_ip);
+    assert!(
+        matches!(&vm.frames[fi].slots[1..4], [Zval::Long(6), Zval::Str(c), Zval::Str(p)] if c.as_bytes() == b"F" && p.is_empty())
+    );
+    let obj = crate::object::ZObj::new_empty(
+        vm.find_class_noload(b"stdclass").unwrap(),
+        crate::object::Extra::None,
+    );
+    for (i, owner) in [
+        Zval::new_arr(),
+        Zval::Ref(ZRef::new(Zval::Long(42))),
+        Zval::Obj(obj),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        vm.frames[fi].slots[2 + i] = owner;
+        let miss = enter(&mut vm, fi, &oa, entry, 10);
+        assert_eq!((miss.next_ip, miss.timeout_remaining), (header, 10));
+        assert!(matches!(
+            vm.frames[fi].slots[2 + i],
+            Zval::Arr(_) | Zval::Ref(_) | Zval::Obj(_)
+        ));
+        vm.frames[fi].slots[2 + i] = Zval::Null;
+    }
+}
+
+#[test]
+fn string_swaps_stage_borrowed_slots_before_commit() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($a, $b, $i) { while ($i < 4) { $t = $a; $a = $b; $b = $t; ++$i; } }",
+        vec![text(b"first"), text(b"second"), Zval::Long(0)],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 3);
+    assert_eq!(exit.next_ip, header);
+    assert!(
+        matches!(&vm.frames[fi].slots[..4], [Zval::Str(a), Zval::Str(b), Zval::Long(3), Zval::Str(t)] if a.as_bytes() == b"second" && b.as_bytes() == b"first" && ZStr::ptr_eq(t, b))
+    );
+}
+
+#[test]
+fn assigned_search_folds_strict_false_but_replays_miss() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $at, $n) {
+            while (false !== $at && $at < strlen($s)) {
+                $at = strpos($s, '<', $at);
+                if (false === $at || $at === true) break;
+                $pair = substr($s, $at, 2);
+                ++$n;
+                ++$at;
+            }
+        }
+        probe('<a<b', 0, 0);
+        "#,
+        vec![text(b"<a<b"), Zval::Long(0), Zval::Long(0)],
+    );
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    assert_eq!(g.blocks.iter().filter(|b| b.branch.is_some()).count(), 1);
+    let entry = emit::emit(&g, &regalloc::allocate(&g).unwrap()).unwrap();
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[miss.next_ip].code, Opcode::InitFcallByName);
+    assert!(matches!(
+        &vm.frames[fi].slots[1..4],
+        [Zval::Long(3), Zval::Long(2), Zval::Str(pair)] if pair.as_bytes() == b"<b"
+    ));
+}
+
+#[test]
+fn typed_casts_and_float_bailouts() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($i, $x) {
+            while ($i < 3) {
+                ++$i;
+                $b = (bool)$x;
+                $v = (int)$x;
+                $real = (float)$v;
+                $bit = (int)$b;
+                if (!is_bool($b) || !is_int($v) || is_string($real) || !is_float($real)) break;
+            }
+        }
+        "#,
+        vec![Zval::Long(0), Zval::Double(-1.75)],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    for x in [-1.75, -0.0, f64::NAN, f64::INFINITY, 1e100] {
+        vm.frames[fi].slots[0] = Zval::Long(0);
+        vm.frames[fi].slots[1] = Zval::Double(x);
+        let exit = enter(&mut vm, fi, &oa, entry, 5);
+        assert!(matches!(vm.frames[fi].slots[2], Zval::Bool(b) if b == (x != 0.0)));
+        if x.abs() <= 2.0 {
+            assert_eq!(exit.next_ip, end + 1);
+            assert!(
+                matches!(vm.frames[fi].slots[3..6], [Zval::Long(n), Zval::Double(d), Zval::Long(bit)] if n == x as i64 && d == n as f64 && bit == i64::from(x != 0.0))
+            );
+        } else {
+            assert_eq!(oa.ops[exit.next_ip].code, Opcode::Cast);
+            assert!(matches!(vm.frames[fi].slots[0], Zval::Long(1)));
+        }
+    }
+}
+
+#[test]
+fn property_scanner_folds_bytes_and_short_circuits_string_tests() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Reader {
+            public string $s;
+            function walk() {
+                $i = $n = 0;
+                while ($i < strlen($this->s)) {
+                    $c = $this->s[$i];
+                    $pair = substr($this->s, $i, 2);
+                    if (is_string($c) && is_string($pair) && is_string($this->s)
+                        && str_starts_with($pair, $c) && str_contains("aA", $c)
+                        && substr_compare($this->s, 'ab', $i, 2, true) === 0
+                        && strtoupper($this->s[$i + 1]) === 'B') ++$n;
+                    $i += 2;
+                }
+                return "$n:$c:$pair";
+            }
+        }
+        $r = new Reader;
+        $r->s = str_repeat('Ababxz', 25);
+        echo $r->walk();
+    "#,
+        b"50:x:xz",
+    );
+    let class = vm.classes[b"reader".as_slice()].clone();
+    let func = class.methods[b"walk".as_slice()].clone();
+    let oa = func.op_array().unwrap().clone();
+    assert_ir(&oa);
+    let (header, end) = {
+        let loops = oa.jit().loops.borrow();
+        (loops[0].header_ip as usize, loops[0].backedge_ip as usize)
+    };
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.this = Some(crate::object::ZObj::new(
+        class.clone(),
+        vec![text(b"Ababxz")],
+        crate::object::Extra::None,
+    ));
+    frame.scope = Some(class);
+    frame.slots[0] = Zval::Long(0);
+    frame.slots[1] = Zval::Long(0);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let mut graph = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut graph);
+    // The literal used by str_contains has its own invariant view.
+    let properties: Vec<_> = graph
+        .entry
+        .body
+        .iter()
+        .copied()
+        .filter(|id| matches!(graph.values[id.0].kind, Kind::Property(..)))
+        .collect();
+    assert_eq!(properties.len(), 1);
+    for kind in [Kind::Len(properties[0]), Kind::Data(properties[0])] {
+        assert_eq!(
+            graph
+                .entry
+                .body
+                .iter()
+                .filter(|id| graph.values[id.0].kind == kind)
+                .count(),
+            1
+        );
+    }
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(exit.next_ip, end + 1, "{:?}", oa.ops[exit.next_ip]);
+    assert!(
+        matches!(&vm.frames[fi].slots[2..4], [Zval::Str(c), Zval::Str(pair)] if c.as_bytes() == b"x" && pair.as_bytes() == b"xz")
+    );
+}
+
+#[test]
+fn substring_compare_invalid_arguments_replay_before_increment() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $i, $length, $ignore, $n) {
+            while ($i < 5) {
+                $n += substr_compare($s, 'a', $i++, $length, $ignore);
+            }
+        }
+        probe('Aaaaa', 0, 1, true, 0);
+        "#,
+        vec![
+            text(b"Aa"),
+            Zval::Long(0),
+            Zval::Long(1),
+            Zval::Bool(false),
+            Zval::Long(0),
+        ],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[miss.next_ip].code, Opcode::InitFcallByName);
+    assert!(matches!(
+        vm.frames[fi].slots[1..5],
+        [Zval::Long(3), _, _, Zval::Long(-33)]
+    ));
+    vm.frames[fi].slots[1] = Zval::Long(0);
+    vm.frames[fi].slots[2] = Zval::Long(-1);
+    let bad_length = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(bad_length.next_ip, miss.next_ip);
+    assert!(matches!(vm.frames[fi].slots[1], Zval::Long(0)));
+}

@@ -36,12 +36,12 @@ fn simplify(kind: Kind, values: &[Value]) -> Kind {
             (BoolNot, Kind::Unary(BoolNot, b)) if value(b).ty == Type::Bool => Kind::Copy(b),
             (BwNot, Kind::Const(n)) => Kind::Const(!n),
             (Bool | BoolNot, Kind::Const(n)) => {
-                let zero = if value(x).ty == Type::Byte {
-                    u64::from(b'0')
-                } else {
-                    0
+                let falsy = match value(x).ty {
+                    Type::Byte => n == u64::from(b'0'),
+                    Type::Float => f64::from_bits(n) == 0.0,
+                    _ => n == 0,
                 };
-                Kind::Const(u64::from((n == zero) == (op == BoolNot)))
+                Kind::Const(u64::from(falsy == (op == BoolNot)))
             }
             _ => kind,
         },
@@ -124,6 +124,7 @@ pub(super) fn optimize(g: &mut Graph) {
                 | Kind::PackedLen(_)
                 | Kind::LoadByte(_)
                 | Kind::GuardTag(..)
+                | Kind::GuardWritable(_)
                 | Kind::Literal(_)
                 | Kind::Const(_)
                 | Kind::VerifyCall(..)

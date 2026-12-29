@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::graph::*;
+use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
 use crate::func::{FastBuiltin, acc};
 use crate::jit::abi;
 use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
@@ -98,9 +99,35 @@ struct Builder<'a, 'vm> {
     // A validated write cache authorizes plain reads of the same literal
     // on this receiver and scope. No hook or reference can run in the region.
     properties: BTreeMap<&'a [u8], Slot>,
+    reads: BTreeMap<&'a [u8], usize>,
     block: BlockId,
     header: usize,
     has_backedge: bool,
+    // Entry placeholders for CVs defined before any read or backedge.
+    pending: BTreeMap<u32, ValueId>,
+}
+
+// Allow forward branches before the definition (for example a strict
+// strpos failure test), provided no in-loop target skips the assignment.
+fn overwritten_before_read(ops: &[Op], header: usize, cv: u32) -> bool {
+    use Opcode::*;
+    let dst = Operand::Cv(cv);
+    let mut furthest = header;
+    for (i, op) in ops.iter().enumerate() {
+        if op.op1 == dst || op.op2 == dst {
+            return op.code == Assign && op.op1 == dst && op.op2 != dst && furthest <= header + i;
+        }
+        if matches!(op.code, Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx) {
+            let target = op.jmp as usize;
+            if target == header {
+                return false;
+            }
+            if target < header + ops.len() {
+                furthest = furthest.max(target);
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn build(
@@ -160,16 +187,23 @@ pub(super) fn build(
         incoming: vec![None; leaders.len()],
         slots: Slots::new(),
         properties: BTreeMap::new(),
+        reads: BTreeMap::new(),
         has_backedge: false,
+        pending: BTreeMap::new(),
     };
     b.graph.blocks.resize_with(leaders.len(), Block::default);
     for cv in written {
         let z = vm.frames[fi].slots.get(cv as usize)?;
+        // A plain assignment before any read defines the representation.
+        // Until then, the header parameter is observable only on side exits.
+        if overwritten_before_read(ops, header, cv) {
+            let initial = b.constant(0, Type::Any);
+            b.pending.insert(cv, initial);
+            b.slots.insert(Slot::Local(cv), initial);
+            continue;
+        }
         let ty = specialize(z)?;
-        let value = if ty == Type::StrPtr {
-            if interned_byte(z) > 255 {
-                return None;
-            }
+        let value = if ty == Type::StrPtr && interned_byte(z) <= 255 {
             b.entry_guard(Kind::LoadByte(cv), Type::Byte)
         } else {
             b.load(cv, ty)
@@ -219,7 +253,7 @@ pub(super) fn build(
         }
         b.lower(start, leaders.peek().copied().unwrap_or(end + 1))?;
     }
-    b.has_backedge.then_some(b.graph)
+    (b.has_backedge && b.pending.is_empty()).then_some(b.graph)
 }
 
 fn property_name<'a>(oa: &'a OpArray, op: &Op) -> Option<&'a [u8]> {
@@ -298,7 +332,7 @@ impl Builder<'_, '_> {
         match src {
             Operand::Cv(cv) => {
                 if let Some(&v) = self.slots.get(&Slot::Local(cv)) {
-                    return Some(v);
+                    return (self.graph.ty(v) != Type::Any).then_some(v);
                 }
                 let ty = specialize(self.vm.frames[self.fi].slots.get(cv as usize)?)?;
                 Some(self.load(cv, ty))
@@ -324,9 +358,30 @@ impl Builder<'_, '_> {
                 self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
                 self.slots.insert(Slot::Local(t), v);
             }
-            Operand::Cv(cv)
-                if self.graph.ty(*self.slots.get(&Slot::Local(cv))?) == self.graph.ty(v) =>
-            {
+            Operand::Cv(cv) => {
+                let old = *self.slots.get(&Slot::Local(cv))?;
+                let ty = self.graph.ty(v);
+                if let Some(initial) = self.pending.remove(&cv) {
+                    // A scalar commit uses a raw store. String commits instead
+                    // replace (and drop) the old inert or string value.
+                    let guard = if ty.is_string() {
+                        Kind::GuardWritable(cv)
+                    } else {
+                        Kind::GuardTag(cv, Type::Any)
+                    };
+                    self.entry_guard(guard, Type::Any);
+                    self.graph.values[initial.0].ty = ty;
+                    // All incoming edges built so far precede this definition.
+                    // Carry the previous value through intermediate blocks too.
+                    for params in self.incoming.iter().flatten() {
+                        let param = params[&Slot::Local(cv)];
+                        debug_assert_eq!(self.graph.ty(param), Type::Any);
+                        self.graph.values[param.0].ty = ty;
+                        self.graph.previous.push(param);
+                    }
+                } else if self.graph.ty(old) != ty {
+                    return None;
+                }
                 self.slots.insert(Slot::Local(cv), v);
             }
             _ => return None,
@@ -340,9 +395,13 @@ impl Builder<'_, '_> {
         if let Some(slot) = self.properties.get(name) {
             return self.slots.get(slot).copied();
         }
+        // FetchObjR and argument paths have different cache sites but borrow
+        // the same declared slot for this receiver, literal name and scope.
+        let ip = self.reads.get(name).copied().unwrap_or(ip);
         let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
         // SAFETY: no VM callbacks or owner changes between resolution and inspection.
         let ty = specialize(unsafe { ptr.as_ref()? })?;
+        self.reads.insert(name, ip);
         matches!(ty, Type::Int | Type::Bool | Type::StrPtr)
             .then(|| self.entry_guard(Kind::Property(ip, 0), ty))
     }
@@ -351,10 +410,53 @@ impl Builder<'_, '_> {
         use Opcode::*;
         let ty = match (code, self.graph.ty(x)) {
             (BwNot, Type::Int) => Type::Int,
-            (Bool | BoolNot, Type::Int | Type::Bool | Type::Byte) => Type::Bool,
+            (Bool | BoolNot, Type::Int | Type::Bool | Type::Byte | Type::Float) => Type::Bool,
             _ => return None,
         };
         Some(self.push(Kind::Unary(code, x), ty, None))
+    }
+
+    fn cast(&mut self, op: &Op, state: Snapshot) -> Option<ValueId> {
+        let x = self.operand(op.op1)?;
+        let ty = self.graph.ty(x);
+        match (op.ext, ty) {
+            (CAST_BOOL, _) => self.unary(Opcode::Bool, x),
+            (CAST_LONG, Type::Int) | (CAST_DOUBLE, Type::Float) => Some(x),
+            (CAST_LONG, Type::Float | Type::Bool | Type::Byte) => {
+                let guard = (ty == Type::Float).then_some(state);
+                Some(self.push(Kind::ToInt(x), Type::Int, guard))
+            }
+            (CAST_DOUBLE, Type::Int | Type::Bool | Type::Byte) => {
+                let n = if ty == Type::Byte {
+                    self.push(Kind::ToInt(x), Type::Int, None)
+                } else {
+                    x
+                };
+                Some(self.push(Kind::ToFloat(n), Type::Float, None))
+            }
+            _ => None,
+        }
+    }
+
+    fn type_check(&mut self, op: &Op) -> Option<ValueId> {
+        let x = self.operand(op.op1)?;
+        let bits = match self.graph.ty(x) {
+            Type::Int => mask::LONG,
+            Type::Float => mask::DOUBLE,
+            Type::Bool => {
+                if op.ext & mask::MIXED == 0 {
+                    match op.ext & mask::BOOL {
+                        mask::TRUE => return Some(x),
+                        mask::FALSE => return self.unary(Opcode::BoolNot, x),
+                        _ => {}
+                    }
+                }
+                mask::BOOL
+            }
+            Type::Byte | Type::StrPtr | Type::Slice => mask::STRING,
+            Type::Any => return None,
+        };
+        Some(self.constant(u64::from(op.ext & (bits | mask::MIXED) != 0), Type::Bool))
     }
 
     fn byte_literal(&mut self, x: ValueId) -> Option<ValueId> {
@@ -560,12 +662,24 @@ impl Builder<'_, '_> {
                     if extended {
                         self.result(result, test)?;
                     }
+                    let sense = matches!(op.code, JmpNz | JmpNzEx);
+                    if let Kind::Const(bits) = self.graph.values[test.0].kind {
+                        let taken = (bits != 0) == sense;
+                        if !taken
+                            && extended
+                            && let Operand::Tmp(t) = result
+                        {
+                            self.slots.remove(&Slot::Local(t));
+                        }
+                        let target = if taken { op.jmp as usize } else { ip + 1 };
+                        self.graph.blocks[block].next = Some(self.edge(target)?);
+                        return Some(());
+                    }
                     let taken = self.edge(op.jmp as usize)?;
                     if extended && let Operand::Tmp(t) = result {
                         self.slots.remove(&Slot::Local(t));
                     }
-                    self.graph.blocks[block].branch =
-                        Some((test, matches!(op.code, JmpNz | JmpNzEx), taken));
+                    self.graph.blocks[block].branch = Some((test, sense, taken));
                     self.graph.blocks[block].next = Some(self.edge(ip + 1)?);
                     return Some(());
                 }
@@ -630,6 +744,8 @@ impl Builder<'_, '_> {
                     };
                     self.push(Kind::Copy(x), self.graph.ty(x), None)
                 }
+                Cast => self.cast(op, state)?,
+                TypeCheck => self.type_check(op)?,
                 Bool | BoolNot | BwNot => {
                     let x = self.operand(op.op1)?;
                     self.unary(op.code, x)?
@@ -672,7 +788,7 @@ impl Builder<'_, '_> {
                 }
                 InitFcallByName | InitNsFcallByName => {
                     let checkpoint = self.graph.blocks[block].body.len();
-                    let Some((last, v)) = self.call(ip, end, &state) else {
+                    let Some((last, v)) = self.call(ip, end, &state, 0) else {
                         // An unknown call on a cold arm need not prevent the
                         // other arm from reaching the native backedge.
                         self.graph.blocks[block].body.truncate(checkpoint);
@@ -727,7 +843,13 @@ impl Builder<'_, '_> {
             .then_some((start + i, value))
     }
 
-    fn call(&mut self, init: usize, end: usize, state: &Snapshot) -> Option<(usize, ValueId)> {
+    fn call(
+        &mut self,
+        init: usize,
+        end: usize,
+        state: &Snapshot,
+        depth: usize,
+    ) -> Option<(usize, ValueId)> {
         use Opcode::*;
         let func = self.oa.cached_function(init)?;
         if func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
@@ -743,6 +865,33 @@ impl Builder<'_, '_> {
             let op: &Op = &self.oa.ops[ip];
             match op.code {
                 DoFcall => break,
+                InitFcallByName | InitNsFcallByName if depth < 8 => {
+                    // A nested miss replays the outer INIT, including argument effects.
+                    let (last, v) = self.call(ip, end, state, depth + 1)?;
+                    self.result(self.oa.ops[last].result, v)?;
+                    ip = last;
+                }
+                FetchDimR => {
+                    let s = self.operand(op.op1)?;
+                    let index = self.operand(op.op2)?;
+                    let v = self.string_byte(s, index, state.clone())?;
+                    self.result(op.result, v)?;
+                }
+                Cast | Bool | BoolNot | TypeCheck | Strlen => {
+                    let v = match op.code {
+                        Cast => self.cast(op, state.clone())?,
+                        TypeCheck => self.type_check(op)?,
+                        _ => {
+                            let x = self.operand(op.op1)?;
+                            if op.code == Strlen {
+                                self.length(x)?
+                            } else {
+                                self.unary(op.code, x)?
+                            }
+                        }
+                    };
+                    self.result(op.result, v)?;
+                }
                 // Changes during argument evaluation are still private SSA
                 // values. Any miss replays INIT with its pre-increment state.
                 PreInc | PostInc | PreDec | PostDec => {
@@ -787,23 +936,59 @@ impl Builder<'_, '_> {
             let bytes = self.bytes(*s)?;
             return Some((ip, self.push(Kind::Ord(bytes), Type::Int, guard)));
         }
-        if self.graph.ty(*s) != Type::StrPtr {
-            return None;
+        if matches!(builtin, FastBuiltin::Strtoupper | FastBuiltin::Strtolower)
+            && rest.is_empty()
+            && self.graph.ty(*s) == Type::Byte
+        {
+            let kind = Kind::AsciiCase {
+                byte: *s,
+                upper: builtin == FastBuiltin::Strtoupper,
+            };
+            return Some((ip, self.push(kind, Type::Byte, None)));
         }
         let [pattern, numeric @ ..] = rest else {
             return None;
+        };
+        if matches!(
+            builtin,
+            FastBuiltin::StrStartsWith | FastBuiltin::StrContains
+        ) && numeric.is_empty()
+        {
+            let kind = Kind::StringTest {
+                haystack: self.bytes(*s)?,
+                needle: self.bytes(*pattern)?,
+                prefix: builtin == FastBuiltin::StrStartsWith,
+            };
+            return Some((ip, self.push(kind, Type::Bool, None)));
+        }
+        let (numeric, insensitive) = if builtin == FastBuiltin::SubstrCompare
+            && let [_, _, flag] = numeric
+            && self.graph.ty(*flag) == Type::Bool
+        {
+            (&numeric[..2], Some(*flag))
+        } else {
+            (numeric, None)
         };
         if numeric.iter().any(|&x| self.graph.ty(x) != Type::Int) {
             return None;
         }
         if builtin == FastBuiltin::Substr
+            && matches!(self.graph.ty(*s), Type::StrPtr | Type::Slice)
             && numeric.len() <= 1
             && self.graph.ty(*pattern) == Type::Int
         {
             let kind = Kind::Slice(*s, *pattern, numeric.first().copied());
             return Some((ip, self.push(kind, Type::Slice, None)));
         }
+        if self.graph.ty(*s) != Type::StrPtr {
+            return None;
+        }
         let (search, pattern) = match builtin {
+            FastBuiltin::SubstrCompare
+                if (1..=2).contains(&numeric.len()) && self.graph.ty(*pattern) == Type::StrPtr =>
+            {
+                (Search::Compare { insensitive }, *pattern)
+            }
             FastBuiltin::Strpos
                 if numeric.len() <= 1 && self.graph.ty(*pattern) == Type::StrPtr =>
             {

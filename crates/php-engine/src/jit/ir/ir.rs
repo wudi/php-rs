@@ -47,6 +47,9 @@ pub(super) enum Search {
     Position,
     /// A strict false test consumes the result without boxing int|false.
     Found,
+    Compare {
+        insensitive: Option<ValueId>,
+    },
     Span {
         accept: bool,
     },
@@ -76,11 +79,23 @@ pub(super) enum Kind {
     Const(u64),
     Copy(ValueId),
     GuardTag(u32, Type),
+    /// A CV overwritten before its first read may also own a string.
+    GuardWritable(u32),
     LoadSlot(u32),
     LoadByte(u32),
     Literal(u32),
     Property(usize, u32),
     ToFloat(ValueId),
+    ToInt(ValueId),
+    AsciiCase {
+        byte: ValueId,
+        upper: bool,
+    },
+    StringTest {
+        haystack: Bytes,
+        needle: Bytes,
+        prefix: bool,
+    },
     Ord(Bytes),
     Slice(ValueId, ValueId, Option<ValueId>),
     StringEq(Bytes, Bytes),
@@ -111,6 +126,8 @@ impl Kind {
         match self {
             Self::Copy(x)
             | Self::ToFloat(x)
+            | Self::ToInt(x)
+            | Self::AsciiCase { byte: x, .. }
             | Self::Len(x)
             | Self::PackedLen(x)
             | Self::Data(x)
@@ -123,7 +140,12 @@ impl Kind {
                 }
             }
             Self::Ord(x) => x.operands(&mut visit),
-            Self::StringEq(x, y) => {
+            Self::StringTest {
+                haystack: x,
+                needle: y,
+                ..
+            }
+            | Self::StringEq(x, y) => {
                 x.operands(&mut visit);
                 y.operands(&mut visit);
             }
@@ -140,7 +162,13 @@ impl Kind {
                 visit(len);
                 visit(index);
             }
-            Self::Scan(_, s, pattern, off, len) => {
+            Self::Scan(search, s, pattern, off, len) => {
+                if let Search::Compare {
+                    insensitive: Some(ci),
+                } = search
+                {
+                    visit(ci);
+                }
                 visit(s);
                 visit(pattern);
                 for x in off.iter_mut().chain(len) {
@@ -150,6 +178,7 @@ impl Kind {
             Self::Param
             | Self::Const(_)
             | Self::GuardTag(..)
+            | Self::GuardWritable(_)
             | Self::LoadSlot(_)
             | Self::PackedData(_)
             | Self::LoadByte(_)
@@ -169,6 +198,7 @@ impl Kind {
                 | Self::VerifyCall(..)
                 | Self::Property(..)
                 | Self::Slice(..)
+                | Self::StringTest { .. }
                 | Self::StringEq(Bytes::View { .. }, Bytes::View { .. })
                 | Self::Data(_)
         )
@@ -233,6 +263,9 @@ pub(super) struct Graph {
     pub entry: Block,
     pub blocks: Vec<Block>,
     pub poll: Snapshot,
+    /// These block parameters are only used to recover the previous iteration
+    /// on an early exit. On the first trip the frame still holds the original.
+    pub previous: Vec<ValueId>,
 }
 
 impl Graph {

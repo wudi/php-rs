@@ -2092,10 +2092,11 @@ impl OpArrayJit {
         let entry = match entry_fn {
             Some(f) => f,
             None => {
-                // If this loop failed on a specific `InitDynamicCall` closure, skip
-                // recompiling while the same closure is still active!
-                let cur_dyn_func = active_dynamic_closure_func(vm, fi, oa, ip, backedge_ip);
-                if last_failed_closure != 0 && cur_dyn_func == last_failed_closure {
+                // Scan only on failure or retry. Skip recompilation while the
+                // same unsupported dynamic closure is still active.
+                let retry = (last_failed_closure != 0)
+                    .then(|| active_dynamic_closure_func(vm, fi, oa, ip, backedge_ip));
+                if retry == Some(last_failed_closure) {
                     self.loops.borrow_mut()[slot_idx].hits = 0;
                     return None;
                 }
@@ -2131,6 +2132,9 @@ impl OpArrayJit {
                         self.dirty.set(true);
                         let mut loops = self.loops.borrow_mut();
                         let slot = &mut loops[slot_idx];
+                        let cur_dyn_func = retry.unwrap_or_else(|| {
+                            active_dynamic_closure_func(vm, fi, oa, ip, backedge_ip)
+                        });
                         if cur_dyn_func != 0 && slot.recompiles < 32 {
                             // Polymorphic closure loop (e.g. `bench($body)`): remember this
                             // closure failed and only retry when a DIFFERENT closure arrives!
