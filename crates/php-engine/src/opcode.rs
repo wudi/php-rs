@@ -1619,6 +1619,9 @@ pub struct OpArray {
     pub literals: OwnedVec<Zval>,
     pub vars: Vec<ZStr>,
     pub num_slots: u32,
+    /// Possible owners over the entire lifetime of each physical slot.
+    /// Slots beyond the bitmap always require ordinary cleanup.
+    pub rc_slot_mask: u128,
     pub filename: ZStr,
     pub line_start: u32,
     pub line_end: u32,
@@ -1674,7 +1677,8 @@ const OP_ARRAY_REQUEST: usize = {
         + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>())
         + 2 * size_of::<ClassMemberCache>()
         + size_of::<OnceCell<Box<[ClassConstValueSite]>>>()
-        + size_of::<PropertyCache>();
+        + size_of::<PropertyCache>()
+        + size_of::<u128>();
     legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), metadata_bytes)
 };
 
@@ -3047,7 +3051,14 @@ pub(crate) fn empty_case_dispatch() -> std::sync::Arc<CaseDispatch> {
 }
 
 impl OpArrayRef {
-    pub fn new(mut payload: OpArray) -> Self {
+    pub fn new(payload: OpArray) -> Self {
+        Self::new_with_scope(payload, false)
+    }
+
+    pub(crate) fn new_with_scope(mut payload: OpArray, main: bool) -> Self {
+        // Physical slots have been assigned. Analyze before marking fused
+        // instructions so each constituent write participates in the proof.
+        payload.rc_slot_mask = crate::compile::slot_analysis::analyze(&payload, main);
         // Serialized templates use the same preparation path as newly compiled code.
         let ops = payload.ops.make_mut();
         payload.method_cache = ClassMemberCache::for_methods(ops, &payload.literals);

@@ -14,6 +14,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use crate::heap_allocation::SlabAllocation;
+use crate::value_buffer::ValueBuffer;
 use crate::zval::Zval;
 
 use super::heap::{
@@ -1054,6 +1055,77 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     if !owners.is_empty() {
         reset_stack_owners(owners, None);
     }
+}
+
+/// The tracked part of a frame prefix, including a full 128-slot prefix.
+pub(crate) fn mask_low(len: usize) -> u128 {
+    if len >= u128::BITS as usize {
+        u128::MAX
+    } else {
+        (1u128 << len) - 1
+    }
+}
+
+/// Retire only possible owners, in slot order. Stack reservations are handed
+/// out already initialized, so even a proven scalar needs an Undef store.
+/// Heap growth initializes each slot and can skip scalar runs entirely.
+fn reset_masked<const STACK: bool>(slots: &mut [Zval], rc_mask: u128) {
+    let tracked = slots.len().min(u128::BITS as usize);
+    let mut owners = rc_mask & mask_low(tracked);
+    let (prefix, tail) = slots.split_at_mut(tracked);
+    // Guard both halves until all earlier drops have completed.
+    let tail_guard = Remaining(tail.iter_mut());
+    let mut remaining = Remaining(prefix.iter_mut());
+    let mut start = 0;
+    while owners != 0 {
+        let index = owners.trailing_zeros() as usize;
+        let gap = index - start;
+        let slot = if STACK {
+            for scalar in remaining.0.by_ref().take(gap) {
+                debug_assert!(scalar_slot(scalar));
+                std::mem::forget(std::mem::take(scalar));
+            }
+            remaining.0.next()
+        } else {
+            debug_assert!(remaining.0.as_slice()[..gap].iter().all(scalar_slot));
+            remaining.0.nth(gap)
+        };
+        drop(std::mem::take(slot.unwrap()));
+        owners &= owners - 1;
+        start = index + 1;
+    }
+    debug_assert!(remaining.0.as_slice().iter().all(scalar_slot));
+    if STACK {
+        for scalar in remaining.0.by_ref() {
+            std::mem::forget(std::mem::take(scalar));
+        }
+    }
+    std::mem::forget(remaining);
+    std::mem::forget(tail_guard);
+    // Slots outside the proof always follow ordinary guarded cleanup.
+    if !tail.is_empty() {
+        reset_stack_values(tail);
+    }
+}
+
+pub(crate) fn reset_stack_values_masked(slots: &mut [Zval], rc_mask: u128) {
+    reset_masked::<true>(slots, rc_mask);
+}
+
+/// Consume the reservation, leaving the caller an empty buffer. As for
+/// clamp_frame_len, the suffix beyond used must already be retired.
+#[allow(dead_code, reason = "entry point for VM frame retirement")]
+pub(crate) fn release_stack_frame_masked(slots: &mut ValueBuffer, used: usize, rc_mask: u128) {
+    slots.clamp_frame_len(used);
+    let mut frame = std::mem::take(slots);
+    if frame.is_on_stack() {
+        reset_stack_values_masked(&mut frame, rc_mask);
+    } else {
+        reset_masked::<false>(&mut frame, rc_mask);
+    }
+    // Keep the original owner through unwind. Its normal drop also resets
+    // any moved, uninitialized tail outside the live slice.
+    frame.clamp_frame_len(0);
 }
 
 // A private, unpromoted scalar table can only free strings and storage.
@@ -2423,6 +2495,61 @@ mod tests {
     }
 
     #[test]
+    fn masked_reset_skips_scalar_gaps_and_drops_the_untracked_tail() {
+        use crate::zval::{ZRef, ZStr};
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        for count in [0, 1, 4, 65, 127, 128, 129, 144] {
+            let mut slots = vec![Zval::Long(42); count];
+            let mask = (1 << 2) | (1 << 64) | (1 << 127);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                if i >= 128 || mask & (1u128 << i) != 0 {
+                    *slot = Zval::Ref(ZRef::new(Zval::Str(text.clone())));
+                }
+            }
+            reset_stack_values_masked(&mut slots, mask);
+            assert!(slots.iter().all(Zval::is_undef));
+            assert_eq!(text.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn masked_frame_release_recycles_undefined_slots_and_consumes_heap_buffers() {
+        let _request = crate::RequestGuard::begin();
+        let text = crate::zval::ZStr::from_slice(b"owner");
+        for used in [0, 1, 4, 66, 128, 129] {
+            for mask in [0, 1, 1 << 65, u128::MAX] {
+                for stack in [true, false] {
+                    let mut slots = if stack {
+                        ValueBuffer::undef(132)
+                    } else {
+                        let mut heap = ValueBuffer::with_capacity(132);
+                        heap.resize_undef(132);
+                        heap
+                    };
+                    assert_eq!(slots.is_on_stack(), stack);
+                    let base = slots.as_ptr();
+                    for (i, slot) in slots[..used].iter_mut().enumerate() {
+                        *slot = if i >= 128 || mask & (1u128 << i) != 0 {
+                            Zval::Str(text.clone())
+                        } else {
+                            Zval::Double(1.5)
+                        };
+                    }
+                    release_stack_frame_masked(&mut slots, used, mask);
+                    assert_eq!(slots.capacity(), 0);
+                    assert_eq!(text.rc_count(), 1);
+                    if stack {
+                        let reused = ValueBuffer::undef(132);
+                        assert_eq!(reused.as_ptr(), base);
+                        assert!(reused.iter().all(Zval::is_undef));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stack_reset_releases_every_owner_after_a_scalar_prefix() {
         let _request = crate::RequestGuard::begin();
         let owner = crate::zval::ZStr::from_slice(b"shared");
@@ -2743,18 +2870,32 @@ mod tests {
         let _request = crate::RequestGuard::begin();
         let class = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
         let text = ZStr::from_slice(b"shared");
-        let mut slots = KernelVec::frame_slots_on_stack(6);
-        let base = slots.as_ptr();
-        slots[0] = Zval::Ref(ZRef::new(Zval::Long(1)));
-        slots[1] = Zval::Str(text.clone());
-        slots[2] = Zval::Obj(ZObj::new_empty(class, Extra::Native(Box::new(PanicOnDrop))));
-        slots[3] = Zval::Long(2);
-        slots[4] = Zval::Str(text.clone());
-        assert!(catch_unwind(AssertUnwindSafe(|| drop(slots))).is_err());
-        assert_eq!(text.rc_count(), 1);
-        let reused = KernelVec::frame_slots_on_stack(6);
-        assert_eq!(reused.as_ptr(), base);
-        assert!(reused.iter().all(Zval::is_undef));
+        for masked in [false, true] {
+            let mut slots = ValueBuffer::undef(6);
+            let base = slots.as_ptr();
+            slots[0] = Zval::Ref(ZRef::new(Zval::Long(1)));
+            slots[1] = Zval::Str(text.clone());
+            slots[2] = Zval::Obj(ZObj::new_empty(
+                class.clone(),
+                Extra::Native(Box::new(PanicOnDrop)),
+            ));
+            slots[3] = Zval::Long(2);
+            slots[4] = Zval::Str(text.clone());
+            assert!(
+                catch_unwind(AssertUnwindSafe(move || {
+                    if masked {
+                        release_stack_frame_masked(&mut slots, 6, 0b010111);
+                    } else {
+                        drop(slots);
+                    }
+                }))
+                .is_err()
+            );
+            assert_eq!(text.rc_count(), 1);
+            let reused = KernelVec::frame_slots_on_stack(6);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
     }
 
     #[test]

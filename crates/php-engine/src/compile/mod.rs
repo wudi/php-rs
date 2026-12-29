@@ -11,6 +11,7 @@ mod cexpr;
 mod class;
 pub mod export;
 pub mod expr;
+pub(crate) mod slot_analysis;
 mod slots;
 pub mod stmt;
 pub(crate) mod template;
@@ -632,7 +633,7 @@ impl<'e> Compiler<'e> {
         oa.halt_offset = self.halt_offset;
         Ok((
             CompiledFile {
-                main: OpArrayRef::new(oa),
+                main: OpArrayRef::new_with_scope(oa, true),
                 functions: std::mem::take(&mut self.hoisted_fns),
                 classes: std::mem::take(&mut self.hoisted_classes),
             },
@@ -943,6 +944,7 @@ impl<'e> Compiler<'e> {
             literals: f.literals,
             vars: f.vars,
             num_slots,
+            rc_slot_mask: 0,
             filename: self.filename.clone(),
             line_start: f.line_start,
             line_end: self.line,

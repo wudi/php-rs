@@ -2,6 +2,7 @@
 //! stubs still release that prefix in order and handle all destructor exits.
 
 use super::{Assembler, EmitMode, Label, MethodStubs, Op, OpArray, Opcode, Operand};
+use crate::kernel::vec::mask_low;
 use smallvec::SmallVec;
 
 pub(super) fn fused_verify(ops: &[Op], ip: usize) -> bool {
@@ -103,9 +104,39 @@ impl Cleanup {
     }
 }
 
+/// The reservation must be undefined through `used`, but only slots in
+/// `owners` can require a release. The zero-owner entry goes straight to
+/// the native score and return epilogue.
+pub(super) struct FramelessCleanup {
+    pub(super) used: u32,
+    pub(super) owners: u128,
+}
+
+impl FramelessCleanup {
+    fn new(used: u32, rc_mask: u128) -> Self {
+        // Native entries currently fit in the bitmap. A wider frame must
+        // use the ordinary full-length stub, including its untracked tail.
+        let owners = if used > u128::BITS {
+            u128::MAX
+        } else {
+            rc_mask & mask_low(used as usize)
+        };
+        Self { used, owners }
+    }
+
+    pub(super) fn owner_prefix(&self) -> u32 {
+        if self.used > u128::BITS {
+            self.used
+        } else {
+            u128::BITS - self.owners.leading_zeros()
+        }
+    }
+}
+
 pub(super) struct ReturnExits {
     full: Label,
     framed: bool,
+    rc_slot_mask: u128,
     cleanup: Option<Cleanup>,
     prefixes: SmallVec<[(usize, u32); 4]>,
     shorter: Vec<(u32, Label)>,
@@ -147,6 +178,8 @@ impl ReturnExits {
         Self {
             full: a.label(),
             framed: !mode.is_frameless(),
+            // Arguments are installed before the first native instruction.
+            rc_slot_mask: oa.rc_slot_mask | mask_low(params as usize),
             cleanup,
             prefixes,
             shorter: Vec::new(),
@@ -212,10 +245,17 @@ impl ReturnExits {
             let common = self
                 .cleanup
                 .map_or(num_slots, |plan| plan.prefix(Operand::Unused, 0));
-            stubs.emit_return(a, meta_ptr as u64, common)?;
+            let emit = |a: &mut Assembler, used| {
+                stubs.emit_return(
+                    a,
+                    meta_ptr as u64,
+                    FramelessCleanup::new(used, self.rc_slot_mask),
+                )
+            };
+            emit(a, common)?;
             for (count, label) in self.shorter {
                 a.bind(label);
-                stubs.emit_return(a, meta_ptr as u64, count)?;
+                emit(a, count)?;
             }
         }
         Some(())
@@ -347,6 +387,64 @@ mod tests {
         let framed = ReturnExits::new(&mut Assembler::new(), EmitMode::Framed, oa, 3);
         assert!(framed.prefixes.is_empty());
         assert_eq!(framed.cleanup.unwrap().locals as usize, oa.vars.len());
+    }
+
+    #[test]
+    fn native_returns_skip_scalar_cleanup_and_release_sparse_owners() {
+        use crate::zval::{ZStr, Zval};
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function scalars() { $i=3; $j=4; return $i+$j; }
+            function sparse($a) { $i=3; $s=$a; $j=4; return $i+$j; }
+        "#
+            ),
+            0
+        );
+        for (name, nargs, owners) in [("scalars", 0, 0), ("sparse", 1, 0b101)] {
+            let func = vm.find_function(name.as_bytes()).unwrap();
+            let oa = func.op_array().unwrap();
+            let plan = FramelessCleanup::new(oa.num_slots, oa.rc_slot_mask);
+            assert_eq!(plan.owners, owners);
+            assert_eq!(plan.owner_prefix(), if nargs == 0 { 0 } else { 3 });
+            let method =
+                super::super::compile_frameless_method(&vm, &func, oa, None, None).unwrap();
+            let mut slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
+            let text = ZStr::from_slice(b"shared");
+            if nargs != 0 {
+                slots[0] = Zval::Str(text.clone());
+            }
+            method.meta.exit_score.set(1);
+            let mut out = Zval::Undef;
+            // SAFETY: the reservation has the compiled size, an initialized
+            // parameter prefix and an independent return destination.
+            let exit = unsafe {
+                (method.entry)(
+                    &mut vm,
+                    slots.as_mut_ptr(),
+                    std::ptr::null(),
+                    1024,
+                    crate::jit::abi::pack_frameless_call(0, nargs, false, None),
+                    &mut out,
+                )
+            };
+            assert_eq!(exit.next_ip_or_status, super::super::METHOD_EXIT_RETURN);
+            assert_eq!(method.meta.exit_score.get(), 0, "return stayed native");
+            assert!(matches!(out, Zval::Long(7)));
+            assert!(slots.iter().all(Zval::is_undef));
+            assert_eq!(text.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn owner_prefix_intersects_the_return_path_without_wrapping() {
+        let mask = (1 << 127) | (1 << 65) | 1;
+        for (used, end) in [(0, 0), (65, 1), (66, 66), (127, 66), (128, 128), (129, 129)] {
+            let plan = FramelessCleanup::new(used, mask);
+            assert_eq!(plan.owner_prefix(), end);
+        }
     }
 
     #[test]

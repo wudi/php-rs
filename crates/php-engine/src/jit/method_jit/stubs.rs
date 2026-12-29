@@ -6,7 +6,7 @@ use super::{
     FE_ITER_STRIDE, FRAME_RAW_END, OFF_CALL_TARGET, OFF_CALLEE_ENTRY, OFF_CALLEE_THIS,
     OFF_FE_ITERS, OFF_SAVED_SP, emit_store_undef,
 };
-use super::{InMask, OutsideMask, type_guards::TagBranch};
+use super::{InMask, OutsideMask, returns::FramelessCleanup, type_guards::TagBranch};
 use crate::class::ClassEntryData;
 use crate::jit::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_arr_is_nonempty,
@@ -20,6 +20,7 @@ use crate::jit::arch::{
     Reg, SP, align_frame_size,
 };
 use crate::jit::memory::emit_code;
+use crate::kernel::vec::{mask_low, reset_stack_values_masked};
 use crate::vm::Vm;
 use crate::zval::Zval;
 
@@ -39,6 +40,7 @@ const SHORT_SLOTS: u16 = 8;
 
 struct ReturnStubs {
     long: usize,
+    masked: usize,
     short: [usize; SHORT_SLOTS as usize + 1],
 }
 
@@ -109,8 +111,15 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         emit_frameless_slot_cleanup(&mut a, abi, release, failed);
         let score = a.label();
         a.b(score);
-        let short = emit_short_cleanup(&mut a, abi, release, failed, score);
-        entries.extend(short);
+        let masked = a.label();
+        entries.push(masked);
+        a.bind(masked);
+        a.mov(ARG0, MJ_VM);
+        a.mov(ARG1, MJ_SLOTS);
+        a.call_abs(CALL_TMP, reset_sparse_slots as *const () as usize);
+        a.cbnz(RET0, failed);
+        a.b(score);
+        entries.extend(emit_short_cleanup(&mut a, abi, release, failed, score));
         a.bind(score);
         let meta = MJ_SAVED_SP.unwrap_or_else(|| {
             a.ldr(MJ_SCR3, SP, OFF_SAVED_SP);
@@ -162,13 +171,36 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         ref_store: store_index.map_or(jit_assign_ref_slot as *const () as usize, addr),
         frameless_return: frameless.then(|| ReturnStubs {
             long: addr(5),
-            short: std::array::from_fn(|i| addr(6 + i)),
+            masked: addr(6),
+            short: std::array::from_fn(|i| addr(7 + i)),
         }),
     }))
 }
 
+/// The two mask words travel in ordinary integer argument registers. The
+/// highest owner bounds the slice, with any scalar suffix already cleared.
+unsafe extern "C" fn reset_sparse_slots(
+    vm: *mut Vm<'_>,
+    slots: *mut Zval,
+    low: u64,
+    high: u64,
+) -> usize {
+    let owners = u128::from(low) | (u128::from(high) << 64);
+    let count = (u128::BITS - owners.leading_zeros()) as usize;
+    // SAFETY: native return exclusively owns the initialized frame prefix.
+    let live = unsafe { std::slice::from_raw_parts_mut(slots, count) };
+    reset_stack_values_masked(live, owners);
+    // Drain queued destructors once, after all owners have been retired.
+    unsafe { jit_reset_frameless_slots(vm, slots, 0) }
+}
+
 impl MethodStubs {
-    pub(super) fn emit_return(&self, a: &mut Assembler, meta: u64, slots: u32) -> Option<()> {
+    pub(super) fn emit_return(
+        &self,
+        a: &mut Assembler,
+        meta: u64,
+        plan: FramelessCleanup,
+    ) -> Option<()> {
         let returns = self.frameless_return.as_ref()?;
         // The last child has returned. Its saved stack position can hold
         // metadata across any releases in the common epilogue.
@@ -176,11 +208,24 @@ impl MethodStubs {
         if MJ_SAVED_SP.is_none() {
             a.str(MJ_SCR3, SP, OFF_SAVED_SP);
         }
-        if let Some(&entry) = returns.short.get(slots as usize) {
+        // A frameless activation has at most 128 slots. Its live prefix
+        // excludes moved return values and untouched later paths. Stack
+        // reuse still requires Undef stores, even with no owners at all.
+        let slots = plan.owner_prefix();
+        let owners = plan.owners;
+        for index in slots..plan.used {
+            emit_store_undef(a, ZvalAbi::get(), MJ_SLOTS, index);
+        }
+        if slots == 0 {
+            // Entry zero is the score label. It has no cleanup body.
+            a.tail_call_abs(returns.short[0]);
+        } else if owners != mask_low(slots as usize) {
+            a.mov_imm64(ARG2, owners as u64);
+            a.mov_imm64(ARG3, (owners >> 64) as u64);
+            a.tail_call_abs(returns.masked);
+        } else if let Some(&entry) = returns.short.get(slots as usize) {
             // Bias the base so the last N steps address slots 0 through N-1.
-            if slots != 0 {
-                a.sub_imm(MJ_THIS, MJ_SLOTS, (SHORT_SLOTS - slots as u16) * 16);
-            }
+            a.sub_imm(MJ_THIS, MJ_SLOTS, (SHORT_SLOTS - slots as u16) * 16);
             a.tail_call_abs(entry);
         } else {
             a.mov_imm64(MJ_THIS_PROPS, slots as u64);
@@ -851,6 +896,44 @@ mod tests {
             assert!(slots[0].is_undef() && !slots[1].is_undef());
             assert!(matches!(slots[2..], [Zval::Long(3), Zval::Arr(_)]));
         }
+    }
+
+    #[test]
+    fn sparse_cleanup_handles_both_mask_words_and_drains_throwing_destructors() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(vm.run_direct(r#"
+            class Probe {
+                function __construct(public $id) {}
+                function __destruct() { echo $this->id; if ($this->id === 'a') throw new Exception('!'); }
+            }
+            function retire($a, $b) {
+                $count = 1;
+                $alias = $a;
+                $n = 2;
+                $other = $b;
+                return $count + $n;
+            }
+            for ($i=0; $i<160; ++$i) retire('a', 'b');
+            try { retire(new Probe('a'), new Probe('b')); }
+            catch (Exception $e) { echo $e->getMessage(); }
+        "#), 0);
+        assert_eq!(vm.take_output(), b"ab!");
+        let oa = vm.functions[b"retire".as_slice()].op_array().unwrap();
+        assert_ne!(oa.jit().frameless_entry.get(), 0);
+        assert_eq!(oa.rc_slot_mask & 0b111111, 0b101011);
+        let text = crate::zval::ZStr::from_slice(b"shared");
+        let mut slots = vec![Zval::Long(1); 128];
+        slots[1] = Zval::Str(text.clone());
+        slots[127] = Zval::Str(text.clone());
+        // SAFETY: the mask spans exactly the live, exclusive slice.
+        assert_eq!(
+            unsafe { reset_sparse_slots(&mut vm, slots.as_mut_ptr(), 2, 1 << 63) },
+            0
+        );
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

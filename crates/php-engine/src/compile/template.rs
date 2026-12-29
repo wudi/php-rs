@@ -176,6 +176,10 @@ struct Code {
     literals: Vec<Value>,
     vars: Vec<Str>,
     num_slots: u32,
+    // Like opcode metadata, reuse the proof only within the current build.
+    // Deserialized bytecode is analyzed again during preparation.
+    #[serde(skip)]
+    rc_slot_mask: u128,
     filename: Str,
     line_start: u32,
     line_end: u32,
@@ -677,6 +681,7 @@ impl Freeze {
                 .collect::<Option<_>>()?,
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
+            rc_slot_mask: o.rc_slot_mask,
             filename: self.string(&o.filename),
             line_start: o.line_start,
             line_end: o.line_end,
@@ -1059,6 +1064,7 @@ impl Thaw<'_> {
             literals: OwnedVec::from_exact_iter(o.literals.iter().map(|v| self.value(v))),
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
+            rc_slot_mask: o.rc_slot_mask,
             filename: self.string(o.filename),
             line_start: o.line_start,
             line_end: o.line_end,
@@ -1110,7 +1116,7 @@ impl Thaw<'_> {
         };
         let out = match o.metadata {
             Some(metadata) => OpArrayRef::from_prepared(payload, metadata),
-            None => OpArrayRef::new(payload),
+            None => OpArrayRef::new_with_scope(payload, id == self.template.main),
         };
         self.code[id] = Some(out.clone());
         out
@@ -1213,6 +1219,27 @@ mod tests {
             .unwrap()
             .0
     }
+    #[test]
+    fn owner_masks_survive_warm_and_serialized_templates() {
+        let src = b"<?php $n=1; function f($p) { $i=1; $s='owned'; return $i; }";
+        let ast = php_parser::parse(src).unwrap();
+        let (original, _) =
+            crate::compile::compile(&Env, &ast, b"mask.php", src, false, true).unwrap();
+        let template = Template::freeze(&original, &[]).unwrap();
+        let config = bincode::config::standard();
+        let bytes = bincode::serde::encode_to_vec(&template, config).unwrap();
+        let (decoded, _): (Template, _) =
+            bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        for file in [
+            original,
+            template.instantiate(&[]),
+            decoded.instantiate(&[]),
+        ] {
+            assert_eq!(file.main.rc_slot_mask, 1);
+            assert_eq!(file.functions[0].op_array().unwrap().rc_slot_mask, 0b101);
+        }
+    }
+
     #[test]
     fn opcode_metadata_is_reused_in_memory_and_rebuilt_after_deserialization() {
         let src = b"<?php for ($i = 0; $i < 4; ++$i) {} $x->method(); A::method(); A::VALUE; $x->property;";
