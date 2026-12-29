@@ -2162,7 +2162,6 @@ impl Vm<'_> {
     }
 
     // Keep autoload and operand diagnostics out of a cached NEW.
-    #[cold]
     #[inline(never)]
     fn resolve_new_class(&mut self, fi: usize, ip: usize, op: &Op) -> Option<Rc<ClassEntry>> {
         let ce = self.resolve_class_operand(fi, op.op1, op.ext & 0xff)?;
@@ -2174,7 +2173,6 @@ impl Vm<'_> {
         Some(ce)
     }
 
-    #[cold]
     #[inline(never)]
     fn check_ctor_visibility(&mut self, fi: usize, ctor: &FuncRef, o: &ZObj) -> bool {
         let scope = self.scope_of(fi);
@@ -2198,14 +2196,6 @@ impl Vm<'_> {
             ));
         }
         ok
-    }
-
-    // A class without a constructor still evaluates explicit arguments.
-    #[cold]
-    #[inline(never)]
-    fn push_missing_ctor(&mut self, fi: usize) {
-        let pass = pass_func();
-        self.push_call_with(fi, || Call::new(pass));
     }
 
     pub(crate) fn op_new(&mut self, fi: usize, cursor: &mut super::execute::DispatchCursor<'_>) {
@@ -2242,7 +2232,8 @@ impl Vm<'_> {
         match &o.ce().magic.ctor {
             None => {
                 self.set(fi, op.result, Zval::Obj(o));
-                // Zero arguments skip straight past DO_FCALL.
+                // `pass_function`: no constructor still evaluates the
+                // arguments. Zero arguments skip straight past DO_FCALL.
                 let next_is_call = cursor
                     .ops
                     .get(ip + 1)
@@ -2250,7 +2241,8 @@ impl Vm<'_> {
                 if next_is_call {
                     self.frames[fi].ip = op.jmp;
                 } else {
-                    self.push_missing_ctor(fi);
+                    let pass = pass_func();
+                    self.push_call_with(fi, || Call::new(pass));
                 }
             }
             Some(ctor) => {
@@ -3108,8 +3100,20 @@ impl Vm<'_> {
             && self.frames.len() < MAX_FRAMES
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
+            // Scoped builtins always run their parameter parser in a frame.
+            // The stack and attribute guards above already cover ordinary
+            // method calls, including constructors. Named and magic calls
+            // still need the argument checks in do_call.
             if call.func.scope.is_some() {
-                return self.dispatch_scoped_builtin(fi, op, unused);
+                let call = self.frames[fi].calls.pop().unwrap();
+                self.enter_bound_builtin(
+                    fi,
+                    call.func.clone(),
+                    call,
+                    (op.result, unused, op.line),
+                    false,
+                );
+                return;
             }
             if !self.can_dispatch_unnamed_builtin(call) {
                 self.dispatch_pending_call(fi, op.result, unused);
@@ -3139,20 +3143,6 @@ impl Vm<'_> {
             }
         }
         self.dispatch_pending_call(fi, op.result, unused);
-    }
-
-    // Only internal methods need the complete binding and a second function
-    // owner across parameter parsing. Named and magic calls go through do_call.
-    #[inline(never)]
-    fn dispatch_scoped_builtin(&mut self, fi: usize, op: &Op, unused: bool) {
-        let call = self.frames[fi].calls.pop().unwrap();
-        self.enter_bound_builtin(
-            fi,
-            call.func.clone(),
-            call,
-            (op.result, unused, op.line),
-            false,
-        );
     }
 
     /// The builtin arity cache is independent of user reference plans.
@@ -4108,9 +4098,7 @@ impl Vm<'_> {
         }
     }
 
-    // Keep argument growth out of positional dispatch. Bound calls can also
-    // arrive here with all defaults already supplied.
-    #[inline(never)]
+    #[inline]
     fn fill_builtin_defaults(frame: &mut Frame) {
         let n = frame.num_args as usize;
         let fixed = frame.func.num_params();

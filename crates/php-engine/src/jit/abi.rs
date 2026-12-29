@@ -2505,21 +2505,6 @@ pub(super) extern "C" fn jit_send_closure(
 ) -> SlowOpResult {
     let ip = site.declaration;
     let builtin = if let Some(target) = &site.target {
-        if let Some((call_ip, call)) = &site.invoke
-            && site.argument == 0
-            && !target.arg_by_ref(0)
-            && vm.frames.len() == fi + 1
-            && site.tail.as_ref().is_none_or(|tail| {
-                tail.transform.is_none() && tail.source(&vm.frames[fi].slots, target, 1).is_some()
-            })
-            && !vm.jit_has_pending_events()
-            && !vm.timer.armed()
-            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            && let Some(args) =
-                crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
-        {
-            return invoke_closure_builtin(vm, fi, site, target, *call_ip, call, args);
-        }
         // Build the pending call with its final SEND reservation. Stack
         // slots are preinitialized, uncharged and invisible at length zero.
         debug_assert!(site.init);
@@ -2627,73 +2612,6 @@ pub(super) extern "C" fn jit_send_closure(
     SlowOpResult {
         next_ip: send + 1,
         status: 0,
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static DIRECT_CLOSURE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// INIT through the final SEND cannot run PHP on this path. Keep the
-/// reservation local until the builtin takes it or an exit needs a Call.
-fn invoke_closure_builtin(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    site: &ClosureSend,
-    target: &crate::func::FuncRef,
-    call_ip: usize,
-    op: &Op,
-    mut args: crate::args::ArgumentValues,
-) -> SlowOpResult {
-    let init = site.declaration - 1;
-    vm.frames[fi].ip = site.declaration as u32;
-    let closure = match vm.create_closure_for_send(fi, &site.func, &site.captures, site.tmp) {
-        Some(obj) if !vm.jit_has_pending_events() => obj,
-        closure => {
-            drop(args);
-            vm.push_resolved_call(fi, init, || crate::vm::Call::new(target.clone()));
-            return match closure {
-                Some(obj) => finish_closure_declaration(vm, fi, site, obj),
-                None if vm.jit_has_pending_events() => finish_committed_op(vm, fi, init),
-                None => resume_slow_op(vm, fi, site.declaration),
-            };
-        }
-    };
-    args.push(Zval::Obj(closure));
-    #[cfg(test)]
-    super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
-    if let Some(tail) = &site.tail {
-        // The declaration only copied captures. Acquire the checked CV
-        // after the closure, in SEND order, without retaining a frame borrow.
-        args.push(crate::kernel::vec::clone_slot(
-            &vm.frames[fi].slots[tail.cv as usize],
-        ));
-        #[cfg(test)]
-        super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
-    }
-    // do_call installs the internal frame and retires it after interrupt
-    // processing. Its line lookup reads the instruction at caller.ip - 1.
-    vm.frames[fi].ip = call_ip as u32 + 1;
-    let args = crate::value_buffer::ValueBuffer::from_values(args);
-    let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-    #[cfg(test)]
-    DIRECT_CLOSURE_CALLS.set(DIRECT_CLOSURE_CALLS.get() + 1);
-    vm.do_call(
-        fi,
-        crate::vm::Call::with_args(target.clone(), args),
-        op.result,
-        unused,
-        false,
-    );
-    let status = if vm.frames.len() == fi + 1 {
-        usize::from(vm.jit_has_pending_events())
-    } else {
-        finish_pending_child(vm, fi + 1, false)
-    };
-    SlowOpResult {
-        next_ip: call_ip + 1,
-        status,
     }
 }
 
@@ -6368,19 +6286,12 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
         std::rc::Rc::increment_strong_count(ptr);
         std::rc::Rc::from_raw(ptr)
     };
-    let obj = if crate::mem::has_reference_headroom() {
-        // Register the handle and buffer the root under one store lookup.
-        // Sufficient headroom ensures allocation cannot trigger OOM first.
-        ZObj::new_owned_with_root(ce, props, crate::object::Extra::None)
-    } else {
-        let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
-        if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-            return 0;
-        }
-        // The interpreter releases the constructor's extra $this owner here.
-        obj.note_possible_root();
-        obj
-    };
+    // Register the handle and buffer the GC root under one store lookup.
+    // On allocation overflow, skip rooting and bail back to the interpreter.
+    let obj = ZObj::new_owned_with_root(ce, props, crate::object::Extra::None);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
     unsafe { *out = Zval::Obj(obj) };
     1 + usize::from(vm.safepoint.get() != 0)
 }
@@ -7977,25 +7888,3 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
 /// Silence unused import warnings for items used by loop_jit / func_jit.
 #[allow(dead_code)]
 fn _keep_imports(_: (&Op, &Key, &PropertyWrite, ClassId)) {}
-
-#[test]
-fn fused_closure_enters_builtin_without_a_pending_call() {
-    let _guard = crate::RequestGuard::begin();
-    let mut vm = Vm::new();
-    vm.capture_output();
-    let before = DIRECT_CLOSURE_CALLS.get();
-    let status = vm.run_stdin_source(
-        br#"<?php
-        function transform($values, $offset) {
-            return array_map(static fn($v) => $v + $offset, $values);
-        }
-        for ($i = 0; $i < 120; ++$i) {
-            $result = transform([1, 2], $i);
-        }
-        echo $result[1];
-    "#,
-    );
-    assert_eq!(status, 0);
-    assert_eq!(vm.take_output(), b"121");
-    assert!(DIRECT_CLOSURE_CALLS.get() - before > 80);
-}

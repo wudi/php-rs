@@ -1408,6 +1408,7 @@ impl ZObj {
             any(target_arch = "aarch64", target_arch = "x86_64")
         )
     ))]
+    #[inline]
     pub(crate) fn new_owned_with_root(
         ce: Rc<ClassEntry>,
         props: ObjectProps,
@@ -1418,7 +1419,9 @@ impl ZObj {
             let obj = Self::allocate_with(ce, props, extra, |weak| {
                 state.handles.borrow_mut().insert_handle(Some(weak))
             });
-            if state.roots.borrow_mut().buffer_object(obj.rc()) {
+            if !crate::safepoint::test(crate::safepoint::OVERFLOW)
+                && state.roots.borrow_mut().buffer_object(obj.rc())
+            {
                 crate::vm::gc::defer_object_root(obj.rc());
             }
             obj
