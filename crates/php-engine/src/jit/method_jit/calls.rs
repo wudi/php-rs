@@ -7,15 +7,15 @@ use super::{
     InMask, Label, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MJ_SAVED_SP, MJ_SCR0, MJ_SCR1,
     MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, OFF_ARG_PTRS,
     OFF_ARGV, OFF_CALL_TARGET, OFF_CALLED_SCOPE, OFF_CALLEE_ENTRY, OFF_CALLEE_SLOTS,
-    OFF_CALLEE_THIS, OFF_FE_ITERS, OFF_FL_LINK, OFF_PREV_CLOSURE, OFF_SAVED_SP, OFF_SCRATCH_ZVAL,
-    Op, Operand, OutsideMask, PinnedTables, RET0, RET1, Reg, SP, SlowSite, UserCallArm,
-    UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualInterOp, VirtualUserCall,
-    Vm, Zval, ZvalAbi, array_predicate, emit_called_class, emit_drop_slot_already_guarded,
-    emit_guard_plain_value, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
-    emit_read_owned_value, emit_retain_plain, emit_store_undef, emit_subtype_check, emit_varg_ptr,
-    emit_virtual_inter_ops, guarded_read, is_inline_literal_copyable, jit_new_object,
-    jit_note_obj_possible_root, make_dtor_exit, make_slow, method_stubs, plain_tag_mask,
-    stack_header,
+    OFF_CALLEE_THIS, OFF_FE_ITERS, OFF_FL_LINK, OFF_FRAME_PLAN, OFF_PREV_CLOSURE, OFF_SAVED_SP,
+    OFF_SCRATCH_ZVAL, Op, Operand, OutsideMask, PinnedTables, RET0, RET1, Reg, SP, SlowSite,
+    UserCallArm, UserCallReceiver, VM_STACK_ACTIVE_CLOSURE_OFFSET, VirtualArg, VirtualInterOp,
+    VirtualUserCall, Vm, Zval, ZvalAbi, array_predicate, emit_called_class,
+    emit_drop_slot_already_guarded, emit_guard_plain_value, emit_guard_scalar_slot,
+    emit_overwrite_slot_and_drop, emit_read_owned_value, emit_retain_plain, emit_store_undef,
+    emit_subtype_check, emit_varg_ptr, emit_virtual_inter_ops, guarded_read,
+    is_inline_literal_copyable, jit_new_object, jit_root_receiver, make_dtor_exit, make_slow,
+    method_stubs, plain_tag_mask, stack_header,
 };
 use crate::jit::abi::{
     self, ClosurePic, jit_free_vm_stack_slots_slow, jit_prepare_closure_call_pic,
@@ -164,7 +164,11 @@ fn emit_nested_entry(
     debug_assert!(call.args.len() <= arm.callee_num_params as usize);
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, arm.func_ptr as u64);
-    a.call_abs(CALL_TMP, abi::jit_nested_entry as *const () as usize);
+    a.mov_imm64(ARG2, 0);
+    a.call_abs(
+        CALL_TMP,
+        abi::jit_frame_info::<{ abi::NESTED_ENTRY }> as *const () as usize,
+    );
     a.cbz(RET0, miss);
     a.str(RET0, SP, OFF_CALLEE_ENTRY);
     match call.receiver {
@@ -220,7 +224,7 @@ fn emit_framed_call(
     use abi::FramedCallTarget;
     const ARGV: u32 = std::mem::offset_of!(FramedCallTarget, argv) as u32;
     const {
-        assert!(OFF_FE_ITERS + size_of::<FramedCallTarget>() as u32 <= OFF_CALLED_SCOPE);
+        assert!(OFF_FRAME_PLAN + 8 <= OFF_CALLED_SCOPE);
     }
     let move_mask = temporary_send_mask(&ucall.args);
     for (idx, &arg) in ucall.args.iter().enumerate() {
@@ -228,6 +232,8 @@ fn emit_framed_call(
         a.str(MJ_SCR0, SP, OFF_FE_ITERS + ARGV + (idx as u32) * 8);
     }
     let mut flags_bits: u64 = if ucall.nested_user_call.is_some() {
+        let zero = a.store_operand(MJ_SCR0, 0);
+        a.str(zero, SP, OFF_FRAME_PLAN);
         abi::FRAMED_CALL_MUST_COMPLETE as u64
     } else {
         0
@@ -243,19 +249,35 @@ fn emit_framed_call(
             flags_bits |= abi::FRAMED_CALL_IMPLICIT_THIS as u64;
         }
     }
-    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 16);
+    a.str(
+        MJ_SCR0,
+        SP,
+        OFF_FE_ITERS + std::mem::offset_of!(FramedCallTarget, this_obj) as u32,
+    );
     // The saved caller IP is do_ip + 1, so Frame::line() would
     // reload this exact line from the caller's op array.
     a.mov_imm64(MJ_SCR0, line as u64);
-    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 24);
+    a.str(
+        MJ_SCR0,
+        SP,
+        OFF_FE_ITERS + std::mem::offset_of!(FramedCallTarget, call_line) as u32,
+    );
     framed_output(a, MJ_SCR0, destination);
-    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 32);
+    a.str(
+        MJ_SCR0,
+        SP,
+        OFF_FE_ITERS + std::mem::offset_of!(FramedCallTarget, out_ret) as u32,
+    );
     let packed = flags_bits
         | ((move_mask as u64) << 40)
         | ((ucall.args.len() as u64) << 32)
         | ((ucall.do_ip + 1) as u64);
     a.mov_imm64(MJ_SCR0, packed);
-    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
+    a.str(
+        MJ_SCR0,
+        SP,
+        OFF_FE_ITERS + std::mem::offset_of!(FramedCallTarget, argc_and_resume) as u32,
+    );
     a.call_abs(CALL_TMP, stub);
     move_mask
 }
@@ -576,7 +598,7 @@ pub(super) fn emit_virtual_user_call(
     // A paused entry can still enter its framed specialization. For a
     // polymorphic site carry the selected plan across argument evaluation.
     // A resolver miss instead fills both words with the general target.
-    let emit_arm_entry = |a: &mut Assembler, arm: UserCallArm| {
+    let emit_arm_entry = |a: &mut Assembler, arm: UserCallArm, tables: &mut PinnedTables| {
         a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
         a.ldr(entry, MJ_SCR1, 0);
         if let Some(framed) = lbl_framed_direct {
@@ -586,10 +608,9 @@ pub(super) fn emit_virtual_user_call(
             if live_receiver {
                 a.str(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
             }
-            a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-            a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-            a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+            let plan = tables.pin(super::framed::Plan::for_arm(&arm, ucall.args.len()));
+            a.mov_imm64(MJ_SCR0, plan as u64);
+            a.str(MJ_SCR0, SP, OFF_FRAME_PLAN);
             a.b(framed);
             a.bind(native);
         } else {
@@ -601,9 +622,9 @@ pub(super) fn emit_virtual_user_call(
         a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
     };
 
-    let select_arm = |a: &mut Assembler, arm: UserCallArm| {
+    let select_arm = |a: &mut Assembler, arm: UserCallArm, tables: &mut PinnedTables| {
         if !shared_sends {
-            emit_arm_entry(a, arm);
+            emit_arm_entry(a, arm, tables);
         }
     };
     let mut late_lookup = None;
@@ -826,14 +847,17 @@ pub(super) fn emit_virtual_user_call(
                     let rooted = a.label();
                     a.cbnz_w(MJ_SCR1, rooted);
                     a.mov(ARG0, MJ_THIS);
-                    a.call_abs(CALL_TMP, abi::jit_root_forwarded_ctor as *const () as usize);
+                    a.call_abs(
+                        CALL_TMP,
+                        abi::jit_root_receiver::<true> as *const () as usize,
+                    );
                     a.cbz(RET0, slow_init);
                     a.bind(rooted);
                 } else {
                     a.cbz_w(MJ_SCR1, slow_init);
                 }
             }
-            select_arm(a, arm);
+            select_arm(a, arm, pinned_tables);
         }
         UserCallReceiver::This | UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_) => {
             let receiver =
@@ -859,7 +883,7 @@ pub(super) fn emit_virtual_user_call(
                 // A single fixed target still falls straight into its sends.
                 a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                 a.b_cond(Cond::Ne, miss.unwrap_or(slow_init));
-                select_arm(a, *arm);
+                select_arm(a, *arm, pinned_tables);
                 late_lookup = miss;
             } else if let Some(miss) = miss {
                 emit_method_pic(a, pinned_tables, miss);
@@ -915,7 +939,7 @@ pub(super) fn emit_virtual_user_call(
                     a.cbnz_w(MJ_SCR1, lbl_rooted);
                     a.str(MJ_SCR2, SP, OFF_ARGV);
                     a.mov(ARG0, MJ_SCR0);
-                    a.call_abs(CALL_TMP, jit_note_obj_possible_root as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_root_receiver::<false> as *const () as usize);
                     a.ldr(MJ_SCR2, SP, OFF_ARGV);
                     a.bind(lbl_rooted);
                 }
@@ -986,7 +1010,7 @@ pub(super) fn emit_virtual_user_call(
         }
         UserCallReceiver::NewObject { .. } => {
             let arm = ucall.arms[0];
-            select_arm(a, arm);
+            select_arm(a, arm, pinned_tables);
         }
     }
     a.bind(lbl_arm_ready);
@@ -1029,7 +1053,7 @@ pub(super) fn emit_virtual_user_call(
         };
     if shared_sends {
         prepare_sends(a, pinned_consts, pinned_tables);
-        emit_arm_entry(a, ucall.arms[0]);
+        emit_arm_entry(a, ucall.arms[0], pinned_tables);
     }
 
     // A framed caller with a fixed native target needs the reservation

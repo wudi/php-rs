@@ -32,6 +32,8 @@ const _: () = assert!(OFF_ARG_PTRS + 8 * 8 <= OFF_CALLEE_THIS);
 pub(super) const MAX_INLINE_FE_ITERS: usize = 4;
 pub(super) const FE_ITER_STRIDE: u32 = 32;
 pub(super) const OFF_FE_ITERS: u32 = MJ_SAVE_BYTES + 176; // 4 * 32 = 128 bytes
+pub(super) const OFF_FRAME_PLAN: u32 =
+    OFF_FE_ITERS + size_of::<crate::jit::abi::FramedCallTarget>() as u32;
 pub(super) const OFF_CALLED_SCOPE: u32 = MJ_SAVE_BYTES + 304;
 pub(super) const OFF_PARENT_MAT_PKT: u32 = MJ_SAVE_BYTES + 312; // 40 bytes (MaterializePacket for shadow link)
 pub(super) const OFF_FL_LINK: u32 = MJ_SAVE_BYTES + 352; // 48 bytes (FramelessLink: 6 words)

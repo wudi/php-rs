@@ -176,7 +176,7 @@ impl ScalarOps<'_> {
                     Operand::Tmp(_) => append_temporary as *const (),
                     Operand::Const(i) if matches!(self.oa.literals[i as usize], Zval::Str(_)) => {
                         a.mov_imm64(super::ARG2, 0);
-                        crate::jit::abi::jit_concat_zvals::<true, false> as *const ()
+                        crate::jit::abi::jit_concat_zvals::<true, false, false> as *const ()
                     }
                     _ => append_scalar as *const (),
                 }

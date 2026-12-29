@@ -14,7 +14,8 @@ use super::{
     load_fi_or_depth, make_dtor_exit, make_slow, path_base, positional_run,
     property_list_initializer, resolve_this_prop_write,
 };
-use crate::jit::abi;
+use super::{Op, OpArray};
+use crate::jit::abi::{self, SlowOpResult, can_fuse_opcodes, finish_committed_op, resume_slow_op};
 
 pub(super) struct Calls<'a, 'vm> {
     pub(super) control: &'a ScalarOps<'a>,
@@ -605,7 +606,10 @@ impl Calls<'_, '_> {
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
             a.mov_imm64(ARG2, pinned_tables.pin(site) as u64);
-            a.call_abs(CALL_TMP, abi::jit_send_closure as *const () as usize);
+            a.call_abs(
+                CALL_TMP,
+                abi::jit_frame_op::<{ abi::CLOSURE_SEND }> as *const () as usize,
+            );
             emit_framed_result(
                 a,
                 next,
@@ -651,4 +655,484 @@ impl Calls<'_, '_> {
 
         None
     }
+}
+
+/// Non-adjacent calls can start with an argument expression instead of
+/// a SEND. Resolve the target before moving a temporary receiver.
+#[inline(always)]
+fn cached_pending_call(
+    frame: &mut crate::vm::Frame,
+    ip: usize,
+) -> Option<impl FnOnce() -> crate::vm::Call + use<>> {
+    use crate::opcode::{METHOD_NAME_LOWERCASE, Opcode};
+    use crate::vm::Call;
+
+    let oa = frame.func.op_array()?;
+    let op = &oa.ops[ip];
+    let (func, called_scope, this, implicit_this) = match op.code {
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+            (oa.cached_function(ip)?, None, None, false)
+        }
+        Opcode::InitStaticMethodCall => {
+            let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
+            let func = crate::class::query_class_by_id(id, |ce| {
+                ce.methods.get_index(index).map(|(_, func)| func.clone())
+            })??;
+            (func, Some(id), None, false)
+        }
+        Opcode::InitMethodCall => {
+            let receiver = match op.op1 {
+                Operand::Unused => frame.this.as_ref()?,
+                Operand::Cv(i) | Operand::Tmp(i) => match &frame.slots[i as usize] {
+                    Zval::Obj(o) => o,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let ce = receiver.ce();
+            if ce.has_internal_handlers {
+                return None;
+            }
+            let index =
+                oa.method_cache
+                    .get_scoped(op.ext & !METHOD_NAME_LOWERCASE, ce.id, frame.scope)?;
+            let func = ce.methods.get_index(index)?.1.clone();
+            let called_scope = ce.id;
+            // Transfer a temporary only after the last possible miss.
+            let this = if let Operand::Tmp(i) = op.op1 {
+                let Zval::Obj(o) = std::mem::take(&mut frame.slots[i as usize]) else {
+                    unreachable!()
+                };
+                o
+            } else {
+                receiver.clone()
+            };
+            (func, Some(called_scope), Some(this), op.op1.is_unused())
+        }
+        _ => unreachable!(),
+    };
+    // Carry only the resolved target across buffer growth. Construct the
+    // argument storage and remaining call fields in their final location.
+    Some(
+        #[inline(always)]
+        move || Call {
+            called_scope,
+            this,
+            implicit_this,
+            ..Call::new(func)
+        },
+    )
+}
+
+#[inline(always)]
+pub(in crate::jit) fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    if !vm.try_push_resolved_call(fi, ip, |frame| cached_pending_call(frame, ip)) {
+        return resume_slow_op(vm, fi, ip);
+    }
+    if vm.jit_has_pending_events() {
+        return finish_committed_op(vm, fi, ip);
+    }
+    SlowOpResult {
+        next_ip: ip + 1,
+        status: 0,
+    }
+}
+
+enum PendingDispatch {
+    General,
+    User,
+    Restored,
+    Entered,
+}
+
+/// A miss before detaching the call can reuse both borrowed owners.
+/// Inline the VM checks so the stack limit is tested in the dispatcher.
+#[inline(always)]
+fn pending_user_fallback(
+    vm: &Vm<'_>,
+    fi: usize,
+    op: &Op,
+    call: &crate::vm::Call,
+    oa: &crate::opcode::OpArrayRef,
+) -> PendingDispatch {
+    if vm.can_enter_pending_user(fi, op, call, oa) {
+        PendingDispatch::User
+    } else {
+        PendingDispatch::General
+    }
+}
+
+/// A positional SEND can reserve the callee's complete local area. If its
+/// framed entry is already published, transfer those owners straight into
+/// the child frame. Never retain a borrow of the call buffer across entry.
+#[inline]
+fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch {
+    use crate::func::acc;
+    let Some(call) = vm.frames[fi].calls.last() else {
+        return PendingDispatch::General;
+    };
+    let Some(oa) = call.positional_user_body() else {
+        return PendingDispatch::General;
+    };
+    let jit = oa.jit();
+    let native = jit.frameless_entry.get() != 0;
+    if (!native && jit.method_entry.get() == 0)
+        || (!call.is_ctor && !matches!(jit.func_state.get(), crate::jit::FuncState::Unsupported))
+        || call.closure.is_some()
+        || call.dynamic
+        || call.func.flags & acc::RETURN_REFERENCE != 0
+        || oa.is_generator
+        || !call.args.is_on_stack()
+        || call.args.capacity() != oa.num_slots as usize
+        || call.args.len() > call.func.num_params()
+        || vm.frames.len() == vm.frames.capacity()
+        || vm.depth >= 24
+        // dispatch_framed_call already verified that fi is the top frame.
+        || !vm.jit_frame_context_available()
+        || !pending_context_allowed(vm)
+    {
+        return pending_user_fallback(vm, fi, op, call, oa);
+    }
+    let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+    let can_omit = native
+        && if call.is_ctor {
+            op.result.is_unused()
+                && call
+                    .this
+                    .as_ref()
+                    .is_some_and(|o| o.ce().magic.dtor.is_none())
+        } else {
+            unused
+                || matches!(op.result, Operand::Tmp(i) if vm.frames[fi].slots[i as usize].is_undef())
+        };
+    // Resolve before detaching the call. A scope miss or refresh must leave
+    // the reservation in place. Frameless entry can change the publication.
+    let entry = if can_omit {
+        None
+    } else {
+        let Some(entry) = jit.fast_method_entry(call.func.scope) else {
+            return pending_user_fallback(vm, fi, op, call, oa);
+        };
+        Some(entry)
+    };
+    enter_reserved_method(vm, fi, op, entry, unused)
+}
+
+/// Only a reserved user frame needs space for the detached Call and
+/// frameless return packet. Builtins finish on the dispatcher's stack.
+#[inline(never)]
+fn enter_reserved_method(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    op: &Op,
+    entry: Option<super::MethodEntryFn>,
+    unused: bool,
+) -> PendingDispatch {
+    use crate::vm::fflags;
+    let mut call = vm.frames[fi].calls.pop().unwrap();
+    let oa = call.func.op_array().unwrap();
+    let scope = call.func.scope;
+    let entry = if let Some(entry) = entry {
+        entry
+    } else {
+        // Borrow the code through the detached function owner. As in
+        // try_call_pending, materialization must recover the called scope
+        // from the receiver or declaration and see only defined values.
+        let scope_matches = match (&call.this, call.called_scope) {
+            (Some(obj), Some(ce)) => obj.ce().id == ce,
+            (None, None) => scope.is_none(),
+            (None, Some(ce)) => call.func.is_static() && scope == Some(ce),
+            _ => false,
+        };
+        if scope_matches
+            && !call
+                .args
+                .iter()
+                .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+        {
+            let nargs = call.args.len();
+            let outcome = oa.jit().try_call_reserved(
+                vm,
+                &call.func,
+                oa,
+                scope,
+                &mut call.this,
+                call.implicit_this,
+                call.is_ctor,
+                &mut call.args,
+                nargs,
+            );
+            #[cfg(test)]
+            if !matches!(outcome, crate::jit::FramelessCallOutcome::Skipped(())) {
+                crate::jit::TEST_PENDING_ENTRIES.set(crate::jit::TEST_PENDING_ENTRIES.get() + 1);
+            }
+            match outcome {
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                crate::jit::FramelessCallOutcome::Unwound => return PendingDispatch::Entered,
+                crate::jit::FramelessCallOutcome::Returned(value) => {
+                    #[cfg(test)]
+                    if call.is_ctor {
+                        crate::jit::TEST_RESERVED_CTORS
+                            .set(crate::jit::TEST_RESERVED_CTORS.get() + 1);
+                    }
+                    drop(call);
+                    if unused {
+                        drop(value);
+                        if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                            vm.run_dtors_safe();
+                        }
+                    } else {
+                        vm.set(fi, op.result, value);
+                    }
+                    return PendingDispatch::Entered;
+                }
+            }
+        }
+        // A frameless call can reenter PHP. Recheck the published framed
+        // entry only if it declines the call.
+        let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
+            vm.frames[fi].calls.push(call);
+            return PendingDispatch::Restored;
+        };
+        entry
+    };
+    let count = call.args.len() as u32;
+    let start = call.func.prepared_entry(count, &call.args);
+    call.args.resize_undef(oa.num_slots as usize);
+    // The pending owner survives native entry, including early retirement.
+    let func = &call.func;
+    vm.frames.push_with(
+        #[inline(always)]
+        move || {
+            let mut child = crate::vm::Frame::new_borrowed(func, call.args, scope);
+            child.ip = start;
+            child.num_args = count;
+            child.this = call.this;
+            child.called_scope = call.called_scope.or(child.scope);
+            child.ret_op = op.result;
+            child.call_line = op.line;
+            if call.implicit_this {
+                child.flags |= fflags::BORROWED_THIS;
+            }
+            if call.is_ctor {
+                child.flags |= fflags::CTOR;
+            }
+            if op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                child.flags |= fflags::RESULT_UNUSED;
+            }
+            child
+        },
+    );
+    #[cfg(test)]
+    crate::jit::TEST_PREPARED_METHODS.set(crate::jit::TEST_PREPARED_METHODS.get() + 1);
+    run_pending_entry(vm, fi + 1, oa, entry, start);
+    // A side exit can leave a child on the interpreter stack after the
+    // pending owner goes away, even for a synthesized call target.
+    if let Some(child) = vm.frames.get_mut(fi + 1) {
+        child.ensure_owned_func();
+    }
+    PendingDispatch::Entered
+}
+
+/// Check local events and asynchronous delivery together, whether the
+/// reservation is still pending or the VM just installed the child.
+#[inline]
+fn pending_context_allowed(vm: &Vm<'_>) -> bool {
+    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+    if !vm.can_skip_dispatch_for_coverage() {
+        return false;
+    }
+    vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
+        && can_fuse_opcodes(vm)
+        && vm.const_expr_loc.is_none()
+}
+
+/// Enter a child installed by the VM after general argument preparation.
+#[inline]
+fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
+    if !pending_context_allowed(vm) {
+        return;
+    }
+    let frame = &vm.frames[fi];
+    let Some(oa) = frame.oa() else { return };
+    if oa.is_generator || frame.func.returns_ref() || frame.flags & crate::vm::fflags::CTOR != 0 {
+        return;
+    }
+    let Some(entry) = oa.jit().fast_method_entry(frame.scope) else {
+        return;
+    };
+    // Keep the code alive across reentry and match the execution depth
+    // seen by nested calls, including destructors run during frame teardown.
+    let func = frame.func_ref();
+    let start = frame.ip;
+    run_pending_entry(vm, fi, func.op_array().unwrap(), entry, start);
+}
+
+fn run_pending_entry(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    oa: &crate::opcode::OpArrayRef,
+    entry: super::MethodEntryFn,
+    start: u32,
+) {
+    let mut countdown = crate::timer::POLL_INTERVAL;
+    vm.depth += 1;
+    match oa
+        .jit()
+        .run_compiled_method(vm, fi, entry, start as usize, &mut countdown)
+    {
+        Some(crate::jit::MethodRunOutcome::Returned(output)) => {
+            #[cfg(test)]
+            crate::jit::TEST_PENDING_FRAMES.set(crate::jit::TEST_PENDING_FRAMES.get() + 1);
+            finish_pending_return(vm, fi, oa, output);
+        }
+        Some(crate::jit::MethodRunOutcome::ResumeAt(ip)) if vm.frames.len() > fi => {
+            vm.frames[fi].ip = ip as u32;
+        }
+        _ => {}
+    }
+    vm.depth -= 1;
+}
+
+#[inline]
+fn finish_pending_return(vm: &mut Vm<'_>, fi: usize, oa: &OpArray, output: super::FramedReturn) {
+    let frame = &vm.frames[fi];
+    let used = (oa.num_slots - output.untouched) as usize;
+    if frame.flags & crate::vm::fflags::CTOR != 0 {
+        // NEW already holds the result and owns failed-construction cleanup.
+        drop(output.value);
+        vm.retire_compiled_frame(fi, used);
+    } else if let Operand::Tmp(dst) = frame.ret_op {
+        // A pending DO_FCALL returns to the preceding frame. Retire
+        // only the live prefix, then publish the result before dtors.
+        debug_assert_eq!(frame.flags & crate::vm::fflags::NESTED, 0);
+        vm.retire_compiled_frame(fi, used);
+        vm.frames[fi - 1].slots[dst as usize] = output.value;
+    } else {
+        // An unused return may run a destructor with the callee visible.
+        vm.leave_frame(fi, output.value);
+        return;
+    }
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+    }
+}
+
+/// Execute a pending call without constructing a dispatch cursor.
+/// Returns `0` (continue JIT at `ip + 1`), `1` (exit to interpreter at `frame.ip`),
+/// or `2` (frame unwound / depth limit / child left on stack).
+#[inline]
+pub(in crate::jit) fn jit_do_fcall_framed(vm: &mut Vm<'_>, fi: usize, ip: usize, op: &Op) -> usize {
+    dispatch_framed_call(vm, fi, ip, op, false)
+}
+
+/// A fused SEND can identify a builtin while validating the pending
+/// argument list. No callback intervenes before DO_FCALL on a hit.
+#[inline]
+pub(super) fn dispatch_framed_call(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+    op: &Op,
+    known_builtin: bool,
+) -> usize {
+    let depth = fi + 1;
+    if vm.frames.len() != depth {
+        return 2;
+    }
+    debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
+    vm.frames[fi].ip = ip as u32 + 1;
+    // Classify the pending target once. Only a user body that declined
+    // prepared entry needs the VM's positional-call fast path.
+    let dispatch = if known_builtin {
+        PendingDispatch::General
+    } else {
+        enter_prepared_method(vm, fi, op)
+    };
+    let entered_user = match dispatch {
+        PendingDispatch::Entered => false,
+        PendingDispatch::User => {
+            vm.enter_pending_user(fi, op);
+            true
+        }
+        PendingDispatch::Restored if vm.try_fast_do_fcall_user(fi, op) => true,
+        _ => {
+            vm.op_do_fcall(fi, op);
+            false
+        }
+    };
+    if vm.frames.len() == depth {
+        return usize::from(vm.jit_has_pending_events());
+    }
+    finish_pending_child(vm, depth, entered_user)
+}
+
+/// Keep child entry and interpreter resumption off the stack of calls
+/// that finish synchronously, including callback-backed builtins.
+#[inline(never)]
+pub(super) fn finish_pending_child(vm: &mut Vm<'_>, depth: usize, entered_user: bool) -> usize {
+    if vm.frames.len() < depth || vm.depth >= 24 {
+        return 2;
+    }
+    if entered_user && vm.frames.len() == depth + 1 {
+        run_pending_frame(vm, depth);
+    }
+    if vm.frames.len() > depth {
+        vm.execute(depth);
+    }
+    if vm.frames.len() != depth {
+        return 2;
+    }
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+        if vm.frames.len() != depth {
+            return 2;
+        }
+    }
+    usize::from(vm.jit_has_pending_events())
+}
+
+#[test]
+fn pending_user_fallback_checks_shape_and_live_events_before_consuming_arguments() {
+    use crate::object::ZObj;
+    use crate::vm::{Call, Frame};
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert!(vm.repl_start());
+    vm.repl_eval(b"function identity($x) { return $x; }");
+    let mut caller = Frame::new(vm.find_function(b"strlen").unwrap(), None);
+    caller.slots.push(Zval::Undef);
+    let mut call = Call::new(vm.find_function(b"identity").unwrap());
+    call.args.push(Zval::Long(42));
+    call.has_named = true;
+    caller.calls.push(call);
+    let fi = vm.frames.len();
+    vm.frames.push(caller);
+    let op = Op::new(
+        Opcode::DoFcall,
+        Operand::Unused,
+        Operand::Unused,
+        Operand::Tmp(0),
+        1,
+    );
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::General
+    ));
+    vm.frames[fi].calls.last_mut().unwrap().has_named = false;
+    vm.exception = Some(ZObj::from_defaults(&vm.find_class(b"Exception").unwrap()));
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::General
+    ));
+    vm.exception = None;
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::User
+    ));
+    assert_eq!(dispatch_framed_call(&mut vm, fi, 4, &op, false), 0);
+    assert_eq!(vm.frames[fi].ip, 5);
+    assert!(vm.frames[fi].calls.is_empty());
+    assert!(matches!(vm.frames[fi].slots[0], Zval::Long(42)));
 }

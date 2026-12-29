@@ -12,7 +12,7 @@ use super::{
     load_fi_or_depth, make_dtor_exit, make_slow, positional_run,
 };
 use crate::jit::abi::query;
-use crate::jit::abi::{jit_array_count, jit_assign_dim, jit_concat_zvals, jit_rope_op};
+use crate::jit::abi::{jit_array_count, jit_assign_dim, jit_concat_zvals};
 
 impl Reads<'_, '_> {
     pub(super) fn container(
@@ -193,8 +193,13 @@ impl Reads<'_, '_> {
                     }
                     a.slot_addr(ARG0, MJ_SLOTS, dst);
                     emit_operand_ptr(a, part, ARG1);
-                    a.mov_imm64(ARG2, u64::from(is_init));
-                    a.call_abs(CALL_TMP, jit_rope_op as *const () as usize);
+                    a.mov_imm64(ARG2, 0);
+                    let rope = if is_init {
+                        jit_concat_zvals::<false, false, true> as *const ()
+                    } else {
+                        jit_concat_zvals::<true, false, true> as *const ()
+                    };
+                    a.call_abs(CALL_TMP, rope as usize);
                     a.cbz(RET0, slow);
                     if let Operand::Tmp(t) = part {
                         a.str(RET0, SP, OFF_SCRATCH_ZVAL);
@@ -369,7 +374,7 @@ impl Reads<'_, '_> {
                     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
                     a.call_abs(
                         CALL_TMP,
-                        jit_concat_zvals::<false, false> as *const () as usize,
+                        jit_concat_zvals::<false, false, false> as *const () as usize,
                     );
                     a.cbz(RET0, slow);
                     emit_consume_two_tmps(a, abi, op.op1, op.op2, lbl_stub_drop);

@@ -18,23 +18,21 @@ mod builtin_call;
 mod builtin_leaf;
 mod builtin_plan;
 mod builtins;
-mod byte_table;
 mod call_result;
 mod callback;
 mod calls;
-mod closures;
+pub(super) mod closures;
 mod comparison;
-mod constants;
 mod constructors;
 mod containers;
 mod declared_write;
 mod dim_write;
 mod dispatch;
 mod exits;
-mod fcall;
+pub(super) mod fcall;
 mod foreach;
 mod frame;
-mod framed;
+pub(super) mod framed;
 mod frameless;
 mod guarded_read;
 mod identity;
@@ -42,7 +40,6 @@ mod ir_loop;
 mod iteration;
 mod leaf;
 mod nested_calls;
-mod packed_list;
 mod params;
 mod pic;
 mod projection;
@@ -64,21 +61,21 @@ use arguments::{
     VirtualArg, VirtualInterOp, emit_fetch_this_to_slot, emit_varg_ptr, emit_virtual_inter_ops,
     packed_argument, positional_cast,
 };
-use array_dim::integer_offset_candidate;
+use array_dim::{PackedList, integer_offset_candidate};
 use assertions::{assertion_sends, assertion_target};
+use assign::{cached_lexical_default, resolve_folded_class_const, resolve_folded_global_const};
 use builtin_call::emit_virtual_builtin_call;
 use builtin_leaf::BuiltinLeaf;
-use builtin_plan::{analyze_virtual_builtin_calls, nested_builtin};
+use builtin_plan::{ByteTable, analyze_virtual_builtin_calls, nested_builtin};
 use builtins::{emit_builtin_inputs, emit_fast_builtin, emit_final_arithmetic, emit_split_first};
-use byte_table::ByteTable;
 use calls::emit_virtual_user_call;
 use closures::{capture_run, closure_send};
-use constants::{cached_lexical_default, resolve_folded_class_const, resolve_folded_global_const};
 use constructors::{initializer_plan, jit_new_property_list, property_list_initializer};
 use exits::{
     ReturnOperand, SlowSite, bind_fused_interior, emit_inline_return_operand, make_dtor_exit,
     make_slow,
 };
+use fcall::jit_do_fcall_framed;
 use frame::*;
 use framed::{
     emit_framed_handler, emit_framed_result, emit_op_slow, framed_handler, positional_run,
@@ -92,7 +89,6 @@ use leaf::{
 use nested_calls::{
     DeferredDispatch, deferred_argument, promote_nested_builtin_calls, promote_nested_user_calls,
 };
-use packed_list::PackedList;
 use properties::{
     concat_property_slot, declared_this_prop_slot, emit_clone_defined_prop_to_slot,
     emit_guard_obj_slot_writable, emit_guard_prop_write_type, emit_resolve_cv_obj_props,
@@ -129,9 +125,8 @@ use super::abi::{
     FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit,
     ObjDimPic, ZvalAbi, is_direct_jit_safe_builtin, jit_append_string, jit_append_string_tmp,
     jit_array_tail, jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_binary_arith,
-    jit_bind_lexical, jit_case_dispatch, jit_cast_plain, jit_declare_lambda_framed,
-    jit_do_fcall_framed, jit_fetch_class_name, jit_new_object, jit_note_obj_possible_root,
-    jit_note_overflow_at, jit_static_property,
+    jit_case_dispatch, jit_cast_plain, jit_closure_op, jit_new_object, jit_root_receiver,
+    jit_static_property,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,

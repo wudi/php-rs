@@ -7,7 +7,7 @@ use super::{
     OFF_SCRATCH_ZVAL, Op, OpArray, OpArrayRef, Opcode, Operand, OutsideMask, PinnedTables, RET0,
     RET1, SP, SlowSite, UserCallReceiver, Vm, Zval, ZvalAbi, acc, dispatch::InstanceTargets,
     emit_guard_return_tag, emit_retain_plain, emit_store_undef, emit_subtype_check,
-    jit_note_obj_possible_root, oflags, plain_tag_mask, request::leaf_context_stub,
+    jit_root_receiver, oflags, plain_tag_mask, request::leaf_context_stub,
     resolve_single_type_class_id, stack_header, type_decl_fast_tag_mask,
 };
 use crate::jit::abi;
@@ -686,7 +686,7 @@ impl LeafResult {
                 a.stp_slot(RET0, RET1, MJ_SLOTS, tmp, MJ_SCR3);
             }
             a.add_imm(ARG0, MJ_SCR1, abi.zobj_rc_delta as u16);
-            a.call_abs(CALL_TMP, jit_note_obj_possible_root as *const () as usize);
+            a.call_abs(CALL_TMP, jit_root_receiver::<false> as *const () as usize);
             if self.assign.is_some() {
                 a.b(labels[self.next]);
             }

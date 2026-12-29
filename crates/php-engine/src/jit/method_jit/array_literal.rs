@@ -205,7 +205,7 @@ pub(super) fn emit_build(
         a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
         a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
     }
-    a.call_abs(CALL_TMP, jit_init_array as *const () as usize);
+    a.call_abs(CALL_TMP, jit_init_array::<false> as *const () as usize);
 }
 
 /// The source is borrowed, so clone straight into the one packed bucket.

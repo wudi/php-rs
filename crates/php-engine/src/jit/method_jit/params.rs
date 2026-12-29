@@ -5,9 +5,8 @@ use super::{
     MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SCR4, MJ_SLOTS, MJ_VM, Opcode, Operand, OutsideMask, RET0, RET1,
     SlowSite, Vm, Zval, ZvalAbi, bind_fused_interior, cached_lexical_default, capture_run,
     emit_check_and_drop_slot_safe, emit_guard_loaded_type, emit_guard_scalar_slot,
-    emit_load_const_cloned, emit_store_undef, is_inline_literal_copyable, jit_bind_lexical,
-    jit_declare_lambda_framed, make_dtor_exit, make_slow, plain_tag_mask,
-    resolve_single_type_class_id,
+    emit_load_const_cloned, emit_store_undef, is_inline_literal_copyable, jit_closure_op,
+    make_dtor_exit, make_slow, plain_tag_mask, resolve_single_type_class_id,
 };
 use super::{EmitMode, PinnedTables, ScalarOps, load_fi_or_depth, load_lits};
 
@@ -108,7 +107,7 @@ impl Bindings<'_, '_> {
                     load_fi_or_depth(a, ARG1);
                     a.mov_imm64(ARG2, op.ext as u64);
                     a.slot_addr(ARG3, MJ_SLOTS, dst);
-                    a.call_abs(CALL_TMP, jit_declare_lambda_framed as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_closure_op::<true> as *const () as usize);
                     a.cbz(RET0, slow);
                 } else {
                     control.slow(a, ip);
@@ -135,7 +134,8 @@ impl Bindings<'_, '_> {
                     a.slot_addr(ARG0, MJ_SLOTS, cl_tmp);
                     a.slot_addr(ARG1, MJ_SLOTS, cv);
                     a.mov_imm64(ARG2, op.ext as u64);
-                    a.call_abs(CALL_TMP, jit_bind_lexical as *const () as usize);
+                    a.mov_imm64(ARG3, 0);
+                    a.call_abs(CALL_TMP, jit_closure_op::<false> as *const () as usize);
                     a.cbz(RET0, slow);
                 } else {
                     control.slow(a, ip);

@@ -382,7 +382,7 @@ impl Writes<'_, '_> {
                 a.mov_imm64(super::ARG2, 0);
                 a.call_abs(
                     CALL_TMP,
-                    crate::jit::abi::jit_concat_zvals::<true, true> as *const () as usize,
+                    crate::jit::abi::jit_concat_zvals::<true, true, false> as *const () as usize,
                 );
                 a.cbz(RET0, slow);
                 a.bind(op_labels[ip + 1]);

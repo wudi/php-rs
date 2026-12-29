@@ -181,7 +181,7 @@ pub(super) fn emit_virtual_builtin_call(
             a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
             a.call_abs(
                 CALL_TMP,
-                abi::jit_builtin_with_offset::<true> as *const () as usize,
+                abi::jit_builtin_inputs::<true, true> as *const () as usize,
             );
             a.cbz(RET0, lbl_abort);
         }

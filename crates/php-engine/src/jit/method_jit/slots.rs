@@ -56,7 +56,7 @@ pub(super) fn emit_receiver_release(a: &mut Assembler, abi: &ZvalAbi, slot: u32,
     emit_release::<true, true>(a, abi, MJ_SLOTS, slot, miss);
 }
 
-fn emit_release<const COMMIT: bool, const RECEIVER: bool>(
+pub(super) fn emit_release<const COMMIT: bool, const RECEIVER: bool>(
     a: &mut Assembler,
     abi: &ZvalAbi,
     base: Reg,

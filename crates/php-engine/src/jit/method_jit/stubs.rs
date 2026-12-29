@@ -10,7 +10,7 @@ use super::{InMask, OutsideMask, returns::FramelessCleanup, type_guards::TagBran
 use crate::class::ClassEntryData;
 use crate::jit::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_array_count,
-    jit_drop_value, jit_fe_finish_inline, jit_prepare_method_call, jit_reset_frameless_slots,
+    jit_drop_value, jit_fe_fetch_r_inline, jit_prepare_method_call, jit_reset_frameless_slots,
     jit_update_ref, jit_zval_clone_raw,
 };
 use crate::jit::arch::CALLER_SP_OFFSET;
@@ -99,7 +99,7 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
     let mut entries = vec![retain, release, borrowed, consumed, lookup];
     let framed_call = a.label();
     a.bind(framed_call);
-    super::framed::emit_native_stub(&mut a, frameless);
+    super::framed::emit_native_stub(&mut a, vm, frameless);
 
     if frameless {
         // Tail entry with the original method frame and saved registers intact.
@@ -242,7 +242,12 @@ pub(super) fn release_iterators(a: &mut Assembler, num_fe_iters: usize) {
         a.cbz(MJ_SCR0, lbl_fe_skip);
         a.add_imm(ARG0, SP, fe_off as u16);
         a.mov_imm64(ARG1, 0);
-        a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
+        a.mov_imm64(ARG2, 0);
+        a.mov_imm64(ARG3, 0);
+        a.call_abs(
+            CALL_TMP,
+            jit_fe_fetch_r_inline::<true> as *const () as usize,
+        );
         a.bind(lbl_fe_skip);
     }
 }

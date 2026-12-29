@@ -32,6 +32,7 @@ use crate::zval::{ZRef, ZStr, Zval};
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ZvalAbi {
+    pub(super) frame: Option<FrameLayout>,
     pub(crate) tag_undef: u8,
     pub(crate) tag_null: u8,
     pub(crate) tag_bool: u8,
@@ -489,6 +490,7 @@ impl ZvalAbi {
         };
 
         Self {
+            frame: FrameLayout::detect(),
             tag_undef,
             tag_null,
             tag_bool,
@@ -592,23 +594,45 @@ pub(crate) struct RawZval {
 
 /// Keep dispatcher setup out of guarded bridges that rarely replay an op.
 #[cold]
-fn resume_slow_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+pub(super) fn resume_slow_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
     SlowOpResult { next_ip, status }
 }
 
+pub(in crate::jit) const CLOSURE_SEND: u16 = u16::MAX - 3;
+pub(in crate::jit) const NOTE_OVERFLOW: u16 = u16::MAX - 2;
 pub(in crate::jit) const SLOW_OP: u16 = u16::MAX - 1;
 pub(in crate::jit) const PENDING_INIT: u16 = u16::MAX;
 
 /// Specialize the known opcode at emission time. All these spans have
 /// the same cursor protocol, including replay before a failed INIT.
-pub(super) extern "C" fn jit_frame_op<const OP: u16>(
+/// For CLOSURE_SEND the third argument points to the pinned span descriptor.
+pub(super) unsafe extern "C" fn jit_frame_op<const OP: u16>(
     vm: &mut Vm<'_>,
     fi: usize,
     ip: usize,
 ) -> SlowOpResult {
+    use super::method_jit::{
+        closures::{ClosureSend, jit_send_closure},
+        fcall::jit_begin_pending,
+    };
     use crate::opcode::Opcode;
     match OP {
+        CLOSURE_SEND => return jit_send_closure(vm, fi, unsafe { &*(ip as *const ClosureSend) }),
+        NOTE_OVERFLOW => {
+            // Publish the op before delayed OOM records the PHP source line.
+            if let Some(frame) = vm.frames.get_mut(fi) {
+                frame.ip = (ip + 1) as u32;
+            }
+            if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                vm.memory_overflow();
+                vm.report_oom_now();
+            }
+            return SlowOpResult {
+                next_ip: ip + 1,
+                status: 1,
+            };
+        }
         SLOW_OP => return resume_slow_op(vm, fi, ip),
         x if x == Opcode::FeResetR as u16 => return jit_reset_iterator(vm, fi, ip),
         x if x == Opcode::PathBegin as u16 => return jit_property_dimension(vm, fi, ip),
@@ -662,7 +686,7 @@ pub(super) extern "C" fn jit_frame_op<const OP: u16>(
 /// Allocation can request a collection or an OOM check. The owner is
 /// already visible to the VM, so only run the instruction's event boundary.
 #[cold]
-fn finish_committed_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+pub(super) fn finish_committed_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
     SlowOpResult { next_ip, status }
 }
@@ -698,40 +722,32 @@ impl Drop for SignalScope {
     }
 }
 
-/// Compare an empty stack with a nonempty one. Only the length and
-/// capacity are zero in the empty header. Never probe uninitialized slots.
+/// Only requests with SignalScope publish a process-wide invalidation word.
+pub(super) fn frame_signals() -> Option<&'static std::sync::atomic::AtomicUsize> {
+    #[cfg(all(target_arch = "aarch64", not(test)))]
+    {
+        Some(&SIGNAL_GUARD)
+    }
+    // Concurrent unit tests use independent requests. Exercise the same
+    // native load without invalidating each other's code.
+    #[cfg(all(target_arch = "aarch64", test))]
+    {
+        static SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Some(&SIGNALS)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        None
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 pub(super) fn frame_offsets(
-    frames: &crate::owned_vec::OwnedVec<crate::vm::Frame>,
+    _frames: &crate::owned_vec::OwnedVec<crate::vm::Frame>,
 ) -> Option<(u32, u32)> {
-    use crate::owned_vec::OwnedVec;
-    use crate::vm::Frame;
-    static OFFSETS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    if let Some(offsets) = OFFSETS.get() {
-        return Some(*offsets);
-    }
-    if frames.is_empty() || frames.len() >= frames.capacity() || size_of::<OwnedVec<Frame>>() != 32
-    {
-        return None;
-    }
-    let words = |stack: &OwnedVec<Frame>| {
-        // SAFETY: OwnedVec contains only KernelVec. Its pointer, two
-        // usize fields, two flag bytes and six-byte allocation ticket
-        // occupy all 32 bytes, including in a new, unallocated stack.
-        unsafe { std::ptr::from_ref(stack).cast::<[usize; 4]>().read() }
-    };
-    let empty = words(&OwnedVec::new());
-    let live = words(frames);
-    if empty.iter().filter(|&&v| v == 0).count() != 2 || !live.contains(&frames.as_ptr().addr()) {
-        return None;
-    }
-    let find = |v| {
-        (0..4)
-            .find(|&i| empty[i] == 0 && live[i] == v)
-            .map(|i| i as u32 * 8)
-    };
-    let offsets = (find(frames.len())?, find(frames.capacity())?);
-    Some(*OFFSETS.get_or_init(|| offsets))
+    let l = ZvalAbi::get().frame.as_ref()?;
+    let base = std::mem::offset_of!(crate::vm::VmState, frames) as u32;
+    Some((l.frames_len - base, l.frames_cap - base))
 }
 
 #[inline(always)]
@@ -768,4 +784,169 @@ fn object_tail_abi_is_direct_and_counted_at_zero() {
     assert_eq!(abi.zobj_rc_delta, 16);
     assert_eq!(abi.zobj_props_tail_off as usize, size_of::<ZObject>());
     assert_eq!(abi.zobj_props_borrow_off, abi.zobj_props_len_off + 4);
+}
+
+/// Only copy initialized descriptor words. In particular an empty CallBuffer
+/// is None, whose capacity and length are unspecified, and Frame contains
+/// padding. Derive the borrowed flag from the VM's own constructor.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameLayout {
+    pub(super) empty_frame_words: [u64; size_of::<crate::vm::Frame>() / 8],
+    pub(super) frames_ptr: u32,
+    pub(super) frames_len: u32,
+    pub(super) frames_cap: u32,
+    pub(super) slots_ptr: u32,
+    pub(super) slots_len: u32,
+    pub(super) slots_cap: u32,
+    pub(super) slots_descriptor: u32,
+    pub(super) calls_owner: u32,
+    pub(super) error_handlers_len: u32,
+    pub(super) borrowed: u32,
+    pub(super) timer: u32,
+}
+
+impl FrameLayout {
+    fn detect() -> Option<Self> {
+        use crate::args::{ArgumentValues, Arguments};
+        use crate::func::{Func, FuncBody, FuncRef};
+        use crate::opcode::Operand;
+        use crate::owned_vec::OwnedVec;
+        use crate::value_buffer::ValueBuffer;
+        use crate::vm::{Call, Frame, VmState, call_buffer::CallBuffer};
+        use std::mem::offset_of;
+        const {
+            assert!(size_of::<Frame>().is_multiple_of(8));
+            assert!(size_of::<FuncRef>() == 8 && size_of::<crate::vm::FrameFunc>() == 8);
+            assert!(size_of::<Arguments>() == 24);
+            assert!(size_of::<CallBuffer<Call>>() == 32);
+            assert!(size_of::<ValueBuffer>() == 32);
+            // Const evaluation rejects reading any uninitialized bytes.
+            assert!(matches!(
+                unsafe { std::mem::transmute::<u64, Operand>(0) },
+                Operand::Unused
+            ));
+            assert!(matches!(
+                unsafe { std::mem::transmute::<u64, Option<u32>>(0) },
+                None
+            ));
+            assert!(matches!(
+                unsafe { std::mem::transmute::<u64, Option<u32>>(1 | (7 << 32)) },
+                Some(7)
+            ));
+        }
+        // KernelVec has three machine words, two flag bytes and a six-byte
+        // allocation ticket, with no padding. Probe each instantiation.
+        fn words<T>(v: &OwnedVec<T>) -> [u64; 4] {
+            assert_eq!(size_of::<OwnedVec<T>>(), 32);
+            unsafe { std::ptr::from_ref(v).cast::<[u64; 4]>().read() }
+        }
+        fn locate(words: &[u64], value: usize) -> Option<u32> {
+            let mut found = words
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| **w == value as u64);
+            let (i, _) = found.next()?;
+            found.next().is_none().then_some(i as u32 * 8)
+        }
+        let probe = OwnedVec::<Frame>::with_capacity(7);
+        let frames = words(&probe);
+        let base = offset_of!(VmState, frames) as u32;
+        let mut slots = ArgumentValues::try_stack_capacity(7)?;
+        slots.resize_undef(3);
+        let descriptor = words(&slots);
+        let ptr = locate(&descriptor, slots.as_ptr().addr())?;
+        let len = locate(&descriptor, slots.len())?;
+        let cap = locate(&descriptor, slots.capacity())?;
+        let other = (0..4)
+            .map(|i| i * 8)
+            .find(|v| ![ptr, len, cap].contains(v))?;
+        let func = FuncRef::new(Func {
+            name: ZStr::empty(),
+            scope: None,
+            flags: 0,
+            params: vec![],
+            required: 0,
+            ret_type: None,
+            body: FuncBody::None,
+            attrs: vec![],
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+        let frame = Frame::new_borrowed(&func, ValueBuffer::from_values(slots), None);
+        let slot = offset_of!(Frame, slots) as u32;
+        if !frame.flags.is_power_of_two() || !FuncRef::ptr_eq(frame.func.as_func_ref(), &func) {
+            return None;
+        }
+        let mut empty_frame_words = [0; size_of::<Frame>() / 8];
+        empty_frame_words[((slot + other) / 8) as usize] = descriptor[(other / 8) as usize];
+        // Arguments::new has an open-ended view (end == usize::MAX).
+        const ARGS: [u64; 3] = unsafe { std::mem::transmute(Arguments::new()) };
+        let args = offset_of!(Frame, args) / 8;
+        empty_frame_words[args..args + ARGS.len()].copy_from_slice(&ARGS);
+        let calls = OwnedVec::<Call>::with_capacity(2);
+        let owner = locate(&words(&calls), calls.as_ptr().addr())?;
+        let mut empty = CallBuffer::<Call>::new();
+        // The NonNull pointer niche is the only initialized word in None.
+        let raw = std::ptr::from_ref(&empty).cast::<u8>();
+        if unsafe { raw.add(owner as usize).cast::<usize>().read() } != 0 {
+            return None;
+        }
+        let live_ptr = calls.as_ptr().addr();
+        empty.install_payload(calls);
+        if unsafe {
+            std::ptr::from_ref(&empty)
+                .cast::<u8>()
+                .add(owner as usize)
+                .cast::<usize>()
+                .read()
+        } != live_ptr
+        {
+            return None;
+        }
+        const {
+            assert!(size_of::<Vec<(Zval, i64)>>() == 3 * size_of::<usize>());
+        }
+        let handlers = Vec::<(Zval, i64)>::with_capacity(3);
+        // Vec is exactly three initialized words in unspecified order.
+        let h = unsafe { std::ptr::from_ref(&handlers).cast::<[u64; 3]>().read() };
+        Some(Self {
+            empty_frame_words,
+            frames_ptr: base + locate(&frames, probe.as_ptr().addr())?,
+            frames_len: base + locate(&frames, 0)?,
+            frames_cap: base + locate(&frames, probe.capacity())?,
+            slots_ptr: slot + ptr,
+            slots_len: slot + len,
+            slots_cap: slot + cap,
+            slots_descriptor: slot + other,
+            calls_owner: offset_of!(Frame, calls) as u32 + owner,
+            error_handlers_len: offset_of!(VmState, error_handlers) as u32 + locate(&h, 0)?,
+            borrowed: frame.flags,
+            timer: timer_offset(),
+        })
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn timer_offset() -> u32 {
+    std::mem::offset_of!(crate::vm::VmState, timer.needs_check) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+fn timer_offset() -> u32 {
+    // This backend embeds ExecutionTimer directly. Match its three fields
+    // and check the live discriminator against armed() in the timer test.
+    #[allow(dead_code)]
+    struct Timer {
+        shared: std::sync::Arc<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        armed: bool,
+    }
+    const {
+        assert!(size_of::<Timer>() == size_of::<crate::timer::ExecutionTimer>());
+    }
+    (std::mem::offset_of!(crate::vm::VmState, timer) + std::mem::offset_of!(Timer, armed)) as u32
 }

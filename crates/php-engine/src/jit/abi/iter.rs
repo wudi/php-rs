@@ -702,12 +702,16 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_inline(
 /// Advance an on-stack `JitFeIter`, writing value into `*dst_val` and optional key into `*dst_key`.
 /// Returns: `0` = fetched item (continue at `ip + 1`), `1` = exhausted (jump to `op.jmp`),
 /// `2` = miss (run slow path).
-pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
+pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline<const FINISH: bool>(
     fe: *mut JitFeIter,
     dst_val: *mut Zval,
     dst_key: *mut Zval,
     dst_is_tmp: usize,
 ) -> usize {
+    if FINISH {
+        unsafe { jit_fe_finish_inline(fe, dst_val) };
+        return 0;
+    }
     let fe = unsafe { &mut *fe };
     if fe.arr_ptr == 0 {
         return if fe.pos == 1 { 1 } else { 2 };
@@ -737,7 +741,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
 
 /// Explicit FE_FREE also releases the iterator TMP. On early native exits
 /// the common slot cleanup already owns this job.
-pub(crate) unsafe extern "C" fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *mut Zval) {
+unsafe fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *mut Zval) {
     unsafe { jit_fe_free_inline(fe) };
     let Some(slot) = (unsafe { slot.as_mut() }) else {
         return;
@@ -1118,16 +1122,22 @@ mod tests {
             assert!(source.is_undef());
             assert_eq!(cursor.packed_len, 2);
             let ptr = &raw mut dst;
-            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, ptr, ptr, 0), 2);
-            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 2);
+            assert_eq!(jit_fe_fetch_r_inline::<false>(&mut cursor, ptr, ptr, 0), 2);
+            assert_eq!(
+                jit_fe_fetch_r_inline::<false>(&mut cursor, &mut dst, &mut key, 0),
+                2
+            );
             assert_eq!(cursor.pos, 0);
             key = Zval::Str(text.clone());
-            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 0);
+            assert_eq!(
+                jit_fe_fetch_r_inline::<false>(&mut cursor, &mut dst, &mut key, 0),
+                0
+            );
             assert!(matches!(dst, Zval::Long(42)));
             assert!(matches!(key, Zval::Long(0)));
             assert_eq!(text.rc_count(), 1);
             assert_eq!(
-                jit_fe_fetch_r_inline(&mut cursor, &mut dst, std::ptr::null_mut(), 1),
+                jit_fe_fetch_r_inline::<false>(&mut cursor, &mut dst, std::ptr::null_mut(), 1),
                 0
             );
             assert!(matches!(&dst, Zval::Ref(r) if ZRef::ptr_eq(r, &inner)));
@@ -1179,7 +1189,10 @@ mod tests {
                 assert_eq!(ArrayHandle::strong_count(&snapshot), 3 - temporary);
                 let mut dst = Zval::Undef;
                 let mut key = Zval::Undef;
-                assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 0);
+                assert_eq!(
+                    jit_fe_fetch_r_inline::<false>(&mut cursor, &mut dst, &mut key, 0),
+                    0
+                );
                 assert!(matches!(dst, Zval::Long(7)));
                 assert!(matches!(&key, Zval::Str(s) if s.as_bytes() == b"key"));
                 jit_fe_free_inline(&mut cursor);

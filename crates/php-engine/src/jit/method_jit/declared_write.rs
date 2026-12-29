@@ -111,14 +111,19 @@ impl Nested {
     }
 }
 
-extern "C" fn assign_nested(
+unsafe extern "C" fn assign_nested<const PLANNED: bool>(
     vm: &mut super::Vm<'_>,
     base: &ZObject,
     first: &Zval,
     second: &Zval,
     value: &Zval,
-    plan: &Nested,
+    scope_or_plan: usize,
 ) -> usize {
+    if !PLANNED {
+        return jit_assign_nested_obj_prop(vm, base, first, second, value, scope_or_plan);
+    }
+    // SAFETY: the compiled site pins the plan for its entire lifetime.
+    let plan = unsafe { &*(scope_or_plan as *const Nested) };
     if plan.store(base, value).is_some() {
         #[cfg(test)]
         NESTED_HITS.set(NESTED_HITS.get() + 1);
@@ -169,10 +174,10 @@ pub(super) fn emit_nested(
         && let Some(write) = Write::new(id, literals, target)
     {
         a.mov_imm64(ARG5, tables.pin(Nested { outer, write }) as u64);
-        a.call_abs(CALL_TMP, assign_nested as *const () as usize);
+        a.call_abs(CALL_TMP, assign_nested::<true> as *const () as usize);
     } else {
         a.mov_imm64(ARG5, scope.map_or(0, |id| id as u64 + 1));
-        a.call_abs(CALL_TMP, jit_assign_nested_obj_prop as *const () as usize);
+        a.call_abs(CALL_TMP, assign_nested::<false> as *const () as usize);
     }
 }
 

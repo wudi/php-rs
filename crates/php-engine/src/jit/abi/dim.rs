@@ -999,7 +999,7 @@ pub(super) fn prepare_array_send<const KEYED: bool>(
 /// # Safety
 /// The emitter supplies count readable pointers and a disjoint scalar TMP.
 /// Each set bit denotes a unique writable temporary produced by this plan.
-pub(in crate::jit) unsafe extern "C" fn jit_packed_argument(
+unsafe fn jit_packed_argument(
     args: *const *mut Zval,
     count: usize,
     out: *mut Zval,
@@ -1030,12 +1030,17 @@ pub(in crate::jit) unsafe extern "C" fn jit_packed_argument(
 
 /// Fast `InitArray` (empty or 1 plain element).
 /// Returns `1` = ok, `0` = slow path, `2` = allocated + overflow pending.
-pub(crate) unsafe extern "C" fn jit_init_array(
+/// Packed arguments pass an array of slot pointers, its count and the move mask.
+pub(crate) unsafe extern "C" fn jit_init_array<const PACKED: bool>(
     key_or_null: *const Zval,
-    val_or_null: *mut Zval,
+    value_or_count: usize,
     move_val: usize,
     out: *mut Zval,
 ) -> usize {
+    if PACKED {
+        return unsafe { jit_packed_argument(key_or_null.cast(), value_or_count, out, move_val) };
+    }
+    let val_or_null = value_or_count as *mut Zval;
     let body = if val_or_null.is_null() {
         crate::array::ZArray::new()
     } else {

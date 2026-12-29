@@ -7,8 +7,8 @@ use super::{
     SP, SlowSite, Zval, ZvalAbi, bind_fused_interior, emit_drop_slot_already_guarded,
     emit_guard_obj_slot_writable, emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot,
     emit_load_long_or_slow, emit_operand_ptr, emit_read_owned_value, emit_store_undef,
-    is_readable_op, jit_assign_dim, jit_assign_obj_dim_pic, jit_note_overflow_at, load_fi_or_depth,
-    make_slow, path_base, prop_write::Writes, resolve_this_prop_write,
+    is_readable_op, jit_assign_dim, jit_assign_obj_dim_pic, load_fi_or_depth, make_slow, path_base,
+    prop_write::Writes, resolve_this_prop_write,
 };
 use crate::array::{ArrayHandle, Key};
 use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
@@ -673,7 +673,11 @@ impl Writes<'_, '_> {
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
             a.mov_imm64(ARG2, at as u64);
-            a.call_abs(CALL_TMP, jit_note_overflow_at as *const () as usize);
+            a.call_abs(
+                CALL_TMP,
+                crate::jit::abi::jit_frame_op::<{ crate::jit::abi::NOTE_OVERFLOW }> as *const ()
+                    as usize,
+            );
             a.mov_imm64(RET0, next as u64);
             a.b(self.control.exit_interp);
         }

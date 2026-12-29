@@ -485,7 +485,10 @@ pub(super) fn emit_fast_builtin(
                     a.mov_imm64(ARG2, 0);
                 }
                 a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, abi::jit_substr as *const () as usize);
+                a.call_abs(
+                    CALL_TMP,
+                    abi::string_leaf::<{ FastBuiltin::Substr as u8 }> as *const () as usize,
+                );
                 a.cbz(RET0, abort);
                 return;
             }
@@ -542,11 +545,17 @@ pub(super) fn emit_fast_builtin(
     let (helper, layout) = if let Some((index, key)) = projected {
         emit_operand_ptr(a, key, ARG5);
         (
-            abi::jit_builtin_with_offset::<false> as *const (),
+            abi::jit_builtin_inputs::<false, true> as *const (),
             args.len() | (index << 8),
         )
     } else {
-        (abi::jit_eval_fast_builtin as *const (), args.len())
+        {
+            a.mov_imm64(ARG5, 0);
+            (
+                abi::jit_builtin_inputs::<false, false> as *const (),
+                args.len(),
+            )
+        }
     };
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, (builtin as u8) as u64);
@@ -564,11 +573,18 @@ pub(super) fn emit_split_first(
     miss: Label,
 ) {
     a.mov(ARG0, MJ_VM);
-    a.mov_imm64(ARG1, u64::from(plan.delimiter));
+    a.mov_imm64(
+        ARG1,
+        u64::from(plan.delimiter) | ((plan.consumer as u64) << 8),
+    );
     a.slot_addr(ARG2, MJ_SLOTS, plan.input);
-    a.mov_imm64(ARG3, plan.consumer as u64);
+    a.mov_imm64(ARG3, 0);
     a.slot_addr(ARG4, MJ_SLOTS, plan.result);
-    a.call_abs(CALL_TMP, abi::jit_split_first as *const () as usize);
+    a.mov_imm64(ARG5, 0);
+    a.call_abs(
+        CALL_TMP,
+        abi::jit_explode_singleton::<true> as *const () as usize,
+    );
     a.cbz(RET0, miss);
 }
 

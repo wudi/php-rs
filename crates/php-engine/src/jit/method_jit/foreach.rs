@@ -7,9 +7,7 @@ use super::{
     RET1, SP, Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
     emit_quiet_release, emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
 };
-use crate::jit::abi::{
-    FirstFetch, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_reset_r_framed,
-};
+use crate::jit::abi::{FirstFetch, jit_fe_fetch_r_inline, jit_fe_reset_r_framed};
 use crate::vm::iter::FeIter;
 use std::mem::{MaybeUninit, offset_of};
 
@@ -907,7 +905,10 @@ pub(super) fn emit_fe_fetch_inline(
         a.mov_imm64(ARG2, 0);
     }
     a.mov_imm64(ARG3, u64::from(dst_is_tmp));
-    a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
+    a.call_abs(
+        CALL_TMP,
+        jit_fe_fetch_r_inline::<false> as *const () as usize,
+    );
     a.cmp_imm(RET0, 2);
     a.b_cond(Cond::Eq, slow);
     a.cmp_imm(RET0, 1);
@@ -940,7 +941,12 @@ pub(super) fn emit_finish_iterator(a: &mut Assembler, abi: &ZvalAbi, offset: u32
     a.bind(fallback);
     a.add_imm(ARG0, SP, offset as u16);
     a.slot_addr(ARG1, MJ_SLOTS, iter);
-    a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
+    a.mov_imm64(ARG2, 0);
+    a.mov_imm64(ARG3, 0);
+    a.call_abs(
+        CALL_TMP,
+        jit_fe_fetch_r_inline::<true> as *const () as usize,
+    );
     a.bind(done);
 }
 

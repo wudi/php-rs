@@ -14,8 +14,8 @@ use super::{
 };
 use crate::jit::abi::query;
 use crate::jit::abi::{
-    jit_cast_plain, jit_clone_plain_obj, jit_coalesce_dim, jit_concat_zvals, jit_new_object,
-    jit_packed_argument,
+    jit_cast_plain, jit_clone_plain_obj, jit_coalesce_dim, jit_concat_zvals, jit_init_array,
+    jit_new_object,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,7 +343,7 @@ pub(super) fn emit_virtual_inter_ops(
                 emit_operand_ptr(a, plan.key, super::ARG5);
                 a.call_abs(
                     CALL_TMP,
-                    crate::jit::abi::jit_builtin_with_offset::<true> as *const () as usize,
+                    crate::jit::abi::jit_builtin_inputs::<true, true> as *const () as usize,
                 );
                 a.cbz(RET0, lbl_abort);
                 a.bind(done);
@@ -368,9 +368,9 @@ pub(super) fn emit_virtual_inter_ops(
                 }
                 a.add_imm(ARG0, SP, OFF_ARG_PTRS as u16);
                 a.mov_imm64(ARG1, values.len() as u64);
-                a.slot_addr(ARG2, MJ_SLOTS, *dst);
-                a.mov_imm64(ARG3, moves);
-                a.call_abs(CALL_TMP, jit_packed_argument as *const () as usize);
+                a.slot_addr(ARG3, MJ_SLOTS, *dst);
+                a.mov_imm64(ARG2, moves);
+                a.call_abs(CALL_TMP, jit_init_array::<true> as *const () as usize);
                 a.cbz(RET0, lbl_abort);
             }
             VirtualInterOp::ScalarCast {
@@ -404,7 +404,10 @@ pub(super) fn emit_virtual_inter_ops(
                 a.slot_addr(ARG0, MJ_SLOTS, *cv);
                 a.mov_imm64(ARG1, *kind as u64);
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
-                a.call_abs(CALL_TMP, jit_cast_plain::<true> as *const () as usize);
+                a.call_abs(
+                    CALL_TMP,
+                    jit_cast_plain::<true, false> as *const () as usize,
+                );
                 a.cbz(RET0, lbl_abort);
                 a.bind(done);
             }
@@ -531,7 +534,7 @@ pub(super) fn emit_virtual_inter_ops(
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
                 a.call_abs(
                     CALL_TMP,
-                    jit_concat_zvals::<false, false> as *const () as usize,
+                    jit_concat_zvals::<false, false, false> as *const () as usize,
                 );
                 a.cbz(RET0, lbl_abort);
             }

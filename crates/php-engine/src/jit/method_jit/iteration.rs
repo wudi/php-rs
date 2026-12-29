@@ -456,7 +456,10 @@ pub(super) fn emit_split_loop(
     }
     a.slot_addr(ARG4, MJ_SLOTS, value);
     a.slot_addr(ARG5, MJ_SLOTS, iter);
-    a.call_abs(CALL_TMP, jit_explode_singleton as *const () as usize);
+    a.call_abs(
+        CALL_TMP,
+        jit_explode_singleton::<false> as *const () as usize,
+    );
     a.cbz(RET0, miss);
     a.mov_imm64(MJ_SCR0, 1);
     a.str(MJ_SCR0, SP, fe_off + 8);

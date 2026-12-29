@@ -9,7 +9,7 @@ use super::{
     emit_materialize_packet, fetch_class, load_fi_or_depth, store_fi_or_depth, store_lits,
     store_out_ret, store_stack_header,
 };
-use crate::jit::abi::{jit_ensure_vm_stack_hdr, jit_frame_info};
+use crate::jit::abi::jit_frame_info;
 
 pub(super) struct Entry<'a> {
     pub(super) func: &'a FuncRef,
@@ -79,7 +79,8 @@ impl Entry<'_> {
                     a.b(ready);
                     a.bind(heap);
                     if has_native_calls {
-                        a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
+                        // Code and the active segment belong to the same request.
+                        a.mov_imm64(RET0, crate::kernel::stack::ensure_vm_stack_hdr() as u64);
                     } else {
                         // Do not initialize a segment just for a speculative getter.
                         a.mov_imm64(RET0, 0);

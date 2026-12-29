@@ -266,16 +266,6 @@ pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
     &mut *val as *mut Zval
 }
 
-/// The emitter passes a borrowed CV and a distinct scalar result slot.
-/// Leave both intact for the interpreter on an undefined or indirect read.
-pub(crate) extern "C" fn jit_fetch_class_name(value: &Zval, out: &mut Zval) -> usize {
-    let Zval::Obj(obj) = value else {
-        return 0;
-    };
-    *out = Zval::Str(obj.class_name().clone());
-    1
-}
-
 /// Check that a receiver slot holds an object of `expected_ce_id` with no blocked flags,
 /// and return its `*const ZObject` (or null on miss).
 pub(crate) unsafe extern "C" fn jit_check_obj_class(
@@ -554,7 +544,13 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_poly(
 ///
 /// # Safety
 /// The caller keeps the receiver alive through this call.
-pub(in crate::jit) unsafe extern "C" fn jit_root_forwarded_ctor(obj: &ZObject) -> usize {
+pub(in crate::jit) unsafe extern "C" fn jit_root_receiver<const CTOR: bool>(
+    obj: &ZObject,
+) -> usize {
+    if !CTOR {
+        unsafe { jit_note_obj_possible_root(obj) };
+        return 1;
+    }
     if obj.flags.get() & oflags::FREE_CALLED != 0 {
         return 0;
     }
@@ -890,7 +886,7 @@ pub(crate) unsafe extern "C" fn jit_new_object<const INITIALIZE: bool>(
 
 /// Resolve both properties under the caller's scope before committing a
 /// nested write. No callbacks or final releases may run with borrowed slots.
-pub(crate) extern "C" fn jit_assign_nested_obj_prop(
+pub(crate) fn jit_assign_nested_obj_prop(
     vm: &mut Vm<'_>,
     base: &ZObject,
     first: &Zval,
@@ -983,7 +979,8 @@ pub(crate) unsafe extern "C" fn jit_array_tail<const POP: bool>(
 
 /// Record a borrowed `ZObject` as a GC possible root when its `gc_idx == 0`
 /// (preserves PHP's `gc_status()['roots']` parity on borrowed closure calls).
-pub(crate) unsafe extern "C" fn jit_note_obj_possible_root(obj_ptr: *const ZObject) {
+#[inline(always)]
+pub(crate) unsafe fn jit_note_obj_possible_root(obj_ptr: *const ZObject) {
     let abi = ZvalAbi::get();
     let rc_ptr = (obj_ptr as usize) - (abi.zobj_rc_delta as usize);
     let borrowed =

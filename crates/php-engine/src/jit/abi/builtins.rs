@@ -438,34 +438,6 @@ pub(crate) unsafe extern "C" fn jit_strpos(
     1
 }
 
-/// Direct leaf `substr` bypassing `jit_eval_fast_builtin` + `eval_other_builtin`.
-pub(crate) unsafe extern "C" fn jit_substr(
-    s: *const Zval,
-    off_v: *const Zval,
-    len_or_null: *const Zval,
-    out: *mut Zval,
-) -> usize {
-    let (Zval::Str(st), Zval::Long(off)) = (unsafe { &*s }, unsafe { &*off_v }) else {
-        return 0;
-    };
-    let len = if len_or_null.is_null() {
-        None
-    } else {
-        match unsafe { &*len_or_null } {
-            Zval::Long(l) => Some(*l),
-            Zval::Null => None,
-            _ => return 0,
-        }
-    };
-    let val = crate::builtins::string::substr_value(st, *off, len);
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        drop(val);
-        return 0;
-    }
-    unsafe { out.write(val) };
-    1
-}
-
 /// Select the entry address while emitting code. Dedicated helpers keep
 /// their native argument layout. The uniform string probes use three
 /// borrowed inputs, with nulls in unused positions.
@@ -477,7 +449,10 @@ pub(crate) fn string_bridge(spec: &FastBuiltinSpec, argc: usize) -> Option<(usiz
     Some(match spec.shape {
         Shape::Compare => (width, jit_substr_compare as *const ()),
         Shape::Position => (width, jit_strpos as *const ()),
-        Shape::Substring => (width, jit_substr as *const ()),
+        Shape::Substring => (
+            width,
+            string_leaf::<{ FastBuiltin::Substr as u8 }> as *const (),
+        ),
         Shape::Lowercase => (
             3,
             string_leaf::<{ FastBuiltin::Strtolower as u8 }> as *const (),
@@ -494,7 +469,7 @@ pub(crate) fn string_bridge(spec: &FastBuiltinSpec, argc: usize) -> Option<(usiz
     })
 }
 
-extern "C" fn string_leaf<const ID: u8>(
+pub(in crate::jit) extern "C" fn string_leaf<const ID: u8>(
     input: &Zval,
     second: Option<&Zval>,
     third: Option<&Zval>,
@@ -502,6 +477,17 @@ extern "C" fn string_leaf<const ID: u8>(
 ) -> usize {
     let Zval::Str(text) = input else { return 0 };
     let value = match const { FastBuiltinSpec::by_id(ID).unwrap().shape } {
+        Shape::Substring => {
+            let Some(Zval::Long(offset)) = second else {
+                return 0;
+            };
+            let len = match third {
+                None | Some(Zval::Null) => None,
+                Some(Zval::Long(n)) => Some(*n),
+                _ => return 0,
+            };
+            crate::builtins::string::substr_value(text, *offset, len)
+        }
         Shape::Lowercase => Zval::Str(text.to_ascii_lowercase()),
         Shape::StartsWith => {
             let Some(Zval::Str(needle)) = second else {
@@ -531,7 +517,7 @@ extern "C" fn string_leaf<const ID: u8>(
 
 /// The compiled method owns the immutable table. A failed type check or
 /// allocation leaves the output untouched for ordinary argument processing.
-pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool, const LEAF: bool>(
+pub(crate) unsafe extern "C" fn jit_byte_table<const OP: u8, const LEAF: bool>(
     input: *const Zval,
     table: *const [u8; 256],
     out: *mut Zval,
@@ -544,7 +530,16 @@ pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool, const LEAF
         return 0;
     };
     let table = unsafe { &*table };
-    let val = if TRANSLATE {
+    if OP == REPLACE_MISS {
+        if (!LEAF && !(vm.can_enter_direct_call() && vm.can_omit_prefix_frame()))
+            || s.iter().any(|&b| table[b as usize] != 0)
+        {
+            return 0;
+        }
+        unsafe { out.write(Zval::Str(unsplit_piece(s))) };
+        return 1;
+    }
+    let val = if OP == TRANSLATE {
         crate::builtins::string::translate_bytes(s, table)
     } else {
         match s.iter().position(|&b| table[b as usize] != 0) {
@@ -560,30 +555,9 @@ pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool, const LEAF
     1
 }
 
-/// The search and replacement arguments are constant arrays of strings
-/// or a string replacement. A possible match needs the full ordered loop.
-pub(crate) extern "C" fn jit_replace_miss<const LEAF: bool>(
-    input: &Zval,
-    starts: &[u8; 256],
-    out: &mut std::mem::MaybeUninit<Zval>,
-    vm: &Vm<'_>,
-) -> usize {
-    let Zval::Str(s) = input else { return 0 };
-    let allowed = if LEAF {
-        leaf_context_available(vm)
-    } else {
-        vm.can_enter_direct_call() && vm.can_omit_prefix_frame()
-    };
-    if !allowed || s.iter().any(|&b| starts[b as usize] != 0) {
-        return 0;
-    }
-    out.write(Zval::Str(if s.is_empty() {
-        ZStr::interned_empty()
-    } else {
-        s.clone()
-    }));
-    1
-}
+pub(in crate::jit) const TRANSLATE: u8 = 0;
+pub(in crate::jit) const SEARCH: u8 = 1;
+pub(in crate::jit) const REPLACE_MISS: u8 = 2;
 
 fn read_long(value: &Zval) -> Option<i64> {
     match value {
@@ -721,11 +695,18 @@ pub(crate) fn jit_append_string_tmp(dst: &mut Zval, rhs: &mut Zval) -> usize {
 
 /// Fast string/scalar concatenation for `Concat` / `FastConcat`.
 /// Returns `1` on fast success (`*out` overwritten), `0` if operands need slow path.
-pub(crate) unsafe extern "C" fn jit_concat_zvals<const UPDATE: bool, const PROPERTY: bool>(
+pub(crate) unsafe extern "C" fn jit_concat_zvals<
+    const UPDATE: bool,
+    const PROPERTY: bool,
+    const ROPE: bool,
+>(
     lhs: *const Zval,
     rhs: *const Zval,
     out: *mut Zval,
 ) -> usize {
+    if ROPE {
+        return unsafe { jit_rope_op(lhs.cast_mut(), rhs, !UPDATE) };
+    }
     if UPDATE {
         let (dst, rhs) = unsafe { (&mut *lhs.cast_mut(), &*rhs) };
         if !PROPERTY {
@@ -965,16 +946,31 @@ unsafe fn jit_dimension_builtin(
 /// The array query limits the element borrow to this callback.
 ///
 /// # Safety
-/// As for jit_eval_fast_builtin, with a live key and the zero-based
+/// The emitter supplies live input pointers, an optional key and the zero-based
 /// argument index in the high bits of layout.
-pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset<const UNARY: bool>(
+pub(in crate::jit) unsafe extern "C" fn jit_builtin_inputs<
+    const UNARY: bool,
+    const PROJECT: bool,
+>(
     vm: &Vm<'_>,
     builtin: usize,
     layout: usize,
     args: *const &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
-    key: &Zval,
+    key: *const Zval,
 ) -> usize {
+    if !PROJECT {
+        if layout == 0 || layout > MAX_INPUTS {
+            return 0;
+        }
+        return eval_borrowed_builtin(
+            vm,
+            builtin,
+            unsafe { std::slice::from_raw_parts(args, layout) },
+            out,
+        );
+    }
+    let key = unsafe { &*key };
     if UNARY {
         return unsafe { jit_dimension_builtin(vm, builtin, args.cast(), key, out.as_mut_ptr()) };
     }
@@ -996,27 +992,6 @@ pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset<const UNARY: boo
     })
     .flatten()
     .unwrap_or(0)
-}
-
-/// Evaluate a positional builtin without taking ownership of its arguments.
-/// Returns 1 after initializing `out`, or 0 without touching it.
-///
-/// # Safety
-/// The emitter fills `argc` consecutive, aligned pointer slots with shared
-/// borrows of live values. The slots and their referents must remain valid
-/// until return. The output scratch space must be disjoint from both.
-pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
-    vm: &Vm<'_>,
-    builtin_u8: usize,
-    argc: usize,
-    arg_ptrs: *const &Zval,
-    out: &mut std::mem::MaybeUninit<Zval>,
-) -> usize {
-    if argc == 0 || argc > MAX_INPUTS {
-        return 0;
-    }
-    let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
-    eval_borrowed_builtin(vm, builtin_u8, args, out)
 }
 
 // The VM, builtin ID and output occupy three argument registers. The
@@ -1141,7 +1116,8 @@ pub(crate) unsafe extern "C" fn jit_eval_preg_match_matches(
 /// # Safety
 /// The emitter passes a live VM, a readable CV and a distinct writable
 /// temporary whose old value is scalar. A miss leaves both slots intact.
-pub(crate) unsafe extern "C" fn jit_split_first(
+#[inline(always)]
+unsafe fn jit_split_first(
     vm: *const Vm<'_>,
     delimiter: u8,
     input: *const Zval,
@@ -1249,17 +1225,24 @@ fn contains_delimiter(bytes: &[u8], delimiter: u8) -> bool {
 /// A miss leaves every slot untouched.
 ///
 /// # Safety
+/// The delimiter occupies the low byte. PROJECT carries its consumer ID in the next byte.
 /// The emitter passes live slots with distinct outputs and a scalar snapshot
 /// slot. A null remaining pointer means the loop consumes a temporary.
 /// The input can alias an output, so finish reading it before writing.
-pub(crate) unsafe extern "C" fn jit_explode_singleton(
+pub(crate) unsafe extern "C" fn jit_explode_singleton<const PROJECT: bool>(
     vm: *const Vm<'_>,
-    delimiter: u8,
+    delimiter: usize,
     input: *const Zval,
     remaining: *mut Zval,
     value: *mut Zval,
     snapshot: *mut Zval,
 ) -> usize {
+    if PROJECT {
+        return unsafe {
+            jit_split_first(vm, delimiter as u8, input, (delimiter >> 8) as u8, value)
+        };
+    }
+    let delimiter = delimiter as u8;
     let vm = unsafe { &*vm };
     let Zval::Str(s) = (unsafe { &*input }) else {
         return 0;
@@ -1319,16 +1302,13 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     1
 }
 
-/// Fast `RopeInit` (`is_init != 0`) and `RopeAdd` (`is_init == 0`) for string/int parts.
+/// Fast `RopeInit` and `RopeAdd` for string/int parts.
 /// Returns `1` = ok, `0` = slow path, `2` = mutated + overflow pending.
-pub(crate) unsafe extern "C" fn jit_rope_op(
-    dst: *mut Zval,
-    part: *const Zval,
-    is_init: usize,
-) -> usize {
+#[inline(always)]
+unsafe fn jit_rope_op(dst: *mut Zval, part: *const Zval, is_init: bool) -> usize {
     let dst_ref = unsafe { &mut *dst };
     let part_ref = unsafe { &*part };
-    if is_init != 0 {
+    if is_init {
         if !crate::vm::execute::slot_is_safe_overwrite(dst_ref) {
             return 0;
         }
@@ -1357,13 +1337,18 @@ pub(crate) unsafe extern "C" fn jit_rope_op(
 /// Fast `Cast` for plain non-NaN values (`CAST_STRING`, `CAST_LONG`, `CAST_BOOL`,
 /// `CAST_ARRAY`, `CAST_DOUBLE`). Returns `1` on hit (writing owned value to `*out`),
 /// `0` on slow path.
-pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
+pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool, const CLASS_NAME: bool>(
     src_ptr: *const Zval,
     cast_kind: usize,
     out: *mut Zval,
 ) -> usize {
     use crate::compile::expr::{CAST_ARRAY, CAST_BOOL, CAST_DOUBLE, CAST_LONG, CAST_STRING};
     let v = unsafe { &*src_ptr };
+    if CLASS_NAME {
+        let Zval::Obj(obj) = v else { return 0 };
+        unsafe { out.write(Zval::Str(obj.class_name().clone())) };
+        return 1;
+    }
     if matches!(v, Zval::Undef | Zval::Ref(_)) {
         return 0;
     }
@@ -1678,7 +1663,9 @@ mod tests {
             let src = &raw mut input;
             // SAFETY: only the remainder aliases the live input.
             assert_eq!(
-                unsafe { jit_explode_singleton(vm, 0, src, src, &mut value, &mut snapshot) },
+                unsafe {
+                    jit_explode_singleton::<false>(vm, 0, src, src, &mut value, &mut snapshot)
+                },
                 0
             );
             assert!(matches!(&input, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
@@ -1720,7 +1707,14 @@ mod tests {
         let mut snapshot = Zval::Undef;
         // SAFETY: the inputs and outputs are distinct, with a scalar snapshot.
         let result = unsafe {
-            jit_explode_singleton(&vm, 0, &input, ptr::null_mut(), &mut value, &mut snapshot)
+            jit_explode_singleton::<false>(
+                &vm,
+                0,
+                &input,
+                ptr::null_mut(),
+                &mut value,
+                &mut snapshot,
+            )
         };
         assert_eq!(result, 1);
         assert_eq!(text.rc_count(), 4);
@@ -1755,7 +1749,14 @@ mod tests {
             let mut value = Zval::Long(12);
             let mut snapshot = Zval::Long(13);
             let status = unsafe {
-                jit_explode_singleton(&vm, 0, &input, &mut remaining, &mut value, &mut snapshot)
+                jit_explode_singleton::<false>(
+                    &vm,
+                    0,
+                    &input,
+                    &mut remaining,
+                    &mut value,
+                    &mut snapshot,
+                )
             };
             if bytes.contains(&0) {
                 assert_eq!(status, 0);
@@ -1813,7 +1814,16 @@ mod tests {
                 (src, &raw mut value)
             };
             assert_eq!(
-                unsafe { jit_explode_singleton(&vm, b',', src, remaining, dst, &mut snapshot) },
+                unsafe {
+                    jit_explode_singleton::<false>(
+                        &vm,
+                        usize::from(b','),
+                        src,
+                        remaining,
+                        dst,
+                        &mut snapshot,
+                    )
+                },
                 1
             );
             assert_eq!(text.rc_count(), 3);
@@ -1847,9 +1857,9 @@ mod tests {
         ] {
             assert_eq!(
                 unsafe {
-                    jit_explode_singleton(
+                    jit_explode_singleton::<false>(
                         &vm,
-                        b',',
+                        usize::from(b','),
                         &input,
                         &mut remaining,
                         &mut value,
@@ -1866,7 +1876,14 @@ mod tests {
         value = Zval::arr(ZArray::new());
         assert_eq!(
             unsafe {
-                jit_explode_singleton(&vm, b',', &empty, &mut remaining, &mut value, &mut snapshot)
+                jit_explode_singleton::<false>(
+                    &vm,
+                    usize::from(b','),
+                    &empty,
+                    &mut remaining,
+                    &mut value,
+                    &mut snapshot,
+                )
             },
             0
         );
@@ -1874,9 +1891,9 @@ mod tests {
         value = Zval::Undef;
         assert_eq!(
             unsafe {
-                jit_explode_singleton(
+                jit_explode_singleton::<false>(
                     &vm,
-                    b',',
+                    usize::from(b','),
                     &empty,
                     ptr::null_mut(),
                     &mut value,

@@ -120,19 +120,6 @@ pub(in crate::jit) extern "C" fn jit_check_slot<const REFERENCE: bool>(
     1
 }
 
-/// Record a pending memory overflow at `op_ip` so `delayed_oom` captures the
-/// exact PHP source line before returning to `Vm::execute`.
-pub(crate) unsafe extern "C" fn jit_note_overflow_at(vm: *mut Vm<'_>, fi: usize, op_ip: usize) {
-    let vm = unsafe { &mut *vm };
-    if fi < vm.frames.len() {
-        vm.frames[fi].ip = (op_ip + 1) as u32;
-    }
-    if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
-        vm.memory_overflow();
-        vm.report_oom_now();
-    }
-}
-
 /// The destination guard admits only scalars and strings. Only a string
 /// can own storage, even when a projection writes the same local twice.
 #[inline(always)]
@@ -300,12 +287,6 @@ pub(crate) struct MaterializePacket {
     pub(crate) call_info: usize,
 }
 
-/// Return the thread-local `VmStackHeader` base pointer (`sp` at +0, `cap` at +8,
-/// `has_holes` at +16, `slots_base` at +64) for 7-instruction native bump allocation.
-pub(crate) unsafe extern "C" fn jit_ensure_vm_stack_hdr() -> *mut u8 {
-    crate::kernel::stack::ensure_vm_stack_hdr()
-}
-
 /// Slow-path release of `VmStack` slots when `hdr.has_holes != 0`.
 pub(crate) unsafe extern "C" fn jit_free_vm_stack_slots_slow(slots: *mut Zval, count: usize) {
     if count == 0 {
@@ -320,14 +301,14 @@ pub(crate) unsafe extern "C" fn jit_free_vm_stack_slots_slow(slots: *mut Zval, c
 /// Combine the independent return flags even when the word is clear: a
 /// queued delayed OOM has already consumed its overflow bit.
 #[inline(always)]
-pub(super) fn return_interrupted(vm: &Vm<'_>) -> bool {
+pub(in crate::jit) fn return_interrupted(vm: &Vm<'_>) -> bool {
     vm.exception.is_some() | vm.exiting | vm.bailout | vm.abandoning | vm.delayed_oom.is_some()
 }
 
 /// A fused step crosses an opcode boundary without polling the VM.
 /// The asynchronous delivery check includes the pending signal bit.
 #[inline(always)]
-pub(super) fn can_fuse_opcodes(vm: &Vm<'_>) -> bool {
+pub(in crate::jit) fn can_fuse_opcodes(vm: &Vm<'_>) -> bool {
     !(return_interrupted(vm) | (vm.safepoint.get() != 0) | vm.timer.armed())
         && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
 }
@@ -435,7 +416,7 @@ pub(crate) struct FramelessLink {
 }
 
 /// Build and push one real `Frame` from an active frameless execution packet.
-pub(super) unsafe fn push_materialized_frameless_frame(
+pub(in crate::jit) unsafe fn push_materialized_frameless_frame(
     vm: &mut Vm<'_>,
     meta: &FramelessMeta,
     ip: usize,

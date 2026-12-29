@@ -341,7 +341,7 @@ struct CallEntry {
     ce_id: ClassId,
     entry_slot: usize,
     layout: usize,
-    framed: [usize; 2],
+    framed: super::framed::Plan,
     #[cfg(test)]
     hits: usize,
 }
@@ -351,7 +351,7 @@ impl CallEntry {
         ce_id: EMPTY,
         layout: 0,
         entry_slot: 0,
-        framed: [0; 2],
+        framed: super::framed::Plan::EMPTY,
         #[cfg(test)]
         hits: 0,
     };
@@ -376,7 +376,7 @@ impl CallPic {
                 ce_id: arm.ce_id.unwrap(),
                 layout: ((arm.callee_num_params as usize) << 32) | arm.callee_num_slots as usize,
                 entry_slot: arm.entry_slot_ptr,
-                framed: [arm.func_ptr, arm.oa_ptr],
+                framed: super::framed::Plan::for_arm(arm, call.args.len()),
                 #[cfg(test)]
                 hits: 0,
             });
@@ -427,10 +427,16 @@ unsafe extern "C" fn fill_call_pic(
             ce_id: ce.id,
             layout: link.layout,
             entry_slot: link.entry_slot,
-            framed: site
-                .framed
-                .as_ref()
-                .map_or([0; 2], |links| links[ce.id as usize % links.len()].get()),
+            // SAFETY: only a matching receiver-table link can publish
+            // framed addresses. Private substitutions never fill a row.
+            framed: unsafe {
+                super::framed::Plan::from_link(
+                    site.framed
+                        .as_ref()
+                        .map_or([0; 2], |links| links[ce.id as usize % links.len()].get()),
+                    site.nargs,
+                )
+            },
             #[cfg(test)]
             hits: 0,
         });
@@ -476,21 +482,21 @@ pub(super) fn emit_call_pic(
     if let Some(framed) = framed {
         // A hit needs only stable table addresses. The installer reads the
         // live method entry after checking scope and the refresh counter.
-        a.ldp(
-            MJ_SCR1,
-            MJ_SCR2,
-            MJ_SCR5,
-            offset_of!(CallEntry, framed) as i32,
-        );
-        a.cbz(MJ_SCR1, secondary);
+        a.add_imm(MJ_SCR1, MJ_SCR5, offset_of!(CallEntry, framed) as u16);
+        a.ldr(MJ_SCR2, MJ_SCR1, 0);
+        a.cbz(MJ_SCR2, secondary);
         #[cfg(test)]
         count_hit(a, offset_of!(CallEntry, hits));
-        a.stp(MJ_SCR1, MJ_SCR2, SP, OFF_FE_ITERS as i32);
+        a.str(MJ_SCR1, SP, super::OFF_FRAME_PLAN);
         a.b(framed);
     } else {
         a.b(secondary);
     }
     a.bind(fill);
+    if framed.is_some() {
+        let zero = a.store_operand(MJ_SCR1, 0);
+        a.str(zero, SP, super::OFF_FRAME_PLAN);
+    }
     // The last comparison left its key in SCR3. Rows fill in order.
     a.cmp_u32(MJ_SCR3, EMPTY, MJ_SCR1);
     a.b_cond(Cond::Ne, secondary);
@@ -513,6 +519,10 @@ pub(super) fn emit_call_pic(
     a.b(ready);
 
     a.bind(secondary);
+    if framed.is_some() {
+        let zero = a.store_operand(MJ_SCR1, 0);
+        a.str(zero, SP, super::OFF_FRAME_PLAN);
+    }
     a.mov_imm64(ARG0, resolver as u64);
     a.call_abs(CALL_TMP, lookup);
     a.bind(ready);
@@ -651,6 +661,96 @@ mod tests {
     }
 
     #[test]
+    fn hot_fixed_and_four_way_calls_skip_both_frame_bridges() {
+        use crate::jit::abi::{FRAME_BRIDGES, NATIVE_ZERO_CABI_FRAMES, ZvalAbi};
+        use crate::zval::Zval;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert!(ZvalAbi::get().frame.is_some());
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function fixed($n) { if ($n < 0) return debug_backtrace(); return $n+1; }
+            function relay($n) { if ($n < 0) return debug_backtrace(); return fixed($n); }
+            class A { function calc($n) { if ($n < 0) return debug_backtrace(); return $n+1; } }
+            class B { function calc($n) { if ($n < 0) return debug_backtrace(); return $n+2; } }
+            class C { function calc($n) { if ($n < 0) return debug_backtrace(); return $n+3; } }
+            class D { function calc($n) { if ($n < 0) return debug_backtrace(); return $n+4; } }
+            function dispatch($o,$n) { if ($n < 0) return debug_backtrace(); return $o->calc($n); }
+            function batch($poly) {
+                static $objects;
+                $objects ??= [new A,new B,new C,new D];
+                $sum=0;
+                for ($i=0;$i<256;++$i) {
+                    $sum += $poly ? dispatch($objects[$i%4],10) : relay(10);
+                }
+                return $sum;
+            }
+            fixed(-1); relay(-1);
+            $list = [new A,new B,new C,new D];
+            foreach ($list as $o) {
+                $o->calc(-1);
+                for ($i=0; $i<100; ++$i) $o->calc(10);
+            }
+            dispatch($list[0],-1);
+            for ($i=0; $i<120; ++$i) dispatch($list[$i%4],10);
+            for ($i=0;$i<4;++$i) { batch(false); batch(true); }
+        "#
+            ),
+            0
+        );
+        let func = vm.find_function(b"batch").unwrap();
+        for (poly, expected) in [(false, 2816), (true, 3200)] {
+            // Warm the invocation boundary after run_direct shuts the timer down.
+            vm.invoke_call(crate::vm::Call::new(func.clone()), vec![Zval::Bool(poly)]);
+            let rows = |vm: &Vm<'_>| {
+                let jit = vm.functions[b"dispatch".as_slice()]
+                    .op_array()
+                    .unwrap()
+                    .jit();
+                let state = jit.method_state.borrow();
+                let MethodState::Compiled(f) = &*state else {
+                    panic!("missing dispatch entry")
+                };
+                let pic = f
+                    ._pinned_tables
+                    .0
+                    .iter()
+                    .find_map(|t| t.downcast_ref::<CallPic>())
+                    .unwrap();
+                check_rows(pic.rows.each_ref().map(|r| (r.get().ce_id, r.get().hits)));
+                pic.rows.each_ref().map(|r| {
+                    let row = r.get();
+                    assert!(!row.framed.target.contains(&0));
+                    // The live frameless cell must be paused for every row.
+                    // SAFETY: the class owns the cell while the VM is alive.
+                    assert_eq!(unsafe { *(row.entry_slot as *const usize) }, 0);
+                    row.hits
+                })
+            };
+            let before = rows(&vm);
+            NATIVE_ZERO_CABI_FRAMES.set(0);
+            FRAME_BRIDGES.set([0; 2]);
+            let value = vm.invoke_call(crate::vm::Call::new(func.clone()), vec![Zval::Bool(poly)]);
+            assert!(
+                matches!(value,Some(Zval::Long(n)) if n==expected),
+                "{value:?}"
+            );
+            let hits = NATIVE_ZERO_CABI_FRAMES.get();
+            let bridges = FRAME_BRIDGES.get();
+            let after = rows(&vm);
+            assert_eq!(after, before.map(|n| n + if poly { 64 } else { 0 }));
+            assert_eq!(
+                hits,
+                if poly { 256 } else { 512 },
+                "poly={poly} hits={hits} bridges={bridges:?}"
+            );
+            assert_eq!(bridges, [0; 2], "poly={poly} hits={hits}");
+        }
+    }
+
+    #[test]
     fn four_framed_entries_from_both_caller_modes() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -692,7 +792,11 @@ mod tests {
                 .find_map(|t| t.downcast_ref::<CallPic>())
                 .unwrap();
             check_rows(pic.rows.each_ref().map(|r| (r.get().ce_id, r.get().hits)));
-            assert!(pic.rows.iter().all(|row| !row.get().framed.contains(&0)));
+            assert!(
+                pic.rows
+                    .iter()
+                    .all(|row| !row.get().framed.target.contains(&0))
+            );
         };
         let fast = vm.functions[b"fast".as_slice()].op_array().unwrap().jit();
         let framed = vm.functions[b"framed".as_slice()].op_array().unwrap().jit();

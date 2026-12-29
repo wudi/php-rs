@@ -8,19 +8,11 @@ use super::{
 };
 use crate::jit::arch::{self, RequestProbe};
 
-/// Guard the same live state as leaf_context_available. The VM owns the
-/// boxed state, including its frame vector header, across fiber transfers.
-fn emit_leaf_context(
-    a: &mut Assembler,
-    vm: &Vm<'_>,
-    probe: &RequestProbe<'_>,
-    signals: &std::sync::atomic::AtomicUsize,
-    ready: Label,
-    check: Label,
-) {
+/// Leaves the boxed state in SCR0. A request can transfer this box
+/// between fiber activations, but it cannot change its address.
+pub(super) fn emit_request_guards(a: &mut Assembler, vm: &Vm<'_>, timer: usize, check: Label) {
     use crate::vm::VmState;
     use std::mem::offset_of;
-    let (len, cap) = probe.frame_offsets;
     // The string flags have 16 valid values. Verify at compile time that
     // None uses an unused tag in the file field. Reading any padding
     // here would fail constant evaluation.
@@ -80,7 +72,10 @@ fn emit_leaf_context(
     for off in [
         offset_of!(VmState, exc_handler_call),
         offset_of!(VmState, error_handler_call),
-        probe.timer_offset,
+        timer,
+        offset_of!(VmState, exiting),
+        offset_of!(VmState, bailout),
+        offset_of!(VmState, abandoning),
     ] {
         byte(a, off);
         a.cbnz_w(MJ_SCR1, check);
@@ -88,6 +83,22 @@ fn emit_leaf_context(
     byte(a, offset_of!(VmState, delayed_oom) + OOM_TAG);
     a.cmp_w_imm(MJ_SCR1, OOM_NONE.into());
     a.b_cond(Cond::Ne, check);
+}
+
+/// Guard the same live state as leaf_context_available. The VM owns the
+/// boxed state, including its frame vector header, across fiber transfers.
+fn emit_leaf_context(
+    a: &mut Assembler,
+    vm: &Vm<'_>,
+    probe: &RequestProbe<'_>,
+    signals: &std::sync::atomic::AtomicUsize,
+    ready: Label,
+    check: Label,
+) {
+    use crate::vm::VmState;
+    use std::mem::offset_of;
+    let (len, cap) = probe.frame_offsets;
+    emit_request_guards(a, vm, probe.timer_offset, check);
     let frames = offset_of!(VmState, frames) as u32;
     a.ldr(MJ_SCR1, MJ_SCR0, frames + len);
     a.ldr(MJ_SCR2, MJ_SCR0, frames + cap);
