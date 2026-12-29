@@ -7,10 +7,11 @@ use super::graph::*;
 use crate::func::{FastBuiltin, acc};
 use crate::jit::abi;
 use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
+use crate::types::mask;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-type Slots = BTreeMap<u32, ValueId>;
+type Slots = BTreeMap<Slot, ValueId>;
 
 // Only interned one-byte strings can be freely replaced on an exit, even
 // when the original value was never overwritten along the selected path.
@@ -36,13 +37,32 @@ fn specialize(z: &Zval) -> Option<Type> {
 
 // PathObj uses jmp for its read cache and a Path receiver. FetchObjR uses
 // ext and Unused. Both resolve the current frame's receiver on every entry.
-pub(super) extern "C" fn resolve(vm: &Vm<'_>, fi: usize, oa: &OpArray, ip: usize) -> *const Zval {
+pub(super) extern "C" fn resolve(
+    vm: &Vm<'_>,
+    fi: usize,
+    oa: &OpArray,
+    ip: usize,
+    write: u32,
+) -> *const Zval {
     let op = &oa.ops[ip];
-    if op.code == Opcode::FetchObjR {
-        // SAFETY: the builder accepts only literal reads of the active $this.
-        return unsafe { abi::jit_resolve_declared_prop(vm, fi, oa, ip, 0) };
-    }
     let frame = &vm.frames[fi];
+    if op.code != Opcode::PathObj {
+        // The ABI tests intersection. A bool carried around the loop may
+        // take either value, so a literal true/false declaration is too narrow.
+        if write == mask::BOOL {
+            let site = op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE;
+            let scope = frame.scope.as_ref().map(|s| s.id);
+            if !frame.this.as_ref().is_some_and(|o| {
+                oa.property_cache
+                    .get_write(site, o.ce().id, scope)
+                    .is_some_and(|(_, t)| t.mask & write == write)
+            }) {
+                return std::ptr::null();
+            }
+        }
+        // SAFETY: only literal properties of the active $this are eligible.
+        return unsafe { abi::jit_resolve_declared_prop(vm, fi, oa, ip, write) };
+    }
     let Some(obj) = &frame.this else {
         return std::ptr::null();
     };
@@ -53,6 +73,9 @@ pub(super) extern "C" fn resolve(vm: &Vm<'_>, fi: usize, oa: &OpArray, ip: usize
     else {
         return std::ptr::null();
     };
+    if obj.slot_flag(slot) != 0 {
+        return std::ptr::null();
+    }
     // SAFETY: the frame owns the receiver. Check lazy/frozen state before
     // borrowing its declared tail, just as for a direct property read.
     unsafe {
@@ -72,6 +95,9 @@ struct Builder<'a, 'vm> {
     starts: BTreeMap<usize, BlockId>,
     incoming: Vec<Option<Slots>>,
     slots: Slots,
+    // A validated write cache authorizes plain reads of the same literal
+    // on this receiver and scope. No hook or reference can run in the region.
+    properties: BTreeMap<&'a [u8], Slot>,
     block: BlockId,
     header: usize,
     has_backedge: bool,
@@ -133,6 +159,7 @@ pub(super) fn build(
         block: BlockId(0),
         incoming: vec![None; leaders.len()],
         slots: Slots::new(),
+        properties: BTreeMap::new(),
         has_backedge: false,
     };
     b.graph.blocks.resize_with(leaders.len(), Block::default);
@@ -147,7 +174,35 @@ pub(super) fn build(
         } else {
             b.load(cv, ty)
         };
-        b.slots.insert(cv, value);
+        b.slots.insert(Slot::Local(cv), value);
+    }
+    // Seed loop-carried properties before creating the header parameters.
+    // Uncached writes on cold arms will end those arms at the write opcode.
+    for (i, op) in ops.iter().enumerate() {
+        if matches!(
+            op.code,
+            AssignObj | AssignObjOp | PreIncObj | PreDecObj | PostIncObj | PostDecObj
+        ) && op.op1.is_unused()
+            && op.jmp != 0
+            && let Some(name) = property_name(oa, op)
+            && !b.properties.contains_key(name)
+        {
+            let ip = header + i;
+            let ptr = resolve(vm, fi, oa, ip, mask::LONG | mask::BOOL);
+            // SAFETY: the frame holds the object and there are no intervening effects.
+            let (ty, mask) = match unsafe { ptr.as_ref() } {
+                Some(Zval::Long(_)) => (Type::Int, mask::LONG),
+                Some(Zval::Bool(_)) => (Type::Bool, mask::BOOL),
+                _ => continue,
+            };
+            if resolve(vm, fi, oa, ip, mask).is_null() {
+                continue;
+            }
+            let initial = b.entry_guard(Kind::Property(ip, mask), ty);
+            let slot = Slot::Property(initial);
+            b.properties.insert(name, slot);
+            b.slots.insert(slot, initial);
+        }
     }
     b.graph.entry.body = std::mem::take(&mut b.graph.blocks[0].body);
     b.graph.entry.next = Some(b.edge(header)?);
@@ -165,6 +220,16 @@ pub(super) fn build(
         b.lower(start, leaders.peek().copied().unwrap_or(end + 1))?;
     }
     b.has_backedge.then_some(b.graph)
+}
+
+fn property_name<'a>(oa: &'a OpArray, op: &Op) -> Option<&'a [u8]> {
+    let Operand::Const(c) = op.op2 else {
+        return None;
+    };
+    let Zval::Str(s) = oa.literals.get(c as usize)? else {
+        return None;
+    };
+    Some(s.as_bytes())
 }
 
 impl Builder<'_, '_> {
@@ -232,13 +297,13 @@ impl Builder<'_, '_> {
     fn operand(&mut self, src: Operand) -> Option<ValueId> {
         match src {
             Operand::Cv(cv) => {
-                if let Some(&v) = self.slots.get(&cv) {
+                if let Some(&v) = self.slots.get(&Slot::Local(cv)) {
                     return Some(v);
                 }
                 let ty = specialize(self.vm.frames[self.fi].slots.get(cv as usize)?)?;
                 Some(self.load(cv, ty))
             }
-            Operand::Tmp(t) => self.slots.remove(&t),
+            Operand::Tmp(t) => self.slots.remove(&Slot::Local(t)),
             Operand::Const(c) => Some(match self.oa.literals.get(c as usize)? {
                 Zval::Long(n) => self.constant(*n as u64, Type::Int),
                 Zval::Bool(b) => self.constant(u64::from(*b), Type::Bool),
@@ -257,10 +322,12 @@ impl Builder<'_, '_> {
                 // Reusing a slot with a live owner would skip its destructor.
                 self.vm.frames[self.fi].slots.get(t as usize)?;
                 self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
-                self.slots.insert(t, v);
+                self.slots.insert(Slot::Local(t), v);
             }
-            Operand::Cv(cv) if self.graph.ty(*self.slots.get(&cv)?) == self.graph.ty(v) => {
-                self.slots.insert(cv, v);
+            Operand::Cv(cv)
+                if self.graph.ty(*self.slots.get(&Slot::Local(cv))?) == self.graph.ty(v) =>
+            {
+                self.slots.insert(Slot::Local(cv), v);
             }
             _ => return None,
         }
@@ -269,13 +336,15 @@ impl Builder<'_, '_> {
 
     fn property(&mut self, ip: usize) -> Option<ValueId> {
         let op = &self.oa.ops[ip];
-        if !matches!(op.op2, Operand::Const(_)) {
-            return None;
+        let name = property_name(self.oa, op)?;
+        if let Some(slot) = self.properties.get(name) {
+            return self.slots.get(slot).copied();
         }
-        let ptr = resolve(self.vm, self.fi, self.oa, ip);
+        let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
         // SAFETY: no VM callbacks or owner changes between resolution and inspection.
         let ty = specialize(unsafe { ptr.as_ref()? })?;
-        matches!(ty, Type::Int | Type::StrPtr).then(|| self.entry_guard(Kind::Property(ip), ty))
+        matches!(ty, Type::Int | Type::Bool | Type::StrPtr)
+            .then(|| self.entry_guard(Kind::Property(ip, 0), ty))
     }
 
     fn unary(&mut self, code: Opcode, x: ValueId) -> Option<ValueId> {
@@ -299,6 +368,40 @@ impl Builder<'_, '_> {
         Some(self.constant(u64::from(byte), Type::Byte))
     }
 
+    // A length guard makes the following single unaligned load safe even
+    // when the string ends at a page boundary.
+    fn literal_eq(&mut self, s: ValueId, lit: ValueId) -> Option<ValueId> {
+        let Kind::Literal(c) = self.graph.values[lit.0].kind else {
+            return None;
+        };
+        let Zval::Str(text) = &self.oa.literals[c as usize] else {
+            return None;
+        };
+        let width = text.len();
+        if !matches!(width, 0 | 1 | 2 | 4 | 8) {
+            return None;
+        }
+        let len = self.length(s)?;
+        if width == 0 {
+            let zero = self.constant(0, Type::Int);
+            return Some(self.push(
+                Kind::Binary(Opcode::IsIdentical, len, zero),
+                Type::Bool,
+                None,
+            ));
+        }
+        let mut bytes = [0; 8];
+        bytes[..width].copy_from_slice(text.as_bytes());
+        let data = self.push(Kind::Data(s), Type::Any, None);
+        let kind = Kind::LiteralEq {
+            data,
+            len,
+            width: width as u8,
+            bits: u64::from_le_bytes(bytes),
+        };
+        Some(self.push(kind, Type::Bool, None))
+    }
+
     fn binary(
         &mut self,
         code: Opcode,
@@ -308,11 +411,53 @@ impl Builder<'_, '_> {
     ) -> Option<ValueId> {
         use Opcode::*;
         let strict = matches!(code, IsIdentical | IsNotIdentical);
-        if self.graph.ty(x) == Type::Byte && self.graph.ty(y) == Type::StrPtr {
-            y = self.byte_literal(y)?;
+        if self.graph.ty(x) == Type::Byte
+            && let Some(byte) = self.byte_literal(y)
+        {
+            y = byte;
         }
-        if self.graph.ty(y) == Type::Byte && self.graph.ty(x) == Type::StrPtr {
-            x = self.byte_literal(x)?;
+        if self.graph.ty(y) == Type::Byte
+            && let Some(byte) = self.byte_literal(x)
+        {
+            x = byte;
+        }
+        let (tx, ty) = (self.graph.ty(x), self.graph.ty(y));
+        if strict && tx.is_string() && ty.is_string() && (tx, ty) != (Type::Byte, Type::Byte) {
+            // A literal still represented by a pointer here has length != 1.
+            if (tx == Type::Byte && matches!(self.graph.values[y.0].kind, Kind::Literal(_)))
+                || (ty == Type::Byte && matches!(self.graph.values[x.0].kind, Kind::Literal(_)))
+            {
+                return Some(self.constant(u64::from(code == IsNotIdentical), Type::Bool));
+            }
+            let eq = if let Some(eq) = self.literal_eq(x, y).or_else(|| self.literal_eq(y, x)) {
+                eq
+            } else {
+                let left = self.bytes(x)?;
+                let right = self.bytes(y)?;
+                self.push(Kind::StringEq(left, right), Type::Bool, None)
+            };
+            return if code == IsIdentical {
+                Some(eq)
+            } else {
+                self.unary(BoolNot, eq)
+            };
+        }
+        if !strict {
+            match (tx, ty) {
+                (Type::Bool, Type::Int)
+                    if matches!(code, IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual) =>
+                {
+                    y = self.unary(Bool, y)?
+                }
+                (Type::Int, Type::Bool)
+                    if matches!(code, IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual) =>
+                {
+                    x = self.unary(Bool, x)?
+                }
+                (Type::Float, Type::Int) => y = self.push(Kind::ToFloat(y), Type::Float, None),
+                (Type::Int, Type::Float) => x = self.push(Kind::ToFloat(x), Type::Float, None),
+                _ => {}
+            }
         }
         let ty = self.graph.ty(x);
         if ty != self.graph.ty(y) {
@@ -324,14 +469,63 @@ impl Builder<'_, '_> {
         let (out, guard) = match (code, ty) {
             (Add | Sub | Mul | Mod | Sl | Sr, Type::Int) => (ty, Some(state)),
             (Add | Sub | Mul, Type::Float) | (BwAnd | BwOr | BwXor, Type::Int) => (ty, None),
-            (IsSmaller | IsSmallerOrEqual, Type::Int)
+            (Div, Type::Float) => (ty, Some(state)),
+            (IsSmaller | IsSmallerOrEqual, Type::Int | Type::Float | Type::Bool)
             | (
                 IsIdentical | IsNotIdentical | IsEqual | IsNotEqual,
-                Type::Int | Type::Bool | Type::Byte,
+                Type::Int | Type::Bool | Type::Byte | Type::Float,
             ) => (Type::Bool, None),
             _ => return None,
         };
         Some(self.push(Kind::Binary(code, x, y), out, guard))
+    }
+
+    fn length(&mut self, s: ValueId) -> Option<ValueId> {
+        match self.graph.ty(s) {
+            Type::Byte => Some(self.constant(1, Type::Int)),
+            Type::StrPtr | Type::Slice => Some(self.push(Kind::Len(s), Type::Int, None)),
+            _ => None,
+        }
+    }
+
+    fn bytes(&mut self, s: ValueId) -> Option<Bytes> {
+        if self.graph.ty(s) == Type::Byte {
+            return Some(Bytes::Byte(s));
+        }
+        let len = self.length(s)?;
+        let data = self.push(Kind::Data(s), Type::Any, None);
+        Some(Bytes::View { data, len })
+    }
+
+    fn string_byte(&mut self, s: ValueId, index: ValueId, state: Snapshot) -> Option<ValueId> {
+        if self.graph.ty(index) != Type::Int {
+            return None;
+        }
+        let Bytes::View { data, len } = self.bytes(s)? else {
+            return None;
+        };
+        Some(self.push(Kind::Fetch { data, len, index }, Type::Byte, Some(state)))
+    }
+
+    fn increment(&mut self, op: &Op, state: Snapshot) -> Option<ValueId> {
+        use Opcode::*;
+        let old = self.operand(op.op1)?;
+        if self.graph.ty(old) != Type::Int {
+            return None;
+        }
+        let one = self.constant(1, Type::Int);
+        let code = if matches!(op.code, PreInc | PostInc) {
+            Add
+        } else {
+            Sub
+        };
+        let new = self.binary(code, old, one, state)?;
+        self.result(op.op1, new)?;
+        Some(if matches!(op.code, PostInc | PostDec) {
+            old
+        } else {
+            new
+        })
     }
 
     fn lower(&mut self, mut ip: usize, end: usize) -> Option<()> {
@@ -368,27 +562,50 @@ impl Builder<'_, '_> {
                     }
                     let taken = self.edge(op.jmp as usize)?;
                     if extended && let Operand::Tmp(t) = result {
-                        self.slots.remove(&t);
+                        self.slots.remove(&Slot::Local(t));
                     }
                     self.graph.blocks[block].branch =
                         Some((test, matches!(op.code, JmpNz | JmpNzEx), taken));
                     self.graph.blocks[block].next = Some(self.edge(ip + 1)?);
                     return Some(());
                 }
-                PreInc | PostInc | PreDec | PostDec => {
-                    let old = self.operand(op.op1)?;
-                    if self.graph.ty(old) != Type::Int {
+                PreInc | PostInc | PreDec | PostDec => self.increment(op, state)?,
+                AssignObj | AssignObjOp | PreIncObj | PostIncObj | PreDecObj | PostDecObj
+                    if op.op1.is_unused() && (op.code != AssignObj || op.ext == 0) =>
+                {
+                    let Some(&slot) =
+                        property_name(self.oa, op).and_then(|n| self.properties.get(n))
+                    else {
+                        self.graph.blocks[block].next = Some(Edge::Exit(state));
+                        return Some(());
+                    };
+                    let old = self.slots[&slot];
+                    let new = if matches!(op.code, AssignObj | AssignObjOp) {
+                        ip += 1;
+                        let data = self.oa.ops.get(ip)?;
+                        if ip >= end || data.code != OpData {
+                            return None;
+                        }
+                        let rhs = self.operand(data.op1)?;
+                        if op.code == AssignObj {
+                            rhs
+                        } else {
+                            self.binary(crate::vm::paths::opcode_from_ext(op.ext), old, rhs, state)?
+                        }
+                    } else {
+                        let one = self.constant(1, Type::Int);
+                        let code = if matches!(op.code, PreIncObj | PostIncObj) {
+                            Add
+                        } else {
+                            Sub
+                        };
+                        self.binary(code, old, one, state)?
+                    };
+                    if self.graph.ty(old) != self.graph.ty(new) {
                         return None;
                     }
-                    let one = self.constant(1, Type::Int);
-                    let code = if matches!(op.code, PreInc | PostInc) {
-                        Add
-                    } else {
-                        Sub
-                    };
-                    let new = self.binary(code, old, one, state)?;
-                    self.result(op.op1, new)?;
-                    if matches!(op.code, PostInc | PostDec) {
+                    self.slots.insert(slot, new);
+                    if matches!(op.code, PostIncObj | PostDecObj) {
                         old
                     } else {
                         new
@@ -407,7 +624,7 @@ impl Builder<'_, '_> {
                 }
                 QmAssign | CopyTmp => {
                     let x = if let (CopyTmp, Operand::Tmp(t)) = (op.code, op.op1) {
-                        *self.slots.get(&t)?
+                        *self.slots.get(&Slot::Local(t))?
                     } else {
                         self.operand(op.op1)?
                     };
@@ -417,8 +634,8 @@ impl Builder<'_, '_> {
                     let x = self.operand(op.op1)?;
                     self.unary(op.code, x)?
                 }
-                Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual | IsNotEqual
-                | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual => {
+                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual
+                | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual => {
                     let x = self.operand(op.op1)?;
                     let y = self.operand(op.op2)?;
                     self.binary(op.code, x, y, state)?
@@ -426,22 +643,19 @@ impl Builder<'_, '_> {
                 FetchObjR if op.op1.is_unused() && op.ext != 0 => self.property(ip)?,
                 Strlen => {
                     let x = self.operand(op.op1)?;
-                    if self.graph.ty(x) != Type::StrPtr {
-                        return None;
-                    }
-                    self.push(Kind::Len(x), Type::Int, None)
+                    self.length(x)?
                 }
                 FetchDimR => {
                     let index = self.operand(op.op2)?;
                     if self.graph.ty(index) != Type::Int {
                         return None;
                     }
-                    let (data, len, ty) = if let Operand::Cv(cv) = op.op1
+                    if let Operand::Cv(cv) = op.op1
                         && let Some(Zval::Arr(arr)) = self.vm.frames[self.fi].slots.get(cv as usize)
                     {
                         // Leave row binding, float arrays and other layouts to
                         // the specialized loop tier. Never trust a sample at run time.
-                        if self.slots.contains_key(&cv)
+                        if self.slots.contains_key(&Slot::Local(cv))
                             || arr.jit_packed_slice_ptr().is_none()
                             || !arr
                                 .query(&crate::array::Key::Int(0), |z| matches!(z, Zval::Long(_)))?
@@ -450,17 +664,11 @@ impl Builder<'_, '_> {
                         }
                         let data = self.entry_guard(Kind::PackedData(cv), Type::Any);
                         let len = self.push(Kind::PackedLen(data), Type::Int, None);
-                        (data, len, Type::Int)
+                        self.push(Kind::Fetch { data, len, index }, Type::Int, Some(state))
                     } else {
                         let s = self.operand(op.op1)?;
-                        if self.graph.ty(s) != Type::StrPtr {
-                            return None;
-                        }
-                        let len = self.push(Kind::Len(s), Type::Int, None);
-                        let data = self.push(Kind::Data(s), Type::Any, None);
-                        (data, len, Type::Byte)
-                    };
-                    self.push(Kind::Fetch { data, len, index }, ty, Some(state))
+                        self.string_byte(s, index, state)?
+                    }
                 }
                 InitFcallByName | InitNsFcallByName => {
                     let checkpoint = self.graph.blocks[block].body.len();
@@ -488,6 +696,37 @@ impl Builder<'_, '_> {
         Some(())
     }
 
+    // A positional send can carry a path even for a by-value builtin.
+    // Resolve its base before indexing, with no VM path left pending on exit.
+    fn path_argument(
+        &mut self,
+        start: usize,
+        end: usize,
+        state: &Snapshot,
+    ) -> Option<(usize, ValueId)> {
+        use Opcode::*;
+        let ops = &self.oa.ops[start..end];
+        let mut i = 1;
+        let mut value = match ops[0].ext {
+            path_base::VAR if ops.get(i)?.code == PathDim => self.operand(ops[0].op1)?,
+            path_base::THIS
+                if ops[0].op1.is_unused() && ops.get(i)?.code == PathObj && ops[i].jmp != 0 =>
+            {
+                i += 1;
+                self.property(start + 1)?
+            }
+            _ => return None,
+        };
+        if ops.get(i)?.code == PathDim {
+            let index = self.operand(ops[i].op2)?;
+            value = self.string_byte(value, index, state.clone())?;
+            i += 1;
+        }
+        let send = ops.get(i)?;
+        (send.code == SendVarEx && send.op1 == Operand::Path && send.op2.is_unused())
+            .then_some((start + i, value))
+    }
+
     fn call(&mut self, init: usize, end: usize, state: &Snapshot) -> Option<(usize, ValueId)> {
         use Opcode::*;
         let func = self.oa.cached_function(init)?;
@@ -504,22 +743,25 @@ impl Builder<'_, '_> {
             let op: &Op = &self.oa.ops[ip];
             match op.code {
                 DoFcall => break,
+                // Changes during argument evaluation are still private SSA
+                // values. Any miss replays INIT with its pre-increment state.
+                PreInc | PostInc | PreDec | PostDec => {
+                    let v = self.increment(op, state.clone())?;
+                    self.result(op.result, v)?;
+                }
+                Add | Sub | Mul | BwAnd | BwOr | BwXor => {
+                    let x = self.operand(op.op1)?;
+                    let y = self.operand(op.op2)?;
+                    let v = self.binary(op.code, x, y, state.clone())?;
+                    self.result(op.result, v)?;
+                }
                 SendVal | SendVar | SendVarEx if op.op2.is_unused() => {
                     args.push(self.operand(op.op1)?)
                 }
-                PathBegin if op.ext == path_base::THIS && op.op1.is_unused() && ip + 2 < end => {
-                    let prop = &self.oa.ops[ip + 1];
-                    let send = &self.oa.ops[ip + 2];
-                    if prop.code != PathObj
-                        || prop.jmp == 0
-                        || send.code != SendVarEx
-                        || send.op1 != Operand::Path
-                        || !send.op2.is_unused()
-                    {
-                        return None;
-                    }
-                    args.push(self.property(ip + 1)?);
-                    ip += 2;
+                PathBegin => {
+                    let (last, value) = self.path_argument(ip, end, state)?;
+                    args.push(value);
+                    ip = last;
                 }
                 FetchObjR if op.op1.is_unused() && op.ext != 0 => {
                     let v = self.property(ip)?;
@@ -536,17 +778,30 @@ impl Builder<'_, '_> {
         let [s, rest @ ..] = args.as_slice() else {
             return None;
         };
+        if builtin == FastBuiltin::Strlen && rest.is_empty() {
+            return Some((ip, self.length(*s)?));
+        }
+        if builtin == FastBuiltin::Ord && rest.is_empty() && self.graph.ty(*s).is_string() {
+            // PHP 8.5 diagnoses both empty and multi-byte arguments.
+            let guard = (self.graph.ty(*s) != Type::Byte).then(|| state.clone());
+            let bytes = self.bytes(*s)?;
+            return Some((ip, self.push(Kind::Ord(bytes), Type::Int, guard)));
+        }
         if self.graph.ty(*s) != Type::StrPtr {
             return None;
-        }
-        if builtin == FastBuiltin::Strlen && rest.is_empty() {
-            return Some((ip, self.push(Kind::Len(*s), Type::Int, None)));
         }
         let [pattern, numeric @ ..] = rest else {
             return None;
         };
         if numeric.iter().any(|&x| self.graph.ty(x) != Type::Int) {
             return None;
+        }
+        if builtin == FastBuiltin::Substr
+            && numeric.len() <= 1
+            && self.graph.ty(*pattern) == Type::Int
+        {
+            let kind = Kind::Slice(*s, *pattern, numeric.first().copied());
+            return Some((ip, self.push(kind, Type::Slice, None)));
         }
         let (search, pattern) = match builtin {
             FastBuiltin::Strpos
@@ -574,8 +829,31 @@ impl Builder<'_, '_> {
             }
             _ => return None,
         };
-        // The entire init/send/do span is effect-free. A helper miss replays
-        // INIT so the interpreter can construct the normal pending call.
+        if search == Search::Position
+            && ip + 1 < end
+            && let Operand::Tmp(t) = self.oa.ops[ip].result
+            && let cmp = &self.oa.ops[ip + 1]
+            && matches!(cmp.code, IsIdentical | IsNotIdentical)
+            && let (Operand::Tmp(tmp), Operand::Const(c)) | (Operand::Const(c), Operand::Tmp(tmp)) =
+                (cmp.op1, cmp.op2)
+            && tmp == t
+            && matches!(self.oa.literals.get(c as usize), Some(Zval::Bool(false)))
+        {
+            self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
+            let found = self.push(
+                Kind::Scan(Search::Found, *s, pattern, numeric.first().copied(), None),
+                Type::Bool,
+                Some(state.clone()),
+            );
+            let result = if cmp.code == IsIdentical {
+                self.unary(BoolNot, found)?
+            } else {
+                found
+            };
+            return Some((ip + 1, result));
+        }
+        // Replay INIT on a miss so the interpreter reconstructs the pending
+        // call and evaluates its arguments exactly once.
         let kind = Kind::Scan(
             search,
             *s,

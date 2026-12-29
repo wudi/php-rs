@@ -533,6 +533,19 @@ impl OpArrayJit {
         self.has_loops
     }
 
+    /// Look up a request-owned SSA entry without affecting hotness or compiling.
+    /// Callers must supply the active frame and observe the OSR sandbox and
+    /// timer restrictions. Never cache this pointer across request teardown.
+    pub(crate) fn ir_loop_entry(&self, header_ip: usize) -> Option<loop_jit::LoopEntryFn> {
+        self.loops
+            .borrow()
+            .iter()
+            .find_map(|slot| match slot.state {
+                LoopState::Ir(entry) if slot.header_ip as usize == header_ip => Some(entry),
+                _ => None,
+            })
+    }
+
     /// Stable pointer to the `frameless_entry` slot (`usize`) so compiled
     /// callers can load the callee's `FramelessEntryFn` dynamically at runtime.
     #[inline(always)]
@@ -2101,17 +2114,17 @@ impl OpArrayJit {
                         // Keep whole-method and frameless compilation eligible
                         // alongside SSA OSR loops so frequently called methods
                         // with short inner loops never fall back to run_ops.
-                        if ir_entry.is_some() {
-                            loops[slot_idx].state = LoopState::Ir(f);
-                            if self.method_unsupported.get() {
-                                self.has_compiled_loop.set(true);
-                                self.method_entry.set(0);
-                            }
+                        loops[slot_idx].state = if ir_entry.is_some() {
+                            LoopState::Ir(f)
                         } else {
-                            loops[slot_idx].state = LoopState::Compiled(f);
+                            LoopState::Compiled(f)
+                        };
+                        drop(loops);
+                        if ir_entry.is_none() || self.method_unsupported.get() {
                             self.has_compiled_loop.set(true);
                             self.method_entry.set(0);
                         }
+                        debug_assert_eq!(self.ir_loop_entry(ip).is_some(), ir_entry.is_some());
                         f
                     }
                     None => {

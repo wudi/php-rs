@@ -379,7 +379,7 @@ fn cse_propagates_copies_into_snapshots_and_discards_dead_values() {
         Type::Int,
         Some(Snapshot {
             ip: 8,
-            slots: vec![(1, copy)],
+            slots: vec![(Slot::Local(1), copy)],
         }),
     );
     g.blocks.push(Block {
@@ -387,18 +387,21 @@ fn cse_propagates_copies_into_snapshots_and_discards_dead_values() {
         body: vec![a, copy, redundant, dead, checked],
         next: Some(Edge::Exit(Snapshot {
             ip: 9,
-            slots: vec![(2, redundant)],
+            slots: vec![(Slot::Local(2), redundant)],
         })),
         ..Default::default()
     });
     opt::optimize(&mut g);
     assert_eq!(g.blocks[0].body, [a, checked]);
     assert_eq!(g.values[checked.0].kind, Kind::Binary(Opcode::Add, a, a));
-    assert_eq!(g.values[checked.0].exit.as_ref().unwrap().slots, [(1, a)]);
+    assert_eq!(
+        g.values[checked.0].exit.as_ref().unwrap().slots,
+        [(Slot::Local(1), a)]
+    );
     let Some(Edge::Exit(exit)) = &g.blocks[0].next else {
         panic!()
     };
-    assert_eq!(exit.slots, [(2, a)]);
+    assert_eq!(exit.slots, [(Slot::Local(2), a)]);
 }
 
 #[test]
@@ -467,4 +470,424 @@ fn packed_int_guard_checks_each_element_and_reloads_bounds() {
         &vm.frames[fi].slots[1..3],
         [Zval::Long(3), Zval::Long(9)]
     ));
+}
+
+#[test]
+fn folds_scalars_without_hiding_checked_failures_or_float_signs() {
+    use Opcode::*;
+    let mut g = Graph::default();
+    let x = g.value(Kind::Param, Type::Int, None);
+    let b = g.value(Kind::Param, Type::Bool, None);
+    let mut block = Block {
+        params: vec![x, b],
+        ..Default::default()
+    };
+    let mut push = |kind, ty, checked: bool| {
+        let id = g.value(kind, ty, checked.then(Snapshot::default));
+        block.body.push(id);
+        id
+    };
+    let zero = push(Kind::Const(0), Type::Int, false);
+    let one = push(Kind::Const(1), Type::Int, false);
+    let max = push(Kind::Const(i64::MAX as u64), Type::Int, false);
+    let sum = push(Kind::Binary(Add, x, zero), Type::Int, true);
+    let product = push(Kind::Binary(Mul, one, sum), Type::Int, true);
+    let two = push(Kind::Binary(Add, one, one), Type::Int, true);
+    let equal = push(Kind::Binary(IsIdentical, two, one), Type::Bool, false);
+    let yes = push(Kind::Unary(BoolNot, equal), Type::Bool, false);
+    let not = push(Kind::Unary(BoolNot, b), Type::Bool, false);
+    let twice = push(Kind::Unary(BoolNot, not), Type::Bool, false);
+    let overflow = push(Kind::Binary(Add, max, one), Type::Int, true);
+    let modulo = push(Kind::Binary(Mod, x, zero), Type::Int, true);
+    let f = push(Kind::Const((-0.0f64).to_bits()), Type::Float, false);
+    let pos = push(Kind::Const(0), Type::Float, false);
+    let float = push(Kind::Binary(Add, f, pos), Type::Float, false);
+    block.next = Some(Edge::Exit(Snapshot {
+        ip: 1,
+        slots: [product, twice, two, yes, float]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (Slot::Local(i as u32), v))
+            .collect(),
+    }));
+    g.blocks.push(block);
+    opt::optimize(&mut g);
+    let Some(Edge::Exit(exit)) = &g.blocks[0].next else {
+        panic!()
+    };
+    assert_eq!(exit.slots[0].1, x);
+    assert_eq!(exit.slots[1].1, b);
+    assert_eq!(g.values[two.0].kind, Kind::Const(2));
+    assert!(g.values[two.0].exit.is_none());
+    assert_eq!(g.values[yes.0].kind, Kind::Const(1));
+    assert_eq!(g.blocks[0].body, [overflow, modulo, float]);
+}
+
+#[test]
+fn entry_scalar_guard_dominates_scratch_guards_in_both_arms() {
+    let mut g = Graph::default();
+    for ty in [Type::Any, Type::Int, Type::Any, Type::Int] {
+        let guard = g.value(Kind::GuardTag(2, ty), Type::Any, Some(Snapshot::default()));
+        g.blocks.push(Block {
+            body: vec![guard],
+            ..Default::default()
+        });
+    }
+    opt::optimize(&mut g);
+    assert_eq!(g.entry.body.len(), 1);
+    assert_eq!(
+        g.values[g.entry.body[0].0].kind,
+        Kind::GuardTag(2, Type::Int)
+    );
+    assert!(g.blocks.iter().all(|b| b.body.is_empty()));
+}
+
+#[test]
+fn promoted_this_properties_commit_at_poll_overflow_and_break() {
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Cursor {
+            public int $index = 0;
+            public bool $odd = false;
+            public int $sum = 0;
+            public bool $enabled = true;
+            function walk($limit) {
+                while ($this->index < $limit) {
+                    ++$this->index;
+                    $this->odd = !$this->odd;
+                    if ($this->enabled) $this->sum += $this->index;
+                    if ($this->index === 31) break;
+                }
+            }
+        }
+        $c = new Cursor;
+        $c->walk(100);
+        echo $c->index, ',', (int)$c->odd, ',', $c->sum;
+    "#,
+        b"31,1,496",
+    );
+    let class = vm.classes[b"cursor".as_slice()].clone();
+    let func = class.methods[b"walk".as_slice()].clone();
+    let oa = func.op_array().unwrap().clone();
+    assert_ir(&oa);
+    let header = oa.jit().loops.borrow()[0].header_ip as usize;
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let obj = ZObj::new(
+        class.clone(),
+        vec![
+            Zval::Long(0),
+            Zval::Bool(false),
+            Zval::Long(0),
+            Zval::Bool(true),
+        ],
+        Extra::None,
+    );
+    let mut frame = Frame::new(func, Some(oa.clone()));
+    frame.scope = Some(class);
+    frame.this = Some(obj.clone());
+    frame.slots[0] = Zval::Long(100);
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let exit = enter(&mut vm, fi, &oa, entry, 3);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 0));
+    assert!(matches!(
+        &obj.props.borrow()[..],
+        [Zval::Long(3), Zval::Bool(true), Zval::Long(6), _]
+    ));
+    obj.props.borrow_mut()[2] = Zval::Long(i64::MAX);
+    let exit = enter(&mut vm, fi, &oa, entry, 5);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::AssignObjOp);
+    assert!(matches!(
+        &obj.props.borrow()[..],
+        [Zval::Long(4), Zval::Bool(false), Zval::Long(i64::MAX), _]
+    ));
+    let Operand::Tmp(t) = oa.ops[exit.next_ip + 1].op1 else {
+        panic!()
+    };
+    assert!(matches!(vm.frames[fi].slots[t as usize], Zval::Long(4)));
+    obj.props.borrow_mut()[1] = Zval::Undef;
+    let exit = enter(&mut vm, fi, &oa, entry, 8);
+    assert_eq!((exit.next_ip, exit.timeout_remaining), (header, 8));
+    assert!(matches!(
+        &obj.props.borrow()[..],
+        [Zval::Long(4), Zval::Undef, ..]
+    ));
+}
+
+#[test]
+fn substring_identity_and_ord_scan_binary_bytes() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function probe($s, $prefix) {
+            $i = $sum = 0;
+            while ($i < strlen($s)) {
+                if (substr($s, $i, 2) !== $prefix) break;
+                if ($s[$i] === 'long') break;
+                if ("\xFF" === $s[$i]) $sum += ord($s[$i]);
+                if ($s[$i] !== $s[0]) break;
+                $i += 2;
+            }
+            return "$i/$sum";
+        }
+        echo probe(str_repeat("\xFF\0", 40) . '!', "\xFF\0");
+    "#,
+        b"80/10200",
+    );
+    assert_ir(vm.find_function(b"probe").unwrap().op_array().unwrap());
+}
+
+#[test]
+fn search_arities_and_negative_span_limits() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function probe($s) {
+            $i = $n = 0;
+            while ($i < 30) {
+                $n += strpos($s, 'b');
+                $n += strpos($s, 'b', -2);
+                $n += strspn($s, 'a');
+                $n += strspn($s, 'ab', 1);
+                $n += strspn($s, 'ab', 1, -2);
+                $n += strcspn($s, 'b');
+                $n += strcspn($s, 'a', -2);
+                $n += strcspn($s, 'z', 1, 2);
+                ++$i;
+            }
+            return $n;
+        }
+        echo probe('aabb');
+    "#,
+        b"480",
+    );
+    assert_ir(vm.find_function(b"probe").unwrap().op_array().unwrap());
+}
+
+#[test]
+fn mixed_numeric_comparisons_division_and_zero_bailout() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($i,$x,$n,$d) { while ($x < $n) { ++$i; $x += $i / $d; } }",
+        vec![
+            Zval::Long(0),
+            Zval::Double(0.0),
+            Zval::Long(5),
+            Zval::Double(2.0),
+        ],
+    );
+    let entry = compile_loop(&vm, fi, &oa, header, end).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(exit.next_ip, end + 1);
+    assert!(matches!(
+        &vm.frames[fi].slots[..2],
+        [Zval::Long(4), Zval::Double(5.0)]
+    ));
+    vm.frames[fi].slots[1] = Zval::Double(f64::NAN);
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 5).timeout_remaining, 4);
+    // The backedge targets the first body instruction, before the test.
+    assert!(matches!(vm.frames[fi].slots[0], Zval::Long(5)));
+    vm.frames[fi].slots[1] = Zval::Double(0.0);
+    vm.frames[fi].slots[3] = Zval::Double(-0.0);
+    let exit = enter(&mut vm, fi, &oa, entry, 5);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::Div);
+    assert!(matches!(vm.frames[fi].slots[0], Zval::Long(6)));
+}
+
+#[test]
+fn ssa_osr_keeps_hot_framed_and_frameless_entries_available() {
+    use crate::jit::{
+        FramelessCallOutcome, LOOP_HOT_THRESHOLD, MethodRunOutcome, method_hot_threshold,
+    };
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        "function probe($i) { while ($i < 12) ++$i; return $i; }",
+        vec![Zval::Long(0)],
+    );
+    let jit = oa.jit();
+    let func = vm.frames[fi].func.clone();
+    vm.frames[fi].num_args = 1;
+    assert!(jit.ir_loop_entry(header).is_none());
+    for _ in 0..LOOP_HOT_THRESHOLD {
+        if jit.should_osr_at_backedge(header, true) {
+            break;
+        }
+    }
+    assert_eq!(
+        jit.try_osr(&mut vm, fi, &oa, header, &mut 100),
+        Some(end + 1)
+    );
+    let entry = jit.ir_loop_entry(header).unwrap();
+    assert!(jit.ir_loop_entry(header + 1).is_none());
+    assert!(!jit.has_compiled_loop.get());
+    for _ in 0..method_hot_threshold(&vm) {
+        vm.frames[fi].slots[0] = Zval::Long(10);
+        jit.try_method_jit(&mut vm, fi, &oa, 1, true, &mut 100);
+    }
+    assert!(jit.method_entry.get() != 0 && jit.frameless_entry.get() != 0);
+    assert!(std::ptr::fn_addr_eq(
+        entry,
+        jit.ir_loop_entry(header).unwrap()
+    ));
+    {
+        let _methods = jit.method_state.borrow_mut();
+        let _frameless = jit.frameless_state.borrow_mut();
+        let _loops = jit.loops.borrow_mut();
+        vm.frames[fi].slots[0] = Zval::Long(11);
+        assert!(jit.fast_method_entry(None).is_some());
+        assert!(matches!(
+            jit.try_method_jit(&mut vm, fi, &oa, 1, true, &mut 100),
+            Some(MethodRunOutcome::Returned(ret)) if matches!(ret.value, Zval::Long(12))
+        ));
+        assert!(matches!(
+            jit.try_call_frameless_args(&mut vm, &func, &oa, None, None, 0, [Zval::Long(11)]),
+            FramelessCallOutcome::Returned(Zval::Long(12))
+        ));
+    }
+    jit.clear();
+    assert!(jit.ir_loop_entry(header).is_none());
+}
+
+#[test]
+fn ord_diagnostic_replays_init_and_restores_live_substring() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let text = |s: &[u8]| Zval::Str(ZStr::new(s.to_vec()));
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $ch, $i) {
+            while ($i < 25) {
+                ++$i;
+                if (substr($s, -4, -1) === ord($ch)) break;
+            }
+        }
+        probe("abcde", "x", 0);
+        "#,
+        vec![text(b"abcde"), text(b""), Zval::Long(0)],
+    );
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    for (i, input) in [b"".as_slice(), b"ab"].into_iter().enumerate() {
+        vm.frames[fi].slots[1] = text(input);
+        let exit = enter(&mut vm, fi, &oa, entry, 10);
+        assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+        assert!(matches!(vm.frames[fi].slots[2], Zval::Long(n) if n == i as i64 + 1));
+        let Operand::Tmp(t) = oa.ops[exit.next_ip - 1].result else {
+            panic!()
+        };
+        assert!(matches!(&vm.frames[fi].slots[t as usize], Zval::Str(s) if s.as_bytes() == b"bcd"));
+        vm.frames[fi].slots[t as usize] = Zval::Undef;
+    }
+    vm.frames[fi].slots[1] = text(b"x");
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 30).next_ip, end + 1);
+}
+
+#[test]
+fn strict_search_false_stays_native_and_invalid_offset_replays_call() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $i, $n, $off) {
+            while ($i < 25) {
+                if (strpos($s, 'a', $off) !== false) ++$n;
+                if (false === strpos($s, 'missing')) ++$n;
+                ++$i;
+            }
+        }
+        probe('abc', 0, 0, 0);
+    "#,
+        vec![
+            Zval::Str(ZStr::new(b"abc".to_vec())),
+            Zval::Long(0),
+            Zval::Long(0),
+            Zval::Long(0),
+        ],
+    );
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 30);
+    assert_eq!(exit.next_ip, end + 1);
+    assert!(matches!(vm.frames[fi].slots[2], Zval::Long(50)));
+    vm.frames[fi].slots[1] = Zval::Long(0);
+    vm.frames[fi].slots[3] = Zval::Long(-4);
+    let exit = enter(&mut vm, fi, &oa, entry, 30);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+    assert!(matches!(vm.frames[fi].slots[2], Zval::Long(50)));
+}
+
+#[test]
+fn scanner_updates_offset_once_and_compares_partial_words() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, _) = fixture(
+        &mut vm,
+        r#"
+        function probe($s, $i, $sum, $limit) {
+            while ($i < $limit) {
+                if (substr($s, $i, 2) === 'ab') $sum += 2;
+                if (substr($s, $i, 4) === 'abab') $sum += 4;
+                if (substr($s, $i, 8) === 'abababab') $sum += 8;
+                if (substr($s, $i) === '') ++$sum;
+                $sum += ord($s[$i++]);
+            }
+        }
+        probe(str_repeat('ab', 20), 0, 0, 40);
+    "#,
+        vec![
+            Zval::Str(ZStr::new(b"abababab".to_vec())),
+            Zval::Long(0),
+            Zval::Long(0),
+            Zval::Long(9),
+        ],
+    );
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let exit = enter(&mut vm, fi, &oa, entry, 20);
+    assert_eq!(oa.ops[exit.next_ip].code, Opcode::InitFcallByName);
+    assert!(matches!(
+        &vm.frames[fi].slots[1..3],
+        [Zval::Long(8), Zval::Long(809)]
+    ));
+}
+
+#[test]
+fn property_byte_path_and_boolean_comparisons() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Reader {
+            public string $text;
+            public bool $enabled = true;
+            function read() {
+                $i = $sum = 0;
+                while ($i < strlen($this->text)) {
+                    $code = ord($this->text[$i]);
+                    if ($code == $this->enabled && $code !== true) $sum += $code;
+                    ++$i;
+                }
+                return $sum;
+            }
+        }
+        $r = new Reader;
+        $r->text = str_repeat("\0A", 50);
+        echo $r->read();
+    "#,
+        b"3250",
+    );
+    let func = &vm.classes[b"reader".as_slice()].methods[b"read".as_slice()];
+    assert_ir(func.op_array().unwrap());
 }

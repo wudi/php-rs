@@ -3,6 +3,63 @@
 //! before any bytecode effects. Checked arithmetic stays at its original IP.
 
 use super::graph::*;
+use crate::opcode::Opcode;
+
+// Only replace checked operations whose result is representable. In particular
+// an overflow may promote to double, and zero divisors must still throw.
+fn fold(op: Opcode, x: i64, y: i64) -> Option<i64> {
+    use Opcode::*;
+    Some(match op {
+        Add => x.checked_add(y)?,
+        Sub => x.checked_sub(y)?,
+        Mul => x.checked_mul(y)?,
+        Mod => x.checked_rem(y)?,
+        Sl => x.checked_shl(y.try_into().ok()?)?,
+        Sr => x.checked_shr(y.try_into().ok()?)?,
+        BwAnd => x & y,
+        BwOr => x | y,
+        BwXor => x ^ y,
+        IsIdentical | IsEqual => i64::from(x == y),
+        IsNotIdentical | IsNotEqual => i64::from(x != y),
+        IsSmaller => i64::from(x < y),
+        IsSmallerOrEqual => i64::from(x <= y),
+        _ => return None,
+    })
+}
+
+fn simplify(kind: Kind, values: &[Value]) -> Kind {
+    use Opcode::*;
+    let value = |x: ValueId| &values[x.0];
+    match kind {
+        Kind::Unary(op, x) => match (op, value(x).kind) {
+            (Bool, _) if value(x).ty == Type::Bool => Kind::Copy(x),
+            (BoolNot, Kind::Unary(BoolNot, b)) if value(b).ty == Type::Bool => Kind::Copy(b),
+            (BwNot, Kind::Const(n)) => Kind::Const(!n),
+            (Bool | BoolNot, Kind::Const(n)) => {
+                let zero = if value(x).ty == Type::Byte {
+                    u64::from(b'0')
+                } else {
+                    0
+                };
+                Kind::Const(u64::from((n == zero) == (op == BoolNot)))
+            }
+            _ => kind,
+        },
+        Kind::Binary(op, x, y) if value(x).ty != Type::Float => {
+            match (op, value(x).kind, value(y).kind) {
+                (_, Kind::Const(a), Kind::Const(b)) => {
+                    fold(op, a as i64, b as i64).map_or(kind, |n| Kind::Const(n as u64))
+                }
+                (Add | Sub | BwOr | BwXor, _, Kind::Const(0)) | (Mul, _, Kind::Const(1)) => {
+                    Kind::Copy(x)
+                }
+                (Add | BwOr | BwXor, Kind::Const(0), _) | (Mul, Kind::Const(1), _) => Kind::Copy(y),
+                _ => kind,
+            }
+        }
+        _ => kind,
+    }
+}
 
 fn rewrite_state(s: &mut Snapshot, aliases: &[ValueId]) {
     for (_, v) in &mut s.slots {
@@ -33,12 +90,35 @@ pub(super) fn optimize(g: &mut Graph) {
             if let Some(s) = &mut v.exit {
                 rewrite_state(s, &aliases);
             }
+            let kind = simplify(v.kind, &g.values);
+            let v = &mut g.values[id.0];
+            v.kind = kind;
+            if matches!(kind, Kind::Const(_)) {
+                v.exit = None;
+            }
             if let Kind::Copy(src) = v.kind {
                 aliases[id.0] = src;
                 continue;
             }
             let hoist = match v.kind {
-                Kind::Len(x) | Kind::Data(x) => invariant[x.0],
+                Kind::Len(x) | Kind::Data(x) | Kind::ToFloat(x) => invariant[x.0],
+                Kind::Slice(s, start, len) => {
+                    invariant[s.0] && invariant[start.0] && len.is_none_or(|x| invariant[x.0])
+                }
+                Kind::Scan(Search::Span { .. }, s, mask, off, len)
+                    if invariant[s.0]
+                        && invariant[mask.0]
+                        && off.is_none_or(|x| invariant[x.0])
+                        && len.is_none_or(|x| invariant[x.0]) =>
+                {
+                    // Inputs are exact strings and integers. Even a defensive
+                    // ABI miss here must restart before any loop effects.
+                    v.exit = Some(Snapshot {
+                        ip: g.poll.ip,
+                        slots: vec![],
+                    });
+                    true
+                }
                 Kind::LoadSlot(_)
                 | Kind::PackedData(_)
                 | Kind::PackedLen(_)
@@ -47,7 +127,7 @@ pub(super) fn optimize(g: &mut Graph) {
                 | Kind::Literal(_)
                 | Kind::Const(_)
                 | Kind::VerifyCall(..)
-                | Kind::Property(_)
+                | Kind::Property(..)
                 | Kind::Mask(_) => true,
                 _ => false,
             };
@@ -74,7 +154,18 @@ pub(super) fn optimize(g: &mut Graph) {
             rewrite_edge(edge, &aliases);
         }
     }
+    // All slot guards dominate every block. A precise scalar guard also
+    // proves the slot can be reused without running a destructor.
+    let scalars: std::collections::BTreeSet<_> = pre
+        .iter()
+        .filter_map(|id| match g.values[id.0].kind {
+            Kind::GuardTag(slot, Type::Int | Type::Bool | Type::Float) => Some(slot),
+            _ => None,
+        })
+        .collect();
+    pre.retain(|id| !matches!(g.values[id.0].kind, Kind::GuardTag(slot, Type::Any) if scalars.contains(&slot)));
     g.entry.body = pre;
+    rewrite_state(&mut g.poll, &aliases);
     // A side exit is an observable use. Keeping its snapshot live also
     // preserves temporaries consumed by the failing bytecode instruction.
     let mut live = vec![false; g.values.len()];

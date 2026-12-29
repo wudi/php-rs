@@ -38,12 +38,8 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut pos = 0;
     let mut scratch_words = 1;
     let mut note = |s: &Snapshot| {
-        scratch_words = scratch_words.max(
-            s.slots
-                .iter()
-                .filter(|(_, v)| matches!(g.ty(*v), Type::Byte | Type::StrPtr))
-                .count(),
-        );
+        scratch_words =
+            scratch_words.max(s.slots.iter().filter(|(_, v)| g.ty(*v).is_string()).count());
     };
     note(&g.poll);
     for block in std::iter::once(&g.entry).chain(&g.blocks) {
@@ -91,7 +87,11 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 area[id.0] = next;
                 next += 32;
             }
-            Kind::PackedData(_) => {
+            Kind::Slice(..) => {
+                area[id.0] = next;
+                next += std::mem::size_of::<super::emit::Slice>() as u32;
+            }
+            Kind::Property(_, 1..) | Kind::PackedData(_) => {
                 area[id.0] = next;
                 next += 8;
             }

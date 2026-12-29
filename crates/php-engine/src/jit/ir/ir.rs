@@ -15,22 +15,59 @@ pub(super) enum Type {
     Bool,
     /// Pointer to a borrowed string Zval (including buffered strings).
     StrPtr,
+    /// A borrowed substring descriptor in the native frame.
+    Slice,
     /// A one-byte PHP string, represented by its unsigned byte.
     Byte,
     /// Opaque address or a non-owning scratch slot guard.
     Any,
 }
 
+impl Type {
+    pub fn is_string(self) -> bool {
+        matches!(self, Self::StrPtr | Self::Byte | Self::Slice)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Slot {
+    Local(u32),
+    /// The preheader value whose spill area holds the guarded slot address.
+    Property(ValueId),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub ip: usize,
-    pub slots: Vec<(u32, ValueId)>,
+    pub slots: Vec<(Slot, ValueId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Search {
     Position,
-    Span { accept: bool },
+    /// A strict false test consumes the result without boxing int|false.
+    Found,
+    Span {
+        accept: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bytes {
+    Byte(ValueId),
+    View { data: ValueId, len: ValueId },
+}
+
+impl Bytes {
+    fn operands(&mut self, visit: &mut impl FnMut(&mut ValueId)) {
+        match self {
+            Self::Byte(x) => visit(x),
+            Self::View { data, len } => {
+                visit(data);
+                visit(len);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +79,17 @@ pub(super) enum Kind {
     LoadSlot(u32),
     LoadByte(u32),
     Literal(u32),
-    Property(usize),
+    Property(usize, u32),
+    ToFloat(ValueId),
+    Ord(Bytes),
+    Slice(ValueId, ValueId, Option<ValueId>),
+    StringEq(Bytes, Bytes),
+    LiteralEq {
+        data: ValueId,
+        len: ValueId,
+        width: u8,
+        bits: u64,
+    },
     VerifyCall(usize, usize),
     Len(ValueId),
     Data(ValueId),
@@ -63,13 +110,30 @@ impl Kind {
     pub fn operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
         match self {
             Self::Copy(x)
+            | Self::ToFloat(x)
             | Self::Len(x)
             | Self::PackedLen(x)
             | Self::Data(x)
             | Self::Unary(_, x) => visit(x),
+            Self::Slice(s, start, len) => {
+                visit(s);
+                visit(start);
+                if let Some(len) = len {
+                    visit(len);
+                }
+            }
+            Self::Ord(x) => x.operands(&mut visit),
+            Self::StringEq(x, y) => {
+                x.operands(&mut visit);
+                y.operands(&mut visit);
+            }
             Self::Binary(_, x, y) => {
                 visit(x);
                 visit(y);
+            }
+            Self::LiteralEq { data, len, .. } => {
+                visit(data);
+                visit(len);
             }
             Self::Fetch { data, len, index } => {
                 visit(data);
@@ -90,7 +154,7 @@ impl Kind {
             | Self::PackedData(_)
             | Self::LoadByte(_)
             | Self::Literal(_)
-            | Self::Property(_)
+            | Self::Property(..)
             | Self::VerifyCall(..)
             | Self::Mask(_) => {}
         }
@@ -103,7 +167,9 @@ impl Kind {
                 | Self::PackedData(_)
                 | Self::LoadByte(_)
                 | Self::VerifyCall(..)
-                | Self::Property(_)
+                | Self::Property(..)
+                | Self::Slice(..)
+                | Self::StringEq(Bytes::View { .. }, Bytes::View { .. })
                 | Self::Data(_)
         )
     }

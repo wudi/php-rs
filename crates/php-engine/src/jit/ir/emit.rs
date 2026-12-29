@@ -16,6 +16,61 @@ extern "C" fn string_data(s: &Zval) -> *const u8 {
     s.as_bytes().as_ptr()
 }
 
+// A substring borrows its owner for the activation. Only an exit with a
+// live temporary needs to allocate the PHP string.
+#[repr(C)]
+pub(super) struct Slice {
+    data: *const u8,
+    len: usize,
+    source: *const Zval,
+    start: i64,
+}
+
+extern "C" fn substring(src: &Zval, start: i64, length: i64, out: *mut Slice) -> *mut Slice {
+    let Zval::Str(s) = src else { unreachable!() };
+    let n = s.len() as i64;
+    let start = if start < 0 {
+        (n + start).max(0)
+    } else {
+        start.min(n)
+    };
+    let end = if length < 0 {
+        (n + length).max(start)
+    } else {
+        start.saturating_add(length).min(n)
+    };
+    let bytes = &s.as_bytes()[start as usize..end as usize];
+    // SAFETY: the allocator reserved one aligned descriptor for this definition.
+    unsafe {
+        out.write(Slice {
+            data: bytes.as_ptr(),
+            len: bytes.len(),
+            source: src,
+            start,
+        })
+    };
+    out
+}
+
+extern "C" fn restore_slice(dst: &mut Zval, view: &Slice) {
+    // SAFETY: the source is a borrowed literal, invariant CV or declared string.
+    let Zval::Str(s) = (unsafe { &*view.source }) else {
+        unreachable!()
+    };
+    *dst = crate::builtins::string::substr_value(s, view.start, Some(view.len as i64));
+}
+
+extern "C" fn equal_bytes(x: *const u8, y: *const u8, len: usize) -> u64 {
+    // SAFETY: both views have been checked for equal lengths and remain live.
+    let (x, y) = unsafe {
+        (
+            std::slice::from_raw_parts(x, len),
+            std::slice::from_raw_parts(y, len),
+        )
+    };
+    u64::from(x == y)
+}
+
 extern "C" fn restore_string(dst: &mut Zval, src: &Zval) {
     *dst = src.clone();
 }
@@ -185,7 +240,9 @@ impl<'a> Emitter<'a> {
             let Kind::Binary(op, x, y) = self.g.values[test.0].kind else {
                 return None;
             };
-            (uses == 1).then_some((comparison(op)?, loc[x.0], loc[y.0]))
+            (uses == 1)
+                .then_some((op, x, y))
+                .filter(|_| comparison(op).is_some())
         });
         for &id in &b.body[..b.body.len() - usize::from(fused.is_some())] {
             self.instruction(id);
@@ -202,8 +259,8 @@ impl<'a> Emitter<'a> {
             };
             let label = direct.unwrap_or_else(|| self.a.label());
             let branch_true = *sense == direct.is_some();
-            if let Some((cond, x, y)) = fused {
-                compare(&mut self.a, x, y);
+            if let Some((op, x, y)) = fused {
+                let cond = compare(&mut self.a, op, self.g.ty(x), loc[x.0], loc[y.0]);
                 self.a
                     .b_cond(if branch_true { cond } else { cond.invert() }, label);
             } else {
@@ -261,13 +318,17 @@ impl<'a> Emitter<'a> {
                 a.call_abs(CALL_TMP, abi::jit_verify_fn_cache as *const () as usize);
                 a.cbz(RET0, self.miss);
             }
-            Kind::Property(ip) => {
+            Kind::Property(ip, mask) => {
                 a.ldr(ARG0, SP, VM);
                 a.ldr(ARG1, SP, FI);
                 a.ldr(ARG2, SP, OA);
                 a.mov_imm64(ARG3, ip as u64);
+                a.mov_imm64(ARG4, u64::from(mask));
                 a.call_abs(CALL_TMP, super::build::resolve as *const () as usize);
                 a.cbz(RET0, self.miss);
+                if mask != 0 {
+                    a.str(RET0, SP, self.plan.area[id.0]);
+                }
                 a.mov(C, RET0);
                 a.ldrb(A, C, 0);
                 guard(a, v.ty, self.miss);
@@ -276,14 +337,105 @@ impl<'a> Emitter<'a> {
             }
             Kind::Len(s) => {
                 read(a, A, loc[s.0]);
-                a.ldr(A, A, 8);
-                a.ldr_w(A, A, std::mem::offset_of!(PhpStringHeader, len) as u32);
+                if self.g.ty(s) == Type::Slice {
+                    a.ldr(A, A, std::mem::offset_of!(Slice, len) as u32);
+                } else {
+                    a.ldr(A, A, 8);
+                    a.ldr_w(A, A, std::mem::offset_of!(PhpStringHeader, len) as u32);
+                }
                 write(a, dst, A);
             }
             Kind::Data(s) => {
+                if self.g.ty(s) == Type::Slice {
+                    read(a, A, loc[s.0]);
+                    a.ldr(A, A, std::mem::offset_of!(Slice, data) as u32);
+                    write(a, dst, A);
+                } else {
+                    read(a, ARG0, loc[s.0]);
+                    a.call_abs(CALL_TMP, string_data as *const () as usize);
+                    write(a, dst, RET0);
+                }
+            }
+            Kind::Ord(Bytes::Byte(x)) => copy(a, dst, loc[x.0]),
+            Kind::Ord(Bytes::View { data, len }) => {
+                let n = input(a, loc[len.0], A);
+                a.cmp_imm(n, 1);
+                a.b_cond(Cond::Ne, slow.unwrap());
+                let ptr = input(a, loc[data.0], A);
+                a.ldrb(A, ptr, 0);
+                write(a, dst, A);
+            }
+            Kind::Slice(s, start, length) => {
                 read(a, ARG0, loc[s.0]);
-                a.call_abs(CALL_TMP, string_data as *const () as usize);
+                read(a, ARG1, loc[start.0]);
+                read(
+                    a,
+                    ARG2,
+                    length.map_or(Loc::Imm(i64::MAX as u64), |v| loc[v.0]),
+                );
+                a.add_imm(ARG3, SP, self.plan.area[id.0] as u16);
+                a.call_abs(CALL_TMP, substring as *const () as usize);
                 write(a, dst, RET0);
+            }
+            Kind::LiteralEq {
+                data,
+                len,
+                width,
+                bits,
+            } => {
+                let done = a.label();
+                let n = input(a, loc[len.0], B);
+                a.mov_imm64(A, 0);
+                a.cmp_imm(n, u16::from(width));
+                a.b_cond(Cond::Ne, done);
+                let ptr = input(a, loc[data.0], B);
+                match width {
+                    1 => a.ldrb(A, ptr, 0),
+                    2 => a.ldrh(A, ptr, 0),
+                    4 => a.ldr_w(A, ptr, 0),
+                    8 => a.ldr(A, ptr, 0),
+                    _ => unreachable!(),
+                }
+                a.mov_imm64(B, bits);
+                a.cmp(A, B);
+                a.cset(A, Cond::Eq);
+                a.bind(done);
+                write(a, dst, A);
+            }
+            Kind::StringEq(x, y) => {
+                let unequal = a.label();
+                let done = a.label();
+                match (x, y) {
+                    (Bytes::View { data, len }, Bytes::Byte(byte))
+                    | (Bytes::Byte(byte), Bytes::View { data, len }) => {
+                        let n = input(a, loc[len.0], A);
+                        a.cmp_imm(n, 1);
+                        a.b_cond(Cond::Ne, unequal);
+                        let ptr = input(a, loc[data.0], A);
+                        a.ldrb(A, ptr, 0);
+                        let r = input(a, loc[byte.0], B);
+                        a.cmp(A, r);
+                        a.cset(A, Cond::Eq);
+                    }
+                    (Bytes::View { data: x, len: nx }, Bytes::View { data: y, len: ny }) => {
+                        read(a, ARG2, loc[nx.0]);
+                        let n = input(a, loc[ny.0], A);
+                        a.cmp(ARG2, n);
+                        a.b_cond(Cond::Ne, unequal);
+                        read(a, ARG0, loc[x.0]);
+                        read(a, ARG1, loc[y.0]);
+                        a.call_abs(CALL_TMP, equal_bytes as *const () as usize);
+                        if A != RET0 {
+                            a.mov(A, RET0);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                a.b(done);
+                a.bind(unequal);
+                a.mov_imm64(A, 0);
+                a.bind(done);
+                write(a, dst, A);
             }
             Kind::Mask(words) => {
                 let off = self.plan.area[id.0];
@@ -347,14 +499,28 @@ impl<'a> Emitter<'a> {
                 }
                 write(a, dst, A);
             }
+            Kind::ToFloat(x) => {
+                let r = input(a, loc[x.0], A);
+                a.scvtf_d_x(FSCR0, r);
+                copy(a, dst, Loc::Fpr(FSCR0));
+            }
             Kind::Binary(op, x, y) => {
-                if v.ty == Type::Float {
+                if v.ty == Type::Bool {
+                    let cond = compare(a, op, self.g.ty(x), loc[x.0], loc[y.0]);
+                    a.cset(A, cond);
+                    write(a, dst, A);
+                } else if v.ty == Type::Float {
                     copy(a, Loc::Fpr(FSCR0), loc[x.0]);
                     copy(a, Loc::Fpr(FSCR1), loc[y.0]);
                     match op {
                         Opcode::Add => a.fadd_d(FSCR0, FSCR0, FSCR1),
                         Opcode::Sub => a.fsub_d(FSCR0, FSCR0, FSCR1),
                         Opcode::Mul => a.fmul_d(FSCR0, FSCR0, FSCR1),
+                        Opcode::Div => {
+                            a.fcmp_zero_test(FSCR1, A);
+                            a.b_cond(Cond::Eq, slow.unwrap());
+                            a.fdiv_d(FSCR0, FSCR0, FSCR1);
+                        }
                         _ => unreachable!(),
                     }
                     copy(a, dst, Loc::Fpr(FSCR0));
@@ -369,14 +535,19 @@ impl<'a> Emitter<'a> {
                 read(a, ARG1, loc[pattern.0]);
                 numeric_arg(a, ARG2, OFFSET, offset.map(|x| loc[x.0]));
                 match search {
-                    Search::Position => {
+                    Search::Position | Search::Found => {
                         a.add_imm(ARG3, SP, OUTPUT as u16);
                         a.call_abs(CALL_TMP, abi::jit_strpos as *const () as usize);
                         a.cbz(RET0, slow.unwrap());
-                        // Specialize the integer arm. A false result replays
-                        // the pure call with its original arguments intact.
                         a.ldrb(A, SP, OUTPUT);
                         a.cmp_w_imm(A, u16::from(abi.tag_long));
+                        if search == Search::Found {
+                            a.cset(A, Cond::Eq);
+                            write(a, dst, A);
+                            return;
+                        }
+                        // A consumer expecting a position must replay false
+                        // with the original arguments intact.
                         a.b_cond(Cond::Ne, slow.unwrap());
                     }
                     Search::Span { accept } => {
@@ -400,6 +571,20 @@ impl<'a> Emitter<'a> {
         for &(slot, id) in &s.slots {
             let ty = self.g.ty(id);
             read(a, A, self.plan.loc[id.0]);
+            let slot = match slot {
+                Slot::Local(slot) => slot,
+                Slot::Property(initial) => {
+                    // The preheader verified the exact tag. Commit only
+                    // the payload before calling any string helpers.
+                    a.ldr(C, SP, self.plan.area[initial.0]);
+                    match ty {
+                        Type::Int => a.str(A, C, 8),
+                        Type::Bool => a.strb(A, C, abi.bool_byte_offset),
+                        _ => unreachable!(),
+                    }
+                    continue;
+                }
+            };
             match ty {
                 Type::Int | Type::Float => {
                     a.mov_imm64(
@@ -419,7 +604,7 @@ impl<'a> Emitter<'a> {
                     a.stp(B, D, C, 0);
                     a.strb(A, C, abi.bool_byte_offset);
                 }
-                Type::Byte | Type::StrPtr => {
+                Type::Byte | Type::StrPtr | Type::Slice => {
                     let off = self.plan.scratch + strings.len() as u32 * 8;
                     a.str(A, SP, off);
                     strings.push((slot, ty, off));
@@ -431,10 +616,10 @@ impl<'a> Emitter<'a> {
         for (slot, ty, off) in strings {
             a.slot_addr(ARG0, LOOP_SLOTS, slot);
             a.ldr(ARG1, SP, off);
-            let helper = if ty == Type::Byte {
-                restore_byte as *const ()
-            } else {
-                restore_string as *const ()
+            let helper = match ty {
+                Type::Byte => restore_byte as *const (),
+                Type::Slice => restore_slice as *const (),
+                _ => restore_string as *const (),
             };
             a.call_abs(CALL_TMP, helper as usize);
         }
@@ -459,7 +644,7 @@ fn guard(a: &mut Assembler, ty: Type, miss: Label) {
             a.test_bit_zero(B, A, miss);
             return;
         }
-        Type::Byte => unreachable!(),
+        Type::Byte | Type::Slice => unreachable!(),
     };
     a.cmp_w_imm(A, u16::from(tag));
     a.b_cond(Cond::Ne, miss);
@@ -506,7 +691,12 @@ fn comparison(op: Opcode) -> Option<Cond> {
     })
 }
 
-fn compare(a: &mut Assembler, x: Loc, y: Loc) {
+fn compare(a: &mut Assembler, op: Opcode, ty: Type, x: Loc, y: Loc) -> Cond {
+    if ty == Type::Float {
+        copy(a, Loc::Fpr(FSCR0), x);
+        copy(a, Loc::Fpr(FSCR1), y);
+        return a.fcmp_cond(op, FSCR0, FSCR1, A, B).unwrap();
+    }
     let lhs = input(a, x, A);
     if let Loc::Imm(n) = y
         && n < 4096
@@ -516,17 +706,12 @@ fn compare(a: &mut Assembler, x: Loc, y: Loc) {
         let rhs = input(a, y, B);
         a.cmp(lhs, rhs);
     }
+    comparison(op).unwrap()
 }
 
 fn binary(a: &mut Assembler, op: Opcode, x: Loc, y: Loc, dst: Loc, slow: Option<Label>) {
     use Opcode::*;
     let out = if let Loc::Gpr(r) = dst { r } else { A };
-    if let Some(cond) = comparison(op) {
-        compare(a, x, y);
-        a.cset(out, cond);
-        write(a, dst, out);
-        return;
-    }
     let lhs = input(a, x, A);
     let imm = match y {
         Loc::Imm(n) if n < 4096 => Some(n as u16),

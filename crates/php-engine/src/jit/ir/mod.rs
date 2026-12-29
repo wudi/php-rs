@@ -1,6 +1,6 @@
-//! Speculative OSR for scalar control flow and read-only string operations.
-//! Inputs are borrowed for one native activation. No instruction can call PHP,
-//! mutate an owner or publish a reference. Such operations end the region.
+//! Speculative OSR for scalar control flow, byte strings and declared properties.
+//! Owners are borrowed for one native activation. Scalar writes stay in SSA
+//! until exit. Calls into PHP and operations that can move an owner end the region.
 
 mod build;
 mod emit;
