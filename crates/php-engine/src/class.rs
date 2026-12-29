@@ -267,6 +267,11 @@ impl DefaultKind {
                     Some(CExpr::Lit(
                         Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
                     )) => Self::Scalar,
+                    // Interned declaration views may still have a counted
+                    // byte owner. The scalar copier retains that handle.
+                    Some(CExpr::Lit(Zval::Str(s))) if s.counted().is_none() || s.is_interned() => {
+                        Self::Scalar
+                    }
                     _ => return Self::General,
                 }
             } else if property.ty.is_none() && !property.is_virtual() {

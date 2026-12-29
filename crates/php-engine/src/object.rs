@@ -351,13 +351,15 @@ impl ObjectProps {
                 }
                 DefaultKind::Scalar => {
                     // Read the current table, including after cache resets.
-                    // Keep owner handling off the scalar loop's hot path.
+                    // clone_slot copies immortal strings directly and retains
+                    // counted strings, including interned declaration views.
                     return Self::map_slice(&ce.defaults.borrow(), |value| match value {
                         Zval::Undef
                         | Zval::Null
                         | Zval::Bool(_)
                         | Zval::Long(_)
-                        | Zval::Double(_) => clone_slot(value),
+                        | Zval::Double(_)
+                        | Zval::Str(_) => clone_slot(value),
                         _ => copy_other_property::<false>(value),
                     });
                 }
@@ -836,10 +838,10 @@ impl Store {
                 return head;
             }
         }
-        // A growing object graph can append straight into the warmed
-        // store. Reserve handle zero and process spills on the slow path.
+        // The vector already sends growth to a cold path. Only spills
+        // and the initial reservation of handle zero need special handling.
         let handle = self.objects.len();
-        if self.free.is_empty() && handle != 0 && handle < self.objects.capacity() {
+        if self.free.is_empty() && handle != 0 {
             self.objects.push_retained(owner);
             return handle as u32;
         }
@@ -853,7 +855,7 @@ impl Store {
         self.free_head = [self.free.pop().unwrap_or(0), self.free.pop().unwrap_or(0)];
     }
 
-    // Keep spill lookup and table growth off the inline reuse path.
+    // Keep spill lookup and initial setup off the inline reuse path.
     #[inline(never)]
     fn insert_uncached_handle(&mut self, owner: Option<KernelWeak<ZObject>>) -> u32 {
         while let Some(handle) = self.free.pop() {
@@ -1207,17 +1209,10 @@ impl Drop for ZObject {
                 }
                 self.release_final_slots(Some(state))
             } else {
-                // reset_store marks surviving objects FREE_CALLED. Do not
-                // apply handle-based cleanup to a newer request's occupant.
-                if check_handle
-                    && let Ok(store) = state.handles.try_borrow()
-                    && !store.owns_handle(self)
-                {
+                let Some(defer) = self.release_special_properties(state, check_handle) else {
                     return;
-                }
-                // Even a slotless closure can queue a destructor through
-                // its captures. Keep the handle reserved across all drops.
-                state.queued_during(|| self.release_properties(Some(state)))
+                };
+                defer
             };
             if let Ok(mut store) = state.handles.try_borrow_mut() {
                 store.release_handle(self, defer);
@@ -1242,6 +1237,25 @@ impl ObjectProps {
 }
 
 impl ZObject {
+    #[cold]
+    fn release_special_properties(
+        &mut self,
+        state: &ObjectState,
+        check_handle: bool,
+    ) -> Option<bool> {
+        // reset_store marks surviving objects FREE_CALLED. Do not apply
+        // handle-based cleanup to a newer request's occupant.
+        if check_handle
+            && let Ok(store) = state.handles.try_borrow()
+            && !store.owns_handle(self)
+        {
+            return None;
+        }
+        // Even a slotless closure can queue a destructor through its
+        // captures. Keep the handle reserved across all drops.
+        Some(state.queued_during(|| self.release_properties(Some(state))))
+    }
+
     #[inline(never)]
     fn release_properties(&mut self, state: Option<&ObjectState>) {
         let flags = self.flags.get();
@@ -1918,7 +1932,8 @@ mod tests {
         assert_eq!(
             vm.run_direct(
                 "class Fields { public int $missing; public $empty; public int $number = 3;
-                public bool $enabled = true; public float $ratio = 1.5; } new Fields;"
+                public bool $enabled = true; public float $ratio = 1.5;
+                public string $prefix = ''; public string $text = 'abc'; } new Fields;"
             ),
             0
         );
@@ -1937,13 +1952,20 @@ mod tests {
                 Zval::Null,
                 Zval::Long(3),
                 Zval::Bool(true),
-                Zval::Double(1.5)
-            ]
+                Zval::Double(1.5),
+                Zval::Str(prefix),
+                Zval::Str(text)
+            ] if prefix.is_empty() && text.as_bytes() == b"abc"
         ));
+        let text = ZStr::from_slice(b"replacement");
+        ce.defaults.borrow_mut()[5] = Zval::Str(ZStr::interned_empty());
+        ce.defaults.borrow_mut()[6] = Zval::Str(text.clone());
         let reference = ZRef::new(Zval::Long(9));
         ce.defaults.borrow_mut()[1] = Zval::Ref(reference.clone());
         let changed = ObjectProps::from_defaults(&ce);
         assert!(matches!(changed[1], Zval::Ref(_)));
+        assert!(matches!(&changed[5], Zval::Str(s) if s.counted().is_none()));
+        assert_eq!(text.rc_count(), 3);
         assert!(reference.0.allocation.may_share_source());
         assert_eq!(reference.refcount(), 3);
     }

@@ -37,25 +37,33 @@ pub struct GcStats {
 
 #[derive(Clone, Copy)]
 struct FastGcNode {
-    rc: isize,
+    // Every incoming property is a strong owner. For a white node these
+    // are all its owners apart from the collector's single trial hold.
+    incoming: usize,
     color: Color,
     // The grey walk appends adjacency lists in dense index order.
     edge_end: u32,
 }
 
 impl FastGcNode {
-    fn new(rc: isize) -> Self {
+    fn new(incoming: usize) -> Self {
         Self {
-            rc,
+            incoming,
             color: Color::White,
             edge_end: 0,
         }
     }
 
     #[inline]
-    fn children<'a>(nodes: &[Self], edges: &'a [u32], k: usize) -> &'a [u32] {
+    fn edge_range(nodes: &[Self], k: usize) -> std::ops::Range<u32> {
         let start = if k == 0 { 0 } else { nodes[k - 1].edge_end };
-        &edges[start as usize..nodes[k].edge_end as usize]
+        start..nodes[k].edge_end
+    }
+
+    #[inline]
+    fn children<'a>(nodes: &[Self], edges: &'a [u32], k: usize) -> &'a [u32] {
+        let range = Self::edge_range(nodes, k);
+        &edges[range.start as usize..range.end as usize]
     }
 }
 
@@ -75,7 +83,7 @@ pub(crate) struct GcScratch {
     fast_starts: Vec<u32>,
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
-    fast_rel_stack: Vec<u64>,
+    fast_rel_stack: Vec<(u32, std::ops::Range<u32>)>,
 }
 
 enum PlainPass {
@@ -2098,14 +2106,18 @@ impl Vm<'_> {
         // its allocations outside the request heap accounting, including root
         // discovery before the graph is built.
         let _gc_pause = crate::mem::pause();
-        let mut graph = Graph::default();
+        let mut graph;
         let (root_count, nodes) = match self.try_gc_run_plain_objects(&carry, scratch) {
             PlainPass::Collected(count, scanned) => return (count, scanned, None),
             PlainPass::Skipped => {
+                graph = Graph::default();
                 let count = scratch.gather_roots(&mut graph, &carry);
                 (count, std::mem::take(&mut scratch.mixed_nodes))
             }
-            PlainPass::Mixed(count) => (count, scratch.transfer_object_roots(&mut graph, count)),
+            PlainPass::Mixed(count) => {
+                graph = Graph::default();
+                (count, scratch.transfer_object_roots(&mut graph, count))
+            }
         };
         let roots = &mut scratch.roots;
         let refs = &mut scratch.refs;
@@ -2515,8 +2527,8 @@ impl Vm<'_> {
                     && rc.gc_mark.get() == u32::MAX
                 {
                     rc.gc_mark.set(objs.len() as u32);
-                    // Discount the root hold acquired by upgrade.
-                    nodes.push(FastGcNode::new(KernelRc::strong_count(&rc) as isize - 1));
+                    rc.gc_idx.set(0);
+                    nodes.push(FastGcNode::new(0));
                     objs.push(Some(rc));
                 }
             }
@@ -2534,8 +2546,6 @@ impl Vm<'_> {
         // The dense holds are also the grey work queue. Move the current
         // hold out while appending children so growth needs no extra clone
         // or staging vector. Restore it even on a mixed-graph exit.
-        let mut any_dtor = false;
-        let mut any_weak_or_lazy = false;
         let mut k = 0;
         while k < objs.len() {
             let obj = objs[k].take().unwrap();
@@ -2543,9 +2553,6 @@ impl Vm<'_> {
                 objs[k] = Some(obj);
                 return PlainPass::Mixed(root_count);
             }
-            let flags = obj.flags.get();
-            any_weak_or_lazy |= flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0;
-            any_dtor |= obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0;
             let mut mixed = false;
             for value in obj.props.borrow().iter() {
                 match value {
@@ -2554,13 +2561,12 @@ impl Vm<'_> {
                         if key == u32::MAX {
                             key = objs.len() as u32;
                             child.gc_mark.set(key);
-                            // Read the count before acquiring the trial hold.
-                            nodes
-                                .push(FastGcNode::new(KernelRc::strong_count(child.rc()) as isize));
+                            nodes.push(FastGcNode::new(1));
                             objs.push(Some(child.rc().clone()));
+                        } else {
+                            // Count repeated and self edges independently.
+                            nodes[key as usize].incoming += 1;
                         }
-                        // Every slot owns an edge, including repeated and self edges.
-                        nodes[key as usize].rc -= 1;
                         edges.push(key);
                     }
                     Zval::Arr(array) if array.is_immutable() => {}
@@ -2579,11 +2585,10 @@ impl Vm<'_> {
             k += 1;
         }
 
-        // As in scan_snapshot, the only live nodes are external owners
-        // and their descendants. Release ordering reads fresh counts, so
-        // there is no need to restore the trial counts or walk dead edges.
-        for (key, node) in nodes.iter_mut().enumerate() {
-            if node.rc > 0 {
+        // The graph is stable until dismantling. Discount one trial hold
+        // for each node, then propagate liveness from the external owners.
+        for (key, (node, obj)) in nodes.iter_mut().zip(objs.iter()).enumerate() {
+            if KernelRc::strong_count(obj.as_ref().unwrap()) > node.incoming + 1 {
                 node.color = Color::Black;
                 stack.push(key as u32);
             }
@@ -2598,21 +2603,22 @@ impl Vm<'_> {
             }
         }
 
-        // The mixed pass runs destructors in compacted white-root order.
-        let has_dtor = any_dtor
-            && nodes.iter().enumerate().any(|(k, node)| {
-                node.color == Color::White && needs_dtor(objs[k].as_ref().unwrap())
-            });
-        if has_dtor {
-            return PlainPass::Mixed(root_count);
-        }
-
         // Use the same compaction order as the mixed pass.
         let starts = &mut scratch.fast_starts;
         starts.clear();
         starts.extend(
             compact_roots(0..root_count, |&k| nodes[k].color == Color::White).map(|k| k as u32),
         );
+
+        // Every node was reached from a root. With no white roots there
+        // is nothing to free and gc_status must not accrue free time.
+        if starts.is_empty() {
+            for obj in objs.drain(..).flatten() {
+                obj.gc_mark.set(u32::MAX);
+            }
+            STATS.with(|s| s.borrow_mut().runs += 1);
+            return PlainPass::Collected(0, root_count);
+        }
 
         // collect_white.
         let garbage = &mut scratch.fast_garbage;
@@ -2623,7 +2629,12 @@ impl Vm<'_> {
             }
             let mut next = Some(start);
             while let Some(ku) = next {
-                nodes[ku as usize].rc = 0;
+                // Only a white destructor requires the mixed pass. No
+                // object flags or properties have been changed yet.
+                if needs_dtor(objs[ku as usize].as_ref().unwrap()) {
+                    stack.clear();
+                    return PlainPass::Mixed(root_count);
+                }
                 garbage.push(ku);
                 let children = FastGcNode::children(nodes, edges, ku as usize);
                 next = next_white(children, stack, |child| {
@@ -2633,60 +2644,38 @@ impl Vm<'_> {
             }
         }
 
-        // Committed to fast collection! Clear `gc_idx` and `gc_mark` in a single pass.
-        for (idx, o) in objs.iter().enumerate() {
-            if let Some(o) = o {
-                if idx < root_count {
-                    o.gc_idx.set(0);
-                }
-                o.gc_mark.set(u32::MAX);
-            }
-        }
-
-        set_flag(GC_FLAG_COLLECTING, true);
         STATS.with(|s| s.borrow_mut().runs += 1);
         let count = garbage.len();
-
-        // object_release_order (encoded u64: bit 63 = Finish, bit 62 = Edge, low 32 = k).
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
         release_order.clear();
         debug_assert!(rel_stack.is_empty());
-        const REL_FINISH: u64 = 1 << 63;
-        const REL_EDGE: u64 = 1 << 62;
-        if count > 1 {
+        if count == 1 {
+            release_order.push(garbage[0]);
+        } else {
+            // As in snapshot_release_order, descend in slot order only
+            // when the last incoming edge is released. Save one cursor
+            // per active parent instead of pushing each edge in reverse.
             release_order.reserve(count);
             for &root in starts.iter().chain(garbage.iter()) {
                 if nodes[root as usize].color != Color::Dead {
                     continue;
                 }
-                rel_stack.push(root as u64);
-                while let Some(action) = rel_stack.pop() {
-                    if action & REL_FINISH != 0 {
-                        release_order.push(action as u32);
+                nodes[root as usize].color = Color::Done;
+                rel_stack.push((root, FastGcNode::edge_range(nodes, root as usize)));
+                while let Some((parent, children)) = rel_stack.last_mut() {
+                    let Some(edge) = children.next() else {
+                        release_order.push(*parent);
+                        rel_stack.pop();
                         continue;
-                    }
-                    let edge = action & REL_EDGE != 0;
-                    let ku = action as u32;
-                    let k = ku as usize;
-                    if nodes[k].color != Color::Dead {
-                        continue;
-                    }
-                    if edge {
-                        if nodes[k].rc == 0 {
-                            nodes[k].rc =
-                                KernelRc::strong_count(objs[k].as_ref().unwrap()) as isize - 1;
-                        }
-                        nodes[k].rc -= 1;
-                        if nodes[k].rc > 0 {
-                            continue;
-                        }
-                    }
-                    nodes[k].color = Color::Done;
-                    rel_stack.push(REL_FINISH | (ku as u64));
-                    for &cku in FastGcNode::children(nodes, edges, k).iter().rev() {
-                        if nodes[cku as usize].color == Color::Dead {
-                            rel_stack.push(REL_EDGE | (cku as u64));
+                    };
+                    let child = edges[edge as usize];
+                    let node = &mut nodes[child as usize];
+                    if node.color == Color::Dead {
+                        node.incoming -= 1;
+                        if node.incoming == 0 {
+                            node.color = Color::Done;
+                            rel_stack.push((child, FastGcNode::edge_range(nodes, child as usize)));
                         }
                     }
                 }
@@ -2694,20 +2683,27 @@ impl Vm<'_> {
                     break;
                 }
             }
-        } else if count == 1 {
-            release_order.push(garbage[0]);
         }
 
-        // Dismantle garbage properties and batch-release handles.
-        // As in the mixed pass, only surviving children can become roots.
+        debug_assert_eq!(release_order.len(), count);
+
+        // Clear every mark before any drop can reenter the VM. Only dead
+        // members need finalization flags or can prevent batch release.
         let free_start = hrtime();
         crate::object::set_no_dtors(true);
-        for &ku in garbage.iter() {
-            let o = objs[ku as usize].as_ref().unwrap();
-            o.flags
-                .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+        let mut any_weak_or_lazy = false;
+        for (obj, node) in objs.iter().zip(nodes.iter()) {
+            let obj = obj.as_ref().unwrap();
+            obj.gc_mark.set(u32::MAX);
+            if node.color != Color::Black {
+                let flags = obj.flags.get();
+                any_weak_or_lazy |= flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0;
+                obj.flags
+                    .set(flags | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+            }
         }
-        set_flag(GC_FLAG_COLLECTING, false);
+        // The walk above cannot release owners. From this point on,
+        // surviving children must be allowed to become roots again.
         for &ku in garbage.iter() {
             let o = objs[ku as usize].as_ref().unwrap();
             let props = std::mem::take(&mut *o.props.borrow_mut());
@@ -2717,7 +2713,6 @@ impl Vm<'_> {
         // Check whether all garbage objects can release their STORE handles
         // in one batched borrow in exact `release_order`.
         let can_batch = !any_weak_or_lazy
-            && !release_order.is_empty()
             && release_order.iter().all(|&ku| {
                 let rc = objs[ku as usize].as_ref().unwrap();
                 KernelRc::strong_count(rc) == 1 && rc.gc_idx.get() == 0
