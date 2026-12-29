@@ -734,6 +734,7 @@ fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 /// Shared by the ordinary handler and the positional call fast path.
+#[inline]
 pub(crate) fn substr_value(st: &ZStr, start: i64, length: Option<i64>) -> Zval {
     let len = st.len() as i64;
     if start > len {
@@ -972,42 +973,13 @@ fn str_ends_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(s(args, 0).ends_with(&s(args, 1)))
 }
 
-// Clear each high bit before the additions so a byte cannot carry into
-// its neighbor. The two threshold bits select just the source case, and
-// the original high bits exclude non-ASCII bytes.
-fn ascii_case<const LOWER: bool>(input: ZStr) -> ZStr {
-    let low = if LOWER { b'A' } else { b'a' };
-    let high = low + 25;
-    let mask = u64::from_ne_bytes([0x80; 8]);
-    let (words, tail) = input.as_chunks::<8>();
-    let start = if let Some(i) = words.iter().position(|&bytes| {
-        let word = u64::from_ne_bytes(bytes);
-        let ascii = word & !mask;
-        let ge = ascii + u64::from_ne_bytes([0x80 - low; 8]);
-        let gt = ascii + u64::from_ne_bytes([0x7f - high; 8]);
-        (ge & !gt & !word & mask) != 0
-    }) {
-        i * 8
-    } else if tail.iter().any(|b| (low..=high).contains(b)) {
-        words.len() * 8
-    } else {
-        return input;
-    };
-    let mut out = ZStr::from_slice(&input);
-    let suffix = &mut out.unique_bytes_mut()[start..];
-    if LOWER {
-        suffix.make_ascii_lowercase();
-    } else {
-        suffix.make_ascii_uppercase();
-    }
-    out
-}
-
 fn strtolower(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(ascii_case::<true>(s(args, 0)))
+    let input = s(args, 0);
+    Zval::Str(input.changed_ascii_case::<true>().unwrap_or(input))
 }
 fn strtoupper(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    Zval::Str(ascii_case::<false>(s(args, 0)))
+    let input = s(args, 0);
+    Zval::Str(input.changed_ascii_case::<false>().unwrap_or(input))
 }
 fn ucfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = ByteBuffer::from_slice(&s(args, 0));
@@ -1154,6 +1126,10 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     }
     if search.is_empty() || search.len() > subject.len() {
         return Some(Zval::Str(subject.clone()));
+    }
+    // The single-byte translation needs neither expansion checks nor a count.
+    if let ([from], [to]) = (search.as_bytes(), replace.as_bytes()) {
+        return Some(translate_single_byte(subject, *from, *to));
     }
     // Only a possible match needs expansion arithmetic or a substring finder.
     let Some(candidate) = replacement_candidate(subject, search) else {
@@ -6073,6 +6049,10 @@ mod hot_string_tests {
         let _request = crate::RequestGuard::begin();
         for (text, search, replacement) in [
             ("abc", "x", "long"),
+            ("abc", "x", "y"),
+            ("abc", "a", "a"),
+            ("abc", "c", "d"),
+            ("a\0b\0", "\0", "x"),
             ("ababa", "ac", "long"),
             ("aabacaba", "aba", "ababa"),
             ("prefix<&<", "<", "&lt;"),

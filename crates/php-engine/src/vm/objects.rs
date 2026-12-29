@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::paths::{FetchMode, Keep, Loc};
 use super::{Frame, Vm};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, ClassId, PropInfo, PropInfoRef, cflags};
+use crate::class::{ClassEntry, ClassId, DeclaredCastKeys, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
 use crate::opcode::{Op, Opcode, Operand, PropertyWrite};
@@ -4367,24 +4367,49 @@ pub(crate) enum MethodLookup {
 /// Both cast paths have ruled out a custom property order and dynamic
 /// properties. Preserve the declared capacity even for uninitialized slots.
 pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArray {
-    let keys = ce.declared_cast_keys.get_or_init(|| {
-        ce.slots
+    ce.declared_cast_keys
+        .get_or_init(|| DeclaredCastKeys::new(&ce.slots))
+        .to_array(props)
+}
+
+impl DeclaredCastKeys {
+    fn new(slots: &[PropInfoRef]) -> Self {
+        let key = |info: &PropInfoRef| {
+            let name = mangle_prop_name(info);
+            // Public names are normally hashed at declaration, others on mangling.
+            let _ = name.array_hash();
+            name
+        };
+        if slots
             .iter()
-            .map(|info| (info.slot, mangle_prop_name(info)))
-            .collect()
-    });
-    ZArray::from_unique_str_keys(
-        keys.len(),
-        keys.iter().filter_map(|(slot, key)| {
-            // Even a full-width table can contain unset or uninitialized slots.
-            let value = match &props[*slot as usize] {
-                Zval::Undef => return None,
-                value @ Zval::Ref(_) => Vm::separate_clone_prop(value),
-                value => crate::kernel::vec::clone_slot(value),
-            };
-            Some((key.clone(), value))
-        }),
-    )
+            .enumerate()
+            .all(|(i, info)| info.slot as usize == i)
+        {
+            Self::Dense(slots.iter().map(key).collect())
+        } else {
+            Self::Indexed(slots.iter().map(|info| (info.slot, key(info))).collect())
+        }
+    }
+
+    #[inline]
+    fn to_array(&self, props: &[Zval]) -> ZArray {
+        // The separated slot copy handles scalars, strings and arrays inline.
+        // Its out-of-line owner path unwraps only sole property references.
+        let entry = |(key, value): (&ZStr, &Zval)| {
+            (!value.is_undef()).then(|| (key.clone(), Vm::separate_clone_prop(value)))
+        };
+        match self {
+            Self::Dense(keys) => {
+                let values = &props[..keys.len()];
+                ZArray::from_unique_str_keys(keys.len(), keys.iter().zip(values).filter_map(entry))
+            }
+            Self::Indexed(keys) => ZArray::from_unique_str_keys(
+                keys.len(),
+                keys.iter()
+                    .filter_map(|(slot, key)| entry((key, &props[*slot as usize]))),
+            ),
+        }
+    }
 }
 
 /// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).
@@ -4490,10 +4515,40 @@ mod tests {
         );
         assert_eq!(status, 0);
         let ce = &vm.classes[b"record".as_slice()];
-        let keys = ce.declared_cast_keys.get().unwrap();
+        let DeclaredCastKeys::Dense(keys) = ce.declared_cast_keys.get().unwrap() else {
+            panic!("expected contiguous instance slots");
+        };
         assert_eq!(keys.len(), ce.slots.len());
-        assert_eq!(keys[0].1.as_bytes(), b"\0BaseRecord\0key");
-        assert_eq!(keys[1].1.as_bytes(), b"\0*\0count");
-        assert_eq!(keys[4].1.as_bytes(), b"\0Record\0key");
+        assert!(keys.iter().all(|key| key.cached_array_hash() != 0));
+        assert_eq!(keys[0].as_bytes(), b"\0BaseRecord\0key");
+        assert_eq!(keys[1].as_bytes(), b"\0*\0count");
+        assert_eq!(keys[2].as_bytes(), b"visible");
+        assert_eq!(keys[4].as_bytes(), b"\0Record\0key");
+    }
+
+    #[test]
+    fn indexed_cast_uses_declared_offsets_and_skips_uninitialized_slots() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct("class Sample { public $a; public $b; public int $c; public $d; }"),
+            0
+        );
+        let slots = &vm.classes[b"sample".as_slice()].slots;
+        let keys = DeclaredCastKeys::new(&[slots[3].clone(), slots[0].clone(), slots[2].clone()]);
+        assert!(matches!(keys, DeclaredCastKeys::Indexed(_)));
+        let shared = ZRef::new(Zval::Long(42));
+        let props = [
+            Zval::Ref(ZRef::new(Zval::Long(1))),
+            Zval::Long(2),
+            Zval::Undef,
+            Zval::Ref(shared.clone()),
+        ];
+        let result = keys.to_array(&props);
+        assert_eq!(result.len(), 2);
+        assert!(matches!(&*result.get_str(b"a").unwrap(), Zval::Long(1)));
+        assert!(matches!(&*result.get_str(b"d").unwrap(), Zval::Ref(_)));
+        assert_eq!(shared.refcount(), 3);
+        assert!(result.get_str(b"b").is_none() && result.get_str(b"c").is_none());
     }
 }

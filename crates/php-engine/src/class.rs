@@ -242,7 +242,12 @@ pub struct ClassEntry {
     interface_slots: [u8; INTERFACE_BUCKETS],
     pub(crate) default_kind: DefaultKind,
     /// Instance slots in declaration order, including shadowed private names.
-    pub(crate) declared_cast_keys: OnceCell<Box<[(u32, ZStr)]>>,
+    pub(crate) declared_cast_keys: OnceCell<DeclaredCastKeys>,
+}
+
+pub(crate) enum DeclaredCastKeys {
+    Dense(Box<[ZStr]>),
+    Indexed(Box<[(u32, ZStr)]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

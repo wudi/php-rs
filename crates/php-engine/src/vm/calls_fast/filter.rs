@@ -83,7 +83,7 @@ impl<'a> Comparison<'a> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn accepts(&self, v: &Zval) -> Option<bool> {
         if !slot_is_safe_overwrite(v) || v.is_undef() {
             return None;
@@ -157,7 +157,7 @@ impl<'a> FieldTest<'a> {
         Some((Self { key, comparison }, cmp.result))
     }
 
-    #[inline]
+    #[inline(always)]
     fn test(&self, row: &ZArray, then: Option<(bool, &Comparison<'_>)>) -> Option<bool> {
         let check = |v: &Zval| {
             let first = self.comparison.accepts(v)?;
@@ -218,6 +218,7 @@ impl<'a> RowPredicate<'a> {
         })
     }
 
+    #[inline(always)]
     fn test(&self, value: &Zval) -> Option<bool> {
         let Zval::Arr(row) = value else { return None };
         let Some((skip, second)) = &self.short_circuit else {
@@ -305,6 +306,7 @@ enum ValueTest<'a> {
 }
 
 impl ValueTest<'_> {
+    #[inline(always)]
     fn scalar(&self, value: &Zval) -> Option<bool> {
         match self {
             Self::Compare(cmp) => cmp.accepts(value),
@@ -318,7 +320,7 @@ impl ValueTest<'_> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn bytes(&self, bytes: &[u8]) -> Option<bool> {
         match self {
             Self::Member(array, expected) => {
@@ -417,7 +419,7 @@ impl<'a> ValuePredicate<'a> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn test(&self, value: &Zval, typed: bool) -> Option<bool> {
         let Zval::Str(s) = value else {
             if typed || !matches!(self.expr, ValueExpr::Argument) || !slot_is_safe_overwrite(value)
@@ -582,12 +584,7 @@ impl Vm<'_> {
             return 0;
         };
         let typed = func.params[0].ty.is_some();
-        let pos = self.run_filter_prefix(input, out, |value| {
-            let keep = plan.test(value, typed)?;
-            #[cfg(test)]
-            FAST_VALUES.set(FAST_VALUES.get() + 1);
-            Some(keep)
-        });
+        let pos = self.run_filter_prefix(input, out, |value| plan.test(value, typed));
         if pos != 0 {
             for (ip, f) in cold {
                 oa.set_cached_function(ip, f);
@@ -617,7 +614,64 @@ impl Vm<'_> {
         let Some(plan) = RowPredicate::parse(oa, body, output, call.func.ret_type.is_some()) else {
             return 0;
         };
-        self.run_filter_prefix(input, out, |value| plan.test(value))
+        if plan.short_circuit.is_some() {
+            return self.run_filter_prefix(input, out, |value| plan.test(value));
+        }
+
+        let comparison = plan.first.comparison;
+        let name = match plan.first.key {
+            FieldKey::Index(i) => {
+                return self.run_filter_prefix(input, out, |value| {
+                    let Zval::Arr(row) = value else { return None };
+                    row.query_int(i, |v| comparison.accepts(v))?
+                });
+            }
+            FieldKey::Name(name) => name,
+        };
+        // Each row probes its own table, but all probes share the literal's hash.
+        let _ = name.array_hash();
+        // Keep the common comparisons constant inside the loop. The remaining
+        // cases share one instantiation of the named-field traversal.
+        match comparison {
+            Comparison::Truthy => {
+                self.filter_named_prefix(input, out, name, |v| Comparison::Truthy.accepts(v))
+            }
+            Comparison::IdenticalInt(n, eq) => self.filter_named_prefix(input, out, name, |v| {
+                Comparison::IdenticalInt(n, eq).accepts(v)
+            }),
+            Comparison::IdenticalStr(s, eq) => self.filter_named_prefix(input, out, name, |v| {
+                Comparison::IdenticalStr(s, eq).accepts(v)
+            }),
+            Comparison::IdenticalBool(b, eq) => self.filter_named_prefix(input, out, name, |v| {
+                Comparison::IdenticalBool(b, eq).accepts(v)
+            }),
+            Comparison::OrderedInt {
+                bound,
+                reversed,
+                inclusive,
+            } => self.filter_named_prefix(input, out, name, |v| {
+                Comparison::OrderedInt {
+                    bound,
+                    reversed,
+                    inclusive,
+                }
+                .accepts(v)
+            }),
+            other => self.filter_named_prefix(input, out, name, |v| other.accepts(v)),
+        }
+    }
+
+    fn filter_named_prefix(
+        &self,
+        input: &ZArray,
+        out: &mut ZArray,
+        name: &ZStr,
+        test: impl Fn(&Zval) -> Option<bool>,
+    ) -> usize {
+        self.run_filter_prefix(input, out, |value| {
+            let Zval::Arr(row) = value else { return None };
+            row.query_zstr(name, &test)?
+        })
     }
 
     /// Return the first unprocessed physical bucket, including holes.
@@ -627,11 +681,19 @@ impl Vm<'_> {
         out: &mut ZArray,
         test: impl Fn(&Zval) -> Option<bool>,
     ) -> usize {
+        // The pure prefix cannot change frames or enter a handler. Interrupts
+        // and allocation failures can still arrive between any two rows.
+        if !self.direct_call_context() {
+            return 0;
+        }
         let Some(processed) = input.filter_prefix(out, |value| {
-            if !self.can_enter_direct_call() || crate::mem::overflow_pending() {
+            if !self.direct_call_events_clear() || crate::mem::overflow_pending() {
                 return None;
             }
-            test(value)
+            let keep = test(value)?;
+            #[cfg(test)]
+            FAST_VALUES.set(FAST_VALUES.get() + 1);
+            Some(keep)
         }) else {
             return input.used();
         };
@@ -810,7 +872,7 @@ mod tests {
             echo implode('', array_keys(array_filter($rows, fn($r) => $r['x'])));
             "#,
             "14/35/13/1234",
-            0,
+            21,
         );
         assert_eq!(Comparison::Truthy.accepts(&Zval::Double(f64::NAN)), None);
         let bound = Comparison::OrderedFloat {
@@ -821,6 +883,72 @@ mod tests {
         assert_eq!(bound.accepts(&Zval::Double(2.5)), Some(true));
         assert_eq!(bound.accepts(&Zval::Double(f64::NAN)), Some(false));
         assert_eq!(bound.accepts(&Zval::Long(3)), None);
+    }
+
+    #[test]
+    fn single_field_comparisons_keep_strict_types_and_order() {
+        check_filter(
+            r#"<?php
+            $rows = [['k'=>null], ['k'=>false], ['k'=>0], ['k'=>'0'], ['k'=>1.5], ['k'=>true]];
+            foreach ([
+                fn($r) => $r['k'],
+                fn($r) => $r['k'] === 0,
+                fn($r) => '0' !== $r['k'],
+                fn($r) => $r['k'] === false,
+                fn($r) => 1.5 === $r['k'],
+                fn($r) => $r['k'] !== null,
+            ] as $f) echo implode('', array_keys(array_filter($rows, $f))), '/';
+            echo implode('', array_keys(array_filter([['k'=>1], ['k'=>2], ['k'=>3]], fn($r) => 2 <= $r['k']))), '/';
+            echo implode('', array_keys(array_filter([['k'=>1.5], ['k'=>2.5]], fn($r) => $r['k'] < 2.5))), '/';
+            echo implode('', array_keys(array_filter([[1], [0], [1]], fn($r) => $r[0] === 1)));
+            "#,
+            "45/2/01245/1/4/12345/12/0/02",
+            44,
+        );
+    }
+
+    #[test]
+    fn row_short_circuit_skips_missing_fields_and_resumes_on_references_and_non_arrays() {
+        check_filter(
+            r#"<?php
+            $n = 1;
+            $rows = [['k'=>false], ['k'=>true, 0=>1], ['k'=>true, 0=>&$n], ['k'=>true, 0=>2]];
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['k'] && $r[0] === 1))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['k'] === false || $r[0] === 2))), '/';
+            echo implode('', array_keys(array_filter([['k'=>1], ['k'=>&$n], ['k'=>2]], fn($r) => $r['k'] === 1))), '/';
+            try { array_filter([['k'=>1], 1], fn(array $r) => $r['k'] === 1); }
+            catch (TypeError $e) { echo 'type'; }
+            "#,
+            "12/03/01/type",
+            // Both short-circuit predicates stop at the third row's reference.
+            2 + 2 + 1 + 1,
+        );
+        let test = RowPredicate {
+            first: FieldTest {
+                key: FieldKey::Index(0),
+                comparison: Comparison::IdenticalNull(false),
+            },
+            short_circuit: None,
+            same_field: false,
+        };
+        assert_eq!(test.test(&Zval::Long(1)), None);
+        let mut row = ZArray::new();
+        row.push(Zval::Ref(crate::zval::ZRef::new(Zval::Long(1))));
+        assert_eq!(test.test(&Zval::arr(row)), None);
+    }
+
+    #[test]
+    fn named_filter_resumes_at_the_first_missing_field_after_holes() {
+        check_filter(
+            r#"<?php
+            $rows = [['k'=>1], [], [0, 'k'=>2], [], ['k'=>1]];
+            unset($rows[1]);
+            set_error_handler(function () { echo 'missing/'; });
+            echo implode(',', array_keys(array_filter($rows, fn($r) => $r['k'] === 1)));
+            "#,
+            "missing/0,4",
+            2,
+        );
     }
 
     #[test]

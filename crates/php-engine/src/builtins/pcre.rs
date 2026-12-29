@@ -503,9 +503,11 @@ struct RecentPattern {
 }
 
 struct MatchState {
-    short_matches: Box<[MatchSet]>,
+    // Fixed extents let a set index derived from the high key bits address
+    // both tables without loading and checking two dynamic lengths.
+    short_matches: Box<[MatchSet; MATCH_SETS]>,
     next_way: [u8; MATCH_SETS],
-    subjects: Box<[[u8; CACHED_PREFIX]]>,
+    subjects: Box<[[u8; CACHED_PREFIX]; SHORT_MATCH_SLOTS]>,
     mctx: *mut pcre2_match_context_8,
     // Search keys follow the live INI settings even when a cached result
     // lets us defer configuring the native context.
@@ -542,6 +544,16 @@ thread_local! {
     };
 }
 
+// Initialize the tables on the heap without a full-sized stack temporary.
+fn match_table<T, const N: usize>(init: impl FnMut() -> T) -> Box<[T; N]> {
+    let _metadata = crate::mem::pause();
+    std::iter::repeat_with(init)
+        .take(N)
+        .collect::<Box<[_]>>()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
 fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
     G.with(|g| {
         let mut g = g.borrow_mut();
@@ -561,16 +573,8 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 },
                 matches: MatchState {
                     next_way: [0; MATCH_SETS],
-                    short_matches: {
-                        let _metadata = crate::mem::pause();
-                        std::iter::repeat_with(Default::default)
-                            .take(MATCH_SETS)
-                            .collect()
-                    },
-                    subjects: {
-                        let _metadata = crate::mem::pause();
-                        vec![[0; CACHED_PREFIX]; SHORT_MATCH_SLOTS].into_boxed_slice()
-                    },
+                    short_matches: match_table(MatchSet::default),
+                    subjects: match_table(|| [0; CACHED_PREFIX]),
                     mctx,
                     seen_rev: 0,
                     limits_rev: 0,

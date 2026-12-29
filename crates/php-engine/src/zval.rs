@@ -273,23 +273,61 @@ impl ZStr {
         let end = self.iter().position(|&c| c == 0).unwrap_or(self.len());
         String::from_utf8_lossy(&self[..end]).into_owned()
     }
+    #[inline]
     pub(crate) fn ascii_uppercase(&self) -> ZStr {
-        if self.iter().any(u8::is_ascii_lowercase) {
-            let mut result = Self::from_slice(self);
-            result.0.make_ascii_uppercase_mut();
-            result
-        } else {
-            self.clone()
-        }
+        self.changed_ascii_case::<false>()
+            .unwrap_or_else(|| self.clone())
     }
+    #[inline]
     pub fn to_ascii_lowercase(&self) -> ZStr {
-        if self.iter().any(|c| c.is_ascii_uppercase()) {
-            let mut result = Self::from_slice(self);
-            result.make_ascii_lowercase_mut();
-            result
-        } else {
-            self.clone()
+        self.changed_ascii_case::<true>()
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// Borrowed and owned callers can each reuse their input on a miss.
+    pub(crate) fn changed_ascii_case<const LOWER: bool>(&self) -> Option<Self> {
+        let bytes = self.as_bytes();
+        match bytes {
+            [] => return None,
+            [byte] => {
+                let mapped = if LOWER {
+                    byte.to_ascii_lowercase()
+                } else {
+                    byte.to_ascii_uppercase()
+                };
+                // A changed byte is a counted string, observable via debug_zval_dump.
+                return (mapped != *byte).then(|| Self::from_slice(&[mapped]));
+            }
+            _ => {}
         }
+
+        // Clear high bits before adding so bytes cannot carry into neighbors.
+        // The two thresholds select the source case, excluding non-ASCII bytes.
+        let low = if LOWER { b'A' } else { b'a' };
+        let high = low + 25;
+        let mask = u64::from_le_bytes([0x80; 8]);
+        let (words, tail) = bytes.as_chunks::<8>();
+        let first = words.iter().enumerate().find_map(|(i, &bytes)| {
+            let word = u64::from_le_bytes(bytes);
+            let ascii = word & !mask;
+            let ge = ascii + u64::from_le_bytes([0x80 - low; 8]);
+            let gt = ascii + u64::from_le_bytes([0x7f - high; 8]);
+            let hits = ge & !gt & !word & mask;
+            (hits != 0).then(|| i * 8 + hits.trailing_zeros() as usize / 8)
+        });
+        let start = first.or_else(|| {
+            tail.iter()
+                .position(|b| (low..=high).contains(b))
+                .map(|i| words.len() * 8 + i)
+        })?;
+        let mut result = Self::from_slice(bytes);
+        let suffix = &mut result.unique_bytes_mut()[start..];
+        if LOWER {
+            suffix.make_ascii_lowercase();
+        } else {
+            suffix.make_ascii_uppercase();
+        }
+        Some(result)
     }
 }
 
@@ -807,6 +845,50 @@ mod string_storage_tests {
         assert!(!source.is_interned());
         assert!(ZStr::from_slice_fast(b"\xff").is_interned());
         assert!(!ZStr::from_slice_fast(b"\xff").is_valid_utf8());
+    }
+
+    #[test]
+    fn ascii_case_preserves_unchanged_owners_and_counts_changed_bytes() {
+        let _request = crate::RequestGuard::begin();
+        for bytes in [
+            b"".as_slice(),
+            b"a",
+            b"A",
+            b"\xff",
+            b"ALL UPPER",
+            "Été-Δ".as_bytes(),
+        ] {
+            for input in [ZStr::from_slice(bytes), ZStr::from_slice_fast(bytes)] {
+                for (result, expected) in [
+                    (input.ascii_uppercase(), bytes.to_ascii_uppercase()),
+                    (input.to_ascii_lowercase(), bytes.to_ascii_lowercase()),
+                ] {
+                    assert_eq!(result.as_bytes(), expected);
+                    assert_eq!(ZStr::ptr_eq(&input, &result), bytes == expected);
+                    if bytes != expected {
+                        assert!(!result.is_interned());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_case_finds_changes_at_block_and_tail_boundaries() {
+        for prefix in 0..=32 {
+            let mut bytes = vec![b'-'; prefix];
+            bytes.extend_from_slice(b"\xffaBC-xyz\0");
+            let input = ZStr::from_slice(&bytes);
+            assert_eq!(
+                input.ascii_uppercase().as_bytes(),
+                bytes.to_ascii_uppercase()
+            );
+            assert_eq!(
+                input.to_ascii_lowercase().as_bytes(),
+                bytes.to_ascii_lowercase()
+            );
+            assert_eq!(input.as_bytes(), bytes);
+        }
     }
 
     #[test]
