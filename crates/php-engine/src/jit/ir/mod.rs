@@ -22,12 +22,12 @@ pub(super) fn probe_candidate(ops: &[crate::opcode::Op]) -> bool {
     ops.iter().all(|op| match op.code {
         Nop | Free | Jmp | JmpZ | JmpNz | JmpZEx | JmpNzEx | PreInc | PostInc | PreDec
         | PostDec | Assign | QmAssign | CopyTmp | Case | CaseStrict | TypeCheck | Bool
-        | BoolNot | BwNot | Add | Sub | Mul | BwAnd | BwOr | BwXor | IsEqual | IsNotEqual
-        | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual | Strlen | Count
-        | FetchDimR => true,
+        | BoolNot | BwNot | Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsEqual
+        | IsNotEqual | IsIdentical | IsNotIdentical | IsSmaller | IsSmallerOrEqual | Strlen
+        | Count | FetchDimR => true,
         AssignOp => matches!(
             crate::vm::paths::opcode_from_ext(op.ext),
-            Add | Sub | Mul | BwAnd | BwOr | BwXor
+            Add | Sub | Mul | Mod | Sl | Sr | BwAnd | BwOr | BwXor
         ),
         IssetIsEmptyDimObj => matches!(op.ext, 0 | FUSE_NEXT_BRANCH),
         _ => false,

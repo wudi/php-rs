@@ -95,7 +95,10 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 loc[id.0] = Loc::Imm(bits);
                 continue;
             }
-            Kind::VerifyCall(..) | Kind::GuardTag(..) | Kind::GuardWritable(_) => continue,
+            Kind::VerifyCall(..)
+            | Kind::GuardTag(..)
+            | Kind::GuardWritable(_)
+            | Kind::GuardSubstring(_) => continue,
             Kind::Mask(_) => {
                 area[id.0] = next;
                 next += 32;

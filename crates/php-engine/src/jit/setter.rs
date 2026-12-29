@@ -2,9 +2,10 @@
 //! one successful path. Misses retain both the receiver and the original SEND
 //! or OP_DATA, including when the setter would coerce or throw.
 
+use crate::array::ArrayHandle;
 use crate::class::{ClassEntry, ClassId, PropInfo};
 use crate::func::{FuncRef, acc};
-use crate::object::{ZObject, oflags};
+use crate::object::{ZObj, ZObject, oflags};
 use crate::opcode::{LeafPlan, METHOD_NAME_LOWERCASE, OpArray, Opcode, Operand, fetch_class};
 use crate::types::{TypeDecl, mask};
 use crate::vm::{
@@ -27,8 +28,7 @@ pub(super) struct StorePlan {
     frame_slots: usize,
     plain_mask: u32,
     accepted_class: std::cell::Cell<ClassId>,
-    parameter: Option<TypeDecl>,
-    property: Option<TypeDecl>,
+    object_checks: Box<[TypeDecl]>,
     hook: bool,
     condition: Option<(usize, bool)>,
     release_receiver: bool,
@@ -192,19 +192,32 @@ impl StorePlan {
         let hook = func.hook.is_some();
         // A value must pass both declarations without coercion. Resolve
         // builtin types once. Class and callable checks need the live object.
-        let plain_mask = [param.ty.as_ref(), info.ty.as_ref()]
+        let declarations = [param.ty.as_ref(), info.ty.as_ref()]
             .into_iter()
             .flatten()
-            .filter(|ty| !ty.is_mixed())
+            .filter(|ty| !ty.is_mixed());
+        let plain_mask = declarations
+            .clone()
             .fold(mask::ANY, |bits, ty| bits & ty.mask);
+        // Keep the common plan small. Only named types and callable need
+        // declarations at run time. A scalar-only constraint rules out objects.
+        let mut object_checks = Vec::new();
+        for ty in declarations.filter(|ty| ty.mask & mask::OBJECT == 0) {
+            if ty.classes.is_empty() && ty.mask & mask::CALLABLE == 0 {
+                object_checks.clear();
+                break;
+            }
+            if object_checks.first() != Some(ty) {
+                object_checks.push(ty.clone());
+            }
+        }
         Some(Self {
             class: ce.id,
             slot: info.slot as usize,
             frame_slots: body.num_slots as usize,
             plain_mask,
             accepted_class: std::cell::Cell::new(0),
-            parameter: param.ty.clone(),
-            property: (param.ty != info.ty).then(|| info.ty.clone()).flatten(),
+            object_checks: object_checks.into_boxed_slice(),
             hook,
             condition: None,
             release_receiver: hook,
@@ -213,23 +226,27 @@ impl StorePlan {
 
     #[inline]
     fn accepts(&self, value: &Zval) -> bool {
+        if !value.is_undef() && self.plain_mask & plain_type_mask_pub(value) != 0 {
+            return true;
+        }
         let Zval::Obj(obj) = value else {
-            return !value.is_undef() && self.plain_mask & plain_type_mask_pub(value) != 0;
+            return false;
         };
+        if self.object_checks.is_empty() {
+            return false;
+        }
         let ce = obj.ce();
-        self.plain_mask & mask::OBJECT != 0
-            || (ce.id != 0 && self.accepted_class.get() == ce.id)
-            || self.accepts_uncached(ce)
+        (ce.id != 0 && self.accepted_class.get() == ce.id) || self.accepts_uncached(ce)
     }
 
     #[inline(never)]
     fn accepts_uncached(&self, ce: &ClassEntry) -> bool {
         // Cache only the intersection. A parameter hit alone says nothing
         // about a narrower property declaration.
-        let accepted = [&self.parameter, &self.property]
-            .into_iter()
-            .flatten()
-            .all(|ty| ty.is_mixed() || accepts_plain_object(ty, ce, None));
+        let accepted = self
+            .object_checks
+            .iter()
+            .all(|ty| accepts_plain_object(ty, ce, None));
         if accepted {
             self.accepted_class.set(ce.id);
         }
@@ -323,6 +340,40 @@ fn backing_path(
     .then_some(guard)
 }
 
+// Match the displaced owner once. Like-kind writes can replace the handle
+// directly. A string handle includes per-view flags even for a shared buffer.
+#[inline(always)]
+fn store_slot(old: &mut Zval, value: &Zval) -> bool {
+    use crate::kernel::vec::clone_slot;
+    match (old, value) {
+        (Zval::Str(dst), Zval::Str(src)) => *dst = src.clone(),
+        (Zval::Arr(dst), Zval::Arr(src)) => {
+            if !ArrayHandle::ptr_eq(dst, src) {
+                if ArrayHandle::strong_count(dst) == 1 {
+                    return false;
+                }
+                *dst = src.clone();
+            }
+        }
+        (Zval::Obj(dst), Zval::Obj(src)) => {
+            if !dst.is_buffered_and_shared() {
+                return false;
+            }
+            if !ZObj::ptr_eq(dst, src) {
+                std::mem::replace(dst, src.clone()).drop_borrow();
+            }
+        }
+        (dst, _) if crate::vm::execute::slot_is_safe_overwrite(dst) => {
+            super::abi::overwrite_scalar_slot(dst, clone_slot(value));
+        }
+        (dst, _) if can_release_slot(dst) => {
+            super::abi::release_guarded_slot(std::mem::replace(dst, clone_slot(value)));
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// # Safety
 /// The receiver must be backed by a live ZObj owner for the entire call,
 /// including when recording its address in the collector's root buffer.
@@ -348,19 +399,8 @@ pub(super) unsafe extern "C" fn jit_store(
     let Some(old) = props.get_mut(plan.slot) else {
         return 0;
     };
-    // Scalars and strings need no collector checks. For object-to-object
-    // stores keep the tag in place and avoid a retain/release on self-copy.
-    if crate::vm::execute::slot_is_safe_overwrite(old) {
-        super::abi::overwrite_scalar_slot(old, crate::kernel::vec::clone_slot(value));
-    } else if !can_release_slot(old) {
+    if !store_slot(old, value) {
         return 0;
-    } else if let (Zval::Obj(dst), Zval::Obj(src)) = (&mut *old, value) {
-        if !crate::object::ZObj::ptr_eq(dst, src) {
-            std::mem::replace(dst, src.clone()).drop_borrow();
-        }
-    } else {
-        let displaced = std::mem::replace(old, crate::kernel::vec::clone_slot(value));
-        super::abi::release_guarded_slot(displaced);
     }
     drop(props);
     // The omitted parameter and explicit receiver would each release a
@@ -386,4 +426,178 @@ pub(super) unsafe extern "C" fn jit_store(
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_STORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str, expected: &str) -> usize {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let before = TEST_STORES.get();
+        vm.capture_output();
+        assert_eq!(vm.run_direct(src), 0);
+        assert_eq!(String::from_utf8(vm.take_output()).unwrap(), expected);
+        TEST_STORES.get() - before
+    }
+
+    #[test]
+    fn guarded_store_leaves_misses_intact_and_buffers_owners_in_order() {
+        use crate::object::{Extra, SLOT_UNSET};
+        use crate::vm::Frame;
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct("class Holder { public $item; function put($v) { $this->item = $v; } }"),
+            0
+        );
+        let class = vm.classes[b"holder".as_slice()].clone();
+        let func = class.methods[b"put".as_slice()].clone();
+        let mut plan = StorePlan::new(&class, &class.slots[0], &func).unwrap();
+        plan.release_receiver = true;
+        vm.frames
+            .push(Frame::new(func.clone(), func.op_array().cloned()));
+        let receiver = ZObj::new(class.clone(), vec![Zval::Undef], Extra::None);
+        let child = ZObj::new(class, vec![Zval::Null], Extra::None);
+        let value = Zval::Obj(child.clone());
+        // SAFETY: receiver owns the object throughout every call.
+        let store = |value: &Zval| unsafe { jit_store(&vm, &receiver, value, &plan) };
+        receiver.set_slot_flag(0, SLOT_UNSET);
+        assert_eq!(store(&value), 0);
+        receiver.clear_slot_flag(0, SLOT_UNSET);
+        let props = receiver.props.borrow();
+        assert_eq!(store(&value), 0);
+        assert!(props[0].is_undef());
+        drop(props);
+        assert_eq!(store(&Zval::Undef), 0);
+        assert_eq!(store(&Zval::Ref(crate::zval::ZRef::new(Zval::Long(1)))), 0);
+        assert_eq!((child.gc_idx.get(), receiver.gc_idx.get()), (0, 0));
+        assert_eq!(store(&value), 1);
+        assert_ne!(child.gc_idx.get(), 0);
+        assert!(child.gc_idx.get() < receiver.gc_idx.get());
+        assert_eq!(store(&value), 1);
+        assert_eq!(child.refcount(), 3);
+        assert_eq!(store(&Zval::new_arr()), 1);
+        assert_eq!(child.refcount(), 2);
+        assert_eq!(store(&Zval::Null), 0);
+        assert!(matches!(receiver.props.borrow()[0], Zval::Arr(_)));
+    }
+
+    #[test]
+    fn fluent_stores_preserve_scalars_strings_and_shared_arrays() {
+        let stores = run(
+            r#"
+            class Boxed {
+                public $any;
+                public ?string $text = null;
+                public array $items = [];
+                public bool $flag = false;
+                function put($v) { $this->any = $v; return $this; }
+                function text(?string $v) { $this->text = $v; }
+                function items(array $v) { $this->items = $v; }
+                function flag(bool $v) { $this->flag = $v; }
+            }
+            function write($o, $n, $s, $a) {
+                $same = $o->put($n);
+                $o->text($s);
+                $o->items($a);
+                $o->flag(true);
+                return $same;
+            }
+            $o = new Boxed;
+            $a = [1]; $b = [2];
+            for ($i = 0; $i < 180; ++$i)
+                $same = write($o, $i, (string)$i, ($i & 2) ? $b : $a);
+            echo (int)($same === $o), '/', $o->any, '/', $o->text, '/', (int)$o->flag, '/';
+            $o->items[0] = 3;
+            echo $a[0], $b[0], $o->items[0], '/';
+            write($o, 'changed', null, $a);
+            echo $o->any, '/', (int)is_null($o->text);
+            "#,
+            "1/179/179/1/123/changed/1",
+        );
+        assert!(stores > 400, "{stores}");
+    }
+
+    #[test]
+    fn coercion_and_typed_references_use_the_original_assignment() {
+        for (mode, expected) in [
+            ("", "12/34/error"),
+            ("declare(strict_types=1);", "strict/34/error"),
+        ] {
+            let src = r#"
+                class Boxed {
+                    public int $number = 0;
+                    function put(int $v) { $this->number = $v; }
+                }
+                function write($o, $v) { $o->put($v); }
+                $o = new Boxed;
+                for ($i = 0; $i < 180; ++$i) write($o, $i);
+                try { write($o, '12'); echo $o->number; }
+                catch (TypeError $e) { echo 'strict'; }
+                $alias =& $o->number;
+                write($o, 34);
+                echo '/', $alias;
+                try { $alias = []; } catch (TypeError $e) { echo '/error'; }
+            "#;
+            assert!(run(&format!("{mode}{src}"), expected) > 100);
+        }
+    }
+
+    #[test]
+    fn readonly_hooks_and_asymmetric_visibility_keep_access_checks() {
+        let stores = run(
+            r#"
+            class Boxed {
+                public readonly int $once;
+                public private(set) int $n = 0;
+                public int $hooked { set { $this->hooked = $value + 1; } }
+                function init($v) { $this->once = $v; }
+                function put($v) { $this->n = $v; }
+                function hook($v) { $this->hooked = $v; }
+            }
+            function write($o, $v) {
+                $o->put($v);
+                $o->hook($v);
+                try { $o->init($v); } catch (Error $e) { return 1; }
+                return 0;
+            }
+            $o = new Boxed; $errors = 0;
+            for ($i = 0; $i < 180; ++$i) $errors += write($o, $i);
+            try { $o->n = 9; } catch (Error $e) { echo 'private/'; }
+            echo $o->once, '/', $o->n, '/', $o->hooked, '/', $errors;
+            "#,
+            "private/0/179/180/179",
+        );
+        assert!(stores > 100, "{stores}");
+    }
+
+    #[test]
+    fn displaced_owners_and_narrow_property_types() {
+        let stores = run(
+            r#"
+            class Base {}
+            class Child extends Base {
+                function __destruct() { echo 'drop/'; }
+            }
+            class Boxed {
+                public Child $item;
+                function put(Base $v) { $this->item = $v; }
+            }
+            function write($o, $v) { $o->put($v); }
+            $o = new Boxed; $a = new Child; $b = new Child;
+            for ($i = 0; $i < 180; ++$i) write($o, ($i & 2) ? $a : $b);
+            try { write($o, new Base); } catch (TypeError $e) { echo 'type/'; }
+            write($o, new Child);
+            echo 'before/';
+            write($o, $a);
+            echo 'after/';
+            unset($o, $a, $b);
+            "#,
+            "type/before/drop/after/drop/drop/",
+        );
+        assert!(stores > 100, "{stores}");
+    }
 }

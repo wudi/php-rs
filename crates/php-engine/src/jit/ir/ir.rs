@@ -75,6 +75,12 @@ impl Bytes {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArraySource {
+    Local(u32),
+    Property(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Param,
     Const(u64),
@@ -82,6 +88,8 @@ pub(super) enum Kind {
     GuardTag(u32, Type),
     /// A CV overwritten before its first read may also own a string.
     GuardWritable(u32),
+    /// A one-byte substring must be shorter than its source.
+    GuardSubstring(ValueId),
     LoadSlot(u32),
     LoadByte(u32),
     Literal(u32),
@@ -110,8 +118,8 @@ pub(super) enum Kind {
     Len(ValueId),
     Data(ValueId),
     Mask([u64; 4]),
-    ArrayCount(u32),
-    PackedData(u32),
+    ArrayCount(ArraySource),
+    PackedData(ArraySource),
     PackedLen(ValueId),
     IssetOffset {
         len: ValueId,
@@ -140,6 +148,7 @@ impl Kind {
             | Self::ToFloat(x)
             | Self::ToInt(x)
             | Self::AsciiCase { byte: x, .. }
+            | Self::GuardSubstring(x)
             | Self::Len(x)
             | Self::PackedLen(x)
             | Self::Data(x)

@@ -245,6 +245,13 @@ pub(super) fn optimize(g: &mut Graph) {
                     invariant[len.0] && invariant[index.0]
                 }
                 Kind::Len(x) | Kind::Data(x) | Kind::ToFloat(x) => invariant[x.0],
+                Kind::GuardSubstring(len) if invariant[len.0] => {
+                    v.exit = Some(Snapshot {
+                        ip: g.poll.ip,
+                        slots: vec![],
+                    });
+                    true
+                }
                 Kind::Slice(s, start, len) => {
                     invariant[s.0] && invariant[start.0] && len.is_none_or(|x| invariant[x.0])
                 }

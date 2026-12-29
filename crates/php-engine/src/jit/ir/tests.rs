@@ -1609,7 +1609,10 @@ fn packed_count_and_string_reads_rebind_and_guard_elements() {
     );
     let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
     opt::optimize(&mut g);
-    for kind in [Kind::ArrayCount(0), Kind::PackedData(0)] {
+    for kind in [
+        Kind::ArrayCount(ArraySource::Local(0)),
+        Kind::PackedData(ArraySource::Local(0)),
+    ] {
         assert_eq!(
             g.entry
                 .body
@@ -1740,4 +1743,173 @@ fn shifts_saturate_at_word_width_and_negative_counts_replay() {
     let miss = enter(&mut vm, fi, &oa, entry, 10);
     assert_eq!(oa.ops[miss.next_ip].code, Opcode::Sl);
     assert_eq!(miss.timeout_remaining, 9);
+}
+
+#[test]
+fn single_byte_substring_hoists_owner_guard_and_replays_argument_effects() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"function probe($s, $i, $n, $sum) {
+            do {
+                $c = substr($s, $i++, 1);
+                $sum += ord($c);
+            } while ($i < $n);
+        }
+        probe(str_repeat("x", 20), 0, 20, 0);"#,
+        vec![text(b"\0\xff"), Zval::Long(0), Zval::Long(2), Zval::Long(0)],
+    );
+    let mut g = build::build(&vm, fi, &oa, header, end).unwrap();
+    opt::optimize(&mut g);
+    assert!(
+        g.entry
+            .body
+            .iter()
+            .any(|v| matches!(g.values[v.0].kind, Kind::GuardSubstring(_)))
+    );
+    assert!(
+        g.blocks[0]
+            .body
+            .iter()
+            .any(|v| matches!(g.values[v.0].kind, Kind::Ord(Bytes::Byte(_))))
+    );
+    let entry = emit::emit(&g, &regalloc::allocate(&g).unwrap()).unwrap();
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 10).next_ip, end + 1);
+    assert!(matches!(&vm.frames[fi].slots[1..5],
+        [Zval::Long(2), _, Zval::Long(255), Zval::Str(s)] if s.as_bytes() == b"\xff"));
+    for offset in [-1, i64::MIN, 2, 100] {
+        vm.frames[fi].slots[1] = Zval::Long(offset);
+        let miss = enter(&mut vm, fi, &oa, entry, 10);
+        assert_eq!(oa.ops[miss.next_ip].code, Opcode::InitFcallByName);
+        assert_eq!(miss.timeout_remaining, 9);
+        assert!(matches!(vm.frames[fi].slots[1], Zval::Long(i) if i == offset));
+    }
+    vm.frames[fi].slots[0] = text(b"x");
+    vm.frames[fi].slots[1] = Zval::Long(0);
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!((miss.next_ip, miss.timeout_remaining), (header, 10));
+}
+
+#[test]
+fn local_property_reads_distinguish_receivers_and_rebind_string_paths() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Buffer {
+            public string $text;
+            public int $weight;
+            public float $scale = 0.5;
+            public bool $enabled = true;
+        }
+        function probe($a, $b) {
+            $sum = 0.0; $i = 0;
+            while ($i < strlen($a->text)) {
+                if ($b->enabled && $a->text[$i] !== $b->text[$i])
+                    $sum += (ord($a->text[$i]) + $b->weight) * $a->scale;
+                ++$i;
+            }
+            return $sum;
+        }
+        $a = new Buffer; $b = new Buffer;
+        $a->text = str_repeat('A', 32); $b->text = str_repeat('B', 32);
+        $a->weight = 2; $b->weight = 1;
+        echo probe($a, $b), '/', probe($b, $a), '/', probe($a, $a);
+        $a->text = str_repeat('C', 24);
+        echo '/', probe($a, $b);
+        "#,
+        b"1056/1088/0/816",
+    );
+    assert_ir(vm.find_function(b"probe").unwrap().op_array().unwrap());
+}
+
+#[test]
+fn packed_property_read_rebinds_and_replays_fetch_on_element_miss() {
+    use crate::array::ZArray;
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, fi, header, end) = fixture(
+        &mut vm,
+        r#"
+        class Data { public $values; }
+        function probe($obj, $i, $sum) {
+            while ($i < count($obj->values)) {
+                $sum += $obj->values[$i];
+                ++$i;
+            }
+            return $sum;
+        }
+        $d = new Data;
+        $d->values = range(1, 32);
+        probe($d, 0, 0);
+        "#,
+        vec![Zval::Null, Zval::Long(0), Zval::Long(0)],
+    );
+    let entry = oa.jit().ir_loop_entry(header).unwrap();
+    let class = vm.classes[b"data".as_slice()].clone();
+    let obj = ZObj::new(
+        class,
+        vec![Zval::arr(ZArray::from_list(vec![
+            Zval::Long(3),
+            Zval::Long(9),
+        ]))],
+        Extra::None,
+    );
+    vm.frames[fi].slots[0] = Zval::Obj(obj.clone());
+    assert_eq!(enter(&mut vm, fi, &oa, entry, 10).next_ip, end + 1);
+    assert!(matches!(
+        vm.frames[fi].slots[1..3],
+        [Zval::Long(2), Zval::Long(12)]
+    ));
+    obj.props.borrow_mut()[0] = Zval::arr(ZArray::from_list(vec![Zval::Long(5), text(b"z")]));
+    vm.frames[fi].slots[1] = Zval::Long(0);
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!(oa.ops[miss.next_ip].code, Opcode::FetchObjR);
+    assert!(matches!(
+        vm.frames[fi].slots[1..3],
+        [Zval::Long(1), Zval::Long(17)]
+    ));
+    obj.props.borrow_mut()[0] = Zval::Null;
+    let miss = enter(&mut vm, fi, &oa, entry, 10);
+    assert_eq!((miss.next_ip, miss.timeout_remaining), (header, 10));
+}
+
+#[test]
+fn local_receiver_may_alias_a_promoted_write() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Counter {
+            public int $n = 0;
+            function read($other) {
+                $sum = 0;
+                while ($this->n < 32) {
+                    ++$this->n;
+                    $sum += $other->n;
+                }
+                return $sum;
+            }
+        }
+        $a = new Counter; $b = new Counter;
+        echo $a->read($b), '/', $b->read($b);
+        "#,
+        b"0/528",
+    );
+}
+
+#[test]
+fn early_probe_accepts_integer_remainder_and_shifts() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    let (oa, _, header, end) = fixture(
+        &mut vm,
+        "function probe($i, $n) { while ($i < 50) { $n <<= 1; $n >>= 1; $n %= 7; $n += ($i << 2) >> ($i % 4); ++$i; } }",
+        vec![Zval::Long(0), Zval::Long(1)],
+    );
+    assert!(probe_candidate(&oa.ops[header..=end]));
 }

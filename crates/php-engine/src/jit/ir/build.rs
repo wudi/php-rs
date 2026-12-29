@@ -36,8 +36,24 @@ fn specialize(z: &Zval) -> Option<Type> {
     })
 }
 
-// PathObj uses jmp for its read cache and a Path receiver. FetchObjR uses
-// ext and Unused. Both resolve the current frame's receiver on every entry.
+// A direct path takes its receiver from the preceding PathBegin. Both
+// forms use the live frame and the current visibility scope on every entry.
+fn read_site(oa: &OpArray, ip: usize) -> Option<(Operand, u32)> {
+    let op = &oa.ops[ip];
+    match op.code {
+        Opcode::FetchObjR if op.ext != 0 => Some((op.op1, op.ext)),
+        Opcode::PathObj if op.jmp != 0 => {
+            let begin = oa.ops.get(ip.checked_sub(1)?)?;
+            match (begin.code, begin.ext, begin.op1) {
+                (Opcode::PathBegin, path_base::THIS, Operand::Unused)
+                | (Opcode::PathBegin, path_base::VAR, Operand::Cv(_)) => Some((begin.op1, op.jmp)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) extern "C" fn resolve(
     vm: &Vm<'_>,
     fi: usize,
@@ -47,7 +63,7 @@ pub(super) extern "C" fn resolve(
 ) -> *const Zval {
     let op = &oa.ops[ip];
     let frame = &vm.frames[fi];
-    if op.code != Opcode::PathObj {
+    if write != 0 {
         // The ABI tests intersection. A bool carried around the loop may
         // take either value, so a literal true/false declaration is too narrow.
         if write == mask::BOOL {
@@ -64,28 +80,31 @@ pub(super) extern "C" fn resolve(
         // SAFETY: only literal properties of the active $this are eligible.
         return unsafe { abi::jit_resolve_declared_prop(vm, fi, oa, ip, write) };
     }
-    let Some(obj) = &frame.this else {
+    let Some((receiver, site)) = read_site(oa, ip) else {
         return std::ptr::null();
     };
-    let ce = obj.ce().id;
-    let Some(slot) = oa
-        .property_cache
-        .get(op.jmp, ce, frame.scope.as_ref().map(|s| s.id))
-    else {
+    let obj = match receiver {
+        Operand::Unused => frame.this.as_ref(),
+        Operand::Cv(cv) => match frame.slots.get(cv as usize) {
+            Some(Zval::Obj(obj)) => Some(obj),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(obj) = obj else {
         return std::ptr::null();
     };
-    if obj.slot_flag(slot) != 0 {
+    let scope = frame.scope.as_ref().map(|s| s.id);
+    let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) else {
+        return std::ptr::null();
+    };
+    if obj.flags() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
+        || obj.slot_flag(slot) != 0
+    {
         return std::ptr::null();
     }
-    // SAFETY: the frame owns the receiver. Check lazy/frozen state before
-    // borrowing its declared tail, just as for a direct property read.
-    unsafe {
-        let ptr = abi::jit_check_obj_class(vm, fi, 0, 1, ce);
-        if ptr.is_null() {
-            return std::ptr::null();
-        }
-        abi::jit_obj_prop_ptr(ptr, slot)
-    }
+    // SAFETY: the frame owns the receiver and the region cannot move it.
+    unsafe { abi::jit_obj_prop_ptr(obj.as_ptr(), slot) }
 }
 
 struct Builder<'a, 'vm> {
@@ -99,7 +118,7 @@ struct Builder<'a, 'vm> {
     // A validated write cache authorizes plain reads of the same literal
     // on this receiver and scope. No hook or reference can run in the region.
     properties: BTreeMap<&'a [u8], Slot>,
-    reads: BTreeMap<&'a [u8], usize>,
+    reads: BTreeMap<(Option<u32>, &'a [u8]), usize>,
     block: BlockId,
     header: usize,
     has_backedge: bool,
@@ -396,21 +415,55 @@ impl Builder<'_, '_> {
         Some(())
     }
 
-    fn property(&mut self, ip: usize) -> Option<ValueId> {
+    fn property(&mut self, at: &mut usize, end: usize, state: &Snapshot) -> Option<ValueId> {
+        let ip = *at;
         let op = &self.oa.ops[ip];
         let name = property_name(self.oa, op)?;
-        if let Some(slot) = self.properties.get(name) {
-            return self.slots.get(slot).copied();
-        }
+        let receiver = match read_site(self.oa, ip)?.0 {
+            Operand::Unused => {
+                if let Some(slot) = self.properties.get(name) {
+                    return self.slots.get(slot).copied();
+                }
+                None
+            }
+            // A CV could alias $this on any entry. Do not hoist a read
+            // across a promoted write, even if today's receivers differ.
+            Operand::Cv(cv)
+                if self.properties.is_empty() && !self.slots.contains_key(&Slot::Local(cv)) =>
+            {
+                Some(cv)
+            }
+            _ => return None,
+        };
         // FetchObjR and argument paths have different cache sites but borrow
         // the same declared slot for this receiver, literal name and scope.
-        let ip = self.reads.get(name).copied().unwrap_or(ip);
+        let ip = self.reads.get(&(receiver, name)).copied().unwrap_or(ip);
         let ptr = resolve(self.vm, self.fi, self.oa, ip, 0);
         // SAFETY: no VM callbacks or owner changes between resolution and inspection.
-        let ty = specialize(unsafe { ptr.as_ref()? })?;
-        self.reads.insert(name, ip);
-        matches!(ty, Type::Int | Type::Bool | Type::StrPtr)
-            .then(|| self.entry_guard(Kind::Property(ip, 0), ty))
+        let sample = unsafe { ptr.as_ref()? };
+        self.reads.insert((receiver, name), ip);
+        if let Zval::Arr(arr) = sample {
+            // Fuse the immediate consumer. No snapshot may contain a borrowed
+            // array temporary. On a miss replay the fetch or the outer INIT.
+            let next = self.oa.ops.get(*at + 1).filter(|_| *at + 1 < end)?;
+            match (op.code, op.result, next.code) {
+                (Opcode::FetchObjR, Operand::Tmp(t), Opcode::FetchDimR | Opcode::Count)
+                    if next.op1 == op.result =>
+                {
+                    self.entry_guard(Kind::GuardTag(t, Type::Any), Type::Any);
+                }
+                (Opcode::PathObj, _, Opcode::PathDim) => {}
+                _ => return None,
+            }
+            *at += 1;
+            let source = ArraySource::Property(ip);
+            if next.code == Opcode::Count {
+                return Some(self.entry_guard(Kind::ArrayCount(source), Type::Int));
+            }
+            let index = self.operand(next.op2)?;
+            return self.packed_fetch(source, arr, index, state.clone());
+        }
+        Some(self.entry_guard(Kind::Property(ip, 0), specialize(sample)?))
     }
 
     fn unary(&mut self, code: Opcode, x: ValueId, state: Option<Snapshot>) -> Option<ValueId> {
@@ -638,7 +691,7 @@ impl Builder<'_, '_> {
             return None;
         }
         // PackedLen includes holes left by unset. COUNT needs the live count.
-        Some(self.entry_guard(Kind::ArrayCount(cv), Type::Int))
+        Some(self.entry_guard(Kind::ArrayCount(ArraySource::Local(cv)), Type::Int))
     }
 
     fn dimension(&mut self, base: Operand, key: Operand, state: Snapshot) -> Option<ValueId> {
@@ -650,19 +703,29 @@ impl Builder<'_, '_> {
             && !self.slots.contains_key(&Slot::Local(cv))
             && let Zval::Arr(arr) = self.vm.frames[self.fi].slots.get(cv as usize)?
         {
-            // The sample chooses a representation only. The entry rebinds the
-            // view and each read checks the actual slot before borrowing it.
-            arr.jit_packed_slice_ptr()?;
-            let ty = arr.query(&crate::array::Key::Int(0), specialize)??;
-            if !matches!(ty, Type::Int | Type::StrPtr) {
-                return None;
-            }
-            let data = self.entry_guard(Kind::PackedData(cv), Type::Any);
-            let len = self.push(Kind::PackedLen(data), Type::Int, None);
-            return Some(self.push(Kind::Fetch { data, len, index }, ty, Some(state)));
+            return self.packed_fetch(ArraySource::Local(cv), arr, index, state);
         }
         let s = self.operand(base)?;
         self.string_byte(s, index, state)
+    }
+
+    fn packed_fetch(
+        &mut self,
+        source: ArraySource,
+        arr: &crate::array::ZArray,
+        index: ValueId,
+        state: Snapshot,
+    ) -> Option<ValueId> {
+        // The sample chooses a representation only. The entry rebinds the
+        // view and each read checks the actual slot before borrowing it.
+        arr.jit_packed_slice_ptr()?;
+        let ty = arr.query(&crate::array::Key::Int(0), specialize)??;
+        if self.graph.ty(index) != Type::Int || !matches!(ty, Type::Int | Type::StrPtr) {
+            return None;
+        }
+        let data = self.entry_guard(Kind::PackedData(source), Type::Any);
+        let len = self.push(Kind::PackedLen(data), Type::Int, None);
+        Some(self.push(Kind::Fetch { data, len, index }, ty, Some(state)))
     }
 
     fn string_byte(&mut self, s: ValueId, index: ValueId, state: Snapshot) -> Option<ValueId> {
@@ -833,7 +896,11 @@ impl Builder<'_, '_> {
                     let y = self.operand(op.op2)?;
                     self.binary(op.code, x, y, state)?
                 }
-                FetchObjR if op.op1.is_unused() && op.ext != 0 => self.property(ip)?,
+                FetchObjR if op.ext != 0 => {
+                    let v = self.property(&mut ip, end, &state)?;
+                    result = self.oa.ops[ip].result;
+                    v
+                }
                 Strlen => {
                     let x = self.operand(op.op1)?;
                     self.length(x)?
@@ -892,11 +959,11 @@ impl Builder<'_, '_> {
                 i += 1;
                 value
             }
-            path_base::THIS
-                if ops[0].op1.is_unused() && ops.get(i)?.code == PathObj && ops[i].jmp != 0 =>
-            {
-                i += 1;
-                self.property(start + 1)?
+            path_base::THIS | path_base::VAR if ops.get(i)?.code == PathObj && ops[i].jmp != 0 => {
+                let mut at = start + i;
+                let value = self.property(&mut at, end, state)?;
+                i = at + 1 - start;
+                value
             }
             _ => return None,
         };
@@ -978,9 +1045,9 @@ impl Builder<'_, '_> {
                     args.push(value);
                     ip = last;
                 }
-                FetchObjR if op.op1.is_unused() && op.ext != 0 => {
-                    let v = self.property(ip)?;
-                    self.result(op.result, v)?;
+                FetchObjR if op.ext != 0 => {
+                    let v = self.property(&mut ip, end, state)?;
+                    self.result(self.oa.ops[ip].result, v)?;
                 }
                 _ => return None,
             }
@@ -1043,6 +1110,23 @@ impl Builder<'_, '_> {
             && numeric.len() <= 1
             && self.graph.ty(*pattern) == Type::Int
         {
+            if let [length] = numeric
+                && self.graph.values[length.0].kind == Kind::Const(1)
+                && !matches!(self.graph.values[pattern.0].kind, Kind::Const(n) if (n as i64) < 0)
+            {
+                // A whole-string result must keep its original owner. The
+                // unsigned fetch guard replays INIT for negative or past-end
+                // offsets, including any increments in the argument list.
+                let len = self.length(*s)?;
+                self.push(Kind::GuardSubstring(len), Type::Any, Some(state.clone()));
+                let data = self.push(Kind::Data(*s), Type::Any, None);
+                let kind = Kind::Fetch {
+                    data,
+                    len,
+                    index: *pattern,
+                };
+                return Some((ip, self.push(kind, Type::Byte, Some(state.clone()))));
+            }
             let kind = Kind::Slice(*s, *pattern, numeric.first().copied());
             return Some((ip, self.push(kind, Type::Slice, None)));
         }

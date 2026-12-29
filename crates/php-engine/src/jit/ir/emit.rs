@@ -374,6 +374,11 @@ impl<'a> Emitter<'a> {
                 a.mov_imm64(B, u64::from(abi.scalar_tag_mask | strings));
                 a.test_bit_zero(B, A, self.miss);
             }
+            Kind::GuardSubstring(len) => {
+                let size = input(a, loc[len.0], A);
+                a.cmp_imm(size, 2);
+                a.b_cond(Cond::Lo, slow.unwrap());
+            }
             Kind::LoadSlot(slot) => {
                 a.slot_addr(A, LOOP_SLOTS, slot);
                 load_payload(a, v.ty, dst);
@@ -398,13 +403,7 @@ impl<'a> Emitter<'a> {
                 a.cbz(RET0, self.miss);
             }
             Kind::Property(ip, mask) => {
-                a.ldr(ARG0, SP, VM);
-                a.ldr(ARG1, SP, FI);
-                a.ldr(ARG2, SP, OA);
-                a.mov_imm64(ARG3, ip as u64);
-                a.mov_imm64(ARG4, u64::from(mask));
-                a.call_abs(CALL_TMP, super::build::resolve as *const () as usize);
-                a.cbz(RET0, self.miss);
+                resolve_property(a, ip, mask, self.miss);
                 if mask != 0 {
                     a.str(RET0, SP, self.plan.area[id.0]);
                 }
@@ -555,14 +554,14 @@ impl<'a> Emitter<'a> {
                 a.add_imm(A, SP, off as u16);
                 write(a, dst, A);
             }
-            Kind::ArrayCount(slot) => {
-                a.slot_addr(ARG0, LOOP_SLOTS, slot);
+            Kind::ArrayCount(source) => {
+                array_argument(a, source, self.miss);
                 a.call_abs(CALL_TMP, abi::jit_array_count as *const () as usize);
                 a.tbnz(RET0, 63, self.miss);
                 write(a, dst, RET0);
             }
-            Kind::PackedData(slot) => {
-                a.slot_addr(ARG0, LOOP_SLOTS, slot);
+            Kind::PackedData(source) => {
+                array_argument(a, source, self.miss);
                 a.call_abs(CALL_TMP, abi::jit_packed_read_view as *const () as usize);
                 a.cbz(RET0, self.miss);
                 a.str(RET1, SP, self.plan.area[id.0]);
@@ -863,6 +862,31 @@ impl<'a> Emitter<'a> {
             a.slot_addr(ARG0, LOOP_SLOTS, slot);
             a.add_imm(ARG1, SP, off as u16);
             a.call_abs(CALL_TMP, commit_string as *const () as usize);
+        }
+    }
+}
+
+fn resolve_property(a: &mut Assembler, ip: usize, mask: u32, miss: Label) {
+    a.ldr(ARG0, SP, VM);
+    a.ldr(ARG1, SP, FI);
+    a.ldr(ARG2, SP, OA);
+    a.mov_imm64(ARG3, ip as u64);
+    a.mov_imm64(ARG4, u64::from(mask));
+    a.call_abs(CALL_TMP, super::build::resolve as *const () as usize);
+    a.cbz(RET0, miss);
+}
+
+fn array_argument(a: &mut Assembler, source: ArraySource, miss: Label) {
+    match source {
+        ArraySource::Local(slot) => a.slot_addr(ARG0, LOOP_SLOTS, slot),
+        ArraySource::Property(ip) => {
+            resolve_property(a, ip, 0, miss);
+            // The array helpers also accept references. Require a plain
+            // property here so a different owner cannot supply the view.
+            a.mov(ARG0, RET0);
+            a.ldrb(A, ARG0, 0);
+            a.cmp_w_imm(A, u16::from(ZvalAbi::get().tag_arr));
+            a.b_cond(Cond::Ne, miss);
         }
     }
 }
