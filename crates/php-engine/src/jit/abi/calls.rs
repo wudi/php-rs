@@ -261,7 +261,25 @@ pub(in crate::jit) extern "C" fn jit_adjacent_call<const METHOD: bool>(
 enum PendingDispatch {
     General,
     User,
+    Restored,
     Entered,
+}
+
+/// A miss before detaching the call can reuse both borrowed owners.
+/// Inline the VM checks so the stack limit is tested in the dispatcher.
+#[inline(always)]
+fn pending_user_fallback(
+    vm: &Vm<'_>,
+    fi: usize,
+    op: &Op,
+    call: &crate::vm::Call,
+    oa: &crate::opcode::OpArrayRef,
+) -> PendingDispatch {
+    if vm.can_enter_pending_user(fi, op, call, oa) {
+        PendingDispatch::User
+    } else {
+        PendingDispatch::General
+    }
 }
 
 /// A positional SEND can reserve the callee's complete local area. If its
@@ -273,18 +291,9 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
     let Some(call) = vm.frames[fi].calls.last() else {
         return PendingDispatch::General;
     };
-    let Some(oa) = call.func.op_array() else {
+    let Some(oa) = call.positional_user_body() else {
         return PendingDispatch::General;
     };
-    // These also disqualify the VM's positional user path.
-    if call.has_named
-        || call.named.is_some()
-        || call.magic_name.is_some()
-        || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-        || !oa.auto_globals.is_empty()
-    {
-        return PendingDispatch::General;
-    }
     let jit = oa.jit();
     let native = jit.frameless_entry.get() != 0;
     if (!native && jit.method_entry.get() == 0)
@@ -302,7 +311,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         || !vm.jit_frame_context_available()
         || !pending_context_allowed(vm)
     {
-        return PendingDispatch::User;
+        return pending_user_fallback(vm, fi, op, call, oa);
     }
     let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
     let can_omit = native
@@ -322,7 +331,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         None
     } else {
         let Some(entry) = jit.fast_method_entry(call.func.scope) else {
-            return PendingDispatch::User;
+            return pending_user_fallback(vm, fi, op, call, oa);
         };
         Some(entry)
     };
@@ -410,7 +419,7 @@ fn enter_reserved_method(
         // entry only if it declines the call.
         let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
             vm.frames[fi].calls.push(call);
-            return PendingDispatch::User;
+            return PendingDispatch::Restored;
         };
         entry
     };
@@ -582,7 +591,11 @@ fn dispatch_framed_call(
     };
     let entered_user = match dispatch {
         PendingDispatch::Entered => false,
-        PendingDispatch::User if vm.try_fast_do_fcall_user(fi, op) => true,
+        PendingDispatch::User => {
+            vm.enter_pending_user(fi, op);
+            true
+        }
+        PendingDispatch::Restored if vm.try_fast_do_fcall_user(fi, op) => true,
         _ => {
             vm.op_do_fcall(fi, op);
             false
@@ -1361,7 +1374,6 @@ unsafe fn call_fixed(
         flags,
         slots,
         argc,
-        extra: false,
         #[cfg(test)]
         must_complete: false,
     };
@@ -1371,6 +1383,7 @@ unsafe fn call_fixed(
         scope: site.scope.as_ref().map(Cow::Borrowed),
         entry: site.entry,
         line: site.line,
+        extra: false,
     };
     unsafe { call.run(vm, fi, target, out) }
 }
@@ -1472,7 +1485,6 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             | (u32::from(is_ctor) * crate::vm::fflags::CTOR),
         slots,
         argc,
-        extra,
         #[cfg(test)]
         must_complete,
     };
@@ -1482,6 +1494,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         scope: scope.map(Cow::Owned),
         entry: func.positional_entry(argc as u32),
         line: target.call_line,
+        extra,
     };
     unsafe { call.run(vm, fi, frame, target.out_ret) }
 }
@@ -1505,6 +1518,9 @@ struct DirectFrame<'a> {
     scope: Option<Cow<'a, std::rc::Rc<crate::class::ClassEntry>>>,
     entry: u32,
     line: u32,
+    // Only packet calls can supply a surplus argument. Keep this fact
+    // independent of the owners returned by a declined frameless entry.
+    extra: bool,
 }
 
 /// The caller has published its resume IP and transferred all sends. A
@@ -1514,7 +1530,6 @@ struct DirectCall {
     flags: u32,
     slots: crate::value_buffer::ValueBuffer,
     argc: usize,
-    extra: bool,
     #[cfg(test)]
     must_complete: bool,
 }
@@ -1542,13 +1557,15 @@ impl DirectCall {
             scope,
             entry,
             line,
+            extra,
         } = target;
+        let num_args = self.argc as u32;
         // Materialization reconstructs the called scope from the receiver
         // or declaration. Failed construction with a destructor needs NEW's
         // live range and the ordinary frame cleanup.
         // Pass `self` by value into the cold helper so the hot framed path
         // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
-        let call = if oa.jit().frameless_entry.get() != 0 && !self.extra {
+        let call = if oa.jit().frameless_entry.get() != 0 && !extra {
             match unsafe {
                 self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
             } {
@@ -1573,14 +1590,14 @@ impl DirectCall {
                     None => frame.scope.clone(),
                 };
                 frame.ip = entry;
-                frame.num_args = call.argc as u32;
+                frame.num_args = num_args;
                 frame.this = call.this;
                 frame.flags = fflags::NESTED | call.flags;
                 frame.call_line = line;
                 frame
             },
         );
-        if call.extra {
+        if extra {
             install_extra_argument(&mut vm.frames[fi + 1], oa.num_slots as usize);
         }
         unsafe { run_direct_frame(vm, fi, oa, entry, func.scope, out) }
@@ -2493,6 +2510,94 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
         assert_eq!(DIRECT_ENTRIES.get(), before + 3, "{name}");
         assert_eq!(site.oa.jit().frameless_entry.get(), entry);
     }
+}
+
+#[test]
+fn pending_user_fallback_checks_shape_and_live_events_before_consuming_arguments() {
+    use crate::opcode::Opcode;
+    use crate::vm::{Call, Frame};
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert!(vm.repl_start());
+    vm.repl_eval(b"function identity($x) { return $x; }");
+    let mut caller = Frame::new(vm.find_function(b"strlen").unwrap(), None);
+    caller.slots.push(Zval::Undef);
+    let mut call = Call::new(vm.find_function(b"identity").unwrap());
+    call.args.push(Zval::Long(42));
+    call.has_named = true;
+    caller.calls.push(call);
+    let fi = vm.frames.len();
+    vm.frames.push(caller);
+    let op = Op::new(
+        Opcode::DoFcall,
+        Operand::Unused,
+        Operand::Unused,
+        Operand::Tmp(0),
+        1,
+    );
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::General
+    ));
+    vm.frames[fi].calls.last_mut().unwrap().has_named = false;
+    vm.exception = Some(ZObj::from_defaults(&vm.find_class(b"Exception").unwrap()));
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::General
+    ));
+    vm.exception = None;
+    assert!(matches!(
+        enter_prepared_method(&mut vm, fi, &op),
+        PendingDispatch::User
+    ));
+    assert_eq!(dispatch_framed_call(&mut vm, fi, 4, &op, false), 0);
+    assert_eq!(vm.frames[fi].ip, 5);
+    assert!(vm.frames[fi].calls.is_empty());
+    assert!(matches!(vm.frames[fi].slots[0], Zval::Long(42)));
+}
+
+#[test]
+fn packet_call_keeps_scalar_and_counted_extras_visible() {
+    use std::mem::MaybeUninit;
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert!(vm.repl_start());
+    vm.repl_eval(b"function extra($a) { return func_get_args()[1]; }");
+    let func = vm.find_function(b"extra").unwrap();
+    let fi = vm.frames.len();
+    let caller = vm.find_function(b"strlen").unwrap();
+    vm.frames.push(crate::vm::Frame::new(caller, None));
+    let text = ZStr::from_slice(b"extra");
+    for extra in [Zval::Long(17), Zval::Str(text.clone())] {
+        let mut out = MaybeUninit::uninit();
+        let first = Zval::Long(1);
+        let mut target = FramedCallTarget {
+            func: &func,
+            oa: func.op_array().unwrap(),
+            this_obj: std::ptr::null(),
+            call_line: 1,
+            out_ret: out.as_mut_ptr(),
+            argc_and_resume: (2 << 32) | 5,
+            argv: [MaybeUninit::uninit(); 8],
+        };
+        target.argv[0].write(&first);
+        target.argv[1].write(&extra);
+        // SAFETY: both sends are live, and success initializes the output.
+        assert_eq!(
+            unsafe { jit_call_user_framed_direct(&mut vm, fi, &target) },
+            METHOD_EXIT_RETURN
+        );
+        let result = unsafe { out.assume_init() };
+        match extra {
+            Zval::Long(n) => assert!(matches!(result, Zval::Long(m) if n == m)),
+            Zval::Str(s) => assert!(matches!(result, Zval::Str(t) if s == t)),
+            _ => unreachable!(),
+        }
+        assert_eq!(vm.frames.len(), fi + 1);
+    }
+    assert_eq!(text.rc_count(), 1);
 }
 
 #[test]

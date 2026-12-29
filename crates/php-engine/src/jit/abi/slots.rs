@@ -371,13 +371,45 @@ pub(crate) unsafe extern "C" fn jit_reset_frameless_slots(
 ) -> usize {
     if count > 0 {
         let slice = unsafe { std::slice::from_raw_parts_mut(slots, count) };
-        crate::kernel::vec::reset_stack_values(slice);
+        crate::kernel::vec::reset_frameless_values(slice);
     }
     let vm = unsafe { &mut *vm };
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
     }
     usize::from(return_interrupted(vm))
+}
+
+#[test]
+fn frameless_cleanup_drains_throwing_destructors_after_the_whole_suffix() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert!(vm.repl_start());
+    vm.repl_eval(
+        b"class First { function __destruct() { echo 'A'; throw new Exception; } }
+          class Second { function __destruct() { echo 'B'; } }",
+    );
+    assert!(vm.exception.is_none());
+    let first = ZObj::from_defaults(&vm.find_class(b"First").unwrap());
+    let second = ZObj::from_defaults(&vm.find_class(b"Second").unwrap());
+    let text = crate::zval::ZStr::from_slice(b"shared");
+    let mut slots = [
+        Zval::Obj(first.clone()),
+        Zval::Str(text.clone()),
+        Zval::Obj(first),
+        Zval::Arr(ArrayHandle::new(ZArray::from_list(vec![Zval::Obj(second)]))),
+        Zval::Long(7),
+        Zval::Undef,
+    ];
+    // SAFETY: the local array remains live and exclusively owned through cleanup.
+    let status = unsafe { jit_reset_frameless_slots(&mut vm, slots.as_mut_ptr(), slots.len()) };
+    assert_eq!(status, 1);
+    assert!(vm.exception.is_some());
+    assert_eq!(vm.take_output(), b"AB");
+    assert_eq!(vm.safepoint.get() & crate::safepoint::DTORS, 0);
+    assert!(slots.iter().all(Zval::is_undef));
+    assert_eq!(text.rc_count(), 1);
 }
 
 #[test]

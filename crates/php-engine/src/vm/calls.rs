@@ -269,6 +269,22 @@ impl PositionalBuiltin {
 }
 
 impl Call {
+    /// Both prepared JIT entry and ordinary positional dispatch require
+    /// the same user body and argument shape.
+    #[inline(always)]
+    pub(crate) fn positional_user_body(&self) -> Option<&crate::opcode::OpArrayRef> {
+        let oa = self.func.op_array()?;
+        if self.has_named
+            || self.named.is_some()
+            || self.magic_name.is_some()
+            || self.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || !oa.auto_globals.is_empty()
+        {
+            return None;
+        }
+        Some(oa)
+    }
+
     /// A surplus scalar has no destructor or reference identity. Keep it
     /// after the opcode slots for func_get_args and backtraces. Values
     /// with ownership stay in Arguments to preserve frame destruction order.
@@ -1594,31 +1610,35 @@ impl Vm<'_> {
             return false;
         };
         // Builtins perform their own interrupt checks in op_do_fcall.
-        let FuncBody::User(oa) = &call.func.body else {
+        let Some(oa) = call.positional_user_body() else {
             return false;
         };
-        if !self.can_enter_direct_call()
-            || call.has_named
-            || call.named.is_some()
-            || call.magic_name.is_some()
-            || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-            || !oa.auto_globals.is_empty()
-            // Leave an eligible omission to the normal return shortcut.
-            || (oa.constant_return().is_some() && self.can_return_constant(fi, op.result, call))
-        {
-            return false;
-        }
-        if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
+        if !self.can_enter_pending_user(fi, op, call, oa) {
             return false;
         }
         self.enter_pending_user(fi, op);
         true
     }
 
+    /// Check the live VM state after classifying the pending user call.
+    #[inline(always)]
+    pub(crate) fn can_enter_pending_user(
+        &self,
+        fi: usize,
+        op: &Op,
+        call: &Call,
+        oa: &crate::opcode::OpArrayRef,
+    ) -> bool {
+        self.can_enter_direct_call()
+            // Leave an eligible omission to the normal return shortcut.
+            && !(oa.constant_return().is_some() && self.can_return_constant(fi, op.result, call))
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+    }
+
     // Builtins also probe the user path. Only reserve space for a Call
     // and its possible frame after all dispatch guards have succeeded.
     #[inline(never)]
-    fn enter_pending_user(&mut self, fi: usize, op: &Op) {
+    pub(crate) fn enter_pending_user(&mut self, fi: usize, op: &Op) {
         let mut call = self.frames[fi].calls.pop().unwrap();
         let FuncBody::User(oa) = &call.func.body else {
             unreachable!()
@@ -1831,6 +1851,7 @@ impl Vm<'_> {
         } else {
             used
         };
+        let has_payload = frame.args.has_storage() | frame.closure.is_some();
         frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
@@ -1842,9 +1863,9 @@ impl Vm<'_> {
         } else {
             false
         };
-        if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
+        if top & frame.cold.is_none() & (frame.slots.is_on_stack() | (frame.slots.capacity() == 0))
         {
-            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
+            if retained_calls | has_payload {
                 // Keep the full drop glue in place for frames with payloads.
                 // truncate detaches the frame before releasing its owners.
                 frame.slots.clamp_frame_len(used);
