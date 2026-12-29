@@ -231,12 +231,12 @@ pub(super) fn emit_initializer_tail(
     a: &mut Assembler,
     oa: &OpArray,
     init: usize,
-    send: usize,
-    end: usize,
+    sends: std::ops::Range<usize>,
     dst: u32,
     sites: &mut Vec<SlowSite>,
     tables: &mut PinnedTables,
 ) -> Option<usize> {
+    let std::ops::Range { start: send, end } = sends;
     let plan = expression_plan(oa, init, send, end)?;
     let args = &oa.ops[send..end];
     let miss = make_slow(a, sites, send, end + 1);
