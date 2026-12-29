@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
 use crate::class::{ClassEntry, DefaultKind, PropInfoRef};
-use crate::kernel::rc::{FlexRc, FlexWeak, ObjectTailEpoch, ObjectTailSlot, TailCell, TailRef};
+use crate::kernel::rc::{
+    FlexRc, FlexWeak, ObjectSlots, ObjectTailEpoch, ObjectTailSlot, STORE, TailCell, TailRef,
+};
 use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
@@ -563,11 +565,10 @@ static NEXT_OBJECT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 impl ObjectIdentity {
     pub(crate) fn capture(object: &ZObj) -> Option<Self> {
-        STORE.with(|store| {
-            let mut store = store.handles.borrow_mut();
+        STORE.with(|state| {
+            let mut store = state.handles.borrow_mut();
             let handle = object.handle();
-            let weak = store.objects.get(handle as usize)?.as_ref()?;
-            if !std::ptr::eq(weak.as_ptr(), &**object) {
+            if !state.owns_handle(object) {
                 return None;
             }
             // A reused slot can still hold its previous serial. Only capture
@@ -591,15 +592,15 @@ impl ObjectIdentity {
     }
 
     pub(crate) fn resolve(self) -> Option<ReadPin<ZObj>> {
-        STORE.with(|store| {
-            let store = store.handles.borrow();
+        STORE.with(|state| {
+            let store = state.handles.borrow();
             if store.serials.get(self.handle as usize) != Some(&self.serial) {
                 return None;
             }
-            store
+            state
                 .objects
+                .borrow()
                 .get(self.handle as usize)?
-                .as_ref()?
                 .upgrade()
                 .filter(|object| object.flags.get() & oflags::HAS_IDENTITY != 0)
                 .map(ZObj::from_rc)
@@ -608,12 +609,10 @@ impl ObjectIdentity {
     }
 }
 
-struct Store {
-    // Additional identity metadata is uncharged. The store's bootstrap weak
-    // handle is removed by ZObject::drop before the rest of the payload drops.
+struct HandlePool {
+    // Additional identity metadata is uncharged.
     serials: Vec<u64>,
-    objects: OwnedVec<Option<FlexWeak<ZObject, Zval>>>,
-    // Keep both handles of a release pair next to the table descriptor.
+    // Keep both handles of a release pair in the pool itself.
     // Replacing a temporary and then its owner need not touch the spill vector.
     free_head: [u32; 2],
     free: Vec<u32>,
@@ -633,30 +632,9 @@ pub(crate) fn set_store_gc_pending(v: bool) {
     });
 }
 
-impl Store {
+impl HandlePool {
     #[inline]
-    fn owns_handle(&self, object: &ZObject) -> bool {
-        self.objects
-            .get(object.handle as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), object))
-    }
-
-    /// Recheck identity after any nested releases. An inert object from a
-    /// previous request must never retire a newer occupant of its handle.
-    #[inline]
-    fn release_handle(&mut self, object: &ZObject, defer_dtor: bool) {
-        let h = object.handle;
-        let Some(slot) = self.objects.get_mut(h as usize) else {
-            return;
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), object))
-        {
-            return;
-        }
-        *slot = None;
+    fn recycle(&mut self, h: u32, defer_dtor: bool) {
         if defer_dtor || self.gc_pending {
             Self::defer_handle(h);
         } else if !self.no_reuse {
@@ -684,23 +662,24 @@ impl Store {
     // A late release from an earlier request can leave a stale handle on
     // either free list. Consume the inline pair before touching the spill.
     #[inline]
-    fn insert_handle(&mut self, owner: Option<FlexWeak<ZObject, Zval>>) -> u32 {
+    fn insert_handle(&mut self, objects: &ObjectSlots) -> u32 {
         while self.free_head[0] != 0 {
             let [head, older] = self.free_head;
             self.free_head = [older, 0];
-            if let Some(slot @ None) = self.objects.get_mut(head as usize) {
-                *slot = owner;
+            if objects
+                .borrow()
+                .get(head as usize)
+                .is_some_and(|slot| slot.is_empty())
+            {
                 return head;
             }
         }
         // The vector already sends growth to a cold path. Only spills
         // and the initial reservation of handle zero need special handling.
-        let handle = self.objects.len();
-        if self.free.is_empty() && handle != 0 {
-            self.objects.push_retained(owner);
-            return handle as u32;
+        if self.free.is_empty() && !objects.borrow().is_empty() {
+            return objects.append_empty();
         }
-        self.insert_uncached_handle(owner)
+        self.insert_uncached_handle(objects)
     }
 
     // Refill both inline slots in LIFO order. They are checked for stale
@@ -712,21 +691,21 @@ impl Store {
 
     // Keep spill lookup and initial setup off the inline reuse path.
     #[inline(never)]
-    fn insert_uncached_handle(&mut self, owner: Option<FlexWeak<ZObject, Zval>>) -> u32 {
+    fn insert_uncached_handle(&mut self, objects: &ObjectSlots) -> u32 {
         while let Some(handle) = self.free.pop() {
-            if let Some(slot @ None) = self.objects.get_mut(handle as usize) {
-                *slot = owner;
+            if objects
+                .borrow()
+                .get(handle as usize)
+                .is_some_and(|slot| slot.is_empty())
+            {
                 self.refill_free_head();
                 return handle;
             }
         }
-        if self.objects.is_empty() {
-            self.objects.push_retained(None); // handle zero is reserved
+        if objects.borrow().is_empty() {
+            objects.append_empty(); // handle zero is reserved
         }
-        let handle = self.objects.len();
-        debug_assert!(handle >= self.serials.len());
-        self.objects.push_retained(owner);
-        handle as u32
+        objects.append_empty()
     }
 }
 
@@ -736,11 +715,8 @@ impl Store {
 /// `start_request`, just before the request's `mem::calibrate()`.
 pub(crate) fn warm_store() {
     STORE.with(|s| {
+        s.objects.warm(1024);
         let mut s = s.handles.borrow_mut();
-        let extra = 1024usize.saturating_sub(s.objects.capacity());
-        if extra != 0 {
-            s.objects.reserve_exact(extra);
-        }
         let extra = 1024usize.saturating_sub(s.serials.capacity());
         if extra != 0 {
             s.serials.reserve_exact(extra);
@@ -751,13 +727,55 @@ pub(crate) fn warm_store() {
 // A final release can unlink a root and retire its handle with one TLS
 // lookup. Keep the borrows independent: dropping a property can register
 // new roots or queue destructors while its parent's handle is reserved.
-struct ObjectState {
+pub(crate) struct ObjectState {
     roots: RefCell<RootBuffer>,
-    handles: RefCell<Store>,
+    // Clearing a raw slot must never depend on borrowing the free list.
+    objects: ObjectSlots,
+    handles: RefCell<HandlePool>,
     dtors: RefCell<Vec<FlexRc<ZObject, Zval>>>,
 }
 
 impl ObjectState {
+    pub(crate) const fn new(objects: ObjectSlots) -> Self {
+        Self {
+            roots: RefCell::new(RootBuffer::new()),
+            objects,
+            handles: RefCell::new(HandlePool {
+                serials: Vec::new(),
+                free_head: [0; 2],
+                free: Vec::new(),
+                no_reuse: false,
+                gc_pending: false,
+            }),
+            dtors: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserve_handle(&self) -> (u32, &ObjectSlots) {
+        let handle = self.handles.borrow_mut().insert_handle(&self.objects);
+        (handle, &self.objects)
+    }
+
+    #[inline]
+    fn owns_handle(&self, object: &ZObject) -> bool {
+        self.objects
+            .borrow()
+            .get(object.handle as usize)
+            .is_some_and(|slot| slot.ptr_eq(object))
+    }
+
+    #[inline]
+    fn release_handle(&self, object: &ZObject, defer: bool) {
+        if self.objects.remove(object) {
+            if let Ok(mut pool) = self.handles.try_borrow_mut() {
+                pool.recycle(object.handle, defer);
+            } else {
+                HandlePool::defer_handle(object.handle);
+            }
+        }
+    }
+
     // Bound the speculative walk. Ordinary drop glue handles deeper chains.
     const CHILD_DEPTH: u8 = 8;
 
@@ -839,10 +857,7 @@ impl ObjectState {
         }
         // Postorder is observable through handle reuse. No release above
         // can have queued a destructor, so only pending GC can defer reuse.
-        let Ok(mut store) = self.handles.try_borrow_mut() else {
-            return false;
-        };
-        store.release_handle(child, false);
+        self.release_handle(child, false);
         child.set_flag(oflags::HANDLE_RELEASED);
         true
     }
@@ -857,18 +872,6 @@ impl ObjectState {
 }
 
 thread_local! {
-    static STORE: ObjectState = const { ObjectState {
-        roots: RefCell::new(RootBuffer::new()),
-        handles: RefCell::new(Store {
-            objects: OwnedVec::new(),
-            serials: Vec::new(),
-            free_head: [0; 2],
-            free: Vec::new(),
-            no_reuse: false,
-            gc_pending: false,
-        }),
-        dtors: RefCell::new(Vec::new()),
-    } };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
     /// under `free_obj` in PHP, so such a value's handle is reused first.
@@ -982,11 +985,8 @@ pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
         let slot = info.slot as usize;
         let held = STORE
             .try_with(|store| {
-                let Ok(store) = store.handles.try_borrow() else {
-                    return true;
-                };
-                store.objects.iter().flatten().any(|weak| {
-                    let Some(other) = weak.upgrade() else {
+                store.objects.borrow().iter().any(|slot_entry| {
+                    let Some(other) = slot_entry.upgrade() else {
                         return false;
                     };
                     if !other
@@ -1042,37 +1042,51 @@ fn bump_closure_drop_epoch() {
     CLOSURE_DROP_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
+// Property and native destructors can unwind or reenter the store. Reserve
+// the handle until they finish and recheck identity even on the unwind path.
+struct RetireHandle<'a> {
+    state: &'a ObjectState,
+    object: &'a mut ZObject,
+    defer: bool,
+}
+
+impl Drop for RetireHandle<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.state.release_handle(self.object, self.defer);
+    }
+}
+
 impl Drop for ZObject {
     fn drop(&mut self) {
-        self.release_tail_charge();
         if matches!(*self.extra.get_mut(), Extra::Closure(_)) {
             bump_closure_drop_epoch();
         }
         let flags = self.flags.get();
-        if flags & oflags::HANDLE_RELEASED != 0 {
-            self.props.retire_slots();
-            return;
-        }
         let result = STORE.try_with(|state| {
+            let mut retire = RetireHandle {
+                state,
+                object: self,
+                defer: false,
+            };
+            let object = &mut *retire.object;
+            if flags & oflags::HANDLE_RELEASED != 0 {
+                object.props.retire_slots();
+                return;
+            }
             let check_handle =
                 flags & (oflags::HAS_WEAK | oflags::HAD_LAZY | oflags::FREE_CALLED) != 0;
-            let defer = if !check_handle
-                && self.dyn_props.get_mut().is_none()
-                && matches!(*self.extra.get_mut(), Extra::None)
+            retire.defer = if !check_handle
+                && object.dyn_props.get_mut().is_none()
+                && matches!(*object.extra.get_mut(), Extra::None)
             {
-                if self.gc_idx.get() != 0 {
-                    RootBuffer::remove_object(&state.roots, self);
+                if object.gc_idx.get() != 0 {
+                    RootBuffer::remove_object(&state.roots, object);
                 }
-                self.release_final_slots(Some(state))
+                object.release_final_slots(Some(state))
             } else {
-                let Some(defer) = self.release_special_properties(state, check_handle) else {
-                    return;
-                };
-                defer
+                object.release_special_properties(state, check_handle)
             };
-            if let Ok(mut store) = state.handles.try_borrow_mut() {
-                store.release_handle(self, defer);
-            }
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
@@ -1083,22 +1097,15 @@ impl Drop for ZObject {
 
 impl ZObject {
     #[cold]
-    fn release_special_properties(
-        &mut self,
-        state: &ObjectState,
-        check_handle: bool,
-    ) -> Option<bool> {
+    fn release_special_properties(&mut self, state: &ObjectState, check_handle: bool) -> bool {
         // reset_store marks surviving objects FREE_CALLED. Do not apply
         // handle-based cleanup to a newer request's occupant.
-        if check_handle
-            && let Ok(store) = state.handles.try_borrow()
-            && !store.owns_handle(self)
-        {
-            return None;
+        if check_handle && !state.owns_handle(self) {
+            return false;
         }
         // Even a slotless closure can queue a destructor through its
         // captures. Keep the handle reserved across all drops.
-        Some(state.queued_during(|| self.release_properties(Some(state))))
+        state.queued_during(|| self.release_properties(Some(state)))
     }
 
     #[inline(never)]
@@ -1193,12 +1200,7 @@ impl ZObj {
 
     #[inline]
     pub(crate) fn new_empty(ce: Rc<ClassEntry>, extra: Extra) -> ZObj {
-        Self::allocate_with(
-            ce,
-            ObjectTailSlot::repeat(0, Zval::Undef),
-            || extra,
-            Self::register_handle,
-        )
+        Self::allocate(ce, ObjectTailSlot::repeat(0, Zval::Undef), extra)
     }
 
     #[inline]
@@ -1207,11 +1209,10 @@ impl ZObj {
         values: impl ExactSizeIterator<Item = Zval>,
         extra: Extra,
     ) -> ZObj {
-        Self::allocate_with(
+        Self::allocate(
             ce,
             ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source)),
-            || extra,
-            Self::register_handle,
+            extra,
         )
     }
 
@@ -1224,7 +1225,7 @@ impl ZObj {
     ) -> ZObj {
         let slots = ObjectTailSlot::from_slice(&values, copy_property::<false>);
         drop(values);
-        Self::allocate_with(ce, slots, || extra, Self::register_handle)
+        Self::allocate(ce, slots, extra)
     }
 
     /// Probe allocations must leave object numbering and GC roots untouched.
@@ -1236,8 +1237,8 @@ impl ZObj {
         let obj = Self::allocate_with(
             ce,
             ObjectTailSlot::from_iter(props.into_iter()),
-            || Extra::None,
-            |_| 0,
+            Extra::None,
+            None,
         );
         obj.set_flag(oflags::FREE_CALLED | oflags::HANDLE_RELEASED | oflags::DESTRUCTOR_CALLED);
         obj
@@ -1291,12 +1292,7 @@ impl ZObj {
     ))]
     fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
         STORE.with(|state| {
-            let obj = Self::allocate_with(
-                ce,
-                slots,
-                || extra,
-                |weak| state.handles.borrow_mut().insert_handle(Some(weak)),
-            );
+            let obj = Self::allocate_with(ce, slots, extra, Some(state));
             if !crate::safepoint::test(crate::safepoint::OVERFLOW)
                 && state.roots.borrow_mut().buffer_object(obj.rc())
             {
@@ -1317,7 +1313,7 @@ impl ZObj {
         let props = self.props.borrow();
         let slots = ObjectTailSlot::from_slice(&props, copy_property::<true>);
         drop(props);
-        Self::allocate_with(self.ce.clone(), slots, || extra, Self::register_handle)
+        Self::allocate(self.ce.clone(), slots, extra)
     }
 
     #[inline]
@@ -1349,26 +1345,24 @@ impl ZObj {
                 ObjectTailSlot::from_slice(&ce.defaults.borrow(), copy_property::<false>)
             }
         };
-        Self::allocate_with(ce, slots, create, Self::register_handle)
+        Self::allocate(ce, slots, create())
     }
 
     #[inline(never)]
-    fn register_handle(weak: FlexWeak<ZObject, Zval>) -> u32 {
-        STORE.with(|s| s.handles.borrow_mut().insert_handle(Some(weak)))
+    fn allocate(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
+        STORE.with(|state| Self::allocate_with(ce, slots, extra, Some(state)))
     }
 
     #[inline(always)]
     fn allocate_with(
         ce: Rc<ClassEntry>,
         slots: ObjectTailSlot,
-        create: impl FnOnce() -> Extra,
-        register: impl FnOnce(FlexWeak<ZObject, Zval>) -> u32,
+        extra: Extra,
+        state: Option<&ObjectState>,
     ) -> ZObj {
-        let obj = slots.finish(|weak| {
-            let extra = create();
-            let handle = register(weak);
-            ZObject {
-                handle,
+        Self::from_rc(slots.finish(
+            || ZObject {
+                handle: 0,
                 ce,
                 props: TailCell::empty(),
                 dyn_props: RefCell::new(None),
@@ -1379,9 +1373,9 @@ impl ZObj {
                 tail_epoch: ObjectTailEpoch::default(),
                 gc_idx: Cell::new(0),
                 gc_mark: Cell::new(u32::MAX),
-            }
-        });
-        Self::from_rc(obj)
+            },
+            state,
+        ))
     }
 
     #[inline]
@@ -1531,6 +1525,7 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
         return;
     }
     let _ = STORE.try_with(|s| {
+        let objects = &s.objects;
         if let Ok(mut s) = s.handles.try_borrow_mut() {
             if s.gc_pending {
                 return;
@@ -1550,11 +1545,7 @@ pub(crate) fn batch_release_gc_handles<'a>(order: impl ExactSizeIterator<Item = 
             }
             for obj in order {
                 let h = obj.handle;
-                let self_ptr = obj as *const ZObject;
-                if let Some(slot) = s.objects.get_mut(h as usize)
-                    && slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr)
-                {
-                    *slot = None;
+                if objects.remove(obj) {
                     if reuse {
                         s.free.push(h);
                     }
@@ -1592,9 +1583,10 @@ pub fn flush_deferred_handles() {
         return;
     }
     let _ = STORE.try_with(|s| {
+        let len = s.objects.borrow().len();
         if let Ok(mut s) = s.handles.try_borrow_mut() {
             for h in hs {
-                if (h as usize) < s.objects.len() {
+                if (h as usize) < len {
                     s.push_free(h);
                 }
             }
@@ -1615,7 +1607,7 @@ pub fn no_dtors() -> bool {
 /// object 1 (`spl_object_id`, `var_dump` handles), so both the handle table
 /// and any queued destructors are dropped. Call once the old `Vm` is gone.
 pub fn reset_store() {
-    // The store is weak: clearing it alone abandons every reference cycle.
+    // Clearing the non-owning table alone would abandon reference cycles.
     // At this point the request's Vm is gone and user destructors have run.
     // Hold all objects while dismantling them, then drop native state outside
     // every RefCell borrow (native destructors can release other objects).
@@ -1637,8 +1629,8 @@ pub fn reset_store() {
         drop(take_dtor_queue());
     });
     STORE.with(|s| {
-        let mut s = s.handles.borrow_mut();
         s.objects.clear();
+        let mut s = s.handles.borrow_mut();
         s.serials.clear();
         s.free_head = [0; 2];
         s.free.clear();
@@ -1657,7 +1649,7 @@ pub struct IterHandle(u32);
 
 impl IterHandle {
     pub fn take() -> IterHandle {
-        IterHandle(STORE.with(|s| s.handles.borrow_mut().insert_handle(None)))
+        IterHandle(STORE.with(|s| s.reserve_handle().0))
     }
 }
 
@@ -1678,8 +1670,8 @@ impl Drop for IterHandle {
             return;
         }
         let _ = STORE.try_with(|s| {
-            if let Ok(mut s) = s.handles.try_borrow_mut()
-                && (h as usize) < s.objects.len()
+            if (h as usize) < s.objects.borrow().len()
+                && let Ok(mut s) = s.handles.try_borrow_mut()
             {
                 s.push_free(h);
             }
@@ -1690,11 +1682,10 @@ impl Drop for IterHandle {
 /// All live objects in handle order (for shutdown destructors and GC).
 pub fn live_objects() -> Vec<ZObj> {
     STORE.with(|s| {
-        s.handles
+        s.objects
             .borrow()
-            .objects
             .iter()
-            .filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj::from_rc))
+            .filter_map(|slot| slot.upgrade().map(ZObj::from_rc))
             .collect()
     })
 }
@@ -1702,12 +1693,10 @@ pub fn live_objects() -> Vec<ZObj> {
 /// Look up a live object by handle.
 pub fn object_by_handle(h: u32) -> Option<ZObj> {
     STORE.with(|s| {
-        s.handles
+        s.objects
             .borrow()
-            .objects
             .get(h as usize)
-            .and_then(|w| w.as_ref())
-            .and_then(|w| w.upgrade())
+            .and_then(|slot| slot.upgrade())
             .map(ZObj::from_rc)
     })
 }
@@ -1720,22 +1709,18 @@ mod tests {
     /// cleared `objects`; reusing one indexed past the vec (object.rs:249).
     #[test]
     fn insert_handle_skips_stale_handles() {
-        let mut s = Store {
-            objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
-            serials: Vec::new(),
-            free_head: [1, 0],
-            free: vec![2, 467],
-            no_reuse: false,
-            gc_pending: false,
-        };
-        assert_eq!(s.insert_handle(None), 1);
-        s.push_free(1);
-        s.push_free(468);
-        assert_eq!(s.insert_handle(None), 1);
-        assert_eq!(s.insert_handle(Some(FlexWeak::new())), 2);
-        s.push_free(2);
-        assert_eq!(s.insert_handle(None), 3);
-        assert!(s.objects[2].is_some());
+        let _request = crate::RequestGuard::begin();
+        let first = bare_object();
+        let second = bare_object();
+        drop(first);
+        STORE.with(|state| {
+            let mut pool = state.handles.borrow_mut();
+            pool.push_free(468);
+            assert_eq!(pool.insert_handle(&state.objects), 1);
+            pool.free.extend([second.handle(), 467]);
+            assert_eq!(pool.insert_handle(&state.objects), 3);
+            assert!(state.owns_handle(&second));
+        });
     }
 
     struct NativeCycle {
@@ -1761,6 +1746,153 @@ mod tests {
             Vec::new(),
             Extra::None,
         )
+    }
+
+    #[test]
+    fn handle_is_reserved_but_cannot_upgrade_during_final_release() {
+        struct Probe {
+            handle: u32,
+            ran: Rc<Cell<bool>>,
+            unwind: bool,
+        }
+        impl NativeData for Probe {
+            fn trace(&self, _: &mut dyn FnMut(&Zval)) {}
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                STORE.with(|state| {
+                    let slots = state.objects.borrow();
+                    let slot = &slots[self.handle as usize];
+                    assert!(!slot.is_empty());
+                    assert!(slot.upgrade().is_none());
+                });
+                assert!(object_by_handle(self.handle).is_none());
+                assert_ne!(bare_object().handle(), self.handle);
+                self.ran.set(true);
+                if self.unwind {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            }
+        }
+
+        let _request = crate::RequestGuard::begin();
+        for unwind in [false, true] {
+            let object = bare_object();
+            let handle = object.handle();
+            assert_eq!(FlexRc::weak_count(object.rc()), 0);
+            let lookup = object_by_handle(handle).unwrap();
+            assert!(ZObj::ptr_eq(&lookup, &object));
+            assert_eq!(object.refcount(), 2);
+            lookup.drop_borrow();
+            let ran = Rc::new(Cell::new(false));
+            object
+                .attach_native(Probe {
+                    handle,
+                    ran: ran.clone(),
+                    unwind,
+                })
+                .unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(object)));
+            assert_eq!(result.is_err(), unwind);
+            assert!(ran.get());
+            assert!(object_by_handle(handle).is_none());
+            let replacement = bare_object();
+            assert_eq!(replacement.handle(), handle);
+            assert!(ZObj::ptr_eq(
+                &object_by_handle(handle).unwrap(),
+                &replacement
+            ));
+        }
+    }
+
+    #[test]
+    fn retirement_clears_slots_even_during_a_scan_or_pool_borrow() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        let handle = object.handle();
+        STORE.with(|state| {
+            let slots = state.objects.borrow();
+            let _pool = state.handles.borrow_mut();
+            drop(object);
+            assert!(slots[handle as usize].is_empty());
+        });
+        assert!(object_by_handle(handle).is_none());
+        flush_deferred_handles();
+        assert_eq!(bare_object().handle(), handle);
+    }
+
+    #[test]
+    fn failed_finish_does_not_publish_a_handle() {
+        let _request = crate::RequestGuard::begin();
+        let first = bare_object();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            STORE.with(|state| {
+                ObjectTailSlot::repeat(3, Zval::Null)
+                    .finish(|| std::panic::resume_unwind(Box::new(())), Some(state))
+            })
+        }));
+        assert!(failed.is_err());
+        assert!(object_by_handle(first.handle() + 1).is_none());
+        assert_eq!(bare_object().handle(), first.handle() + 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn exact_object_usage_with_and_without_weak_references() {
+        use crate::mem::{calibrate, usage_now};
+
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "usage".into()));
+        warm_store();
+        calibrate();
+        // The test observer tracks the physical header and slots through
+        // the last weak. Only the logical tail retires at last strong.
+        for (count, physical, tail) in [
+            (0, 80, 0),
+            (1, 88, 0),
+            (2, 96, 0),
+            (3, 104, 40),
+            (27, 296, 232),
+            (40, 400, 336),
+        ] {
+            for keep_weak in [false, true] {
+                let before = usage_now();
+                let object =
+                    ZObj::new_exact_iter(ce.clone(), (0..count).map(|_| Zval::Null), Extra::None);
+                let weak = keep_weak.then(|| object.downgrade());
+                assert_eq!(FlexRc::weak_count(object.rc()), usize::from(keep_weak));
+                assert_eq!(usage_now() - before, physical + tail, "live count={count}");
+                drop(object);
+                if let Some(weak) = weak {
+                    assert!(weak.upgrade().is_none());
+                    assert_eq!(usage_now() - before, physical, "weak count={count}");
+                    drop(weak);
+                }
+                assert_eq!(usage_now(), before, "released count={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn reset_keeps_a_late_tail_from_debiting_a_reused_handle() {
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "reset".into()));
+        let allocate =
+            || ZObj::new_exact_iter(ce.clone(), (0..27).map(|_| Zval::Null), Extra::None);
+        let old = allocate();
+        let weak = old.downgrade();
+        reset_store();
+        assert_ne!(old.flags() & oflags::FREE_CALLED, 0);
+        assert!(object_by_handle(old.handle()).is_none());
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let new = allocate();
+        assert_eq!(old.handle(), new.handle());
+        let live = crate::mem::usage_now();
+        drop(old);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(crate::mem::usage_now(), live);
+        assert!(ZObj::ptr_eq(&object_by_handle(new.handle()).unwrap(), &new));
     }
 
     #[test]
@@ -1971,12 +2103,11 @@ mod tests {
             let shared = ZRef::new(Zval::Long(8));
             props[0] = Zval::Ref(ZRef::new(Zval::Long(7)));
             props[count - 1] = Zval::Ref(shared.clone());
-            let object = ZObj::allocate_with(
+            let object = ZObj::allocate(
                 bare_object().ce.clone(),
                 // Model the original table before any copy marks its sources.
                 ObjectTailSlot::from_iter(props.iter().map(clone_slot)),
-                || Extra::None,
-                ZObj::register_handle,
+                Extra::None,
             );
             drop(props);
             assert!(!shared.0.allocation.may_share_source());

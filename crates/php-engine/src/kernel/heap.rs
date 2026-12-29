@@ -23,7 +23,7 @@ const SLAB_REFILL_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct ChunkHeader {
+pub(super) struct ChunkHeader {
     heap: *mut RequestHeap,
     // This TLS key has no destructor. It remains valid for late releases
     // even after the owning heap has retired and cleared its pointer.
@@ -323,6 +323,23 @@ unsafe fn chunk_header(ptr: NonNull<u8>) -> ChunkHeader {
     unsafe { *base.cast::<ChunkHeader>() }
 }
 
+/// Release the logical tail before running any payload destructors. Keep
+/// the same chunk owner for the subsequent physical release, if this is
+/// also the last weak count. The accounting key survives heap retirement.
+///
+/// SAFETY: a nonzero object ticket belongs to a live small slot on this thread.
+#[inline(always)]
+pub(super) unsafe fn release_object_tail(
+    ptr: NonNull<u8>,
+    epoch: u32,
+    bytes: usize,
+) -> ChunkHeader {
+    debug_assert_ne!(epoch, 0);
+    let header = unsafe { chunk_header(ptr) };
+    unsafe { (*header.accounting).note_tracked_buffer_free_on(epoch.into(), 0, bytes, false) };
+    header
+}
+
 /// SAFETY: address must belong to a live packed slab on this thread.
 #[inline(always)]
 pub(super) unsafe fn packed_slab_accounting(address: usize) -> NonNull<crate::mem::HeapAccounting> {
@@ -496,7 +513,14 @@ pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
 #[inline(always)]
 pub(super) unsafe fn free_slab(ptr: NonNull<u8>, bin: u8) {
     debug_assert!((bin as usize) < NUM_BINS);
-    let heap = unsafe { chunk_header(ptr).heap };
+    unsafe { free_slab_on(ptr, bin, chunk_header(ptr)) };
+}
+
+/// SAFETY: the slot is exclusively owned and has stayed live since reading
+/// its header. A synchronous finalizer cannot cross thread-local retirement.
+#[inline(always)]
+pub(super) unsafe fn free_slab_on(ptr: NonNull<u8>, bin: u8, header: ChunkHeader) {
+    let heap = header.heap;
     if !heap.is_null() {
         unsafe { (*heap).free_bin(ptr.as_ptr(), bin as usize) };
     } else {

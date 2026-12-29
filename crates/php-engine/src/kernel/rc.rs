@@ -1,16 +1,20 @@
 //! Single-threaded slab owners with a fixed header and an optional in-place tail.
 
-use std::cell::Cell;
+use std::any::{Any, TypeId};
+use std::cell::{Cell, Ref, RefCell};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
 use super::heap::{
-    BIN_SIZES, LARGE_BIN, alloc_storage_from, alloc_tail_bytes, free_bytes, size_to_bin,
-    slab_accounting,
+    BIN_SIZES, ChunkHeader, LARGE_BIN, alloc_storage_from, alloc_tail_bytes, free_bytes,
+    free_slab_on, release_object_tail, size_to_bin, slab_accounting,
 };
 use crate::mem::HeapAccounting;
+use crate::object::{ObjectState, ZObject};
+use crate::owned_vec::OwnedVec;
+use crate::zval::Zval;
 
 /// A fixed-size header followed by a separately borrowed, initialized prefix.
 /// Weak handles only access the first three fields, even during construction.
@@ -24,7 +28,7 @@ struct FlexRcInner<H, T> {
 }
 
 #[repr(transparent)]
-pub(crate) struct FlexRc<H, T> {
+pub(crate) struct FlexRc<H: 'static, T> {
     ptr: NonNull<FlexRcInner<H, T>>,
     _marker: PhantomData<FlexRcInner<H, T>>,
 }
@@ -56,7 +60,7 @@ fn total_bytes<H, T>(cap: u32) -> usize {
 }
 
 #[inline(always)]
-unsafe fn free_rc_inner<H, T>(ptr: NonNull<FlexRcInner<H, T>>) {
+unsafe fn free_rc_inner<H, T>(ptr: NonNull<FlexRcInner<H, T>>, header: Option<ChunkHeader>) {
     // SAFETY: capacity remains initialized until the final weak release.
     let cap = unsafe { (*ptr.as_ptr()).tail_cap };
     #[cfg(test)]
@@ -66,6 +70,11 @@ unsafe fn free_rc_inner<H, T>(ptr: NonNull<FlexRcInner<H, T>>) {
     }
     let bytes = total_bytes::<H, T>(cap);
     let bin = size_to_bin(bytes).unwrap_or(LARGE_BIN);
+    if let Some(header) = header {
+        debug_assert_ne!(bin, LARGE_BIN);
+        unsafe { free_slab_on(ptr.cast(), bin, header) };
+        return;
+    }
     let actual = if bin == LARGE_BIN {
         bytes.next_multiple_of(8)
     } else {
@@ -260,64 +269,120 @@ impl<T> TailInitGuard<T> {
     }
 }
 
-/// The implicit weak protects both the charge and the storage even if a
-/// header builder publishes its registration and then unwinds.
+/// Owns the initial implicit count until publication or rollback. Only
+/// test-only cyclic builders can also export a counted weak during init.
 struct TailAllocation<H, T> {
-    implicit: FlexWeak<H, T>,
+    ptr: NonNull<FlexRcInner<H, T>>,
     epoch: u32,
 }
 
 impl<H, T> Drop for TailAllocation<H, T> {
     fn drop(&mut self) {
-        if self.epoch != 0 {
-            // SAFETY: the implicit weak still owns the initialized prefix.
-            unsafe { release_tail_charge(self.implicit.ptr, self.epoch) };
+        // SAFETY: the prefix was initialized at reservation and the implicit
+        // count is still held, even if a cyclic builder unwound.
+        unsafe {
+            let header = (self.epoch != 0).then(|| {
+                let cap = (*self.ptr.as_ptr()).tail_cap;
+                release_object_tail(self.ptr.cast(), self.epoch, cap as usize * size_of::<T>())
+            });
+            release_weak(self.ptr, header);
         }
     }
-}
-
-#[inline(always)]
-unsafe fn release_tail_charge<H, T>(ptr: NonNull<FlexRcInner<H, T>>, epoch: u32) {
-    // SAFETY: only small slab slots have a nonzero epoch. The original
-    // capacity survives detaching or retiring the live property table.
-    let cap = unsafe { (*ptr.as_ptr()).tail_cap };
-    let bin = size_to_bin(total_bytes::<H, T>(cap)).expect("charged slab tail");
-    let heap = unsafe { slab_accounting(&ptr, bin) }.expect("slab accounting");
-    heap.note_tracked_buffer_free_on(u64::from(epoch), 0, cap as usize * size_of::<T>(), false);
 }
 
 /// A nonzero ticket is installed only alongside a pinned object tail.
 #[derive(Default)]
 pub(crate) struct ObjectTailEpoch(u32);
 
-impl crate::object::ZObject {
+/// Slots are neither owners nor transferable weak handles. Only ObjectSlots
+/// can create one, and callers can borrow, never move or clone, its entries.
+/// Cell permits removal even during a shared scan of the handle table.
+pub(crate) struct FlexHandleSlot<H, T>(Cell<Option<NonNull<FlexRcInner<H, T>>>>);
+
+impl<H: 'static, T> FlexHandleSlot<H, T> {
     #[inline(always)]
-    pub(crate) fn release_tail_charge(&mut self) {
-        let epoch = std::mem::take(&mut self.tail_epoch.0);
-        if epoch != 0 {
-            type Object = crate::object::ZObject;
-            type Value = crate::zval::Zval;
-            // SAFETY: the tail pointer retains the provenance of the whole
-            // allocation. Access only the counted prefix, disjoint from the
-            // header being dropped. No charged tail can move out of its owner.
-            unsafe {
-                let ptr = self
-                    .props
-                    .ptr
-                    .byte_sub(tail_offset::<Object, Value>())
-                    .cast::<RcInner<Object>>();
-                release_tail_charge(ptr, epoch);
-            }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.get().is_none()
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr_eq(&self, header: &H) -> bool {
+        // Compare addresses only. Never access the prefix through a pointer
+        // derived from a header reference, whose provenance excludes it.
+        let offset = std::mem::offset_of!(FlexRcInner<H, T>, header);
+        let base = ptr::from_ref(header).wrapping_byte_sub(offset).cast();
+        let entry = self.0.get().map_or(ptr::null_mut(), NonNull::as_ptr);
+        ptr::eq(entry, base)
+    }
+
+    #[inline]
+    pub(crate) fn upgrade(&self) -> Option<FlexRc<H, T>> {
+        // SAFETY: publication is the last step of finish. The pinned header
+        // removes this entry before its implicit count can be released,
+        // including on unwind. No callback intervenes between load and retain.
+        unsafe { upgrade_live(self.0.get()?) }
+    }
+}
+
+type ObjectSlot = FlexHandleSlot<ZObject, Zval>;
+
+/// The only published table belongs to the thread's ObjectState. Structural
+/// writes never invoke payload code. A reset can forget every slot at once.
+pub(crate) struct ObjectSlots(RefCell<OwnedVec<ObjectSlot>>);
+
+thread_local! {
+    // Construct the table only here. Safe callers can never supply a second
+    // registry that ZObject::drop would be unable to find.
+    pub(crate) static STORE: ObjectState = const {
+        ObjectState::new(ObjectSlots(RefCell::new(OwnedVec::new())))
+    };
+}
+
+impl ObjectSlots {
+    #[inline]
+    pub(crate) fn borrow(&self) -> Ref<'_, [ObjectSlot]> {
+        Ref::map(self.0.borrow(), |v| &v[..])
+    }
+
+    pub(crate) fn warm(&self, capacity: usize) {
+        let mut slots = self.0.borrow_mut();
+        let extra = capacity.saturating_sub(slots.capacity());
+        if extra != 0 {
+            slots.reserve_exact(extra);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    #[inline]
+    pub(crate) fn append_empty(&self) -> u32 {
+        let mut slots = self.0.borrow_mut();
+        let handle = u32::try_from(slots.len()).expect("object handle overflow");
+        slots.push_retained(FlexHandleSlot(Cell::new(None)));
+        handle
+    }
+
+    #[inline]
+    pub(crate) fn remove(&self, object: &ZObject) -> bool {
+        let slots = self.0.borrow();
+        if let Some(slot) = slots.get(object.handle as usize)
+            && slot.ptr_eq(object)
+        {
+            slot.0.set(None);
+            true
+        } else {
+            false
         }
     }
 }
 
-/// Field order retires the prefix before returning the charge and weak
-/// counts. No handle can upgrade until finish has written the entire header.
+/// Field order retires the prefix before returning the charge and implicit
+/// count. No handle can upgrade until finish has written the entire header.
 pub(crate) struct TailSlot<H, T> {
     values: TailInitGuard<T>,
     allocation: TailAllocation<H, T>,
-    registration: FlexWeak<H, T>,
 }
 
 impl<H, T> TailSlot<H, T> {
@@ -342,25 +407,18 @@ impl<H, T> TailSlot<H, T> {
         };
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(Cell::new(0));
-            ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(2));
+            ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(1));
             ptr::addr_of_mut!((*ptr.as_ptr()).tail_cap).write(cap);
         }
         let slot = Self {
             values: TailInitGuard { ptr: tail, init: 0 },
-            allocation: TailAllocation {
-                implicit: FlexWeak {
-                    ptr,
-                    _marker: PhantomData,
-                },
-                epoch,
-            },
-            registration: FlexWeak {
-                ptr,
-                _marker: PhantomData,
-            },
+            allocation: TailAllocation { ptr, epoch },
         };
         #[cfg(test)]
-        crate::mem::SlabObservation::new(bytes, false).attach(slot.registration.as_ptr() as usize);
+        {
+            let address = unsafe { ptr::addr_of!((*ptr.as_ptr()).header) };
+            crate::mem::SlabObservation::new(bytes, false).attach(address as usize);
+        }
         slot
     }
 
@@ -368,17 +426,10 @@ impl<H, T> TailSlot<H, T> {
     /// The builder must confine the cell and charge to the pinned header,
     /// including on unwind. A general safe closure could let the cell escape.
     #[inline(always)]
-    unsafe fn publish(
-        self,
-        build: impl FnOnce(TailCell<T>, FlexWeak<H, T>, u32) -> H,
-    ) -> FlexRc<H, T> {
-        let Self {
-            values,
-            allocation,
-            registration,
-        } = self;
-        let ptr = allocation.implicit.ptr;
-        let header = build(values.into_cell(), registration, allocation.epoch);
+    unsafe fn publish(self, build: impl FnOnce(TailCell<T>, u32) -> H) -> FlexRc<H, T> {
+        let Self { values, allocation } = self;
+        let ptr = allocation.ptr;
+        let header = build(values.into_cell(), allocation.epoch);
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).header).write(header);
             (*ptr.as_ptr()).strong.set(1);
@@ -408,7 +459,15 @@ impl<H, T> FlexRc<H, T> {
             slot.values.init = i + 1;
         }
         drop(init);
-        Ok(unsafe { slot.publish(|props, weak, _| build_header(props, weak)) })
+        let ptr = slot.allocation.ptr;
+        // SAFETY: the reserved prefix owns one implicit count. Only cyclic
+        // builders receive a second, independently retainable count.
+        unsafe { (*ptr.as_ptr()).weak.set(2) };
+        let weak = FlexWeak {
+            ptr,
+            _marker: PhantomData,
+        };
+        Ok(unsafe { slot.publish(|props, _| build_header(props, weak)) })
     }
 
     /// # Safety
@@ -481,18 +540,30 @@ impl ObjectTailSlot {
     #[inline(always)]
     pub(crate) fn finish(
         self,
-        build: impl FnOnce(KernelWeak<crate::object::ZObject>) -> crate::object::ZObject,
-    ) -> KernelRc<crate::object::ZObject> {
-        // SAFETY: the caller sees only the weak owner. Install the cell
-        // and its ticket here, where neither can escape the pinned header.
-        unsafe {
-            self.publish(|props, weak, epoch| {
-                let mut header = build(weak);
+        build: impl FnOnce() -> ZObject,
+        state: Option<&ObjectState>,
+    ) -> KernelRc<ZObject> {
+        // Run all fallible header construction before publishing any pointer.
+        // SAFETY: only this function installs the tail in the pinned header.
+        let owner = unsafe {
+            self.publish(|props, epoch| {
+                let mut header = build();
                 header.props = props;
                 header.tail_epoch = ObjectTailEpoch(epoch);
                 header
             })
+        };
+        if let Some(state) = state {
+            let (handle, slots) = state.reserve_handle();
+            let entries = slots.0.borrow();
+            let slot = &entries[handle as usize];
+            debug_assert!(slot.is_empty());
+            // SAFETY: the first owner has not escaped. Neither operation can
+            // unwind. No header reference is used to derive the slot pointer.
+            unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
+            slot.0.set(Some(owner.ptr));
         }
+        owner
     }
 }
 
@@ -514,7 +585,7 @@ pub(crate) struct RcSlot<T>(NonNull<RcInner<T>>);
 impl<T> Drop for RcSlot<T> {
     fn drop(&mut self) {
         // SAFETY: only capacity is initialized and no handles were published.
-        unsafe { free_rc_inner(self.0) };
+        unsafe { free_rc_inner(self.0, None) };
     }
 }
 
@@ -620,10 +691,18 @@ impl<T, U> FlexRc<T, U> {
     }
 }
 
-impl<T> KernelRc<T> {
+impl<T: 'static> KernelRc<T> {
+    // A registered header must never move or admit an exclusive reference:
+    // its slot can upgrade even when the tail is empty and weak_count is 0.
+    #[inline(always)]
+    fn pinned() -> bool {
+        TypeId::of::<T>() == TypeId::of::<ZObject>()
+    }
+
     #[inline(always)]
     pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
-        if Self::strong_count(this) == 1
+        if !Self::pinned()
+            && Self::strong_count(this) == 1
             && Self::weak_count(this) == 0
             && this.inner().tail_cap == 0
         {
@@ -638,6 +717,7 @@ impl<T> KernelRc<T> {
     where
         T: Clone,
     {
+        assert!(!Self::pinned(), "registered header cannot move");
         assert_eq!(this.inner().tail_cap, 0, "tail header cannot move");
         if Self::strong_count(this) != 1 {
             let cloned = (**this).clone();
@@ -665,7 +745,7 @@ impl<T> KernelRc<T> {
 
     #[inline]
     pub(crate) fn try_unwrap(this: Self) -> Result<T, Self> {
-        if Self::strong_count(&this) != 1 || this.inner().tail_cap != 0 {
+        if Self::pinned() || Self::strong_count(&this) != 1 || this.inner().tail_cap != 0 {
             return Err(this);
         }
         unsafe {
@@ -677,7 +757,7 @@ impl<T> KernelRc<T> {
             let w = weak.get() - 1;
             weak.set(w);
             if w == 0 {
-                free_rc_inner(ptr);
+                free_rc_inner(ptr, None);
             }
             Ok(value)
         }
@@ -745,16 +825,16 @@ impl<T, U> Drop for FlexRc<T, U> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: this is the sole release of this strong owner.
-        if let Some(guard) = unsafe { self.release_strong() } {
+        if let Some(ptr) = unsafe { self.release_strong() } {
             // SAFETY: the implicit weak count protects the final payload.
-            unsafe { Self::drop_last(guard) };
+            unsafe { Self::drop_last(ptr) };
         }
     }
 }
 
 /// A payload with a movable accounting ticket. On final release the ticket
 /// can use the heap of the still-live Rc slot, even during TLS teardown.
-pub(crate) trait SlabCharged {
+pub(crate) trait SlabCharged: 'static {
     fn take_charge<'a>(&mut self, heap: &'a HeapAccounting) -> impl Drop + 'a;
 }
 
@@ -795,16 +875,17 @@ impl<T: SlabCharged> Drop for ChargedRc<T> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: ManuallyDrop suppresses the ordinary release.
-        if let Some(guard) = unsafe { self.0.release_strong() } {
+        if let Some(ptr) = unsafe { self.0.release_strong() } {
             // SAFETY: the implicit weak count protects the final payload.
-            unsafe { Self::drop_last(guard) };
+            unsafe { Self::drop_last(ptr) };
         }
     }
 }
 
 impl<T: SlabCharged> ChargedRc<T> {
     #[inline(never)]
-    unsafe fn drop_last(guard: KernelWeak<T>) {
+    unsafe fn drop_last(ptr: NonNull<RcInner<T>>) {
+        let guard = FinalRelease { ptr, header: None };
         // SAFETY: no strong handles remain and the weak guard retains
         // the slot until the payload and its detached charge both retire.
         let value = unsafe { ptr::addr_of_mut!((*guard.ptr.as_ptr()).header) };
@@ -819,11 +900,27 @@ impl<T: SlabCharged> ChargedRc<T> {
     }
 }
 
+/// Own the implicit weak through payload destruction, including unwind.
+/// Keep the chunk owner local to the finalizer, off the shared release path.
+struct FinalRelease<H, T> {
+    ptr: NonNull<FlexRcInner<H, T>>,
+    header: Option<ChunkHeader>,
+}
+
+impl<H, T> Drop for FinalRelease<H, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: the payload has finished dropping. It may itself have
+        // released the last external weak, so inspect the count only now.
+        unsafe { release_weak(self.ptr, self.header) };
+    }
+}
+
 impl<T, U> FlexRc<T, U> {
     /// SAFETY: consumes one strong count. The caller must never access
     /// this handle again, including through ordinary drop glue.
     #[inline(always)]
-    unsafe fn release_strong(&mut self) -> Option<FlexWeak<T, U>> {
+    unsafe fn release_strong(&mut self) -> Option<NonNull<FlexRcInner<T, U>>> {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.rc_drops);
         let inner = self.inner();
@@ -831,18 +928,51 @@ impl<T, U> FlexRc<T, U> {
         inner.strong.set(s);
         // Pass the implicit weak count by value, without spilling the
         // strong handle just to pass its address to the finalizer.
-        (s == 0).then(|| FlexWeak {
-            ptr: self.ptr,
-            _marker: PhantomData,
-        })
+        (s == 0).then_some(self.ptr)
     }
 
     #[inline(never)]
-    unsafe fn drop_last(guard: FlexWeak<T, U>) {
-        // SAFETY: the strong count is zero, so weak handles cannot revive
-        // the value. Keep the implicit weak count through unwind.
-        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*guard.ptr.as_ptr()).header)) };
+    unsafe fn drop_last(ptr: NonNull<FlexRcInner<T, U>>) {
+        // SAFETY: the strong count is zero. The implicit weak protects the
+        // allocation until both the payload and its handle have retired.
+        let value = unsafe { ptr::addr_of_mut!((*ptr.as_ptr()).header) };
+        // The downcast folds away for every other monomorphization. Only a
+        // small object tail can carry a ticket. GC may have detached the
+        // live slots, so always charge against the original capacity.
+        let header = if let Some(object) =
+            (unsafe { &*value } as &dyn Any).downcast_ref::<ZObject>()
+            && object.tail_epoch.0 != 0
+        {
+            let cap = unsafe { (*ptr.as_ptr()).tail_cap };
+            Some(unsafe {
+                release_object_tail(
+                    ptr.cast(),
+                    object.tail_epoch.0,
+                    cap as usize * size_of::<U>(),
+                )
+            })
+        } else {
+            None
+        };
+        let _guard = FinalRelease { ptr, header };
+        unsafe { ptr::drop_in_place(value) };
     }
+}
+
+/// SAFETY: ptr retains a live counted prefix. Only a positive strong count
+/// permits access to the payload, which may be initializing or dropping.
+#[inline]
+unsafe fn upgrade_live<H: 'static, T>(ptr: NonNull<FlexRcInner<H, T>>) -> Option<FlexRc<H, T>> {
+    let strong = unsafe { &(*ptr.as_ptr()).strong };
+    let s = strong.get();
+    if s == 0 {
+        return None;
+    }
+    strong.set(s.checked_add(1).expect("strong count overflow"));
+    Some(FlexRc {
+        ptr,
+        _marker: PhantomData,
+    })
 }
 
 impl<T, U> FlexWeak<T, U> {
@@ -884,17 +1014,7 @@ impl<T, U> FlexWeak<T, U> {
             return None;
         }
         // SAFETY: the weak owner keeps the counts alive even during drop.
-        let strong = unsafe { &(*self.ptr.as_ptr()).strong };
-        let s = strong.get();
-        if s == 0 {
-            None
-        } else {
-            strong.set(s.checked_add(1).expect("strong count overflow"));
-            Some(FlexRc {
-                ptr: self.ptr,
-                _marker: PhantomData,
-            })
-        }
+        unsafe { upgrade_live(self.ptr) }
     }
 }
 
@@ -919,15 +1039,20 @@ impl<T, U> Drop for FlexWeak<T, U> {
         if self.is_dangling() {
             return;
         }
-        unsafe {
-            // The payload may be uninitialized or already destroyed.
-            let weak = &(*self.ptr.as_ptr()).weak;
-            let w = weak.get() - 1;
-            weak.set(w);
-            if w == 0 {
-                free_rc_inner(self.ptr);
-            }
-        }
+        // SAFETY: this handle owns one weak count.
+        unsafe { release_weak(self.ptr, None) };
+    }
+}
+
+/// SAFETY: consumes one weak count. A cached header must be from this slot.
+#[inline(always)]
+unsafe fn release_weak<H, T>(ptr: NonNull<FlexRcInner<H, T>>, header: Option<ChunkHeader>) {
+    let weak = unsafe { &(*ptr.as_ptr()).weak };
+    let remaining = weak.get() - 1;
+    if remaining == 0 {
+        unsafe { free_rc_inner(ptr, header) };
+    } else {
+        weak.set(remaining);
     }
 }
 
@@ -1111,7 +1236,7 @@ mod tests {
                     }
                     Zval::Str(text.clone())
                 });
-                slot.finish(|_| fail());
+                slot.finish(fail, None);
             }));
             assert!(failed.is_err());
             drop(failed);
@@ -1166,6 +1291,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn registered_empty_headers_are_pinned_without_counted_weak_owners() {
+        use crate::object::{Extra, ZObj, object_by_handle};
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::ClassEntry::shared(crate::class::ClassEntry::placeholder(
+            0,
+            "pinned".into(),
+        ));
+        let object = ZObj::new_empty(ce, Extra::None);
+        let handle = object.handle();
+        let mut owner = object.rc().clone();
+        object.drop_borrow();
+        assert_eq!(owner.inner().strong.get(), 1);
+        assert_eq!(owner.inner().weak.get(), 1);
+        assert!(KernelRc::get_mut(&mut owner).is_none());
+        let owner = KernelRc::try_unwrap(owner)
+            .err()
+            .expect("registered header");
+        let lookup = object_by_handle(handle).unwrap();
+        assert!(FlexRc::ptr_eq(&owner, lookup.rc()));
+        lookup.drop_borrow();
+        drop(owner);
+        assert!(object_by_handle(handle).is_none());
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn object_slots_share_the_counted_slab_across_bins() {
@@ -1177,7 +1327,16 @@ mod tests {
             "layout".into(),
         ));
         assert_eq!(std::mem::offset_of!(FlexRcInner<ZObject,Zval>, strong), 0);
+        assert_eq!(std::mem::offset_of!(FlexRcInner<ZObject,Zval>, weak), 8);
         assert_eq!(std::mem::offset_of!(FlexRcInner<ZObject,Zval>, header), 16);
+        assert_eq!(std::mem::offset_of!(ZObject, ce), 0);
+        assert_eq!(std::mem::offset_of!(ZObject, flags), 8);
+        assert_eq!(std::mem::offset_of!(ZObject, gc_idx), 12);
+        assert_eq!(std::mem::offset_of!(ZObject, handle), 16);
+        assert_eq!(std::mem::offset_of!(ZObject, props), 24);
+        assert_eq!(std::mem::offset_of!(ZObject, dyn_props), 40);
+        assert_eq!(size_of::<ObjectSlot>(), size_of::<usize>());
+        assert!(!std::mem::needs_drop::<ObjectSlot>());
         for (count, bin_bytes) in [
             (0, 128),
             (1, 160),
