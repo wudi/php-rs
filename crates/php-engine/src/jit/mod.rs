@@ -732,14 +732,14 @@ impl OpArrayJit {
             || ce.has_internal_property_handlers
             || self.frameless_recompiles.get() != 0
             || !matches!(&*self.frameless_state.borrow(), FramelessState::Compiled(f)
-                if f.expected_this_ce != Some(ce.id) && FuncRef::ptr_eq(&frame.func, &f.meta.func))
+                if f.expected_this_ce != Some(ce.id) && FuncRef::ptr_eq(frame.func.as_func_ref(), &f.meta.func))
         {
             return false;
         }
         self.frameless_recompiles.set(1);
         let Some(compiled) = method_jit::compile_frameless_method(
             vm,
-            &frame.func,
+            frame.func.as_func_ref(),
             oa,
             frame.scope_entry(),
             Some(ce.id),
@@ -1083,7 +1083,7 @@ impl OpArrayJit {
                 }
                 let compiled = method_jit::compile_method(
                     vm,
-                    &frame.func,
+                    frame.func.as_func_ref(),
                     oa_ref,
                     frame.scope,
                     frame.this.as_ref(),
@@ -1093,7 +1093,7 @@ impl OpArrayJit {
                 // reference is ever omitted. Let a direct caller with a
                 // compatible argument count request that second entry.
                 let refresh_frameless = match &*self.frameless_state.borrow() {
-                    FramelessState::Cold => frame.func.accepts_positional_values(
+                    FramelessState::Cold => frame.func.as_func_ref().accepts_positional_values(
                         (frame.num_args as usize).min(frame.func.num_params()),
                     ),
                     FramelessState::Compiled(_) => {
@@ -1101,10 +1101,12 @@ impl OpArrayJit {
                     }
                     FramelessState::Unsupported => false,
                 };
-                if refresh_frameless && method_jit::is_frameless_eligible(&frame.func, oa) {
+                if refresh_frameless
+                    && method_jit::is_frameless_eligible(frame.func.as_func_ref(), oa)
+                {
                     if let Some(f) = method_jit::compile_frameless_method(
                         vm,
-                        &frame.func,
+                        frame.func.as_func_ref(),
                         oa_ref,
                         frame.scope_entry(),
                         frame.this.as_ref().map(|o| o.ce().id),
@@ -1496,7 +1498,7 @@ impl OpArrayJit {
                 let frame = &vm.frames[fi];
                 let compiled = method_jit::compile_method(
                     vm,
-                    &frame.func,
+                    frame.func.as_func_ref(),
                     oa_ref,
                     frame.scope,
                     frame.this.as_ref(),

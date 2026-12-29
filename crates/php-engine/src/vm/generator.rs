@@ -829,10 +829,12 @@ impl Vm<'_> {
         let nested = f.flags & fflags::NESTED != 0;
         f.flags &= !(fflags::NESTED | fflags::CTOR | fflags::RESULT_UNUSED);
         f.flags |= fflags::GENERATOR;
+        // Every subsequent yield moves this same independently owned frame.
+        f.ensure_owned_func();
         let ce = self.find_class_noload(b"generator").unwrap();
         let data = GeneratorData {
             frame: None,
-            func: Some(f.func.clone()),
+            func: Some(f.func_ref()),
             state: GenState::Created,
             value: Zval::Null,
             key: Zval::Null,

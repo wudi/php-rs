@@ -692,7 +692,7 @@ fn start(vm: &mut Vm, handle: &native::Watcher) {
 
 fn factory_priority(vm: &mut Vm, args: &Args, kind: Kind, index: usize) -> Option<i64> {
     let frame = vm.frames.last()?;
-    let function = frame.func.clone();
+    let function = frame.func_ref();
     if !super::uses_native_parameters(&function) {
         return Some(long(args, index, 0));
     }

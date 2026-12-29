@@ -84,8 +84,8 @@ pub(super) enum ConstructorArgs<'a> {
 
 /// A validated user call whose adjacent SENDs can fill the callee's
 /// parameter slots directly. No pending Call owns these operands.
-struct FusedCallee {
-    func: FuncRef,
+struct FusedCallee<'a> {
+    func: &'a FuncRef,
     scope: Option<ClassId>,
     called_scope: Option<ClassId>,
     this: Option<ZObj>,
@@ -372,7 +372,7 @@ impl Vm<'_> {
         fi: usize,
         ip: usize,
         site: &[Op],
-        func: FuncRef,
+        func: &FuncRef,
         called_scope: Option<ClassId>,
         plan: ReferencePlan,
     ) -> bool {
@@ -438,7 +438,7 @@ impl Vm<'_> {
         fi: usize,
         ip: usize,
         site: &[Op],
-        callee: FusedCallee,
+        callee: FusedCallee<'_>,
     ) {
         let sends = &site[1..site.len() - 1];
         let num_slots = callee.func.op_array().unwrap().num_slots as usize;
@@ -462,7 +462,7 @@ impl Vm<'_> {
         fi: usize,
         ip: usize,
         site: &[Op],
-        callee: FusedCallee,
+        callee: FusedCallee<'_>,
         slots: crate::value_buffer::ValueBuffer,
         entry: u32,
     ) {
@@ -476,7 +476,7 @@ impl Vm<'_> {
         self.frames[fi].ip = (ip + site.len()) as u32;
 
         self.frames.push_with(|| {
-            let mut f = Frame::with_slots_and_scope(callee.func, slots, callee.scope);
+            let mut f = Frame::new_borrowed(callee.func, slots, callee.scope);
             f.ip = entry;
             f.called_scope = callee.called_scope;
             f.this = callee.this;

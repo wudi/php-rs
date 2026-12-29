@@ -1270,7 +1270,7 @@ impl Vm<'_> {
                 if op.op1 != Operand::Unused
                     || op.result != Operand::Unused
                     || op.ext != 0
-                    || !FuncRef::ptr_eq(&frame.func, setter)
+                    || !FuncRef::ptr_eq(frame.func.as_func_ref(), setter)
                     || info.is_readonly()
                     || info.is_virtual()
                     || !accepts_declared_value(info, &rhs)
@@ -3105,7 +3105,7 @@ impl Vm<'_> {
         if let Some((fi, site)) = site
             && site != 0
             && let Some(setter) = &info.hooks[1]
-            && (!in_hook || FuncRef::ptr_eq(&self.frames[fi].func, setter))
+            && (!in_hook || FuncRef::ptr_eq(self.frames[fi].func.as_func_ref(), setter))
             && !info.is_virtual()
             && cacheable_property_object(o)
             && o.ce()

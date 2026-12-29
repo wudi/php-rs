@@ -589,6 +589,54 @@ impl Vm<'_> {
         self.exception = None;
     }
 
+    /// `php_output_lock_error(op)`: any buffer operation from inside an
+    /// output handler is fatal (main/output.c:768).
+    pub fn ob_lock_error(&mut self, fname: &str) -> bool {
+        if !self.ob_running {
+            return false;
+        }
+        // php_output_deactivate() drops every buffer, clears OG(running) and
+        // OG(ACTIVATED), so the handler's own output goes straight out and a
+        // later ob_start() cannot create a buffer any more
+        // Clear the lock before freeing. `php_output_deactivate` drops
+        // OG(running) first (main/output.c:185), so a destructor that calls
+        // back into output throws "Unable to start output handler" instead of
+        // taking this path again (gh20906).
+        self.ob_running = false;
+        self.output_activated = false;
+        self.ob.clear();
+        // The handler frame holds the callback PHP only borrows. Dropping it
+        // frees captured variables (gh20906) and an invokable object's last
+        // reference (gh20352). `$this` stays so the fatal's trace still prints
+        // `->`. Destructors are only queued by Drop, and the fatal below sets
+        // bailout, so they have to run now.
+        if let Some(idx) = self.ob_handler_frame {
+            let closure = self.frames.get_mut(idx).and_then(|f| {
+                f.ensure_owned_func();
+                f.closure.take()
+            });
+            drop(closure);
+            let this = self.frames.get(idx).and_then(|f| f.this.clone());
+            if let Some(o) = &this
+                && o.refcount() <= 3
+                && o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
+                && o.ce().magic.dtor.is_some()
+            {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                self.call_destructor_now(o);
+            }
+            if !self.bailout {
+                self.run_dtors();
+            }
+        }
+        self.fatal_at(
+            &format!("{fname}(): Cannot use output buffering in output buffering display handlers"),
+            self.current_location().0,
+            self.current_location().1,
+        );
+        true
+    }
+
     /// Raise a compile-time/fatal error at an explicit location.
     pub fn fatal_at(&mut self, msg: &str, file: ZStr, line: u32) {
         self.error_at(E::COMPILE_ERROR, msg, file, line);
@@ -1092,7 +1140,7 @@ impl Vm<'_> {
     /// SensitiveParameterValue, as `fetch_debug_backtrace` does.
     fn frame_args_redacted(&mut self, idx: usize) -> ZArray {
         let mut a = self.frame_args(idx);
-        let func = self.frames[idx].func.clone();
+        let func = self.frames[idx].func_ref();
         if func.params.iter().all(|p| p.attrs.is_empty()) {
             return a;
         }

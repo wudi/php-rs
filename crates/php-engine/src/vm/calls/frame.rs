@@ -212,6 +212,7 @@ impl Vm<'_> {
     // native stack while a compiled pending call runs or materializes.
     #[inline(never)]
     fn install_pending_frame(&mut self, mut call: Call, op: &Op) {
+        let anchored = self.anchors_call(&call);
         let scope = call.func.scope;
         let oa = call.func.op_array().unwrap();
         let is_generator = oa.is_generator;
@@ -269,13 +270,13 @@ impl Vm<'_> {
         };
         let Some(closure) = call.closure else {
             self.frames.push_with(|| {
-                let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
+                let mut f = Frame::for_call(call.func, slots, scope, anchored);
                 configure(&mut f);
                 f
             });
             return;
         };
-        let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
+        let mut f = Frame::for_call(call.func, slots, scope, anchored);
         configure(&mut f);
         self.setup_closure_frame(&mut f, closure);
         self.frames.push(f);

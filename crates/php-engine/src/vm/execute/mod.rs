@@ -2614,11 +2614,11 @@ impl Vm<'_> {
                                     &mut cursor,
                                     id,
                                     flags,
-                                    &func,
+                                    func.as_func_ref(),
                                 );
                             }
                             if !direct_call {
-                                let mut c = super::Call::new(func);
+                                let mut c = super::Call::new(func.to_func_ref());
                                 c.called_scope = Some(id);
                                 self.frames[fi].calls.push(c);
                                 ip += 1;

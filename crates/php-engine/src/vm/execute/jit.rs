@@ -266,8 +266,13 @@ impl Vm<'_> {
                     .cached_static_method(op)
                     .is_some_and(|(id, flags, func)| {
                         func.is_static()
-                            && self
-                                .try_direct_fused_static_method_call(fi, cursor, id, flags, &func)
+                            && self.try_direct_fused_static_method_call(
+                                fi,
+                                cursor,
+                                id,
+                                flags,
+                                func.as_func_ref(),
+                            )
                     })
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName

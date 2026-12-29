@@ -16,7 +16,10 @@ impl Frame {
     /// visibility by lexical scope and dispatch by the late-bound class.
     /// Only cache self:: when lookup and forwarding select the same class.
     #[inline]
-    pub(in crate::vm) fn cached_static_method(&self, op: &Op) -> Option<(ClassId, u32, FuncRef)> {
+    pub(in crate::vm) fn cached_static_method(
+        &self,
+        op: &Op,
+    ) -> Option<(ClassId, u32, vm::FrameFunc)> {
         let cache = &self.oa()?.static_method_cache;
         let (id, index) = if op.op1.is_unused() {
             let id = self.called_scope?;
@@ -25,7 +28,11 @@ impl Frame {
             cache.get_named(op.jmp)?
         };
         crate::class::query_class_by_id(id, |ce| {
-            Some((id, ce.flags, ce.methods.get_index(index)?.1.clone()))
+            Some((
+                id,
+                ce.flags,
+                vm::FrameFunc::borrowed(ce.methods.get_index(index)?.1),
+            ))
         })?
     }
 
@@ -686,7 +693,7 @@ impl Vm<'_> {
         if op.jmp != 0
             && let Some((id, _, func)) = self.frames[fi].cached_static_method(op)
         {
-            let mut c = Call::new(func);
+            let mut c = Call::new(func.to_func_ref());
             c.called_scope = Some(id);
             self.push_call(fi, c);
             return;
@@ -982,14 +989,14 @@ impl Vm<'_> {
                         return;
                     };
                     let slots = positional_slots(&self.frames[fi], sends, oa.num_slots as usize);
-                    let ctor = ctor.clone();
                     let scope = ctor.scope;
                     let id = o.ce().id;
                     self.frames.push_with(|| {
-                        let mut frame = Frame::with_slots_and_scope(ctor, slots, scope);
+                        let mut frame =
+                            Frame::new_borrowed(o.ce().magic.ctor.as_ref().unwrap(), slots, scope);
                         frame.num_args = len - 1;
                         if frame.num_args != 0 {
-                            frame.ip = frame.func.positional_entry(frame.num_args);
+                            frame.ip = frame.func.as_func_ref().positional_entry(frame.num_args);
                         }
                         frame.this = Some(o);
                         frame.called_scope = Some(id);

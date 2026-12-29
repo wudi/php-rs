@@ -225,6 +225,9 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
         return Zval::Null;
     };
     // park the resumer's frames, bring in the fiber's
+    for frame in &mut vm.frames[1..] {
+        frame.ensure_owned_func();
+    }
     let caller = vm.frames.split_off(1);
     let was_suspended = with_fiber(o, |f| f.status == Status::Suspended).unwrap_or(false);
     let saved = with_fiber(o, |f| {
@@ -292,6 +295,10 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     vm.frames.extend_owned(caller);
     let t = match r {
         Ok((true, t)) => {
+            let mut mine = mine;
+            for frame in &mut mine[..] {
+                frame.ensure_owned_func();
+            }
             with_fiber(o, |f| {
                 f.saved_frames.replace_payload(mine);
                 f.status = Status::Suspended;

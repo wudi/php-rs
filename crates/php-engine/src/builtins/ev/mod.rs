@@ -343,7 +343,7 @@ fn parse_loop_long(vm: &mut Vm, args: &Args, default: Option<i64>) -> Option<i64
     }
     let value = args.deref_value(0)?;
     let frame = vm.frames.last()?;
-    let function = frame.func.clone();
+    let function = frame.func_ref();
     let strict = frame.flags & fflags::STRICT_CALLER != 0;
     let value = vm.coerce_arg(
         &value,

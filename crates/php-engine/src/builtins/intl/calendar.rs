@@ -1515,7 +1515,7 @@ fn greg_body(vm: &mut Vm, a: &mut CallArgs, o: &ZObj) -> bool {
 /// parameters.
 fn coerce_manual(vm: &mut Vm, a: &CallArgs, i: usize, m: u32) -> Option<Zval> {
     let v = arg(a, i);
-    let func = vm.frames.last()?.func.clone();
+    let func = vm.frames.last()?.func_ref();
     let strict = vm.frame_strict(vm.frames.len() - 1);
     vm.coerce_arg(&v, &TypeDecl::simple(m), strict, true, &func, i + 1, None)
 }

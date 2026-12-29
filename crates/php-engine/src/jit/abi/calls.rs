@@ -357,13 +357,12 @@ fn enter_reserved_method(
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
     call.args.resize_undef(oa.num_slots as usize);
-    // A slow exit can retire the child before native code returns. Borrow
-    // its code from the pending function and give the frame one function handle.
-    let func = call.func.clone();
+    // The pending owner survives native entry, including early retirement.
+    let func = &call.func;
     vm.frames.push_with(
         #[inline(always)]
         move || {
-            let mut child = crate::vm::Frame::with_slots_and_scope(func, call.args, scope);
+            let mut child = crate::vm::Frame::new_borrowed(func, call.args, scope);
             child.ip = start;
             child.num_args = count;
             child.this = call.this;
@@ -385,6 +384,11 @@ fn enter_reserved_method(
     #[cfg(test)]
     crate::jit::TEST_PREPARED_METHODS.set(crate::jit::TEST_PREPARED_METHODS.get() + 1);
     run_pending_entry(vm, fi + 1, oa, entry, start);
+    // A side exit can leave a child on the interpreter stack after the
+    // pending owner goes away, even for a synthesized call target.
+    if let Some(child) = vm.frames.get_mut(fi + 1) {
+        child.ensure_owned_func();
+    }
     PendingDispatch::Entered
 }
 
@@ -417,7 +421,7 @@ fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
     };
     // Keep the code alive across reentry and match the execution depth
     // seen by nested calls, including destructors run during frame teardown.
-    let func = frame.func.clone();
+    let func = frame.func_ref();
     let start = frame.ip;
     run_pending_entry(vm, fi, func.op_array().unwrap(), entry, start);
 }
@@ -1359,13 +1363,13 @@ pub(in crate::jit) unsafe extern "C" fn jit_enter_frame(
     vm.frames.push_with(
         #[inline(always)]
         move || {
-            let mut frame = crate::vm::Frame::with_slots_and_scope(func.clone(), slots, scope);
+            let mut frame = crate::vm::Frame::new_borrowed(func, slots, scope);
             frame.called_scope = this.as_ref().map(|o| o.ce().id).or(scope);
             frame.ip = start;
             frame.num_args = argc as u32;
             frame.this = this;
             use crate::vm::fflags;
-            frame.flags = fflags::NESTED
+            frame.flags |= fflags::NESTED
                 | (u32::from(implicit_this) * fflags::BORROWED_THIS)
                 | (u32::from(is_ctor) * fflags::CTOR);
             frame.call_line = target.call_line;

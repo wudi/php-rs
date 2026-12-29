@@ -562,7 +562,7 @@ impl Vm<'_> {
             .map_or(invoker.entry, |i| i as u32);
         let line = self.frames.last().unwrap().line();
         let build = || {
-            let mut frame = Frame::with_slots_and_scope(binding.func.clone(), slots, binding.scope);
+            let mut frame = Frame::new_borrowed(binding.func, slots, binding.scope);
             frame.ip = entry;
             frame.num_args = N as u32;
             if invoker.extra {

@@ -433,7 +433,7 @@ fn unsupported_tier_decisions_do_not_borrow_metadata_and_reset() {
         let _frameless = jit.frameless_state.borrow_mut();
         assert!(!jit.should_osr_at_backedge(header, true));
         assert!(
-            jit.get_or_compile_frameless(&vm, &vm.frames[fi].func, &oa, None, None)
+            jit.get_or_compile_frameless(&vm, vm.frames[fi].func.as_func_ref(), &oa, None, None)
                 .is_none()
         );
         assert!(
@@ -755,7 +755,7 @@ fn ssa_osr_keeps_hot_framed_and_frameless_entries_available() {
         vec![Zval::Long(0)],
     );
     let jit = oa.jit();
-    let func = vm.frames[fi].func.clone();
+    let func = vm.frames[fi].func_ref();
     vm.frames[fi].num_args = 1;
     assert!(jit.ir_loop_entry(header).is_none());
     for _ in 0..LOOP_HOT_THRESHOLD {

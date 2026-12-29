@@ -208,7 +208,7 @@ impl Vm<'_> {
                 return;
             }
         }
-        let func = frame.func.clone();
+        let func = frame.func_ref();
         let strict_caller = fi > 0 && self.frames[fi - 1].oa().is_some_and(|o| o.strict_types);
         match op.code {
             Opcode::Recv => {
@@ -356,7 +356,7 @@ impl Vm<'_> {
     }
 
     fn missing_arg_error(&mut self, fi: usize) {
-        let func = self.frames[fi].func.clone();
+        let func = self.frames[fi].func_ref();
         let n = self.frames[fi].num_args;
         let req = func.required;
         let exact = if req as usize == func.num_params() {
@@ -389,7 +389,7 @@ impl Vm<'_> {
             return;
         }
         if op.op1.is_unused() {
-            let func = self.frames[fi].func.clone();
+            let func = self.frames[fi].func_ref();
             let t = func.ret_type.as_ref().unwrap();
             // implicit return
             if t.is_never() {
@@ -449,7 +449,7 @@ impl Vm<'_> {
             self.set(fi, op.result, raw);
             return;
         }
-        let func = frame.func.clone();
+        let func = frame.func_ref();
         let t = func.ret_type.as_ref().unwrap();
         let (is_ref, v) = match &raw {
             Zval::Ref(r) => (Some(r.clone()), r.get()),

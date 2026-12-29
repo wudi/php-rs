@@ -655,7 +655,7 @@ impl Vm<'_> {
     fn finish_positional_checks(&mut self, idx: usize, checked: Option<usize>, n: usize) -> bool {
         let frame = &self.frames[idx];
         let strict = frame.flags & fflags::STRICT_CALLER != 0;
-        let func = frame.func.clone();
+        let func = frame.func_ref();
         if let Some(start) = checked {
             self.coerce_builtin_args(&func, idx, start..n, strict, true)
         } else {
@@ -1056,6 +1056,7 @@ impl Vm<'_> {
                     && magic_name.is_none()
                     && !oa.is_generator
                     && call.has_extra_scalar(nparams);
+                let anchored = magic_name.is_none() && self.anchors_call(&call);
                 let mut f = if (n <= nparams || extra_scalar) && oa.auto_globals.is_empty() {
                     let slots = if extra_scalar {
                         Call::take_slots_with_extra(&mut call.args, oa.num_slots as usize)
@@ -1075,7 +1076,7 @@ impl Vm<'_> {
                     } else {
                         0
                     };
-                    let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
+                    let mut f = Frame::for_call(call.func, slots, scope, anchored);
                     f.ip = entry;
                     if extra_scalar {
                         f.flags |= fflags::EXTRA_SCALAR;
@@ -1083,7 +1084,7 @@ impl Vm<'_> {
                     f
                 } else {
                     let slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
-                    let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
+                    let mut f = Frame::for_call(call.func, slots, scope, anchored);
                     let oa = f.func.op_array().unwrap();
                     for &i in &oa.auto_globals {
                         let r = self.var_ref(0, oa.vars[i as usize].as_bytes());

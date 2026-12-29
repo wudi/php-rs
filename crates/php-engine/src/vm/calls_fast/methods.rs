@@ -421,7 +421,14 @@ impl Vm<'_> {
         // SEND list needs no parameter plan, even for reference defaults.
         if nargs != 0 {
             if let Some(plan) = func.adjacent_references(nargs) {
-                return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.id), plan);
+                return self.try_reference_frame(
+                    fi,
+                    ip,
+                    site,
+                    crate::vm::FrameFunc::borrowed(func).as_func_ref(),
+                    Some(ce.id),
+                    plan,
+                );
             }
             if !plain_operands(frame, sends) {
                 return false;
@@ -451,7 +458,8 @@ impl Vm<'_> {
         }
 
         // Everything validated: try frameless JIT, else execute zero-Call direct user frame push.
-        let func = func.clone();
+        let method = crate::vm::FrameFunc::borrowed(func);
+        let func = method.as_func_ref();
         let scope = func.scope;
         let this = Some(if let Operand::Tmp(i) = op.op1 {
             let slot = &mut self.frames[fi].slots[i as usize];
@@ -473,7 +481,7 @@ impl Vm<'_> {
                 self,
                 fi,
                 ip + site.len(),
-                &func,
+                func,
                 callee_oa,
                 scope,
                 this,
@@ -664,7 +672,7 @@ impl Vm<'_> {
         }
         let frame = &self.frames[fi];
         if let Some(plan) = func.adjacent_references(nargs) {
-            return self.try_reference_frame(fi, ip, site, func.clone(), Some(id), plan);
+            return self.try_reference_frame(fi, ip, site, func, Some(id), plan);
         }
         if !plain_operands(frame, sends) {
             return false;
@@ -734,7 +742,7 @@ impl Vm<'_> {
             ip,
             site,
             FusedCallee {
-                func: func.clone(),
+                func,
                 scope,
                 called_scope: Some(id),
                 this: None,

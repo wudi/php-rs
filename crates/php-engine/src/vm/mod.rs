@@ -15,7 +15,13 @@ pub mod execute;
 #[cfg(all(test, not(target_os = "wasi")))]
 mod fiber_activation_prototype;
 pub mod fmt;
-pub mod frame_owner;
+mod frame;
+use frame::FramePool;
+pub(crate) use frame::SlotPool;
+pub use frame::{
+    Call, Frame, FrameCold, FrameFunc, Path, PathBase, Seg, fflags, fiber_stack_limit, frame_owner,
+    make_ref, max_allowed_stack, set_reserved_stack, stack_limit, stack_position, stack_size_error,
+};
 pub mod gc;
 pub mod generator;
 pub mod include;
@@ -29,164 +35,21 @@ mod output_fd;
 pub mod paths;
 pub mod typecheck;
 
-use crate::array::{ArrayHandle, ArraySnapshot, BoxArray};
+use crate::array::{ArrayHandle, ArraySnapshot};
 #[cfg(not(target_os = "wasi"))]
 use std::cell::Cell;
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::args::Arguments;
 use crate::array::ZArray;
-use crate::class::{ClassEntry, ClassId};
-use crate::func::{Func, FuncBody, FuncRef};
+use crate::class::ClassEntry;
+use crate::func::FuncRef;
 use crate::object::ZObj;
-use crate::opcode::{OpArrayRef, Operand};
+use crate::opcode::OpArrayRef;
 use crate::value_buffer::ValueBuffer;
-use crate::zval::{ZRef, ZStr, Zval};
+use crate::zval::{ZStr, Zval};
 
 pub use errors::E;
-
-/// Frame flags.
-pub mod fflags {
-    /// return to native code (nested execute) instead of a caller op
-    pub const NESTED: u32 = 1 << 0;
-    /// constructor call: discard the return value
-    pub const CTOR: u32 = 1 << 1;
-    /// include/require frame (shares the caller's variables)
-    pub const INCLUDE: u32 = 1 << 2;
-    pub const EVAL: u32 = 1 << 3;
-    /// running generator body
-    pub const GENERATOR: u32 = 1 << 4;
-    /// the main script frame
-    pub const MAIN: u32 = 1 << 5;
-    /// called with strict_types caller (for internal functions)
-    pub const STRICT_CALLER: u32 = 1 << 6;
-    /// internal (builtin) function frame
-    pub const INTERNAL: u32 = 1 << 7;
-    /// the result of this call is unused (NoDiscard)
-    pub const RESULT_UNUSED: u32 = 1 << 8;
-    /// a property hook frame
-    pub const HOOK: u32 = 1 << 9;
-    /// shutdown / destructor call: don't report as nested
-    pub const DTOR: u32 = 1 << 10;
-    /// bottom frame of a fiber (`fiber_function`)
-    pub const FIBER_ENTRY: u32 = 1 << 11;
-    /// ... whose resumer is not linked (fiber being destroyed)
-    pub const FIBER_UNLINKED: u32 = 1 << 12;
-    /// `ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
-    /// user frame carrying the file/line an internal caller fakes for the trace
-    pub const TRAMPOLINE: u32 = 1 << 13;
-    /// `CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
-    pub const DYNAMIC: u32 = 1 << 14;
-    /// `set_exception_handler` call: a top-level frame with no caller location
-    pub const EXC_HANDLER: u32 = 1 << 15;
-    /// user error handler: its caller is the user op that raised the warning,
-    /// not the builtin frame PHP never pushes for a frameless icall
-    pub const ERROR_HANDLER: u32 = 1 << 18;
-    /// `-a`'s persistent shell scope: the snippet frames' caller
-    /// (`readline_cli.c:readline_shell_run`'s NULL scope)
-    pub const SHELL: u32 = 1 << 16;
-    /// include/eval frame whose CVs are attached to the caller's variables
-    /// (`CALL_HAS_SYMBOL_TABLE`): a CV aliased to an UNDEF cell is an
-    /// undefined variable, exactly like PHP's plain UNDEF CV slot
-    pub const ATTACHED: u32 = 1 << 17;
-    /// a delegating generator's frame standing in for
-    /// `orig_generator->execute_fake` while its delegate is cleaned up: the
-    /// trace skips it when it is the caller of a destructor
-    pub const PLACEHOLDER: u32 = 1 << 19;
-    /// The last frame slot holds one extra non-owning scalar argument.
-    pub const EXTRA_SCALAR: u32 = 1 << 20;
-    /// The receiver stays owned by the caller or by its bound callable.
-    pub(crate) const BORROWED_THIS: u32 = 1 << 21;
-    /// Frames that execute code in the caller's symbol table.
-    pub(super) const SHARED_SYMBOLS: u32 = INCLUDE | EVAL;
-}
-
-/// A call being prepared by INIT_* and SEND_* ops.
-#[derive(Clone)]
-pub struct Call {
-    pub func: FuncRef,
-    pub this: Option<ZObj>,
-    pub called_scope: Option<ClassId>,
-    pub closure: Option<ZObj>,
-    pub args: crate::value_buffer::ValueBuffer,
-    /// named args not matching a parameter (collected by variadics)
-    pub named: Option<BoxArray>,
-    pub has_named: bool,
-    /// `__call`/`__callStatic` trampoline: the original method name
-    pub magic_name: Option<ZStr>,
-    /// constructor call from NEW
-    pub is_ctor: bool,
-    /// the function was found via a dynamic callable (`$f()`, callbacks)
-    pub dynamic: bool,
-    /// `CALL_HAS_EXTRA_NAMED_PARAMS`: a magic trampoline saw a named
-    /// argument it cannot pass on (`closure_call_magic`)
-    pub extra_named: bool,
-    /// The caller supplied its own receiver implicitly.
-    pub implicit_this: bool,
-}
-
-impl Call {
-    #[inline]
-    pub fn new(func: FuncRef) -> Call {
-        Self::with_args(func, crate::value_buffer::ValueBuffer::new())
-    }
-
-    #[inline]
-    pub(crate) fn with_args(func: FuncRef, args: crate::value_buffer::ValueBuffer) -> Call {
-        Call {
-            func,
-            this: None,
-            called_scope: None,
-            closure: None,
-            args,
-            named: None,
-            has_named: false,
-            magic_name: None,
-            is_ctor: false,
-            dynamic: false,
-            extra_named: false,
-            implicit_this: false,
-        }
-    }
-}
-
-/// A write-path segment (FETCH_DIM_W / FETCH_OBJ_W chain).
-#[derive(Clone)]
-pub enum Seg {
-    /// `[key]`, `None` = append. The key is already evaluated.
-    Dim(Option<Zval>),
-    /// `[cv]`. Read at use time, after the container has been observed:
-    /// an undefined-variable handler must not see a container that was
-    /// fetched only after it ran (`fetch_dimension_address_read`).
-    DimCv(u32),
-    Obj(Zval),
-}
-
-#[derive(Default, Clone)]
-pub enum PathBase {
-    #[default]
-    None,
-    /// CV or TMP slot
-    Slot(u32),
-    /// an owned temporary value (call results)
-    Value(Zval),
-    This,
-    /// static property storage cell
-    Static(Rc<RefCell<Zval>>, crate::class::PropInfoRef),
-    VarVar(ZStr),
-    Global(ZStr),
-}
-
-#[derive(Default, Clone)]
-pub struct Path {
-    pub base: PathBase,
-    pub segs: smallvec::SmallVec<[Seg; 1]>,
-    // Cargo feature unification can enable smallvec's compact union layout.
-    // Preserve the same frame allocation size across dependency configurations.
-    #[cfg(target_pointer_width = "64")]
-    _layout_reserve: [u8; 40 - size_of::<smallvec::SmallVec<[Seg; 1]>>()],
-}
 
 fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {
     match buffer.get_mut(..name.len()) {
@@ -196,282 +59,6 @@ fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::
             std::borrow::Cow::Borrowed(buffer)
         }
         None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
-    }
-}
-
-/// Cold, rarely populated per-frame state moved out of `Frame` so hot user
-/// frames stay compact.
-#[derive(Clone, Default)]
-pub struct FrameCold {
-    pub path: Path,
-    /// variables not in CVs (dynamic `$$x`, extract())
-    pub sym: Option<BoxArray>,
-    /// `sym` bucket count after the main frame's autoglobals exist and before
-    /// its compiled variables. `get_defined_vars` emits that prefix, then the
-    /// CVs, then symbols created later (`$GLOBALS` insertion order).
-    pub sym_before_cvs: usize,
-    pub generator: Option<crate::object::WeakZObj>,
-    /// foreach iterators by TMP slot
-    pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
-    pub named_extra: Option<BoxArray>,
-    /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
-    /// backtrace continues with (ReflectionGenerator splices a saved stack in
-    /// after the current generator's frame).
-    pub prev: Option<frame_owner::OwnedFrame>,
-    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
-    /// like PHP's LIVE_SILENCE live ranges
-    pub silence: call_buffer::FrameControlBuffer<(u32, i64)>,
-}
-
-/// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
-/// its foreach iterators keep the objects but drop their store handles.
-#[derive(Clone)]
-pub struct Frame {
-    pub func: FuncRef,
-    pub ip: u32,
-    /// User opcode slots, or original ZPP scalar values for an Ev native frame.
-    pub slots: crate::value_buffer::ValueBuffer,
-    pub this: Option<ZObj>,
-    /// class scope for visibility checks (`EG(fake_scope)`/func scope)
-    pub scope: Option<ClassId>,
-    /// late static binding class
-    pub called_scope: Option<ClassId>,
-    pub calls: call_buffer::CallBuffer<Call>,
-    /// Builtins store all arguments here. User functions store extras
-    /// here unless EXTRA_SCALAR places the only extra in the slot tail.
-    pub args: Arguments,
-    pub num_args: u32,
-    pub ret_op: Operand,
-    pub flags: u32,
-    pub closure: Option<ZObj>,
-    /// line of the op that called into this frame (for internal frames)
-    pub call_line: u32,
-    pub cold: Option<Box<FrameCold>>,
-}
-
-impl Frame {
-    /// The function is the sole bytecode owner in a frame. Existing callers
-    /// that supply a body must supply the same one.
-    pub fn new(func: FuncRef, oa: Option<OpArrayRef>) -> Frame {
-        debug_assert!(match (func.op_array(), oa.as_ref()) {
-            (Some(body), Some(code)) => OpArrayRef::ptr_eq(body, code),
-            (None, None) => true,
-            _ => false,
-        });
-        Self::from_func(func)
-    }
-
-    fn from_func(func: FuncRef) -> Frame {
-        let slots = ValueBuffer::undef(func.op_array().map_or(0, |o| o.num_slots as usize));
-        let scope = func.scope;
-        Self::with_slots_and_scope(func, slots, scope)
-    }
-
-    #[inline(always)]
-    pub fn oa(&self) -> Option<&OpArrayRef> {
-        self.func.op_array()
-    }
-
-    // Class IDs refer to the request's class arena, including for suspended frames.
-    #[inline(always)]
-    pub fn scope_entry(&self) -> Option<Rc<ClassEntry>> {
-        self.scope.map(crate::class::class_by_id)
-    }
-
-    #[inline(always)]
-    pub fn called_scope_entry(&self) -> Option<Rc<ClassEntry>> {
-        self.called_scope.map(crate::class::class_by_id)
-    }
-
-    fn script(oa: OpArrayRef, scope: Option<ClassId>) -> Frame {
-        let main = FuncRef::new(Func {
-            name: ZStr::empty(),
-            scope,
-            flags: 0,
-            params: Vec::new(),
-            required: 0,
-            ret_type: None,
-            body: FuncBody::User(oa),
-            attrs: Vec::new(),
-            doc: None,
-            line_start: 0,
-            line_end: 0,
-            trait_scope: None,
-            hook: None,
-            statics: Default::default(),
-        });
-        Self::from_func(main)
-    }
-
-    fn main(oa: OpArrayRef) -> Frame {
-        let mut frame = Self::script(oa, None);
-        frame.flags = fflags::MAIN | fflags::NESTED;
-        frame
-    }
-
-    #[inline(always)]
-    pub(crate) fn with_slots_and_scope(
-        func: FuncRef,
-        slots: crate::value_buffer::ValueBuffer,
-        scope: Option<ClassId>,
-    ) -> Frame {
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.frames);
-        debug_assert!(slots.len() >= func.op_array().map_or(0, |o| o.num_slots as usize));
-        Frame {
-            func,
-            ip: 0,
-            slots,
-            this: None,
-            scope,
-            called_scope: None,
-            calls: call_buffer::CallBuffer::pooled(),
-            args: Arguments::new(),
-            num_args: 0,
-            ret_op: Operand::Unused,
-            flags: 0,
-            closure: None,
-            call_line: 0,
-            cold: None,
-        }
-    }
-
-    #[inline]
-    pub fn cold_mut(&mut self) -> &mut FrameCold {
-        self.cold
-            .get_or_insert_with(|| Box::new(FrameCold::default()))
-    }
-
-    #[inline]
-    pub fn take_path(&mut self) -> Path {
-        match &mut self.cold {
-            Some(c) => std::mem::take(&mut c.path),
-            None => Path::default(),
-        }
-    }
-
-    #[inline]
-    pub fn sym(&self) -> Option<&BoxArray> {
-        self.cold.as_deref().and_then(|c| c.sym.as_ref())
-    }
-
-    #[inline]
-    pub fn sym_mut(&mut self) -> Option<&mut BoxArray> {
-        self.cold.as_deref_mut().and_then(|c| c.sym.as_mut())
-    }
-
-    #[inline]
-    pub fn iters(&self) -> &[(u32, iter::FeIter)] {
-        match self.cold.as_deref() {
-            Some(c) => &c.iters,
-            None => &[],
-        }
-    }
-
-    #[inline]
-    pub fn named_extra(&self) -> Option<&BoxArray> {
-        self.cold.as_deref().and_then(|c| c.named_extra.as_ref())
-    }
-
-    #[inline]
-    fn borrows_this(&self) -> bool {
-        self.flags & fflags::BORROWED_THIS != 0 || self.closure.is_some()
-    }
-
-    /// The caller or the bound closure already owns the receiver. Exclude
-    /// Rust handles kept alive during argument evaluation and execution
-    /// from debug_zval_dump, without changing the collector's strong counts.
-    pub(crate) fn borrowed_receivers(&self, object: &ZObj) -> usize {
-        let same = |o: &ZObj| ZObj::ptr_eq(o, object);
-        usize::from(self.borrows_this() && self.this.as_ref().is_some_and(same))
-            + self
-                .calls
-                .iter()
-                .filter(|c| {
-                    (c.implicit_this || c.closure.is_some()) && c.this.as_ref().is_some_and(same)
-                })
-                .count()
-    }
-
-    /// Retiring a borrowed handle must not add a second possible root
-    /// alongside the closure. A generator retains its own frame.
-    #[inline]
-    pub(super) fn release_borrowed_this(&mut self) {
-        if self.borrows_this()
-            && self.flags & fflags::GENERATOR == 0
-            && let Some(receiver) = self.this.take()
-        {
-            receiver.drop_borrow();
-        }
-    }
-
-    /// Only a detached stack or empty frame with no auxiliary owners.
-    /// The caller routes allocated argument views, closures and retained
-    /// call buffers through ordinary in-place destruction.
-    #[inline(always)]
-    fn retire_plain(mut self, used: usize) {
-        debug_assert!(self.cold.is_none() && self.closure.is_none());
-        debug_assert!(!self.args.has_storage() && self.calls.capacity() == 0);
-        debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
-        let rc_mask = self.oa().map_or(u128::MAX, |oa| oa.rc_slot_mask);
-        // These fields own nothing. Remove their normal and unwind cleanup
-        // before dropping the leading owners. Rust still drops the receiver
-        // after the slots, even on unwind.
-        std::mem::forget(self.calls);
-        std::mem::forget(self.args);
-        std::mem::forget(self.closure);
-        std::mem::forget(self.cold);
-        drop(self.func);
-        let live = used.min(self.slots.len());
-        if live != 0 && live <= u128::BITS as usize {
-            let owners = rc_mask & crate::kernel::vec::mask_low(live);
-            if owners == 0 {
-                crate::kernel::vec::release_scalar_stack_frame(&mut self.slots, live);
-                std::mem::forget(self.slots);
-                return;
-            }
-            if owners.count_ones() * 2 <= live as u32 {
-                crate::kernel::vec::release_stack_frame_masked(&mut self.slots, live, owners);
-                std::mem::forget(self.slots);
-                return;
-            }
-        }
-        self.slots.clamp_frame_len(used);
-        drop(self.slots);
-    }
-
-    #[inline]
-    pub fn ctor_this(&self) -> Option<&ZObj> {
-        // A NEW frame already owns its receiver. A second owner here would
-        // change the refcount visible inside the constructor.
-        self.this
-            .as_ref()
-            .filter(|_| self.flags & fflags::CTOR != 0)
-    }
-
-    #[inline]
-    pub fn generator(&self) -> Option<&crate::object::WeakZObj> {
-        self.cold.as_deref().and_then(|c| c.generator.as_ref())
-    }
-
-    #[inline]
-    pub fn prev(&self) -> Option<&frame_owner::OwnedFrame> {
-        self.cold.as_deref().and_then(|c| c.prev.as_ref())
-    }
-
-    pub fn is_user(&self) -> bool {
-        self.oa().is_some()
-    }
-
-    /// Current source line (line of the op being executed).
-    pub fn line(&self) -> u32 {
-        match self.oa() {
-            Some(oa) => {
-                let i = (self.ip as usize).saturating_sub(1);
-                oa.ops.get(i).map(|o| o.line).unwrap_or(oa.line_start)
-            }
-            None => self.call_line,
-        }
     }
 }
 
@@ -581,14 +168,6 @@ pub struct ServerRequest {
 
 /// Recorded non-fatal error deferred until compilation/linking completes.
 pub type RecordedError = (i64, Vec<u8>, ZStr, u32);
-
-/// Reusable cold-frame and pending-call buffers.
-#[derive(Default)]
-pub(crate) struct FramePool {
-    calls: Vec<crate::owned_vec::OwnedVec<Call>>,
-    #[allow(clippy::vec_box)] // Retain the allocation used by Frame::cold.
-    cold: Vec<Box<FrameCold>>,
-}
 
 #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
 pub(crate) const JIT_MAX_FRAMES: usize = calls::MAX_FRAMES;
@@ -727,10 +306,12 @@ pub struct VmState {
     _signal_scope: crate::jit::abi::SignalScope,
     pub(crate) abandoning: bool,
     pub(crate) gc_scratch: crate::vm::gc::GcScratch,
-    pub frames: crate::owned_vec::OwnedVec<Frame>,
+    // Keep the live stack and its function owners together. Fields drop in
+    // declaration order, before the tables and the request's class arena.
+    pub(crate) frames: crate::owned_vec::OwnedVec<Frame>,
     parked_chain: Option<generator::ParkedChain>,
     active_delegation: Option<generator::ActiveDelegation>,
-    pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
+    pub(crate) functions: crate::array::FastHashMap<ZStr, FuncRef>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
@@ -853,7 +434,7 @@ pub struct VmState {
     /// Host opt-in to bounded, process-wide, request-independent AST reuse.
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
-    pub(crate) slot_pool: crate::value_buffer::SlotPool,
+    pub(crate) slot_pool: SlotPool,
     pub(crate) frame_pool: FramePool,
     // Both key components are internal identities assigned by the engine.
     pub(crate) scoped_closure_cache:
@@ -2035,136 +1616,6 @@ impl Vm<'_> {
         true
     }
 
-    // ---- frames / variables ------------------------------------------------------------
-
-    #[inline]
-    pub fn frame(&self) -> &Frame {
-        self.frames.last().unwrap()
-    }
-    #[inline]
-    pub fn frame_mut(&mut self) -> &mut Frame {
-        self.frames.last_mut().unwrap()
-    }
-
-    /// Publish a resolved JIT INIT using the same lazy call buffer as
-    /// interpreted calls. Set the resume IP before growing either buffer.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline(always)]
-    pub(crate) fn push_resolved_call(&mut self, fi: usize, ip: usize, init: impl FnOnce() -> Call) {
-        self.try_push_resolved_call(fi, ip, |_| Some(init));
-    }
-
-    /// Resolve and publish through one caller borrow. On a cache miss the
-    /// original IP and pending call stack remain available for replay.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline(always)]
-    pub(crate) fn try_push_resolved_call<F: FnOnce() -> Call>(
-        &mut self,
-        fi: usize,
-        ip: usize,
-        resolve: impl FnOnce(&mut Frame) -> Option<F>,
-    ) -> bool {
-        let state: &mut VmState = self;
-        let frame = &mut state.frames[fi];
-        let Some(init) = resolve(frame) else {
-            return false;
-        };
-        frame.ip = ip as u32 + 1;
-        frame
-            .calls
-            .push_pooled_with(&mut state.frame_pool.calls, init);
-        true
-    }
-
-    /// Framed entry checks the handler and stack limits independently of
-    /// the signal policy selected by the direct or fused call site.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline(always)]
-    pub(crate) fn jit_frame_context_available(&self) -> bool {
-        self.direct_call_context() && (self.stack_limit == 0 || stack_position() > self.stack_limit)
-    }
-
-    /// The prefix guard also checks pending interrupts. Use the combined
-    /// VM guard when a compiled initializer omits the constructor frame.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline(always)]
-    pub(crate) fn can_inline_initializer(&self) -> bool {
-        self.can_omit_direct_call()
-    }
-
-    /// Compiled RETURN supplies the live slot prefix. Keep retirement off
-    /// the native dispatch stack, including cleanup after a side exit.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline(always)]
-    pub(crate) fn retire_compiled_frame(&mut self, fi: usize, used: usize) {
-        self.pop_or_recycle_frame_used(fi, used);
-    }
-
-    /// The innermost frame running user code.
-    pub fn user_frame_idx(&self) -> Option<usize> {
-        self.frames.iter().rposition(|f| f.is_user())
-    }
-
-    /// `php_output_lock_error(op)`: any buffer operation from inside an
-    /// output handler is fatal (main/output.c:768).
-    pub fn ob_lock_error(&mut self, fname: &str) -> bool {
-        if !self.ob_running {
-            return false;
-        }
-        // php_output_deactivate() drops every buffer, clears OG(running) and
-        // OG(ACTIVATED), so the handler's own output goes straight out and a
-        // later ob_start() cannot create a buffer any more
-        // Clear the lock before freeing. `php_output_deactivate` drops
-        // OG(running) first (main/output.c:185), so a destructor that calls
-        // back into output throws "Unable to start output handler" instead of
-        // taking this path again (gh20906).
-        self.ob_running = false;
-        self.output_activated = false;
-        self.ob.clear();
-        // The handler frame holds the callback PHP only borrows. Dropping it
-        // frees captured variables (gh20906) and an invokable object's last
-        // reference (gh20352). `$this` stays so the fatal's trace still prints
-        // `->`. Destructors are only queued by Drop, and the fatal below sets
-        // bailout, so they have to run now.
-        if let Some(idx) = self.ob_handler_frame {
-            let closure = self.frames.get_mut(idx).and_then(|f| f.closure.take());
-            drop(closure);
-            let this = self.frames.get(idx).and_then(|f| f.this.clone());
-            if let Some(o) = &this
-                && o.refcount() <= 3
-                && o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
-                && o.ce().magic.dtor.is_some()
-            {
-                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                self.call_destructor_now(o);
-            }
-            if !self.bailout {
-                self.run_dtors();
-            }
-        }
-        self.fatal_at(
-            &format!("{fname}(): Cannot use output buffering in output buffering display handlers"),
-            self.current_location().0,
-            self.current_location().1,
-        );
-        true
-    }
-
     /// Whether a boolean ini directive is on. The map is sparse, so an unset
     /// directive falls back to its registered default.
     pub fn ini_on(&self, name: &[u8]) -> bool {
@@ -2178,243 +1629,7 @@ impl Vm<'_> {
         !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
-    /// The innermost user frame's file and line (`get_executed_filename`).
-    /// After the main script returned its frame is still on the stack but PHP
-    /// cleared `EG(current_execute_data)`, so the walk finds nothing and
-    /// reports "[no active file]" (execute_API.c:660).
-    pub fn executed_location(&self) -> (ZStr, u32) {
-        let idx = self
-            .frames
-            .iter()
-            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
-        match idx {
-            Some(i) => {
-                let f = &self.frames[i];
-                (f.oa().unwrap().filename.clone(), f.line())
-            }
-            None if self.main_finished => (ZStr::from("[no active file]"), 0),
-            None => (self.main_file.clone(), 0),
-        }
-    }
-
-    /// `EX(opline)` for the op about to run: the VM's interrupt check fires
-    /// after a handler and before that op executes (`interrupt_helper`
-    /// saves the upcoming opline), so a timeout reports its line.
-    pub fn next_location(&self) -> (ZStr, u32) {
-        let idx = self
-            .frames
-            .iter()
-            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
-        match idx {
-            Some(i) => {
-                let f = &self.frames[i];
-                let oa = f.oa().unwrap();
-                let line = oa
-                    .ops
-                    .get(f.ip as usize)
-                    .map_or_else(|| f.line(), |o| o.line);
-                (oa.filename.clone(), line)
-            }
-            None => self.executed_location(),
-        }
-    }
-
-    /// Current file and line, honoring `EG(filename_override)` /
-    /// `EG(lineno_override)` while a constant expression is evaluated.
-    pub fn current_location(&self) -> (ZStr, u32) {
-        match &self.const_expr_loc {
-            Some((f, l)) => (f.clone(), *l),
-            None => self.executed_location(),
-        }
-    }
-
-    /// `$this` of the calling user code (for builtins that are methods, the
-    /// internal frame's this).
-    pub fn this(&self) -> Option<ZObj> {
-        self.frames.last().and_then(|f| f.this.clone())
-    }
-
-    /// `get_this_object` (execute_API.c:1329): skip internal
-    /// functions without a class scope; anything else ends the search.
-    pub fn this_object(&self) -> Option<ZObj> {
-        for f in self.frames.iter().rev() {
-            if let Some(o) = &f.this {
-                return Some(o.clone());
-            }
-            if f.is_user() || f.scope.is_some() {
-                return None;
-            }
-        }
-        None
-    }
-
-    /// The frame of the calling user code when inside a builtin.
-    pub fn caller_frame_idx(&self) -> usize {
-        match self.caller_frame() {
-            Some(fi) => fi,
-            None => self.frames.len() - 1,
-        }
-    }
-
-    /// `EX(prev_execute_data)`, skipping internal frames with no counterpart
-    /// in a PHP backtrace. `None` once the main script returned, when PHP has
-    /// cleared `EG(current_execute_data)`.
-    pub fn caller_frame(&self) -> Option<usize> {
-        let n = self.frames.len();
-        if n >= 2 && !self.frames[n - 1].is_user() {
-            let f = &self.frames[n - 2];
-            if !(self.main_finished && f.flags & fflags::MAIN != 0) {
-                return Some(n - 2);
-            }
-            return None;
-        }
-        Some(n - 1)
-    }
-
-    /// `EX(prev_execute_data) && (CALL_INFO(ex) & CALL_CODE)`:
-    /// whether the caller is a non-function frame: the main script, an
-    /// include/eval body or a closure's top level.
-    pub fn caller_is_code_frame(&self, fi: usize) -> bool {
-        let f = &self.frames[fi];
-        f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
-    }
-
-    /// Where a name lives for frame `fi`: the owning frame and its CV slot, or
-    /// `None` for the frame's dynamic symbol table. An include/eval shares the
-    /// caller's symbol table (execute.c:4513), so a name that is not one
-    /// of its own CVs resolves against the includer.
-    fn var_owner(&self, fi: usize, name: &[u8]) -> (usize, Option<u32>) {
-        let mut i = fi;
-        loop {
-            let f = &self.frames[i];
-            if let Some(oa) = f.oa()
-                && let Some(s) = oa.var_index(name)
-            {
-                return (i, Some(s));
-            }
-            if f.flags & fflags::SHARED_SYMBOLS == 0 || i == 0 {
-                return (i, None);
-            }
-            i -= 1;
-        }
-    }
-
-    /// Look up a variable of frame `fi` by name (no creation).
-    pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
-        self.var_read(fi, name, Zval::clone)
-    }
-
-    fn var_read<R>(&self, fi: usize, name: &[u8], read: impl FnOnce(&Zval) -> R) -> Option<R> {
-        let (fi, slot) = self.var_owner(fi, name);
-        let f = &self.frames[fi];
-        if let Some(i) = slot {
-            let v = &f.slots[i as usize];
-            return (!v.is_undef()).then(|| read(v));
-        }
-        f.sym().and_then(|s| s.query_str(name, read))
-    }
-
-    /// A short variable update, creating the symbol if needed. The closure
-    /// returns displaced ownership; cleanup and PHP calls belong afterwards.
-    pub fn var_update<R>(
-        &mut self,
-        fi: usize,
-        name: &[u8],
-        update: impl FnOnce(&mut Zval) -> R,
-    ) -> R {
-        let (fi, slot) = self.var_owner(fi, name);
-        let f = &mut self.frames[fi];
-        if let Some(i) = slot {
-            return update(&mut f.slots[i as usize]);
-        }
-        let sym = f
-            .cold_mut()
-            .sym
-            .get_or_insert_with(|| BoxArray::new(ZArray::new()));
-        let k = crate::array::Key::Str(ZStr::from_slice(name));
-        let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
-        sym.update_at(p, update)
-    }
-
-    pub fn var_replace(&mut self, fi: usize, name: &[u8], value: Zval) -> Zval {
-        let mut pending = Some(value);
-        self.var_update(fi, name, |slot| {
-            std::mem::replace(slot, pending.take().unwrap())
-        })
-    }
-
-    pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
-        let (fi, slot) = self.var_owner(fi, name);
-        let f = &mut self.frames[fi];
-        if let Some(i) = slot {
-            f.slots[i as usize] = Zval::Undef;
-            return;
-        }
-        if let Some(s) = f.sym_mut() {
-            s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
-        }
-    }
-
-    /// The symbol table of frame `fi` as an array (get_defined_vars,
-    /// $GLOBALS): name => value (references preserved).
-    pub fn frame_symbols(&self, fi: usize) -> ZArray {
-        let f = &self.frames[fi];
-        // an include/eval shares the includer's symbol table: its names come
-        // first, then the included file's own CVs
-        let mut a = if f.flags & fflags::SHARED_SYMBOLS != 0 && fi > 0 {
-            self.frame_symbols(fi - 1)
-        } else {
-            ZArray::new()
-        };
-        // PHP's main symbol table is one hash: CVs and dynamic names share
-        // its insertion order, so sort the merged entries by slot position
-        // (CVs first, then `sym`) is what the frames do here.
-        let (early, late) = match f.cold.as_deref() {
-            Some(c) => match &c.sym {
-                Some(s) => s.split_at_bucket(c.sym_before_cvs),
-                None => (Vec::new(), Vec::new()),
-            },
-            None => (Vec::new(), Vec::new()),
-        };
-        let mut seen = Vec::new();
-        for (k, v) in early {
-            if !v.is_undef() {
-                seen.push(k.clone());
-                a.set(k, v);
-            }
-        }
-        if let Some(oa) = f.oa() {
-            for (i, n) in oa.vars.iter().enumerate() {
-                let v = &f.slots[i];
-                if v.is_undef() {
-                    continue;
-                }
-                let k = crate::array::Key::Str(n.clone());
-                if seen.iter().any(|s| s == &k) {
-                    continue;
-                }
-                a.set(k, v.clone());
-            }
-        }
-        for (k, v) in late {
-            if !v.is_undef() && !a.contains_key(&k) {
-                a.set(k, v);
-            }
-        }
-        a
-    }
-
-    /// Make variable `name` of frame `fi` a reference and return it.
-    pub fn var_ref(&mut self, fi: usize, name: &[u8]) -> ZRef {
-        self.var_update(fi, name, make_ref)
-    }
-
     // ---- running ---------------------------------------------------------------------------
-
-    /// Execute frames until the stack drops back to `base`.
-    pub fn run_until(&mut self, base: usize) {
-        self.execute(base);
-    }
 
     /// Compile and run the main script.
     pub fn run_main(&mut self, path: &str) -> i32 {
@@ -3103,37 +2318,6 @@ impl Vm<'_> {
             }
         };
         self.ob_start(None, chunk, 112, ZStr::from("default output handler"));
-    }
-
-    /// `attach_symbol_table`: a main script's CVs take the value of the
-    /// same-named global, and the rest stay in the symbol table.
-    fn attach_symbols(&mut self, syms: ZArray) {
-        for (k, v) in syms.iter() {
-            let name = match &*k {
-                crate::array::Key::Str(s) => s.as_bytes().to_vec(),
-                crate::array::Key::Int(_) => continue,
-            };
-            self.var_update(0, &name, |slot| {
-                if slot.is_undef() {
-                    *slot = v.clone();
-                }
-            });
-        }
-    }
-
-    /// Record how far `sym` had been filled before this frame's compiled
-    /// variables, so `get_defined_vars` keeps the autoglobals in front.
-    fn mark_sym_watermark(&mut self) {
-        let n = self
-            .frames
-            .last()
-            .and_then(|f| f.sym().map(|s| s.used()))
-            .unwrap_or(0);
-        if let Some(f) = self.frames.last_mut()
-            && n > 0
-        {
-            f.cold_mut().sym_before_cvs = n;
-        }
     }
 
     /// php_hash_environment / php_register_server_variables for the CLI.
@@ -4084,158 +3268,6 @@ impl Default for Vm<'static> {
     }
 }
 
-thread_local! {
-    /// `EG(max_allowed_stack_size)` and `EG(reserved_stack_size)`
-    static MAX_ALLOWED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-    /// `EG(reserved_stack_size)`; 0 means the 32K default is in effect
-    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `EG(call_stack)`: the current native thread's stack top and usable size.
-    static STACK_BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-pub fn set_reserved_stack(size: usize) {
-    RESERVED.with(|r| r.set(size));
-}
-
-/// `OnUpdateReservedStackSize` default: 32K, plus the alloca limit on
-/// platforms where php-src defines `ALLOCA_MAX_SIZE` (all but Apple).
-fn default_reserved_stack() -> usize {
-    if cfg!(target_os = "macos") {
-        32 * 1024
-    } else {
-        48 * 1024
-    }
-}
-
-pub fn max_allowed_stack() -> i64 {
-    MAX_ALLOWED.with(|m| m.get())
-}
-
-/// `call_stack_position`: an approximation of the current stack pointer.
-#[inline(always)]
-pub fn stack_position() -> usize {
-    let a = 0u8;
-    std::hint::black_box(&a) as *const u8 as usize
-}
-
-/// `call_stack_init` + `call_stack_limit` for `size` (0 = detect
-/// the stack size, -1 = unchecked). Cached in the thread-local so every
-/// check is a single comparison.
-pub fn stack_limit(size: i64) -> usize {
-    MAX_ALLOWED.with(|m| m.set(size));
-    let reserved = RESERVED.with(|r| match r.get() {
-        0 => default_reserved_stack(),
-        n => n,
-    });
-    if size == -1 {
-        return 0;
-    }
-    // `call_stack_get`: the real stack top, so the reserved size is a
-    // full reserve and not partly spent by the init frame
-    let (base, native_size) = STACK_BOUNDS.with(|bounds| {
-        if bounds.get().0 == 0 {
-            bounds.set(native_stack::bounds().unwrap_or_else(|| {
-                const DEFAULT_SIZE: usize = 8 * 1024 * 1024;
-                if cfg!(target_os = "linux") {
-                    (stack_position(), DEFAULT_SIZE - 32 * 1024)
-                } else {
-                    (stack_position().saturating_add(DEFAULT_SIZE), DEFAULT_SIZE)
-                }
-            }));
-        }
-        bounds.get()
-    });
-    let size = if size == 0 {
-        native_size
-    } else {
-        size as usize
-    };
-    if size > base {
-        return 0;
-    }
-    let below = base - size;
-    if usize::MAX - below < reserved {
-        return usize::MAX;
-    }
-    below + reserved
-}
-
-/// `fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
-/// above its bottom (`fibers.c:338`).
-pub fn fiber_stack_limit(size: usize) -> usize {
-    let reserved = RESERVED.with(|r| match r.get() {
-        0 => default_reserved_stack(),
-        n => n,
-    });
-    // the caller sits at the top of the fiber stack
-    stack_position().saturating_sub(size) + reserved
-}
-
-impl Vm<'_> {
-    /// `call_stack_overflowed(EG(stack_limit))` followed by
-    /// `call_stack_size_error`: recursive builtin helpers call this at
-    /// entry and stop when it reports true.
-    /// `forbid_dynamic_call`: extract()/compact()/func_get_args() and
-    /// friends reach into the caller's variables, which a `$f()` call cannot
-    /// name (API.h:901).
-    pub fn forbid_dynamic_call(&mut self) -> bool {
-        let Some(f) = self.frames.last() else {
-            return false;
-        };
-        if f.flags & fflags::DYNAMIC == 0 {
-            return false;
-        }
-        let name = crate::vm::errors::func_display_name(&f.func);
-        self.throw_error("Error", format!("Cannot call {name}() dynamically"));
-        true
-    }
-
-    /// `call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
-    /// call sites that report exhaustion their own way (json sets
-    /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
-    ///
-    /// The reserved size alone (32K by default) is too little for a Rust
-    /// frame's error path, so the check fires this much earlier; the message
-    /// still reports PHP's `stack_base - stack_limit`.
-    pub fn stack_overflowed(&self) -> bool {
-        const RUST_HEADROOM: usize = 128 * 1024;
-        self.stack_limit != 0 && stack_position() <= self.stack_limit.saturating_add(RUST_HEADROOM)
-    }
-
-    pub fn stack_overflow(&mut self) -> bool {
-        if self.stack_overflowed() {
-            stack_size_error(self);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// `call_stack_size_error`: throws the "Maximum call stack size" Error.
-pub fn stack_size_error(vm: &mut Vm) {
-    let limit = vm.stack_limit;
-    let base = STACK_BOUNDS.with(|bounds| bounds.get().0);
-    let max = base.saturating_sub(limit);
-    vm.plain_error(format!(
-        "Maximum call stack size of {max} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?"
-    ));
-}
-
-/// Turn a slot into a reference (ZVAL_MAKE_REF) and return it.
-pub fn make_ref(slot: &mut Zval) -> ZRef {
-    match slot {
-        Zval::Ref(r) => r.clone(),
-        v => {
-            let val = std::mem::take(v);
-            let val = if val.is_undef() { Zval::Null } else { val };
-            let r = ZRef::new(val);
-            *v = Zval::Ref(r.clone());
-            r
-        }
-    }
-}
-
 /// `<SHEBANG>"#!".*{NEWLINE}` (language_scanner.l:2287): skip the line,
 /// then rescan in INITIAL. Without a newline the whole buffer is consumed, so
 /// nothing is left to parse.
@@ -4322,7 +3354,7 @@ mod request_state_tests {
         let func = base.methods[b"test".as_slice()].clone();
         let mut call = Call::new(func.clone());
         call.called_scope = Some(child.id);
-        let mut frame = Frame::from_func(func);
+        let mut frame = Frame::new_owned(func);
         frame.called_scope = call.called_scope;
         frame.calls.push(call);
         let snapshot = frame.clone();
@@ -4421,20 +3453,6 @@ mod request_state_tests {
         assert_eq!(next.precision, 17);
         assert_eq!(next.run_direct("echo 'request survived';"), 0);
         assert_eq!(next.take_output(), b"request survived");
-    }
-}
-
-#[cfg(test)]
-mod buffer_layout_tests {
-    #[test]
-    fn call_and_frame_buffer_layouts() {
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert!(size_of::<super::Call>() <= 104);
-            assert_eq!(size_of::<super::Frame>(), 160);
-            assert_eq!(align_of::<super::Call>(), 8);
-            assert_eq!(align_of::<super::Frame>(), 8);
-        }
     }
 }
 

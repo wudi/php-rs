@@ -69,8 +69,8 @@ impl Vm<'_> {
         {
             return false;
         }
-        let mut frame = Frame::with_slots_and_scope(
-            func.clone(),
+        let mut frame = Frame::new_borrowed(
+            func,
             positional_slots(
                 caller,
                 &prefix[..fixed.min(prefix.len())],
@@ -122,7 +122,7 @@ impl Vm<'_> {
         let (func, scope, this, called_scope) = match &frame.slots[i as usize] {
             Zval::Str(name) if matches!(op.op2, Operand::Cv(_)) => {
                 let Some(oa) = frame.oa() else { return false };
-                let Some(func) = oa.cached_dynamic_function(ip, name) else {
+                let Some(func) = self.resolved_frame_func(oa, ip, Some(name)) else {
                     return false;
                 };
                 (func, None, None, None)
@@ -163,7 +163,7 @@ impl Vm<'_> {
                     return true;
                 }
                 (
-                    c.func.clone(),
+                    crate::vm::FrameFunc::borrowed(&c.func),
                     c.scope.as_ref().map(|ce| ce.id),
                     c.this.clone(),
                     c.called_scope.as_ref().map(|ce| ce.id),
@@ -171,6 +171,7 @@ impl Vm<'_> {
             }
             _ => return false,
         };
+        let func = func.as_func_ref();
         let FuncBody::User(callee_oa) = &func.body else {
             return false;
         };
@@ -184,7 +185,7 @@ impl Vm<'_> {
             && matches!(frame.slots[i as usize], Zval::Str(_))
             && let Some(value) = callee_oa.constant_return()
             && !func.is_closure()
-            && self.can_omit_literal_result(fi, &func, call.result)
+            && self.can_omit_literal_result(fi, func, call.result)
         {
             self.finish_direct_result(fi, ip + 1, call, value.clone());
             return true;
@@ -228,7 +229,7 @@ impl Vm<'_> {
                 self,
                 fi,
                 ip + site.len(),
-                &func,
+                func,
                 callee_oa,
                 scope,
                 this,
@@ -290,9 +291,13 @@ impl Vm<'_> {
         if !self.can_enter_direct_call() {
             return false;
         }
-        let Some(func) = self.frames[fi].oa().and_then(|oa| oa.cached_function(ip)) else {
+        let Some(resolved) = self.frames[fi]
+            .oa()
+            .and_then(|oa| self.resolved_frame_func(oa, ip, None))
+        else {
             return false;
         };
+        let func = resolved.as_func_ref();
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
             return false;
         }
@@ -309,14 +314,14 @@ impl Vm<'_> {
                         crate::opcode::LeafPlan::ScalarArrayReturn { .. }
                     )
                     && let [_, call] = site
-                    && self.can_omit_literal_result(fi, &func, call.result)
+                    && self.can_omit_literal_result(fi, func, call.result)
                     && self.elide_scalar_array_dimension_write(fi, ip, call)
                 {
                     return true;
                 }
                 if sends.is_empty()
                     && let Some(value) =
-                        self.scalar_array_return_value(fi, &func, callee_oa, call.result)
+                        self.scalar_array_return_value(fi, func, callee_oa, call.result)
                 {
                     self.finish_direct_result(fi, ip + 1, call, value);
                     return true;
@@ -324,7 +329,7 @@ impl Vm<'_> {
                 if let [_, call] = site
                     && let Some(value) = callee_oa.constant_return()
                     && !func.is_closure()
-                    && self.can_omit_literal_result(fi, &func, call.result)
+                    && self.can_omit_literal_result(fi, func, call.result)
                 {
                     self.finish_direct_result(fi, ip + 1, call, value.clone());
                     return true;
@@ -340,7 +345,7 @@ impl Vm<'_> {
                 );
                 if numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())
-                    && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
+                    && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
                 {
                     self.finish_direct_result(fi, ip + site.len() - 1, call, value);
                     return true;
@@ -366,7 +371,7 @@ impl Vm<'_> {
                 };
                 if !numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())
-                    && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
+                    && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
                 {
                     self.finish_direct_result(fi, ip + site.len() - 1, call, value);
                     return true;
@@ -374,7 +379,7 @@ impl Vm<'_> {
                 if let crate::opcode::LeafPlan::ArrayKeyLookup { missing } = callee_oa.leaf_plan()
                     && let Some(value) = self.array_key_prefix(
                         fi,
-                        &func,
+                        func,
                         sends,
                         missing.map(|i| &callee_oa.literals[i as usize]),
                     )
@@ -394,7 +399,7 @@ impl Vm<'_> {
                 if !extra_scalar {
                     if let Some(ret) = callee_oa
                         .jit()
-                        .try_call_sends(self, fi, &func, callee_oa, None, sends)
+                        .try_call_sends(self, fi, func, callee_oa, None, sends)
                     {
                         let end = ip + site.len() - 1;
                         self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
@@ -404,7 +409,7 @@ impl Vm<'_> {
                         self,
                         fi,
                         ip + site.len(),
-                        &func,
+                        func,
                         callee_oa,
                         scope,
                         None,
@@ -443,7 +448,9 @@ impl Vm<'_> {
                 }
                 true
             }
-            FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, func),
+            FuncBody::Builtin(_) => {
+                self.try_direct_fused_builtin(fi, ip, site, resolved.to_func_ref())
+            }
             FuncBody::Native(_) | FuncBody::None => false,
         }
     }

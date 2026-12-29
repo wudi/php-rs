@@ -2295,7 +2295,7 @@ impl Vm<'_> {
         let info = &object.ce().slots[slot];
         if accepted.mask != 0
             || accepted.classes.is_some()
-            || !crate::func::FuncRef::ptr_eq(&frame.func, info.hooks[1].as_ref()?)
+            || !crate::func::FuncRef::ptr_eq(frame.func.as_func_ref(), info.hooks[1].as_ref()?)
             || info.name != *name
             || info.is_readonly()
             || info.is_virtual()

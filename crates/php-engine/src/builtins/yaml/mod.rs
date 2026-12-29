@@ -242,7 +242,7 @@ fn yaml_parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn coerce(vm: &mut Vm, args: &CallArgs, index: usize, kind: u32) -> Option<Zval> {
     let frame = vm.frames.last()?;
-    let function = frame.func.clone();
+    let function = frame.func_ref();
     let strict = frame.flags & fflags::STRICT_CALLER != 0;
     vm.coerce_arg(
         &arg(args, index),
