@@ -808,8 +808,8 @@ fn ordered_object(
     Some(ZObj::new_with_root_from_ptrs(acquire(), args))
 }
 
-/// Validate even overwritten arguments before allocating. The iterator owns
-/// any defaults borrow and copies only the last writer of each slot.
+/// The planner admits only scalar and string defaults. Compose a borrowed
+/// property table so the tail copier sees the same inputs as an ordered call.
 #[inline(never)]
 fn mapped_object(
     class: &crate::class::ClassEntry,
@@ -818,46 +818,86 @@ fn mapped_object(
     acquire: impl FnOnce() -> std::rc::Rc<crate::class::ClassEntry>,
 ) -> Option<ZObj> {
     use crate::class::DefaultKind;
-    use crate::kernel::vec::clone_default_slot;
-    const DEFAULT: u8 = u8::MAX;
+    const ORDER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let count = class.slots.len();
     debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
-    let mut sources = [DEFAULT; 16];
-    for (i, &arg) in args.iter().enumerate() {
-        if !initializer_accepts(arg, plan.kinds[i]) {
-            return None;
-        }
-        sources[plan.slots[i] as usize] = i as u8;
+    let slots = &plan.slots[..args.len()];
+    // Even an argument overwritten by a later assignment must type-check.
+    if !args
+        .iter()
+        .zip(plan.kinds)
+        .all(|(arg, kind)| initializer_accepts(arg, kind))
+    {
+        return None;
     }
+
+    let start = slots[0] as usize;
+    let end = start + args.len();
     let kind = if class.defaults_ready.get() {
         class.default_kind
     } else {
         DefaultKind::General
     };
-    let defaults = if matches!(kind, DefaultKind::General | DefaultKind::Scalar)
-        && sources[..count].contains(&DEFAULT)
-    {
-        Some(class.defaults.try_borrow().ok()?)
+    let contiguous = end <= count && slots == &ORDER[start..end];
+    if contiguous && start == 1 && end == count {
+        // One inherited slot is enough to shift the entire parameter list.
+        // Preserve the constant extent through the same ordered tail copier.
+        let defaults;
+        let first = match kind {
+            DefaultKind::Undef => &Zval::Undef,
+            DefaultKind::Null => &Zval::Null,
+            DefaultKind::General | DefaultKind::Scalar => {
+                defaults = class.defaults.try_borrow().ok()?;
+                &defaults[0]
+            }
+        };
+        let ce = acquire();
+        return Some(match *args {
+            [a] => ZObj::new_with_root_from_ptrs(ce, &[first, a]),
+            [a, b] => ZObj::new_with_root_from_ptrs(ce, &[first, a, b]),
+            [a, b, c] => ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c]),
+            [a, b, c, d] => ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c, d]),
+            [a, b, c, d, e] => ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c, d, e]),
+            [a, b, c, d, e, f] => ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c, d, e, f]),
+            [a, b, c, d, e, f, g] => {
+                ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c, d, e, f, g])
+            }
+            [a, b, c, d, e, f, g, h] => {
+                ZObj::new_with_root_from_ptrs(ce, &[first, a, b, c, d, e, f, g, h])
+            }
+            _ => unreachable!(),
+        });
+    }
+
+    let implicit = if kind == DefaultKind::Null {
+        &Zval::Null
     } else {
-        None
+        &Zval::Undef
     };
-    let values = (0..count).map(move |slot| {
-        let source = sources[slot];
-        if source != DEFAULT {
-            clone_default_slot(args[source as usize])
-        } else if let Some(values) = &defaults {
-            clone_default_slot(&values[slot])
-        } else if kind == DefaultKind::Null {
-            Zval::Null
-        } else {
-            Zval::Undef
+    let mut props = [implicit; 16];
+    let mut missing = (1u32 << count) - 1;
+    if contiguous {
+        // Inherited defaults before or after a contiguous argument run.
+        props[start..end].copy_from_slice(args);
+        missing ^= ((1 << args.len()) - 1) << start;
+    } else {
+        for (&slot, &arg) in slots.iter().zip(args) {
+            props[slot as usize] = arg;
+            missing &= !(1 << slot);
         }
-    });
-    Some(ZObj::new_with_root_from_iter(
-        acquire(),
-        values,
-        crate::object::Extra::None,
-    ))
+    }
+    // A full permutation needs no defaults borrow. Visit only unassigned
+    // slots, regardless of how many parameters the constructor takes.
+    let defaults;
+    if missing != 0 && matches!(kind, DefaultKind::General | DefaultKind::Scalar) {
+        defaults = class.defaults.try_borrow().ok()?;
+        while missing != 0 {
+            let i = missing.trailing_zeros() as usize;
+            props[i] = &defaults[i];
+            missing &= missing - 1;
+        }
+    }
+    Some(ZObj::new_with_root_from_ptrs(acquire(), &props[..count]))
 }
 
 /// Build the final property table directly for a proven positional initializer.
@@ -1181,4 +1221,71 @@ fn ordered_initializers_validate_before_acquiring_the_class() {
         assert!(initialized_object(&ce, &plan, &args, || panic!("invalid argument")).is_none());
         assert_eq!(text.rc_count(), 2);
     }
+}
+
+#[test]
+fn shifted_initializers_copy_defaults_and_validate_before_acquiring_the_class() {
+    let mut vm = Vm::new();
+    let mut declarations = String::from("class BaseSlot { public $flag = false; }");
+    for n in 1..=8 {
+        declarations.push_str(&format!("class Shifted{n} extends BaseSlot {{"));
+        for i in 0..n {
+            declarations.push_str(&format!("public $p{i};"));
+        }
+        declarations.push('}');
+    }
+    assert_eq!(vm.run_direct(&declarations), 0);
+    for n in 1..=8 {
+        let ce = vm.find_class(format!("Shifted{n}").as_bytes()).unwrap();
+        vm.init_class_defaults(&ce);
+        let plan = InitPropsPlan {
+            ce_ptr: std::rc::Rc::as_ptr(&ce) as usize,
+            arity: n as u8,
+            slots: [1, 2, 3, 4, 5, 6, 7, 8],
+            kinds: [1; 8],
+        };
+        let values: Vec<_> = (1..=n).map(|i| Zval::Long(i as i64)).collect();
+        let mut args: Vec<_> = values.iter().collect();
+        let obj = initialized_object(&ce, &plan, &args, || ce.clone()).unwrap();
+        let props = obj.props.borrow();
+        assert_eq!(props.len(), n + 1);
+        assert!(matches!(props[0], Zval::Bool(false)));
+        for (i, value) in props.iter().enumerate().skip(1) {
+            assert!(matches!(value, Zval::Long(v) if *v == i as i64));
+        }
+        let held = ce.defaults.borrow_mut();
+        assert!(initialized_object(&ce, &plan, &args, || panic!("borrow conflict")).is_none());
+        drop(held);
+        args[n - 1] = &Zval::Null;
+        assert!(initialized_object(&ce, &plan, &args, || panic!("invalid argument")).is_none());
+    }
+}
+
+#[test]
+fn mapped_initializers_preserve_holes_and_validate_overwritten_arguments() {
+    let mut vm = Vm::new();
+    assert_eq!(vm.run_direct("class MixedSlots { public $a; public int $b; public $c; public $d; public $e = 'tail'; }"), 0);
+    let ce = vm.find_class(b"MixedSlots").unwrap();
+    vm.init_class_defaults(&ce);
+    let mut plan = InitPropsPlan {
+        ce_ptr: std::rc::Rc::as_ptr(&ce) as usize,
+        arity: 2,
+        slots: [2, 3, 0, 0, 0, 0, 0, 0],
+        kinds: [1; 8],
+    };
+    let args = [&Zval::Long(7), &Zval::Long(8)];
+    let obj = initialized_object(&ce, &plan, &args, || ce.clone()).unwrap();
+    assert!(
+        matches!(&*obj.props.borrow(), [Zval::Null, Zval::Undef, Zval::Long(7), Zval::Long(8), Zval::Str(s)] if s.as_bytes() == b"tail")
+    );
+    plan.slots[0] = 3;
+    let obj = initialized_object(&ce, &plan, &args, || ce.clone()).unwrap();
+    assert!(matches!(obj.props.borrow()[3], Zval::Long(8)));
+    assert!(matches!(obj.props.borrow()[2], Zval::Null));
+    assert!(
+        initialized_object(&ce, &plan, &[&Zval::Null, args[1]], || panic!(
+            "overwritten"
+        ))
+        .is_none()
+    );
 }

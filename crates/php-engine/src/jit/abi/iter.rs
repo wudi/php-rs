@@ -523,16 +523,11 @@ pub(in crate::jit) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FRE
             }
             *slot = Zval::Undef;
         }
-        if MATCHING_FREE {
-            let vm = unsafe { &*vm };
-            let frame = &vm.frames[fi];
-            if frame.slots[iter_tmp as usize].is_undef()
-                && !frame.iters().iter().any(|(id, _)| *id == iter_tmp)
-            {
-                return 4;
-            }
-        }
-        return 1;
+        return if MATCHING_FREE && can_skip_empty_free(unsafe { &*vm }, fi, iter_tmp) {
+            4
+        } else {
+            1
+        };
     }
     let owned = if is_tmp != 0 {
         let Zval::Arr(a) = std::mem::take(slot) else {
@@ -562,15 +557,28 @@ pub(in crate::jit) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FRE
     0
 }
 
-/// Array cursors normally leave an integer or Undef. A one-piece split
-/// keeps its string snapshot here until FREE, including across callbacks.
+// A nested empty loop may still have a live cursor at this temporary.
+#[inline(never)]
+fn can_skip_empty_free(vm: &Vm<'_>, fi: usize, iter_tmp: u32) -> bool {
+    let frame = &vm.frames[fi];
+    frame.slots[iter_tmp as usize].is_undef()
+        && !frame.iters().iter().any(|(id, _)| *id == iter_tmp)
+}
+
+/// Array cursors normally alternate between an integer and Undef. Keep
+/// release of a split snapshot or any other old owner off that path.
 #[inline(always)]
 fn write_iterator_slot(slot: &mut Zval, value: Zval) {
-    if crate::vm::execute::slot_is_safe_overwrite(slot) {
-        overwrite_scalar_slot(slot, value);
+    if matches!(slot, Zval::Undef | Zval::Long(_)) {
+        std::mem::forget(std::mem::replace(slot, value));
     } else {
-        *slot = value;
+        replace_iterator_owner(slot, value);
     }
+}
+
+#[inline(never)]
+fn replace_iterator_owner(slot: &mut Zval, value: Zval) {
+    *slot = value;
 }
 
 /// Release the top array iterator or a shared, already rooted object.
@@ -739,6 +747,50 @@ mod tests {
     use crate::opcode::Opcode;
     use crate::vm::{Frame, iter::FeIter};
     use crate::zval::{ZRef, ZStr};
+
+    #[test]
+    fn framed_reset_moves_only_temporaries_and_respects_empty_free() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.find_function(b"strlen").unwrap(), None);
+        frame.slots.resize_undef(2);
+        vm.frames.push(frame);
+        let first = FirstFetch::new(&Op::new(
+            Opcode::FeFetchR,
+            Operand::Tmp(0),
+            Operand::Cv(1),
+            Operand::Unused,
+            1,
+        ))
+        .unwrap();
+        let mut empty = Zval::new_arr();
+        assert_eq!(
+            unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, None) },
+            4
+        );
+        for temporary in [0, 1] {
+            let mut src = Zval::arr(ZArray::from_list(vec![Zval::Long(23)]));
+            assert_eq!(
+                unsafe {
+                    jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut src, temporary, 0, Some(&first))
+                },
+                3
+            );
+            assert_eq!(src.is_undef(), temporary != 0);
+            assert!(matches!(vm.frames[0].slots[1], Zval::Long(23)));
+            assert!(matches!(
+                vm.frames[0].iters(),
+                [(0, FeIter::Arr { pos: 1, .. })]
+            ));
+            assert_eq!(
+                unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, None) },
+                1
+            );
+            assert_eq!(unsafe { jit_fe_free_framed(&mut vm, 0, 0) }, 1);
+            assert!(vm.frames[0].slots[0].is_undef());
+            assert!(vm.frames[0].iters().is_empty());
+        }
+    }
 
     #[test]
     fn first_fetch_guards_before_advancing_and_frees_in_place() {

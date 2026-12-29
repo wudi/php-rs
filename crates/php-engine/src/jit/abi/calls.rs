@@ -126,7 +126,7 @@ pub(crate) unsafe extern "C" fn jit_reserved_send(vm: *mut Vm<'_>, fi: usize, ip
 
 /// Non-adjacent calls can start with an argument expression instead of
 /// a SEND. Resolve the target before moving a temporary receiver.
-#[inline]
+#[inline(always)]
 fn cached_pending_call(
     frame: &mut crate::vm::Frame,
     ip: usize,
@@ -1294,18 +1294,6 @@ unsafe fn call_fixed(
     if vm.frames.len() != fi + 1 || !can_push_direct_frame(vm) {
         return 0;
     }
-    // NEW allocates between the last value guard and entry. As on the
-    // general packet path, recheck its arguments before taking any owner.
-    if matches!(site.receiver, ShortReceiver::Constructor(_))
-        && args.iter().any(|&arg| {
-            matches!(
-                unsafe { &*arg },
-                Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
-            )
-        })
-    {
-        return 0;
-    }
     // Carry the receiver's frame flags with the owner across compilation
     // and slot allocation. The frame installer need not decode the site again.
     use crate::vm::fflags;
@@ -1323,6 +1311,15 @@ unsafe fn call_fixed(
                 return 0;
             };
             let flags = if matches!(site.receiver, ShortReceiver::Constructor(_)) {
+                // NEW can allocate after the value guards. Recheck before taking any owner.
+                if args.iter().any(|&arg| {
+                    matches!(
+                        unsafe { &*arg },
+                        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+                    )
+                }) {
+                    return 0;
+                }
                 fflags::CTOR
             } else {
                 0
@@ -1380,7 +1377,7 @@ unsafe fn call_fixed(
     let target = DirectFrame {
         func: &site.func,
         oa,
-        scope: site.scope.as_ref().map(Cow::Borrowed),
+        scope: site.scope.clone(),
         entry: site.entry,
         line: site.line,
     };
@@ -1494,7 +1491,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let frame = DirectFrame {
         func,
         oa,
-        scope: scope.map(Cow::Owned),
+        scope,
         entry: func.positional_entry(argc as u32),
         line: target.call_line,
     };
@@ -1512,12 +1509,12 @@ fn install_extra_argument(frame: &mut crate::vm::Frame, count: usize) {
     }
 }
 
-/// Fixed sites already own their lexical scope. Acquire a separate class
-/// handle only if the callee actually needs a frame.
+/// Both packet and fixed calls transfer one lexical class handle directly
+/// into the frame. The receiver independently supplies the called class.
 struct DirectFrame<'a> {
     func: &'a crate::func::FuncRef,
     oa: &'a crate::opcode::OpArrayRef,
-    scope: Option<Cow<'a, std::rc::Rc<crate::class::ClassEntry>>>,
+    scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
     entry: u32,
     line: u32,
 }
@@ -1564,9 +1561,8 @@ impl DirectCall {
         // Pass `self` by value into the cold helper so the hot framed path
         // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
         let call = if oa.jit().frameless_entry.get() != 0 && !self.extra {
-            match unsafe {
-                self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
-            } {
+            match unsafe { self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_ref(), out) }
+            {
                 Ok(status) => return status,
                 Err(call) => call,
             }
@@ -1581,7 +1577,7 @@ impl DirectCall {
                     func.clone(),
                     Some(oa.clone()),
                     call.slots,
-                    scope.map(Cow::into_owned),
+                    scope,
                 );
                 frame.called_scope = match &call.this {
                     Some(receiver) => Some(receiver.ce().clone()),
@@ -2108,23 +2104,7 @@ pub(crate) unsafe extern "C" fn jit_bind_static_closure(
     let Some(c) = vm.frames[fi].closure.as_ref() else {
         return 0;
     };
-    let Ok(extra) = c.extra.try_borrow() else {
-        return 0;
-    };
-    let crate::object::Extra::Closure(d) = &*extra else {
-        return 0;
-    };
-    let Ok(statics) = d.statics.try_borrow() else {
-        return 0;
-    };
-    let Some(v) = statics.get(idx).filter(|v| !v.is_undef()) else {
-        return 0;
-    };
-    if bind_ref != 0 && !v.is_ref() {
-        return 0;
-    }
-    unsafe { *dst = v.clone() };
-    1
+    bind_static(c, idx, unsafe { &mut *dst }, bind_ref != 0)
 }
 
 /// Fast `DeclareLambdaFunction` for Framed Method JIT: creates the closure
@@ -2205,27 +2185,36 @@ pub(crate) unsafe extern "C" fn jit_bind_static_frameless(
     bind_ref: usize,
 ) -> usize {
     let vm = unsafe { &*vm };
-    let ptr = vm.active_closure_obj;
-    if ptr == 0 {
+    let ptr = vm.active_closure_obj as *const ZObject;
+    let Some(obj) = (unsafe { ptr.as_ref() }) else {
         return 0;
-    }
-    let obj = unsafe { &*(ptr as *const ZObject) };
+    };
+    bind_static(obj, idx, unsafe { &mut *dst }, bind_ref != 0)
+}
+
+#[inline(always)]
+fn bind_static(obj: &ZObject, idx: usize, dst: &mut Zval, bind_ref: bool) -> usize {
     let Ok(extra) = obj.extra.try_borrow() else {
         return 0;
     };
-    let crate::object::Extra::Closure(d) = &*extra else {
+    let crate::object::Extra::Closure(data) = &*extra else {
         return 0;
     };
-    let Ok(statics) = d.statics.try_borrow() else {
+    let Ok(statics) = data.statics.try_borrow() else {
         return 0;
     };
-    let Some(v) = statics.get(idx).filter(|v| !v.is_undef()) else {
+    let Some(value) = statics.get(idx) else {
         return 0;
     };
-    if bind_ref != 0 && !v.is_ref() {
+    if value.is_undef() || (bind_ref && !value.is_ref()) {
         return 0;
     }
-    unsafe { *dst = v.clone() };
+    // Both emitters guard the destination as a non-owning scalar.
+    debug_assert!(matches!(
+        dst,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ));
+    std::mem::forget(std::mem::replace(dst, value.clone()));
     1
 }
 
@@ -2457,4 +2446,57 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
         assert_eq!(DIRECT_ENTRIES.get(), before + 3, "{name}");
         assert_eq!(site.oa.jit().frameless_entry.get(), entry);
     }
+}
+
+#[test]
+fn short_call_preserves_lexical_and_called_scopes() {
+    use std::mem::MaybeUninit;
+    use std::ptr;
+
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.run_direct(
+            "class DeclaringScope {
+            private $field = 'base';
+            public function read() { return $this->field . static::class; }
+        }
+        class CalledScope extends DeclaringScope { private $field = 'child'; }"
+        ),
+        0
+    );
+    let base = vm.find_class(b"DeclaringScope").unwrap();
+    let child = vm.find_class(b"CalledScope").unwrap();
+    vm.init_class_defaults(&child);
+    let func = base.find_method(b"read").unwrap().clone();
+    let site = ShortCall {
+        oa: func.op_array().unwrap().clone(),
+        entry: func.positional_entry(0),
+        func,
+        scope: Some(base.clone()),
+        resume: 9,
+        line: 1,
+        receiver: ShortReceiver::Local(0),
+        moves: 0,
+    };
+    let mut frame = crate::vm::Frame::new(vm.find_function(b"strlen").unwrap(), None);
+    frame.slots.push(Zval::Obj(ZObj::from_defaults(&child)));
+    let fi = vm.frames.len();
+    vm.frames.push(frame);
+    let mut out = MaybeUninit::uninit();
+    let status = unsafe {
+        jit_call_short::<0>(
+            &mut vm,
+            fi,
+            &site,
+            out.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    assert_eq!(status, METHOD_EXIT_RETURN);
+    assert!(
+        matches!(unsafe { out.assume_init() }, Zval::Str(s) if s.as_bytes() == b"baseCalledScope")
+    );
+    assert_eq!(vm.frames[fi].ip, 9);
+    assert!(matches!(&vm.frames[fi].slots[0], Zval::Obj(o) if o.ce().id == child.id));
 }

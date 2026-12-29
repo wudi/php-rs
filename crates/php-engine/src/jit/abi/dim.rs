@@ -375,14 +375,16 @@ fn copy_dimension<const ISSET: bool>(
         out.write(value.clone());
         1
     };
-    match crate::vm::execute::query_plain_dimension(array, key, |value| match value {
+    let project = |value: &Zval| match value {
         Zval::Ref(reference) => copy(&reference.borrow()),
         value => copy(value),
-    }) {
-        None => 0,
-        Some(None) => 2,
-        Some(Some(status)) => status,
+    };
+    match key {
+        Zval::Str(name) => array.query_string_offset(name, project),
+        Zval::Long(index) => array.query_int(*index, project),
+        _ => return 0,
     }
+    .unwrap_or(2)
 }
 
 /// Read a dimension without observable side effects. List reads require an array.
@@ -393,10 +395,9 @@ pub(crate) extern "C" fn jit_fetch_dim_r(
     out: &mut std::mem::MaybeUninit<Zval>,
     flags: usize,
 ) -> usize {
-    if let Zval::Arr(array) = container
-        && !key.is_ref()
-    {
+    if let Zval::Arr(array) = container {
         return match copy_dimension::<false>(array, key, out) {
+            0 if key.is_ref() => fetch_other_dimension(container, key, out, flags),
             2 if flags & 1 != 0 => {
                 out.write(Zval::Null);
                 1
@@ -749,22 +750,31 @@ fn assign_shared_dim(
 }
 
 pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
+    if std::ptr::eq(container, key) {
+        return 0;
+    }
     let Zval::Arr(owner) = (unsafe { &mut *container }) else {
         return 0;
     };
-    let index = match unsafe { &*key } {
-        Zval::Long(i) => *i,
-        Zval::Str(s) => match crate::array::numeric_key(s) {
-            Some(i) => i,
-            None => {
-                if !owner.try_remove_zstr_releasable(s, crate::vm::execute::can_release_slot) {
-                    return 0;
-                }
-                return 1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW));
+    match unsafe { &*key } {
+        Zval::Str(name) => {
+            if let Some(index) = crate::array::numeric_key(name) {
+                return unset_integer(owner, index);
             }
-        },
-        _ => return 0,
-    };
+            // Reuse the string probe for both in-place and separating removal.
+            if !owner.try_remove_zstr_releasable(name, crate::vm::execute::can_release_slot) {
+                return 0;
+            }
+            1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+        }
+        Zval::Long(index) => unset_integer(owner, *index),
+        _ => 0,
+    }
+}
+
+// Keep the packed singleton and general integer COW paths off the string probe.
+#[inline(never)]
+fn unset_integer(owner: &mut ArrayHandle, index: i64) -> usize {
     if let Some(arr) = ArrayHandle::get_mut(owner) {
         if !arr.try_remove_int_releasable(index, crate::vm::execute::can_release_slot) {
             return 0;
@@ -1022,4 +1032,44 @@ fn dimension_queries_write_only_on_hit_and_separate_only_on_removal() {
     assert_eq!(ArrayHandle::strong_count(&array), 1);
     assert!(array.contains_int(1));
     assert!(matches!(container, Zval::Arr(a) if !a.contains_int(1)));
+}
+
+#[test]
+fn dimension_offsets_keep_exact_strings_distinct_from_decimal_keys() {
+    use crate::zval::ZRef;
+    use std::mem::MaybeUninit;
+
+    let _request = crate::RequestGuard::begin();
+    let mut table = ZArray::new();
+    table.set(Key::from("field"), Zval::Long(11));
+    table.set(Key::from("01"), Zval::Long(12));
+    table.set(Key::Int(1), Zval::Long(13));
+    table.set(Key::Int(-5), Zval::Long(14));
+    table.set(Key::from("x\0y"), Zval::Ref(ZRef::new(Zval::Long(15))));
+    let original = Zval::arr(table);
+    let mut container = original.clone();
+    let mut out = MaybeUninit::uninit();
+    for (key, expected) in [
+        (Zval::Str(ZStr::from("field")), 11),
+        (Zval::Long(1), 13),
+        (Zval::Str(ZStr::from("01")), 12),
+        (Zval::Str(ZStr::from("-5")), 14),
+    ] {
+        assert_eq!(jit_fetch_dim_r(&container, &key, &mut out, 0), 1);
+        assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(n) if *n == expected));
+        assert_eq!(unsafe { jit_unset_dim(&mut container, &key) }, 1);
+        assert_eq!(jit_fetch_dim_r(&container, &key, &mut out, 0), 0);
+        assert_eq!(jit_guarded_dim::<false>(&container, &key, &mut out), 2);
+        assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(n) if *n == expected));
+        assert_eq!(jit_fetch_dim_r(&container, &key, &mut out, 1), 1);
+        assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Null));
+        assert_eq!(jit_guarded_dim::<true>(&original, &key, &mut out), 1);
+        assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(n) if *n == expected));
+    }
+    let key = Zval::Str(ZStr::from("x\0y"));
+    assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 1);
+    assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(15)));
+    let indirect = Zval::Ref(ZRef::new(key));
+    assert_eq!(jit_fetch_dim_r(&container, &indirect, &mut out, 0), 1);
+    assert!(matches!(unsafe { out.assume_init() }, Zval::Long(15)));
 }

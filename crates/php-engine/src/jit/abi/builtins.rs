@@ -182,6 +182,9 @@ fn span_slice<'a>(
     length: Option<&Zval>,
 ) -> Option<&'a [u8]> {
     let Zval::Str(text) = subj else { return None };
+    if offset.is_none() && length.is_none() {
+        return Some(text.as_bytes());
+    }
     let off = match offset {
         None => 0,
         Some(Zval::Long(off)) => *off,
@@ -232,23 +235,25 @@ fn repeated_span(bytes: &[u8], byte: u8) -> usize {
 fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
     let bit = |b: u8| (mask[usize::from(b >> 6)] >> (b & 63)) & 1;
     // Short spans commonly stop on the very first byte.
-    if bytes.is_empty() || bit(bytes[0]) != u64::from(accept) {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return 0;
+    };
+    if bit(first) != u64::from(accept) {
         return 0;
     }
     // Avoid mask population counts until a span extends past the first chunk.
     let expected = if accept { 0b1111 } else { 0 };
-    let Some(&[a, b, c, d]) = bytes.first_chunk::<4>() else {
-        return 1 + bytes[1..]
+    let Some((&[b, c, d], rest)) = rest.split_first_chunk::<3>() else {
+        return 1 + rest
             .iter()
             .take_while(|&&b| bit(b) == u64::from(accept))
             .count();
     };
-    let bits = bit(a) | (bit(b) << 1) | (bit(c) << 2) | (bit(d) << 3);
-    let diff = bits ^ expected;
+    // The first byte already matched. Test only the other three lanes.
+    let diff = (bit(b) | (bit(c) << 1) | (bit(d) << 2)) ^ (expected >> 1);
     if diff != 0 {
-        return diff.trailing_zeros() as usize;
+        return 1 + diff.trailing_zeros() as usize;
     }
-    let rest = &bytes[4..];
     if rest.len() >= 8 {
         let count = mask.iter().map(|word| word.count_ones()).sum::<u32>();
         if count == 0 || count == 256 {
@@ -368,7 +373,7 @@ pub(crate) unsafe extern "C" fn jit_substr_compare(
     1
 }
 
-// Share the vectorized scan across all short needle lengths.
+// Share the vectorized scan across the multi-byte candidate probes.
 #[inline(never)]
 fn find_byte(byte: u8, hay: &[u8]) -> Option<usize> {
     memchr::memchr(byte, hay)
@@ -402,38 +407,28 @@ pub(crate) unsafe extern "C" fn jit_strpos(
         return 0;
     };
     let hb = h.as_bytes();
-    let start = if off_or_null.is_null() {
-        0usize
-    } else {
-        let Zval::Long(off) = (unsafe { &*off_or_null }) else {
-            return 0;
-        };
-        if *off < 0 {
-            let Some(s) = hb.len().checked_add_signed(*off as isize) else {
+    let start = match unsafe { off_or_null.as_ref() } {
+        None => 0,
+        Some(Zval::Long(off)) if *off >= 0 => *off as usize,
+        Some(Zval::Long(off)) => {
+            let Some(start) = hb.len().checked_add_signed(*off as isize) else {
                 return 0;
             };
-            s
-        } else {
-            let s = *off as usize;
-            if s > hb.len() {
-                return 0;
-            }
-            s
+            start
         }
+        _ => return 0,
     };
-    let nb = n.as_bytes();
-    let hay = &hb[start..];
-    let pos = if nb.len() > hay.len() {
-        None
-    } else {
-        match nb {
-            [] => Some(0),
-            [a] => find_byte(*a, hay),
-            [a, b] => find_short(hay, &[*a, *b]),
-            [a, b, c] => find_short(hay, &[*a, *b, *c]),
-            [a, b, c, d] => find_short(hay, &[*a, *b, *c, *d]),
-            _ => memchr::memmem::find(hay, nb),
-        }
+    let Some(hay) = hb.get(start..) else {
+        return 0;
+    };
+    let pos = match n.as_bytes() {
+        [byte] => memchr::memchr(*byte, hay),
+        [] => Some(0),
+        needle if needle.len() > hay.len() => None,
+        [a, b] => find_short(hay, &[*a, *b]),
+        [a, b, c] => find_short(hay, &[*a, *b, *c]),
+        [a, b, c, d] => find_short(hay, &[*a, *b, *c, *d]),
+        needle => memchr::memmem::find(hay, needle),
     };
     let val = pos.map_or(Zval::Bool(false), |p| Zval::Long((start + p) as i64));
     unsafe { out.write(val) };
@@ -1168,16 +1163,20 @@ fn eval_borrowed_builtin(
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
+    if builtin == crate::func::FastBuiltin::Explode {
+        return split_builtin(vm, args, out);
+    }
     if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
         return 0;
     }
     let Some(val) = vm.eval_fast_fused_builtin(builtin, args) else {
         return 0;
     };
-    if !matches!(
-        val,
-        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-    ) && vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
+    if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
+        && !matches!(
+            val,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        )
     {
         drop(val);
         return 0;
@@ -1275,6 +1274,64 @@ pub(crate) unsafe extern "C" fn jit_split_first(
     1
 }
 
+/// An unsplit nonempty input keeps its string owner. Empty fields use
+/// the same interned value as the ordinary string handler.
+#[inline(always)]
+fn unsplit_piece(text: &ZStr) -> ZStr {
+    if text.is_empty() {
+        ZStr::interned_empty()
+    } else {
+        text.clone()
+    }
+}
+
+/// The register bridges can publish a full array, including the common
+/// two-field limit. Bound any repeat scan before using the general splitter.
+fn split_builtin(vm: &Vm<'_>, args: &[&Zval], out: &mut std::mem::MaybeUninit<Zval>) -> usize {
+    let [Zval::Str(sep), Zval::Str(text), rest @ ..] = args else {
+        return 0;
+    };
+    let limit = match rest {
+        [] => i64::MAX,
+        [Zval::Long(n)] => *n,
+        _ => return 0,
+    };
+    if sep.is_empty() {
+        return 0;
+    }
+    let general = || crate::builtins::string::explode_value(sep, text, limit);
+    let result = if let [byte] = sep.as_bytes()
+        && limit >= 2
+        && (limit == 2 || text.len() <= 128)
+    {
+        match memchr::memchr(*byte, text) {
+            None => Zval::arr(ZArray::from_exact_values(std::iter::once(Zval::Str(
+                unsplit_piece(text),
+            )))),
+            Some(i)
+                if (limit == 2 || memchr::memchr(*byte, &text[i + 1..]).is_none())
+                    && !crate::mem::overflow_pending()
+                    && crate::mem::has_string_result_headroom(text.len()) =>
+            {
+                let parts = [&text[..i], &text[i + 1..]];
+                Zval::arr(ZArray::from_exact_values(
+                    parts
+                        .into_iter()
+                        .map(|part| Zval::Str(ZStr::from_slice_fast(part))),
+                ))
+            }
+            _ => general(),
+        }
+    } else {
+        general()
+    };
+    if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+        return 0;
+    }
+    out.write(result);
+    1
+}
+
 /// Scalar-replace a one-piece split consumed by a by-value loop. Keep
 /// the snapshot's extra string owner even across callbacks.
 /// A miss leaves every slot untouched.
@@ -1295,25 +1352,22 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     let Zval::Str(s) = (unsafe { &*input }) else {
         return 0;
     };
-    // Bound the duplicate scan on misses, especially for long final fields.
-    if s.len() > 128
-        || memchr::memchr(delimiter, s).is_some()
-        || !vm.can_enter_direct_call()
-        || !vm.can_omit_prefix_frame()
-        || vm.abandoning
+    // The emitter installs an exhausted cursor on success. Any delimiter
+    // needs a real packed array so subsequent iterations remain observable.
+    if s.len() > 128 || memchr::memchr(delimiter, s).is_some() {
+        return 0;
+    }
+    let aliases_value = std::ptr::eq(input, value);
+    if (!aliases_value && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value }))
         || (!remaining.is_null()
+            && !std::ptr::eq(input, remaining)
             && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*remaining }))
-        || !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value })
+        || !vm.can_inline_initializer()
     {
         return 0;
     }
-    // Match explode_parts, including its interned empty result.
-    let keep_value = std::ptr::eq(input, value) && !s.is_empty();
-    let piece = if s.is_empty() {
-        ZStr::interned_empty()
-    } else {
-        s.clone()
-    };
+    let keep_value = aliases_value && !s.is_empty();
+    let piece = unsplit_piece(s);
     unsafe {
         if !remaining.is_null() {
             overwrite_scalar_slot(&mut *remaining, Zval::Arr(ArrayHandle::empty_next_free_1()));
@@ -1547,6 +1601,117 @@ mod tests {
             0
         );
         assert!(matches!(out, Zval::Long(99)));
+    }
+
+    #[test]
+    fn strpos_preserves_binary_offsets_and_leaves_invalid_calls_untouched() {
+        let _request = crate::RequestGuard::begin();
+        let hay = Zval::Str(ZStr::from_slice(b"a\0b\xffa\0b"));
+        for (needle, offset, expected) in [
+            (&b"\0"[..], None, Some(1)),
+            (b"\0", Some(2), Some(5)),
+            (b"\xff", Some(-4), Some(3)),
+            (b"a", Some(-7), Some(0)),
+            (b"a", Some(7), None),
+            (b"", Some(7), Some(7)),
+            (b"b", Some(-1), Some(6)),
+            (b"a\0", Some(-3), Some(4)),
+            (b"\0b\xff", Some(0), Some(1)),
+            (b"\xffa\0b", Some(3), Some(3)),
+            (b"\xffa\0b", Some(4), None),
+            (b"b\xffa\0b", Some(1), Some(2)),
+        ] {
+            let needle = Zval::Str(ZStr::from_slice(needle));
+            let offset = offset.map(Zval::Long);
+            let mut out = Zval::Undef;
+            assert_eq!(
+                unsafe {
+                    jit_strpos(
+                        &hay,
+                        &needle,
+                        offset.as_ref().map_or(ptr::null(), ptr::from_ref),
+                        &mut out,
+                    )
+                },
+                1
+            );
+            match expected {
+                Some(n) => assert!(matches!(out, Zval::Long(pos) if pos == n)),
+                None => assert!(matches!(out, Zval::Bool(false))),
+            }
+        }
+        for offset in [
+            Zval::Long(-8),
+            Zval::Long(8),
+            Zval::Long(i64::MIN),
+            Zval::Null,
+        ] {
+            let mut out = Zval::Long(91);
+            assert_eq!(unsafe { jit_strpos(&hay, &hay, &offset, &mut out) }, 0);
+            assert!(matches!(out, Zval::Long(91)));
+        }
+    }
+
+    #[test]
+    fn singleton_and_packed_splits_agree_on_binary_fields_and_limits() {
+        use std::mem::MaybeUninit;
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let builtin = crate::func::FastBuiltin::Explode as usize;
+        let sep = Zval::Str(ZStr::one_byte(0));
+        for bytes in [
+            &b""[..],
+            b"\xffabc",
+            b"\0",
+            b"a\0\xff",
+            b"\0b\0",
+            b"\xff\0\0a\0b\0c\0d\0e\0f\0g\0",
+        ] {
+            let input = Zval::Str(ZStr::from_slice(bytes));
+            let mut remaining = Zval::Long(11);
+            let mut value = Zval::Long(12);
+            let mut snapshot = Zval::Long(13);
+            let status = unsafe {
+                jit_explode_singleton(&vm, 0, &input, &mut remaining, &mut value, &mut snapshot)
+            };
+            if bytes.contains(&0) {
+                assert_eq!(status, 0);
+                assert!(matches!(remaining, Zval::Long(11)));
+                assert!(matches!(value, Zval::Long(12)));
+                assert!(matches!(snapshot, Zval::Long(13)));
+            } else {
+                assert_eq!(status, 1);
+                assert!(
+                    matches!(remaining, Zval::Arr(ref a) if a.is_empty() && a.next_index() == 1)
+                );
+                for slot in [value, snapshot] {
+                    assert!(matches!(slot, Zval::Str(s) if s.as_bytes() == bytes));
+                }
+            }
+            for limit in [usize::MAX, 2] {
+                let mut out = MaybeUninit::uninit();
+                let status = if limit == 2 {
+                    jit_builtin_three(&vm, builtin, &mut out, &sep, &input, &Zval::Long(2))
+                } else {
+                    jit_builtin_two(&vm, builtin, &mut out, &sep, &input)
+                };
+                assert_eq!(status, 1);
+                let Zval::Arr(parts) = (unsafe { out.assume_init() }) else {
+                    panic!("expected a packed result");
+                };
+                let expected: Vec<_> = bytes.splitn(limit, |&b| b == 0).collect();
+                assert_eq!(parts.len(), expected.len());
+                for (i, field) in expected.iter().enumerate() {
+                    assert_eq!(
+                        parts.query_int(
+                            i as i64,
+                            |v| matches!(v, Zval::Str(s) if s.as_bytes() == *field)
+                        ),
+                        Some(true)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
