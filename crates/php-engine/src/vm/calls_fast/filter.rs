@@ -23,6 +23,20 @@ impl<'a> FieldKey<'a> {
             _ => return None,
         })
     }
+
+    fn prepare(&self) {
+        if let Self::Name(name) = self {
+            let _ = name.array_hash();
+        }
+    }
+
+    #[inline(always)]
+    fn query(&self, row: &ZArray, check: impl FnOnce(&Zval) -> Option<bool>) -> Option<bool> {
+        match *self {
+            Self::Index(i) => row.query_int(i, check)?,
+            Self::Name(name) => row.query_zstr(name, check)?,
+        }
+    }
 }
 
 enum Comparison<'a> {
@@ -158,18 +172,28 @@ impl<'a> FieldTest<'a> {
     }
 
     #[inline(always)]
-    fn test(&self, row: &ZArray, then: Option<(bool, &Comparison<'_>)>) -> Option<bool> {
-        let check = |v: &Zval| {
-            let first = self.comparison.accepts(v)?;
-            match then {
-                Some((skip, second)) if first != skip => second.accepts(v),
-                _ => Some(first),
-            }
-        };
-        match self.key {
-            FieldKey::Index(i) => row.query_int(i, check)?,
-            FieldKey::Name(name) => row.query_zstr(name, check)?,
-        }
+    fn test(&self, row: &ZArray) -> Option<bool> {
+        self.key.query(
+            row,
+            #[inline(always)]
+            |v| self.comparison.accepts(v),
+        )
+    }
+
+    #[inline(always)]
+    fn test_same(&self, row: &ZArray, skip: bool, second: &Comparison<'_>) -> Option<bool> {
+        self.key.query(
+            row,
+            #[inline(always)]
+            |v| {
+                let first = self.comparison.accepts(v)?;
+                if first == skip {
+                    Some(first)
+                } else {
+                    second.accepts(v)
+                }
+            },
+        )
     }
 }
 
@@ -177,7 +201,6 @@ struct RowPredicate<'a> {
     first: FieldTest<'a>,
     /// The boolean outcome that skips the second test, and the test itself.
     short_circuit: Option<(bool, FieldTest<'a>)>,
-    same_field: bool,
 }
 
 impl<'a> RowPredicate<'a> {
@@ -189,7 +212,6 @@ impl<'a> RowPredicate<'a> {
             .then_some(Self {
                 first,
                 short_circuit: None,
-                same_field: false,
             });
         }
         let [terms @ .., cast] = body else {
@@ -212,27 +234,9 @@ impl<'a> RowPredicate<'a> {
             return None;
         }
         Some(Self {
-            same_field: first.key == second.key,
             first,
             short_circuit: Some((branch.code == Opcode::JmpNzEx, second)),
         })
-    }
-
-    #[inline(always)]
-    fn test(&self, value: &Zval) -> Option<bool> {
-        let Zval::Arr(row) = value else { return None };
-        let Some((skip, second)) = &self.short_circuit else {
-            return self.first.test(row, None);
-        };
-        if self.same_field {
-            return self.first.test(row, Some((*skip, &second.comparison)));
-        }
-        let first = self.first.test(row, None)?;
-        if first == *skip {
-            Some(first)
-        } else {
-            second.test(row, None)
-        }
     }
 }
 
@@ -419,42 +423,51 @@ impl<'a> ValuePredicate<'a> {
         })
     }
 
-    #[inline(always)]
-    fn test(&self, value: &Zval, typed: bool) -> Option<bool> {
-        let Zval::Str(s) = value else {
-            if typed || !matches!(self.expr, ValueExpr::Argument) || !slot_is_safe_overwrite(value)
-            {
-                return None;
+    fn run(&self, vm: &Vm<'_>, input: &ZArray, out: &mut ZArray, typed: bool) -> usize {
+        let test = &self.test;
+        match self.expr {
+            ValueExpr::Argument => vm.run_filter_prefix(input, out, |value| {
+                if let Zval::Str(s) = value {
+                    if matches!(test, ValueTest::Member(..)) {
+                        return test.bytes(s);
+                    }
+                } else if typed || !slot_is_safe_overwrite(value) {
+                    return None;
+                }
+                test.scalar(value)
+            }),
+            ValueExpr::Length => vm.run_filter_prefix(input, out, |value| {
+                test.scalar(&Zval::Long(value.as_zstr()?.len() as i64))
+            }),
+            ValueExpr::Split(delimiter, FastBuiltin::Strlen) => {
+                vm.run_filter_prefix(input, out, |value| {
+                    let part = split::bounded_prefix(value.as_zstr()?, delimiter)?;
+                    test.scalar(&Zval::Long(part.len() as i64))
+                })
             }
-            return self.test.scalar(value);
-        };
-        let (delimiter, consumer) = match self.expr {
-            ValueExpr::Argument => {
-                return match self.test {
-                    ValueTest::Compare(_) => self.test.scalar(value),
-                    ValueTest::Member(..) => self.test.bytes(s),
-                };
+            ValueExpr::Split(delimiter, consumer) => {
+                let decode = consumer != FastBuiltin::Explode;
+                let plus = consumer == FastBuiltin::Urldecode;
+                vm.run_filter_prefix(input, out, |value| {
+                    let part = split::bounded_prefix(value.as_zstr()?, delimiter)?;
+                    if decode
+                        && let Some(start) = crate::builtins::string::decode_marker(part, plus)
+                    {
+                        // URL decoding can only shrink the bounded prefix.
+                        let mut decoded = [0; split::MAX_INPUT];
+                        decoded[..start].copy_from_slice(&part[..start]);
+                        let len = crate::builtins::string::decode_into(
+                            &part[start..],
+                            plus,
+                            &mut decoded[start..],
+                        )
+                        .len();
+                        return test.bytes(&decoded[..start + len]);
+                    }
+                    test.bytes(part)
+                })
             }
-            ValueExpr::Length => return self.test.scalar(&Zval::Long(s.len() as i64)),
-            ValueExpr::Split(d, consumer) => (d, consumer),
-        };
-        let part = split::bounded_prefix(s, delimiter)?;
-        if consumer == FastBuiltin::Strlen {
-            return self.test.scalar(&Zval::Long(part.len() as i64));
         }
-        let plus = consumer == FastBuiltin::Urldecode;
-        if consumer != FastBuiltin::Explode
-            && let Some(start) = crate::builtins::string::decode_marker(part, plus)
-        {
-            // URL decoding can only shrink the bounded prefix.
-            let mut decoded = [0; split::MAX_INPUT];
-            decoded[..start].copy_from_slice(&part[..start]);
-            let len =
-                crate::builtins::string::decode_into(&part[start..], plus, &mut decoded[start..])
-                    .len();
-            return self.test.bytes(&decoded[..start + len]);
-        }
-        self.test.bytes(part)
     }
 }
 
@@ -584,7 +597,7 @@ impl Vm<'_> {
             return 0;
         };
         let typed = func.params[0].ty.is_some();
-        let pos = self.run_filter_prefix(input, out, |value| plan.test(value, typed));
+        let pos = plan.run(self, input, out, typed);
         if pos != 0 {
             for (ip, f) in cold {
                 oa.set_cached_function(ip, f);
@@ -614,8 +627,44 @@ impl Vm<'_> {
         let Some(plan) = RowPredicate::parse(oa, body, output, call.func.ret_type.is_some()) else {
             return 0;
         };
-        if plan.short_circuit.is_some() {
-            return self.run_filter_prefix(input, out, |value| plan.test(value));
+        // Each row probes its own table, but all probes share the literal hashes.
+        plan.first.key.prepare();
+        if let Some((skip, second)) = plan.short_circuit {
+            second.key.prepare();
+            let first = plan.first;
+            if first.key == second.key {
+                return self.run_filter_prefix(input, out, |value| {
+                    first.test_same(value.as_arr()?, skip, &second.comparison)
+                });
+            }
+            if let (&FieldKey::Name(lhs), &FieldKey::Name(rhs)) = (&first.key, &second.key) {
+                let (left, right) = (first.comparison, second.comparison);
+                return self.run_filter_prefix(input, out, |value| {
+                    let row = value.as_arr()?;
+                    let result = row.query_zstr(
+                        lhs,
+                        #[inline(always)]
+                        |v| left.accepts(v),
+                    )??;
+                    if result == skip {
+                        return Some(result);
+                    }
+                    row.query_zstr(
+                        rhs,
+                        #[inline(always)]
+                        |v| right.accepts(v),
+                    )?
+                });
+            }
+            return self.run_filter_prefix(input, out, |value| {
+                let row = value.as_arr()?;
+                let result = first.test(row)?;
+                if result == skip {
+                    Some(result)
+                } else {
+                    second.test(row)
+                }
+            });
         }
 
         let comparison = plan.first.comparison;
@@ -628,8 +677,6 @@ impl Vm<'_> {
             }
             FieldKey::Name(name) => name,
         };
-        // Each row probes its own table, but all probes share the literal's hash.
-        let _ = name.array_hash();
         // Keep the common comparisons constant inside the loop. The remaining
         // cases share one instantiation of the named-field traversal.
         match comparison {
@@ -908,6 +955,49 @@ mod tests {
     }
 
     #[test]
+    fn paired_fields_short_circuit_named_indexed_and_repeated_reads() {
+        check_filter(
+            r#"<?php
+            $rows = [['a'=>false], ['a'=>'x', 'b'=>49], ['b'=>50, 'a'=>'x'], ['a'=>true, 'b'=>51]];
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['a'] && $r['b'] >= 50))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['a'] === 'x' && $r['b'] > 49))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['a'] === false || $r['b'] < 50))), '/';
+            $rows = [[0], [1, 3], [2, 1], [3, 4]];
+            foreach ([
+                fn($r) => $r[0] && $r[1] > 2,
+                fn($r) => $r[0] === 0 || $r[1] < 2,
+                fn($r) => $r[0] >= 1 && $r['0'] < 3,
+                fn($r) => $r[0] < 1 || $r[0] >= 3,
+            ] as $f) echo implode('', array_keys(array_filter($rows, $f))), '/';
+            "#,
+            "23/2/01/13/02/12/03/",
+            7 * 4,
+        );
+    }
+
+    #[test]
+    fn paired_names_resume_at_missing_referenced_and_invalid_rows() {
+        check_filter(
+            r#"<?php
+            $and = fn(array $r): bool => $r['a'] && $r['b'] >= 2;
+            $or = fn(array $r): bool => $r['a'] || $r['b'] === 2;
+            set_error_handler(function ($level, $message) { echo $message, '/'; });
+            $rows = [['a'=>false], [], ['a'=>true, 'b'=>3], ['a'=>true], ['a'=>true, 'b'=>2]];
+            unset($rows[1]);
+            echo implode('', array_keys(array_filter($rows, $and))), '/';
+            $n = 2;
+            $rows = [['a'=>true], ['a'=>false, 'b'=>&$n], ['a'=>false, 'b'=>1]];
+            echo implode('', array_keys(array_filter($rows, $or))), '/';
+            echo implode('', array_keys(array_filter([['a'=>false], ['a'=>&$n, 'b'=>3]], $and))), '/';
+            try { array_filter([['a'=>true], 1], $or); }
+            catch (TypeError $e) { echo get_class($e); }
+            "#,
+            "Undefined array key \"b\"/24/01/1/TypeError",
+            2 + 1 + 1 + 1,
+        );
+    }
+
+    #[test]
     fn row_short_circuit_skips_missing_fields_and_resumes_on_references_and_non_arrays() {
         check_filter(
             r#"<?php
@@ -923,18 +1013,13 @@ mod tests {
             // Both short-circuit predicates stop at the third row's reference.
             2 + 2 + 1 + 1,
         );
-        let test = RowPredicate {
-            first: FieldTest {
-                key: FieldKey::Index(0),
-                comparison: Comparison::IdenticalNull(false),
-            },
-            short_circuit: None,
-            same_field: false,
+        let test = FieldTest {
+            key: FieldKey::Index(0),
+            comparison: Comparison::IdenticalNull(false),
         };
-        assert_eq!(test.test(&Zval::Long(1)), None);
         let mut row = ZArray::new();
         row.push(Zval::Ref(crate::zval::ZRef::new(Zval::Long(1))));
-        assert_eq!(test.test(&Zval::arr(row)), None);
+        assert_eq!(test.test(&row), None);
     }
 
     #[test]
@@ -964,20 +1049,20 @@ mod tests {
             comparison: Comparison::Truthy,
         };
         let equal = Comparison::IdenticalInt(3, true);
-        assert_eq!(field.test(&row, Some((false, &equal))), Some(true));
+        assert_eq!(field.test_same(&row, false, &equal), Some(true));
         let fallback = Comparison::OrderedFloat {
             bound: 3.0,
             reversed: false,
             inclusive: false,
         };
-        assert_eq!(field.test(&row, Some((true, &fallback))), Some(true));
-        assert_eq!(field.test(&row, Some((false, &fallback))), None);
+        assert_eq!(field.test_same(&row, true, &fallback), Some(true));
+        assert_eq!(field.test_same(&row, false, &fallback), None);
         let other = FieldTest {
             key: FieldKey::parse(&padded).unwrap(),
             comparison: Comparison::Truthy,
         };
-        assert_eq!(other.test(&row, None), Some(false));
+        assert_eq!(other.test(&row), Some(false));
         row.remove(&Key::Int(1));
-        assert_eq!(field.test(&row, None), None);
+        assert_eq!(field.test(&row), None);
     }
 }

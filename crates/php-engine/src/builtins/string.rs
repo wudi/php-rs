@@ -3596,9 +3596,10 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let Some((k, v)) = map.iter().next() else {
                 return Zval::Str(st);
             };
+            let mut digits = itoa::Buffer::new();
             let kb = match &*k {
-                Key::Int(i) => i.to_string().into_bytes(),
-                Key::Str(s) => s.to_vec(),
+                Key::Int(i) => digits.format(*i).as_bytes(),
+                Key::Str(s) => s.as_bytes(),
             };
             let Some(replace) = vm.to_zstr(&v.deref()) else {
                 return Zval::Null;
@@ -3611,7 +3612,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return strtr_char(vm, &st, kb[0], replace.as_bytes());
             }
             let mut count = 0i64;
-            return match str_replace_one(vm, &st, &kb, replace.as_bytes(), false, &mut count) {
+            return match str_replace_one(vm, &st, kb, replace.as_bytes(), false, &mut count) {
                 Some(out) => Zval::Str(out),
                 None if crate::mem::overflow_pending() || vm.bailout => Zval::Null,
                 None => Zval::Str(st),
@@ -3867,8 +3868,8 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 }
 
 #[inline]
-fn translate_exact<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
-    let bytes = input.first_chunk::<N>().unwrap();
+fn translate_exact<const N: usize>(input: &ZStr, src: &[u8], map: &[u8; 256]) -> ZStr {
+    let bytes = src.first_chunk::<N>().unwrap();
     let output = bytes.map(|b| map[usize::from(b)]);
     if output == *bytes {
         input.clone()
@@ -3880,16 +3881,20 @@ fn translate_exact<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
 // The first M bytes and the last N cover the input. Overlapping
 // bytes are read from the original string and emitted only once.
 #[inline]
-fn translate_short<const M: usize, const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
-    let first = input.first_chunk::<M>().unwrap();
-    let last = input.last_chunk::<N>().unwrap();
+fn translate_short<const M: usize, const N: usize>(
+    input: &ZStr,
+    src: &[u8],
+    map: &[u8; 256],
+) -> ZStr {
+    let first = src.first_chunk::<M>().unwrap();
+    let last = src.last_chunk::<N>().unwrap();
     let translate = |b: u8| map[usize::from(b)];
     let left = first.map(translate);
     let right = last.map(translate);
     if (left == *first) & (right == *last) {
         return input.clone();
     }
-    ZStr::concat_bytes(&left, &right[M + N - input.len()..], false)
+    ZStr::concat_bytes(&left, &right[M + N - src.len()..], false)
 }
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
@@ -3898,14 +3903,18 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
 
 fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
     let bytes = input.as_bytes();
+    // Reuse the resolved payload for both loads. Through 16 bytes, the
+    // ends overlap by at most three bytes, even at the word boundary.
     match bytes.len() {
-        1 => return translate_exact::<1>(input, map),
-        2 => return translate_exact::<2>(input, map),
-        3 => return translate_exact::<3>(input, map),
-        4..=7 => return translate_short::<4, 4>(input, map),
-        8..=16 => return translate_short::<8, 8>(input, map),
-        17..=24 => return translate_short::<16, 8>(input, map),
-        25..=32 => return translate_short::<16, 16>(input, map),
+        5..=8 => return translate_short::<4, 4>(input, bytes, map),
+        9..=12 => return translate_short::<8, 4>(input, bytes, map),
+        13..=16 => return translate_short::<8, 8>(input, bytes, map),
+        17..=24 => return translate_short::<16, 8>(input, bytes, map),
+        25..=32 => return translate_short::<16, 16>(input, bytes, map),
+        1 => return translate_exact::<1>(input, bytes, map),
+        2 => return translate_exact::<2>(input, bytes, map),
+        3 => return translate_exact::<3>(input, bytes, map),
+        4 => return translate_exact::<4>(input, bytes, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first
@@ -6024,6 +6033,48 @@ mod hot_string_tests {
             }
             assert_eq!(byte_span(&bytes, b"!", 0, None, true), len);
         }
+    }
+
+    #[test]
+    fn small_translation_maps_keep_miss_owners_and_match_longest_original_prefixes() {
+        let _request = crate::RequestGuard::begin();
+        let mut map = ZArray::new();
+        let input = ZStr::from("abcaba");
+        let miss = ZStr::from("....");
+        for (key, replacement, expected) in [
+            ("a", "ab", "abbcabbab"),
+            ("ab", "Y", "YcYab"),
+            ("abc", "Z", "ZYab"),
+            ("aba", "", "Z"),
+        ] {
+            map.set(Key::from(key), Zval::str(replacement));
+            let out = fast_strtr_map(&input, &map).unwrap();
+            assert_eq!(out.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+            let out = fast_strtr_map(&miss, &map).unwrap();
+            assert!(ZStr::ptr_eq(&miss, out.as_zstr().unwrap()));
+        }
+    }
+
+    #[test]
+    fn array_translation_warns_for_empty_keys_only_on_nonempty_input() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            set_error_handler(function ($level, $msg) { echo $msg, '/'; });
+            echo strtr('ab', ['' => 'unused']), '/';
+            echo strtr('ab', ['a' => 'x', '' => 'unused', 'ab' => 'y']), '/';
+            echo strtr('', ['' => 'unused']), '/';
+            echo strtr('a-12b', [-12 => 'X']);
+        "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(
+            vm.take_output(),
+            b"strtr(): Ignoring replacement of empty string/ab/\
+              strtr(): Ignoring replacement of empty string/y//aXb"
+        );
     }
 
     #[test]

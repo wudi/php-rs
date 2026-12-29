@@ -85,7 +85,7 @@ impl ZStr {
         Self(StringHandle::with_capacity(capacity))
     }
     /// string_init_fast reuses the empty and single-byte strings.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn from_slice_fast(bytes: &[u8]) -> Self {
         match bytes {
             [] => Self::interned_empty(),
@@ -301,25 +301,26 @@ impl ZStr {
             _ => {}
         }
 
-        // Clear high bits before adding so bytes cannot carry into neighbors.
-        // The two thresholds select the source case, excluding non-ASCII bytes.
         let low = if LOWER { b'A' } else { b'a' };
         let high = low + 25;
-        let mask = u64::from_le_bytes([0x80; 8]);
-        let (words, tail) = bytes.as_chunks::<8>();
-        let first = words.iter().enumerate().find_map(|(i, &bytes)| {
-            let word = u64::from_le_bytes(bytes);
-            let ascii = word & !mask;
-            let ge = ascii + u64::from_le_bytes([0x80 - low; 8]);
-            let gt = ascii + u64::from_le_bytes([0x7f - high; 8]);
-            let hits = ge & !gt & !word & mask;
-            (hits != 0).then(|| i * 8 + hits.trailing_zeros() as usize / 8)
-        });
-        let start = first.or_else(|| {
-            tail.iter()
-                .position(|b| (low..=high).contains(b))
-                .map(|i| words.len() * 8 + i)
-        })?;
+        let in_range = |b: &u8| (low..=high).contains(b);
+        let start = if bytes.len() < 8 {
+            bytes.iter().position(in_range)
+        } else {
+            // Clear high bits before adding so bytes cannot carry into neighbors.
+            // The thresholds select the source case, excluding non-ASCII bytes.
+            let mask = u64::from_le_bytes([0x80; 8]);
+            let (words, tail) = bytes.as_chunks::<8>();
+            let first = words.iter().enumerate().find_map(|(i, &bytes)| {
+                let word = u64::from_le_bytes(bytes);
+                let ascii = word & !mask;
+                let ge = ascii + u64::from_le_bytes([0x80 - low; 8]);
+                let gt = ascii + u64::from_le_bytes([0x7f - high; 8]);
+                let hits = ge & !gt & !word & mask;
+                (hits != 0).then(|| i * 8 + hits.trailing_zeros() as usize / 8)
+            });
+            first.or_else(|| tail.iter().position(in_range).map(|i| words.len() * 8 + i))
+        }?;
         let mut result = Self::from_slice(bytes);
         let suffix = &mut result.unique_bytes_mut()[start..];
         if LOWER {
@@ -869,6 +870,35 @@ mod string_storage_tests {
                         assert!(!result.is_interned());
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_ascii_case_reuses_misses_and_counts_changes_at_every_position() {
+        let _request = crate::RequestGuard::begin();
+        for len in 0..=16 {
+            let mut bytes = vec![0xff; len];
+            let unchanged = ZStr::from_slice_fast(&bytes);
+            assert!(ZStr::ptr_eq(&unchanged, &unchanged.ascii_uppercase()));
+            assert!(ZStr::ptr_eq(&unchanged, &unchanged.to_ascii_lowercase()));
+            for i in 0..len {
+                for (from, to) in [(b'A', b'a'), (b'z', b'Z')] {
+                    bytes[i] = from;
+                    let input = ZStr::from_slice_fast(&bytes);
+                    let changed = if from.is_ascii_uppercase() {
+                        input.changed_ascii_case::<true>()
+                    } else {
+                        input.changed_ascii_case::<false>()
+                    }
+                    .unwrap();
+                    assert_eq!(input.as_bytes(), bytes);
+                    bytes[i] = to;
+                    assert_eq!(changed.as_bytes(), bytes);
+                    assert!(changed.counted().is_some());
+                    assert_eq!(changed.rc_count(), 1);
+                }
+                bytes[i] = 0xff;
             }
         }
     }
