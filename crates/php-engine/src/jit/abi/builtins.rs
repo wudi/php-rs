@@ -1163,7 +1163,7 @@ fn eval_borrowed_builtin(
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
-    if builtin == crate::func::FastBuiltin::Explode {
+    if args.len() >= 2 && builtin == crate::func::FastBuiltin::Explode {
         return split_builtin(vm, args, out);
     }
     if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
@@ -1172,11 +1172,12 @@ fn eval_borrowed_builtin(
     let Some(val) = vm.eval_fast_fused_builtin(builtin, args) else {
         return 0;
     };
-    if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
-        && !matches!(
-            val,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-        )
+    // Test the return tag before chasing vm.safepoint so LLVM folds the
+    // overflow check out of every scalar-returning builtin arm.
+    if !matches!(
+        val,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ) && vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
     {
         drop(val);
         return 0;
