@@ -42,6 +42,7 @@ const SLOTS: u32 = FRAME + offset_of!(NativeFrame, slots) as u32;
 pub(super) struct Plan {
     pub(super) target: [usize; 2],
     jit: usize,
+    rc_slot_mask: u64,
     expected: u32,
     scope: u32,
     start: u32,
@@ -52,6 +53,7 @@ impl Plan {
     pub(super) const EMPTY: Self = Self {
         target: [0; 2],
         jit: 0,
+        rc_slot_mask: 0,
         expected: 0,
         scope: 0,
         start: 0,
@@ -86,6 +88,9 @@ impl Plan {
         Self {
             target,
             jit: std::ptr::from_ref(oa.jit()) as usize,
+            // Arithmetic shifts repeat bit 63 for wider frames. Treat
+            // every slot beyond the compact proof as a potential owner.
+            rc_slot_mask: oa.rc_slot_mask as u64 | (u64::from(slots > 64) << 63),
             expected: OpArrayJit::encode_scope(f.scope),
             scope: f.scope.unwrap_or(Frame::SCOPE_NONE),
             start: f.positional_entry(argc as u32),
@@ -179,11 +184,6 @@ fn emit_push(a: &mut Assembler, vm: &super::Vm<'_>, abi: &ZvalAbi, l: &FrameLayo
     a.cmp_w(MJ_SCR1, MJ_SCR2);
     a.b_cond(Cond::Ne, slow);
     a.ldr(MJ_SCR0, SP, PACKED);
-    a.tbnz(
-        MJ_SCR0,
-        FRAMED_CALL_MUST_COMPLETE.trailing_zeros() as u8,
-        slow,
-    );
     let checked = a.label();
     a.tbz(
         MJ_SCR0,
@@ -284,33 +284,35 @@ fn emit_push(a: &mut Assembler, vm: &super::Vm<'_>, abi: &ZvalAbi, l: &FrameLayo
     a.sub_imm(MJ_SCR3, ARG4, size_of::<Frame>() as u16);
     a.str_w(ARG3, MJ_SCR3, offset_of!(Frame, ip) as u32);
     let zero = a.store_operand(MJ_SCR0, 0);
-    for (i, &word) in l.empty_frame_words.iter().enumerate() {
+    a.ldr_w(MJ_SCR4, MJ_SLOTS, offset_of!(Plan, slots) as u32);
+    // Pair adjacent words even when the probed buffer layout puts its
+    // pointer, length and capacity in different pairs.
+    let field = |a: &mut Assembler, i: usize, tmp| {
         let off = i as u32 * 8;
-        if [
-            l.slots_ptr,
-            l.slots_cap,
-            l.slots_len,
-            offset_of!(Frame, func) as u32,
-        ]
-        .contains(&off)
-        {
-            continue;
-        }
-        let src = if word == 0 {
+        if off == l.slots_cap || off == l.slots_len {
+            MJ_SCR4
+        } else if off == l.slots_ptr {
+            a.ldr(tmp, SP, SLOTS);
+            tmp
+        } else if off == offset_of!(Frame, func) as u32 {
+            a.ldr(tmp, MJ_SLOTS, offset_of!(Plan, target) as u32);
+            a.ldr(tmp, tmp, 0);
+            tmp
+        } else if l.empty_frame_words[i] == 0 {
             zero
         } else {
-            a.store_operand(MJ_SCR2, word)
-        };
-        a.str(src, ARG4, off);
+            a.store_operand(tmp, l.empty_frame_words[i])
+        }
+    };
+    for i in (0..l.empty_frame_words.len()).step_by(2) {
+        let lo = field(a, i, MJ_SCR2);
+        if i + 1 < l.empty_frame_words.len() {
+            let hi = field(a, i + 1, MJ_SCR3);
+            a.stp(lo, hi, ARG4, i as i32 * 8);
+        } else {
+            a.str(lo, ARG4, i as u32 * 8);
+        }
     }
-    a.ldr(MJ_SCR3, MJ_SLOTS, offset_of!(Plan, target) as u32);
-    a.ldr(MJ_SCR3, MJ_SCR3, 0);
-    a.str(MJ_SCR3, ARG4, offset_of!(Frame, func) as u32);
-    a.ldr(MJ_SCR2, SP, SLOTS);
-    a.str(MJ_SCR2, ARG4, l.slots_ptr);
-    a.ldr_w(MJ_SCR2, MJ_SLOTS, offset_of!(Plan, slots) as u32);
-    a.str(MJ_SCR2, ARG4, l.slots_len);
-    a.str(MJ_SCR2, ARG4, l.slots_cap);
     a.ldr_w(MJ_SCR2, MJ_SLOTS, offset_of!(Plan, argc) as u32);
     a.str_w(MJ_SCR2, ARG4, offset_of!(Frame, num_args) as u32);
     a.ldr_w(
@@ -394,6 +396,14 @@ fn emit_push(a: &mut Assembler, vm: &super::Vm<'_>, abi: &ZvalAbi, l: &FrameLayo
     a.mov(MJ_TIMEOUT, RET1);
 }
 
+#[cfg(test)]
+fn count_path(a: &mut Assembler, addr: *mut usize) {
+    a.mov_imm64(MJ_SCR3, addr as u64);
+    a.ldr(MJ_SCR1, MJ_SCR3, 0);
+    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+    a.str(MJ_SCR1, MJ_SCR3, 0);
+}
+
 /// Leave the frame published until all releases are known to be quiet.
 /// An early miss sees an Undef prefix, followed by the untouched suffix
 /// and the still-owned receiver. The VM can retire that frame normally.
@@ -465,10 +475,16 @@ fn emit_pop(
     a.add_lsl(MJ_SCR3, MJ_SCR3, MJ_SCR1, 4);
     a.cmp(MJ_SCR3, MJ_SCR2);
     a.b_cond(Cond::Ne, slow);
-    // The plan is only needed on the slow path from here.
+    // MJ_SLOTS is callee-saved. Keep the previous stack position there
+    // across leaf calls, and recover the plan from the packet on a miss.
+    a.ldr(ARG0, MJ_SLOTS, offset_of!(Plan, rc_slot_mask) as u32);
     a.mov(MJ_SLOTS, MJ_SCR1);
+    let scalar = a.label();
     let suffix = a.label();
+    let clear = a.label();
     let next = a.label();
+    let drop_value = a.label();
+    let root = a.label();
     let finish = a.label();
     let retire = a.label();
     a.ldr_w(
@@ -479,14 +495,25 @@ fn emit_pop(
     a.subs(MJ_SCR0, MJ_SCR0, MJ_SCR3);
     a.b_cond(Cond::Lo, slow);
     a.b_cond(Cond::Eq, finish);
+    a.cbnz(ARG0, suffix);
+    #[cfg(test)]
+    count_path(a, SCALAR_RETURNS.with(|c| c.as_ptr()));
+    a.mov_imm64(MJ_SCR1, abi.tag_undef as u64);
+    a.bind(scalar);
+    a.strb(MJ_SCR1, MJ_SCR2, 0);
+    a.add_imm(MJ_SCR2, MJ_SCR2, 16);
+    a.subs_imm(MJ_SCR0, MJ_SCR0, 1);
+    a.b_cond(Cond::Ne, scalar);
+    a.b(finish);
+
     a.bind(suffix);
-    a.ldrb(MJ_SCR1, MJ_SCR2, 0);
-    a.cmp_w_imm(MJ_SCR1, abi.tag_undef.into());
-    a.b_cond(Cond::Eq, next);
-    super::slots::emit_release::<true, true>(a, abi, MJ_SCR2, 0, slow);
+    a.tbz(ARG0, 0, clear);
+    super::slots::emit_release::<true, true>(a, abi, MJ_SCR2, 0, drop_value);
+    a.bind(clear);
     a.mov_imm64(MJ_SCR1, abi.tag_undef as u64);
     a.strb(MJ_SCR1, MJ_SCR2, 0);
     a.bind(next);
+    a.asr_imm(ARG0, ARG0, 1);
     a.add_imm(MJ_SCR2, MJ_SCR2, 16);
     a.subs_imm(MJ_SCR0, MJ_SCR0, 1);
     a.b_cond(Cond::Ne, suffix);
@@ -501,7 +528,7 @@ fn emit_pop(
         decrement,
     );
     a.ldr_w(MJ_SCR1, MJ_SCR2, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
-    a.cbz_w(MJ_SCR1, slow);
+    a.cbz_w(MJ_SCR1, root);
     a.bind(decrement);
     a.ldr(MJ_SCR1, MJ_SCR2, 0);
     a.subs_imm(MJ_SCR1, MJ_SCR1, 1);
@@ -527,13 +554,71 @@ fn emit_pop(
         crate::jit::abi::NATIVE_FRAMES.with(|c| c.as_ptr().cast()),
         crate::jit::TEST_SHORT_CALLS.with(|c| c.as_ptr()),
     ] {
-        a.mov_imm64(MJ_SCR3, addr as u64);
-        a.ldr(MJ_SCR1, MJ_SCR3, 0);
-        a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-        a.str(MJ_SCR1, MJ_SCR3, 0);
+        count_path(a, addr);
+    }
+    #[cfg(test)]
+    {
+        let ordinary = a.label();
+        a.ldr(MJ_SCR1, SP, PACKED);
+        a.tbz(
+            MJ_SCR1,
+            FRAMED_CALL_MUST_COMPLETE.trailing_zeros() as u8,
+            ordinary,
+        );
+        count_path(a, COMMITTED_RETURNS.with(|c| c.as_ptr()));
+        a.bind(ordinary);
     }
     a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
     a.b(done);
+
+    // Sends have been consumed. Their pointer array is now free scratch,
+    // even on a partial retirement (leave only reads the target and result).
+    // Neither helper may reenter PHP while we hold the frame address.
+    a.bind(drop_value);
+    #[cfg(test)]
+    count_path(a, VALUE_DROPS.with(|c| c.as_ptr()));
+    a.stp(ARG1, ARG5, SP, ARGV as i32);
+    a.stp(ARG4, MJ_SCR2, SP, ARGV as i32 + 16);
+    a.stp(ARG0, MJ_SCR0, SP, ARGV as i32 + 32);
+    a.ldp(ARG0, ARG1, MJ_SCR2, 0);
+    a.mov_imm64(MJ_SCR1, abi.tag_undef as u64);
+    a.strb(MJ_SCR1, MJ_SCR2, 0);
+    a.mov(ARG2, MJ_VM);
+    // The deferred variant reports queued destructors without running
+    // them. Retire remaining locals and the receiver before draining them.
+    a.call_abs(CALL_TMP, abi::jit_drop_value::<true> as *const () as usize);
+    a.cbnz(RET0, slow);
+    a.mov_imm64(MJ_SCR3, vm.safepoint.as_ptr() as u64);
+    a.ldrb(MJ_SCR1, MJ_SCR3, 0);
+    a.cbnz_w(MJ_SCR1, slow);
+    // Dropping a suspended activation can free a lower reservation.
+    header(a, MJ_SCR3);
+    a.ldrb(MJ_SCR1, MJ_SCR3, VM_STACK_HAS_HOLES_OFFSET);
+    a.cbnz_w(MJ_SCR1, slow);
+    a.ldp(ARG1, ARG5, SP, ARGV as i32);
+    a.ldp(ARG4, MJ_SCR2, SP, ARGV as i32 + 16);
+    a.ldp(ARG0, MJ_SCR0, SP, ARGV as i32 + 32);
+    a.b(next);
+
+    a.bind(root);
+    #[cfg(test)]
+    count_path(a, ROOT_ATTEMPTS.with(|c| c.as_ptr()));
+    a.ldr(MJ_SCR1, MJ_SCR2, 0);
+    a.cmp_imm(MJ_SCR1, 1);
+    a.b_cond(Cond::Ls, slow);
+    a.stp(ARG1, ARG5, SP, ARGV as i32);
+    a.str(MJ_SCR2, SP, ARGV + 16);
+    a.add_imm(ARG0, MJ_SCR2, abi.zobj_rc_delta as u16);
+    // Only the checked variant declines before acquiring an overflow
+    // owner. On a miss the VM still owns the whole receiver release.
+    a.call_abs(
+        CALL_TMP,
+        abi::jit_root_receiver::<true> as *const () as usize,
+    );
+    a.cbz(RET0, slow);
+    a.ldp(ARG1, ARG5, SP, ARGV as i32);
+    a.ldr(MJ_SCR2, SP, ARGV + 16);
+    a.b(decrement);
 
     a.bind(slow);
     a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
@@ -631,6 +716,7 @@ unsafe fn jit_call_user_framed_must_complete(
     let mut call = crate::vm::Call::new(func.clone());
     call.called_scope = this.as_ref().map(|o| o.ce().id).or(func.scope);
     call.this = this;
+    call.implicit_this = target.argc_and_resume & FRAMED_CALL_IMPLICIT_THIS != 0;
     call.is_ctor = is_ctor;
     let argv = unsafe { target.arguments() };
     let args: Vec<Zval> = argv
@@ -738,7 +824,6 @@ pub(in crate::jit) unsafe fn enter_frame_general(
     }
     debug_assert!(!invalid());
     let entry = if !native.is_null()
-        && !must_complete
         && vm.nested_ret.is_null()
         && vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
         && !vm.timer.armed()
@@ -955,6 +1040,10 @@ fn install_extra_argument(vm: &mut Vm<'_>, child: usize, count: usize) {
 
 #[cfg(test)]
 thread_local! {
+    static SCALAR_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMMITTED_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VALUE_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROOT_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::jit) static DIRECT_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1607,7 +1696,255 @@ fn pending_offset_sends_preserve_temporary_keys_and_reference_arguments() {
 
 #[cfg(test)]
 mod native_tests {
-    use crate::{jit::abi::NATIVE_FRAMES, vm::Vm};
+    use super::{COMMITTED_RETURNS, ROOT_ATTEMPTS, SCALAR_RETURNS, VALUE_DROPS, ZObj, Zval};
+    use crate::jit::abi::{FRAME_BRIDGES, NATIVE_FRAMES, NATIVE_ZERO_CABI_FRAMES};
+    use crate::vm::{Call, Vm};
+
+    // Isolate the framed ABI even for bodies also eligible for omission.
+    fn publish_framed(vm: &Vm<'_>, func: &crate::func::FuncRef) {
+        let oa = func.op_array().unwrap();
+        let jit = oa.jit();
+        assert!(jit.check_or_bind_scope(func.scope));
+        jit.replace_frameless_state(crate::jit::FramelessState::Unsupported);
+        let method = super::super::compile_method(vm, func, oa, func.scope, None, true).unwrap();
+        jit.replace_method_state(crate::jit::MethodState::Compiled(method));
+    }
+
+    fn reset_counts() {
+        FRAME_BRIDGES.set([0; 2]);
+        NATIVE_ZERO_CABI_FRAMES.set(0);
+        COMMITTED_RETURNS.set(0);
+        SCALAR_RETURNS.set(0);
+        VALUE_DROPS.set(0);
+        ROOT_ATTEMPTS.set(0);
+    }
+
+    #[test]
+    fn native_pop_drops_last_owners_and_clears_scalar_slots() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function locals($n) {
+                $text = "long dynamic string with suffix " . $n;
+                $array = [$n, $n + 1];
+                $object = new stdClass;
+                return $n + 1;
+            }
+            function scalars() {
+                $a = 10; $b = 20; $c = 30; $d = 40;
+                return $a + $b + $c + $d;
+            }
+            function batch($n) { return locals($n) + scalars(); }
+            batch(1);
+        "#
+            ),
+            0
+        );
+        let locals = vm.find_function(b"locals").unwrap();
+        let scalars = vm.find_function(b"scalars").unwrap();
+        assert_eq!(scalars.op_array().unwrap().rc_slot_mask, 0);
+        let batch = vm.find_function(b"batch").unwrap();
+        for f in [&locals, &scalars, &batch] {
+            publish_framed(&vm, f);
+        }
+        reset_counts();
+        for n in 1..=8 {
+            let result = vm.invoke_call(Call::new(batch.clone()), vec![Zval::Long(n)]);
+            assert!(matches!(result, Some(Zval::Long(v)) if v == n + 101));
+        }
+        assert_eq!(FRAME_BRIDGES.get(), [0; 2]);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 16);
+        assert_eq!(SCALAR_RETURNS.get(), 8);
+        assert_eq!(VALUE_DROPS.get(), 24);
+    }
+
+    #[test]
+    fn wide_frame_releases_owners_past_the_compact_mask() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut code = String::from("function wide($n) {");
+        for i in 0..130 {
+            code.push_str(&format!("$v{i} = {i};"));
+        }
+        code.push_str(
+            "$last = [$n]; return $v129 + $n; }
+             function runWide($n) { return wide($n); }
+             runWide(1);",
+        );
+        assert_eq!(vm.run_direct(&code), 0);
+        let wide = vm.find_function(b"wide").unwrap();
+        assert!(wide.op_array().unwrap().var_index(b"last").unwrap() > 128);
+        let caller = vm.find_function(b"runwide").unwrap();
+        publish_framed(&vm, &wide);
+        publish_framed(&vm, &caller);
+        reset_counts();
+        let result = vm.invoke_call(Call::new(caller), vec![Zval::Long(2)]);
+        assert!(matches!(result, Some(Zval::Long(131))));
+        assert_eq!(FRAME_BRIDGES.get(), [0; 2]);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 1);
+        assert_eq!(VALUE_DROPS.get(), 1);
+    }
+
+    #[test]
+    fn unbuffered_receiver_retires_natively_until_the_root_buffer_is_full() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Reader { function read($n) { return $n + 1; } }
+            function via($obj) { return $obj->read(41); }
+            via(new Reader);
+        "#
+            ),
+            0
+        );
+        let ce = vm.find_class(b"Reader").unwrap();
+        let via = vm.find_function(b"via").unwrap();
+        publish_framed(&vm, &ce.methods[b"read".as_slice()]);
+        publish_framed(&vm, &via);
+        let run = |vm: &mut Vm<'_>| {
+            reset_counts();
+            let obj = ZObj::from_defaults(&ce);
+            assert_eq!(obj.gc_idx.get(), 0);
+            let result = vm.invoke_call(Call::new(via.clone()), vec![Zval::Obj(obj)]);
+            assert!(matches!(result, Some(Zval::Long(42))));
+            assert_eq!(ROOT_ATTEMPTS.get(), 1);
+        };
+        run(&mut vm);
+        assert_eq!(FRAME_BRIDGES.get(), [0; 2]);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 1);
+
+        let (runs, _, threshold, roots) = crate::vm::gc::status();
+        let mut held = Vec::new();
+        for _ in roots..threshold - 1 {
+            let obj = ZObj::from_defaults(&ce);
+            obj.note_possible_root();
+            held.push(obj);
+        }
+        assert_eq!(crate::vm::gc::status().3, threshold - 1);
+        run(&mut vm);
+        assert_eq!(FRAME_BRIDGES.get(), [0, 1]);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 0);
+        vm.gc_safepoint();
+        assert!(crate::vm::gc::status().0 > runs);
+    }
+
+    #[test]
+    fn committed_method_and_constructor_keep_their_outer_plans() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert!(vm.repl_start());
+        vm.repl_eval(
+            br#"
+            class Source {
+                function read($n) { return $n + 1; }
+                function combine($n) { return $n * 2; }
+                function run($b, $n) {
+                    $x = $this->combine($b->read(10));
+                    try { $y = new Packet($b->read($n)); }
+                    catch (Exception $e) { echo $e->getMessage(); return -1; }
+                    return $x + $y->value;
+                }
+            }
+            class Packet {
+                public $value;
+                function __construct($n) {
+                    $this->value = $n;
+                    if ($n === 0) throw new Exception('failed');
+                    if ($n > 21) return 99;
+                }
+                function __destruct() { echo $this->value, ':'; }
+            }
+            $s = new Source;
+            $s->run($s, 20);
+        "#,
+        );
+        let source = vm.find_class(b"Source").unwrap();
+        let packet = vm.find_class(b"Packet").unwrap();
+        publish_framed(&vm, packet.magic.ctor.as_ref().unwrap());
+        for name in [b"read".as_slice(), b"combine", b"run"] {
+            publish_framed(&vm, &source.methods[name]);
+        }
+        let run = |vm: &mut Vm<'_>, n| {
+            let mut call = Call::new(source.methods[b"run".as_slice()].clone());
+            call.this = Some(ZObj::from_defaults(&source));
+            call.called_scope = Some(source.id);
+            reset_counts();
+            let arg = Zval::Obj(ZObj::from_defaults(&source));
+            vm.invoke_call(call, vec![arg, Zval::Long(n)])
+        };
+        assert!(matches!(run(&mut vm, 20), Some(Zval::Long(43))));
+        assert_eq!(FRAME_BRIDGES.get(), [0; 2]);
+        assert_eq!(COMMITTED_RETURNS.get(), 2);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 4);
+        // An explicit non-null constructor return goes through the VM.
+        // It must never replace the object already published by NEW.
+        assert!(matches!(run(&mut vm, 21), Some(Zval::Long(44))));
+        assert_eq!(FRAME_BRIDGES.get(), [0, 1]);
+        assert_eq!(COMMITTED_RETURNS.get(), 1);
+
+        // The native push guard declines a registered error handler.
+        // Every bridge must still return a method entry for the stub to
+        // call and leave, including both already-committed outer calls.
+        vm.error_handlers.push((Zval::Null, 0));
+        assert!(matches!(run(&mut vm, 20), Some(Zval::Long(43))));
+        vm.error_handlers.pop();
+        assert_eq!(FRAME_BRIDGES.get(), [4, 4]);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 0);
+
+        // The failed NEW must suppress its destructor. Each of the four
+        // completed objects, including the warmup, is destroyed once.
+        assert!(matches!(run(&mut vm, -1), Some(Zval::Long(-1))));
+        assert_eq!(vm.take_output(), b"21:21:22:21:failed");
+    }
+
+    #[test]
+    fn queued_destructor_hands_off_the_remaining_slots_in_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert!(vm.repl_start());
+        vm.repl_eval(
+            br#"
+            class First {
+                function __destruct() {
+                    echo 'a:', debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)[1]['function'], ':';
+                }
+            }
+            class Second {
+                function __destruct() { echo 'b'; throw new Exception('!'); }
+            }
+            function owners($n) {
+                $s = "long dynamic string with suffix " . $n;
+                $a = new First;
+                $b = [new Second];
+                return $n;
+            }
+            function outer($n) {
+                try { return owners($n); }
+                catch (Exception $e) { echo $e->getMessage(); return 42; }
+            }
+            outer(1);
+        "#,
+        );
+        assert_eq!(vm.take_output(), b"a:outer:b!");
+        vm.capture_output();
+        let owners = vm.find_function(b"owners").unwrap();
+        let outer = vm.find_function(b"outer").unwrap();
+        publish_framed(&vm, &owners);
+        publish_framed(&vm, &outer);
+        reset_counts();
+        let result = vm.invoke_call(Call::new(outer), vec![Zval::Long(17)]);
+        assert_eq!(vm.take_output(), b"a:outer:b!");
+        assert!(matches!(result, Some(Zval::Long(42))));
+        assert_eq!(FRAME_BRIDGES.get(), [0, 1]);
+        assert_eq!(VALUE_DROPS.get(), 2);
+        assert_eq!(NATIVE_ZERO_CABI_FRAMES.get(), 0);
+    }
 
     #[test]
     fn frame_guards_follow_live_request_state() {
@@ -1652,8 +1989,6 @@ mod native_tests {
 
     #[test]
     fn short_calls_preserve_defaults_moves_and_extra_arguments() {
-        use super::Zval;
-        use crate::jit::abi::{FRAME_BRIDGES, NATIVE_ZERO_CABI_FRAMES};
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();

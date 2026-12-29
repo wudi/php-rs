@@ -232,8 +232,6 @@ fn emit_framed_call(
         a.str(MJ_SCR0, SP, OFF_FE_ITERS + ARGV + (idx as u32) * 8);
     }
     let mut flags_bits: u64 = if ucall.nested_user_call.is_some() {
-        let zero = a.store_operand(MJ_SCR0, 0);
-        a.str(zero, SP, OFF_FRAME_PLAN);
         abi::FRAMED_CALL_MUST_COMPLETE as u64
     } else {
         0
@@ -598,6 +596,11 @@ pub(super) fn emit_virtual_user_call(
     // A paused entry can still enter its framed specialization. For a
     // polymorphic site carry the selected plan across argument evaluation.
     // A resolver miss instead fills both words with the general target.
+    let save_plan = |a: &mut Assembler, arm: &UserCallArm, tables: &mut PinnedTables| {
+        let plan = tables.pin(super::framed::Plan::for_arm(arm, ucall.args.len()));
+        a.mov_imm64(MJ_SCR1, plan as u64);
+        a.str(MJ_SCR1, SP, OFF_FRAME_PLAN);
+    };
     let emit_arm_entry = |a: &mut Assembler, arm: UserCallArm, tables: &mut PinnedTables| {
         a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
         a.ldr(entry, MJ_SCR1, 0);
@@ -608,9 +611,7 @@ pub(super) fn emit_virtual_user_call(
             if live_receiver {
                 a.str(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
             }
-            let plan = tables.pin(super::framed::Plan::for_arm(&arm, ucall.args.len()));
-            a.mov_imm64(MJ_SCR0, plan as u64);
-            a.str(MJ_SCR0, SP, OFF_FRAME_PLAN);
+            save_plan(a, &arm, tables);
             a.b(framed);
             a.bind(native);
         } else {
@@ -774,24 +775,16 @@ pub(super) fn emit_virtual_user_call(
     if let Some(lbl_fd) = lbl_framed_direct
         && ucall.nested_user_call.is_some()
     {
+        // The inner call reused the outgoing packet. Recover the NEW
+        // owner and publish the selected outer plan only after it returns.
         match ucall.receiver {
-            UserCallReceiver::None => {
-                let arm = ucall.arms[0];
-                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                a.b(lbl_fd);
-            }
-            UserCallReceiver::NewObject { dst_tmp, .. } => {
-                let arm = ucall.arms[0];
-                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
-                a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
-                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
-                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+            UserCallReceiver::None | UserCallReceiver::NewObject { .. } => {
+                if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
+                    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
+                    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+                    a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                }
+                save_plan(a, &ucall.arms[0], pinned_tables);
                 a.b(lbl_fd);
             }
             UserCallReceiver::This => {
@@ -807,10 +800,7 @@ pub(super) fn emit_virtual_user_call(
                         a.cmp_u32(MJ_SCR0, arm.ce_id.unwrap(), MJ_SCR3);
                         a.b_cond(Cond::Ne, next);
                     }
-                    a.mov_imm64(MJ_SCR1, arm.func_ptr as u64);
-                    a.str(MJ_SCR1, SP, OFF_FE_ITERS);
-                    a.mov_imm64(MJ_SCR1, arm.oa_ptr as u64);
-                    a.str(MJ_SCR1, SP, OFF_FE_ITERS + 8);
+                    save_plan(a, arm, pinned_tables);
                     a.b(lbl_fd);
                     if let Some(next) = lbl_next {
                         a.bind(next);

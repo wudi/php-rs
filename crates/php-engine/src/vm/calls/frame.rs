@@ -359,6 +359,7 @@ impl Vm<'_> {
     #[inline(never)]
     fn recycle_frame_storage(&mut self, fi: usize, used: usize) {
         let state: &mut vm::VmState = self;
+        let top = state.frames.len() == fi + 1;
         let frame = &mut state.frames[fi];
         // Cold control state retires first. Keep even an empty argument
         // view with backing storage alive through slot and receiver drop.
@@ -370,6 +371,15 @@ impl Vm<'_> {
             state.frame_pool.recycle_cold_frame(cold);
             tail
         });
+        if top
+            && frame.slots.is_on_stack()
+            && frame.closure.is_none()
+            && frame.calls.capacity() == 0
+            && tail.is_none()
+        {
+            state.frames.pop().unwrap().retire_plain(used);
+            return;
+        }
         frame.slots.clamp_frame_len(used);
         let slots = (!frame.slots.is_on_stack()).then(|| std::mem::take(&mut frame.slots));
         state.frames.truncate(fi);
@@ -503,5 +513,44 @@ impl Vm<'_> {
             }
         }
         check_dtors(self);
+    }
+}
+
+#[test]
+fn cold_stack_frames_clear_the_live_prefix_and_release_path_owners() {
+    use crate::object::ZObj;
+    use crate::value_buffer::ValueBuffer;
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert!(vm.repl_start());
+    vm.repl_eval(
+        b"function sparse($x) { $a = 1; $b = 2; $c = 3; return $x; }
+          function scalar() { $a = 1; $b = 2; $c = 3; $d = 4; return $d; }",
+    );
+    let ce = vm.find_class(b"stdClass").unwrap();
+    for (name, mask) in [(b"sparse".as_slice(), 1), (b"scalar", 0)] {
+        let func = vm.find_function(name).unwrap();
+        let oa = func.op_array().unwrap();
+        assert_eq!(oa.rc_slot_mask, mask);
+        let count = oa.num_slots as usize;
+        let slots = ValueBuffer::undef(count);
+        assert!(slots.is_on_stack());
+        let base = slots.as_ptr();
+        let mut frame = Frame::new_borrowed(&func, slots, None);
+        let owner = ZObj::from_defaults(&ce);
+        frame.cold_mut().path.base = vm::PathBase::Value(Zval::Obj(owner.clone()));
+        frame.slots[..4].fill(Zval::Long(7));
+        if mask != 0 {
+            frame.slots[0] = Zval::Obj(owner.clone());
+        }
+        let fi = vm.frames.len();
+        vm.frames.push(frame);
+        vm.pop_or_recycle_frame_used(fi, 4);
+        assert_eq!(vm.frames.len(), fi);
+        assert_eq!(owner.refcount(), 1);
+        let reused = ValueBuffer::undef(count);
+        assert_eq!(reused.as_ptr(), base);
+        assert!(reused.iter().all(Zval::is_undef));
     }
 }
