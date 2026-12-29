@@ -23,7 +23,9 @@ impl Pair {
     fn emit(self, a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
         let ordinary = a.label();
         let assign = a.label();
-        emit_quiet_release::<true>(a, abi, MJ_SLOTS, dst, ordinary);
+        // A shared, buffered receiver can be retired without a call. Keep
+        // the key in registers on subsequent iterations over object arrays.
+        super::slots::emit_receiver_release(a, abi, dst, ordinary);
         a.ldp_slot(MJ_SCR1, MJ_SCR3, MJ_SCR5, 0, MJ_SCR4);
         emit_retain_pair(a, abi, plain_tag_mask(abi), MJ_SCR1, MJ_SCR3);
         a.stp_slot(MJ_SCR1, MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
@@ -46,63 +48,96 @@ enum Step {
     Assign = 3,
 }
 
-/// Keep the cursor in the executing frame across calls and side exits.
-/// A successful step installs the receiver directly, then either binds the
-/// key or hands its owner to ASSIGN. Retry leaves all three slots untouched.
-extern "C" fn next_pair(vm: &mut Vm<'_>, iter: u32, dst: u32, cv: u32, tmp: u32) -> Step {
-    use crate::jit::abi::{overwrite_scalar_slot, release_guarded_slot};
-    use crate::vm::execute::{can_release_slot, slot_is_safe_overwrite};
+/// The emitter supplies three distinct frame slots. Only the cold iterator
+/// state is accessed through the VM. No slot or cursor borrow spans PHP code.
+extern "C" fn next_pair(
+    vm: &mut Vm<'_>,
+    iter: u32,
+    dst: &mut Zval,
+    cv: &mut Zval,
+    tmp: &mut Zval,
+) -> Step {
+    use crate::vm::execute::can_release_slot;
     use crate::vm::iter::FeIter;
 
+    if !tmp.is_undef() || !can_release_slot(dst) {
+        return Step::Retry;
+    }
     let Some(frame) = vm.frames.last_mut() else {
         return Step::Retry;
     };
     let Some((id, cursor)) = frame.cold.as_deref_mut().and_then(|c| c.iters.last_mut()) else {
         return Step::Retry;
     };
-    let slots = &mut *frame.slots;
-    if *id != iter || !slots[tmp as usize].is_undef() || !can_release_slot(&slots[dst as usize]) {
+    if *id != iter {
         return Step::Retry;
     }
-    // Neither cursor can run PHP. Keep the live SPL cursor, including its
-    // first-fetch flag, under the same borrow as the bucket lookup.
-    let (key, value) = match cursor {
+    // Consume the SPL result in place. Its shared cursor must see edits
+    // and explicit seeks made by the preceding loop body.
+    match cursor {
         FeIter::SplArr {
             obj,
             first,
             by_ref: false,
             ..
         } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
-            Some(Some((key, value))) => (key, value.unref()),
-            Some(None) => return Step::End,
-            None => return Step::Retry,
+            Some(Some((key, value))) => install_pair::<true>(dst, cv, tmp, key, value),
+            Some(None) => Step::End,
+            None => Step::Retry,
         },
         FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, true) else {
                 return Step::End;
             };
             *pos = next;
-            (key, value)
+            install_pair::<false>(dst, cv, tmp, key, value)
         }
-        _ => return Step::Retry,
-    };
+        _ => Step::Retry,
+    }
+}
+
+#[inline(always)]
+fn install_pair<const SPL: bool>(
+    dst: &mut Zval,
+    cv: &mut Zval,
+    tmp: &mut Zval,
+    key: Zval,
+    value: Zval,
+) -> Step {
+    use crate::jit::abi::{overwrite_scalar_slot, release_guarded_slot};
+    use crate::vm::execute::slot_is_safe_overwrite;
+
     #[cfg(test)]
     OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
 
-    // The bucket has already retained the new owner, even if both handles
-    // denote the same receiver. The old object is shared and buffered.
-    match (&mut slots[dst as usize], value) {
+    // Both owners were acquired before retiring either slot. Ordinary
+    // arrays already dereference the bucket in next_valid_entry.
+    match (dst, value) {
         (Zval::Obj(old), Zval::Obj(new)) => std::mem::replace(old, new).drop_borrow(),
-        (old, new) => release_guarded_slot(std::mem::replace(old, new)),
+        (old, new) => {
+            let new = if SPL && new.is_ref() {
+                unwrap_reference(new)
+            } else {
+                new
+            };
+            release_guarded_slot(std::mem::replace(old, new));
+        }
     }
-    let key_dst = &mut slots[cv as usize];
-    if slot_is_safe_overwrite(key_dst) {
-        overwrite_scalar_slot(key_dst, key);
-        Step::Fetched
-    } else {
-        slots[tmp as usize] = key;
-        Step::Assign
+    match (cv, key) {
+        (Zval::Str(old), Zval::Str(new)) => *old = new,
+        (old, new) if slot_is_safe_overwrite(old) => overwrite_scalar_slot(old, new),
+        (_, key) => {
+            // The cursor and value are committed. Resume at ASSIGN once.
+            *tmp = key;
+            return Step::Assign;
+        }
     }
+    Step::Fetched
+}
+
+#[cold]
+fn unwrap_reference(value: Zval) -> Zval {
+    value.unref()
 }
 
 #[cfg(test)]
@@ -123,9 +158,10 @@ impl Pair {
     ) {
         a.mov(ARG0, MJ_VM);
         a.mov_imm64(ARG1, iter as u64);
-        a.mov_imm64(ARG2, dst as u64);
-        a.mov_imm64(ARG3, self.cv as u64);
-        a.mov_imm64(ARG4, self.tmp as u64);
+        debug_assert!(dst != self.cv && dst != self.tmp && self.cv != self.tmp);
+        a.slot_addr(ARG2, MJ_SLOTS, dst);
+        a.slot_addr(ARG3, MJ_SLOTS, self.cv);
+        a.slot_addr(ARG4, MJ_SLOTS, self.tmp);
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
         a.cbz(RET0, self.next);
         a.cmp_imm(RET0, Step::Retry as u16);
@@ -397,19 +433,32 @@ mod tests {
             .cold_mut()
             .iters
             .push((7, FeIter::Arr { arr, pos: 0 }));
-        frame.slots.resize_undef(3);
-        frame.slots[0] = Zval::Ref(ZRef::new(Zval::Null));
         vm.frames.push(frame);
-        assert!(matches!(next_pair(&mut vm, 8, 0, 1, 2), Step::Retry));
-        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::Retry));
-        vm.frames[0].slots.swap(0, 1);
-        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::Assign));
+        let mut dst = Zval::Ref(ZRef::new(Zval::Null));
+        let mut cv = Zval::Undef;
+        let mut tmp = Zval::Undef;
         assert!(matches!(
-            &*vm.frames[0].slots,
-            [Zval::Long(42), Zval::Ref(_), Zval::Long(0)]
+            next_pair(&mut vm, 8, &mut dst, &mut cv, &mut tmp),
+            Step::Retry
         ));
-        vm.frames[0].slots[2] = Zval::Undef;
-        assert!(matches!(next_pair(&mut vm, 7, 0, 1, 2), Step::End));
+        assert!(matches!(
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            Step::Retry
+        ));
+        std::mem::swap(&mut dst, &mut cv);
+        assert!(matches!(
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            Step::Assign
+        ));
+        assert!(matches!(
+            (&dst, &cv, &tmp),
+            (Zval::Long(42), Zval::Ref(_), Zval::Long(0))
+        ));
+        tmp = Zval::Undef;
+        assert!(matches!(
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            Step::End
+        ));
     }
 
     #[test]
@@ -562,7 +611,7 @@ mod tests {
     #[test]
     fn register_pair_retires_each_owner_once_and_resumes_after_the_value() {
         let _request = crate::RequestGuard::begin();
-        let _vm = crate::Vm::new();
+        let mut vm = crate::Vm::new();
         let abi = ZvalAbi::get();
         let mut a = Assembler::new();
         let frame = align_frame_size(MJ_SAVE_BYTES);
@@ -611,6 +660,26 @@ mod tests {
             slots,
             [Zval::Long(9), Zval::Ref(_), Zval::Long(42)]
         ));
+
+        let obj = crate::object::ZObj::new(
+            vm.find_class_noload(b"stdclass").unwrap(),
+            vec![],
+            crate::object::Extra::None,
+        );
+        slots = [Zval::Obj(obj.clone()), Zval::Null, Zval::Undef];
+        assert_eq!(run(&mut slots, &Zval::Long(8)), 0);
+        assert_eq!(obj.refcount(), 2);
+        drop(obj.clone());
+        assert!(obj.is_buffered_and_shared());
+        assert_eq!(run(&mut slots, &Zval::Long(8)), 2);
+        assert_eq!(obj.refcount(), 1);
+        assert!(matches!(
+            slots,
+            [Zval::Long(8), Zval::Long(42), Zval::Undef]
+        ));
+        slots[0] = Zval::Obj(obj);
+        assert_eq!(run(&mut slots, &Zval::Long(9)), 0);
+        assert!(matches!(&slots[0], Zval::Obj(o) if o.refcount() == 1));
 
         slots = [Zval::new_arr(), Zval::Null, Zval::Undef];
         assert_eq!(run(&mut slots, &array), 0);

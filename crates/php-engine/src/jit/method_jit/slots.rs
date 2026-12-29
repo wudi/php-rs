@@ -49,9 +49,36 @@ pub(super) fn emit_quiet_release<const COMMIT: bool>(
     slot: u32,
     miss: Label,
 ) {
+    emit_release::<COMMIT, false>(a, abi, base, slot, miss);
+}
+
+pub(super) fn emit_receiver_release(a: &mut Assembler, abi: &ZvalAbi, slot: u32, miss: Label) {
+    emit_release::<true, true>(a, abi, MJ_SLOTS, slot, miss);
+}
+
+fn emit_release<const COMMIT: bool, const RECEIVER: bool>(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot: u32,
+    miss: Label,
+) {
     let done = a.label();
     let counted = a.label();
     a.ldrb_slot(MJ_SCR1, base, slot, MJ_SCR3);
+    // A final owner or a new GC root needs the ordinary value write
+    // with the key staged in its TMP.
+    let buffered = a.label();
+    if RECEIVER {
+        let other = a.label();
+        a.cmp_w_imm(MJ_SCR1, abi.tag_obj.into());
+        a.b_cond(Cond::Ne, other);
+        a.ldr_slot_payload(MJ_SCR3, base, slot, MJ_SCR4);
+        a.ldr_w(MJ_SCR4, MJ_SCR3, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+        a.cbz_w(MJ_SCR4, miss);
+        a.b(buffered);
+        a.bind(other);
+    }
     a.branch_tag(MJ_SCR1, abi.scalar_tag_mask | 0xf0f0, MJ_SCR4, InMask(done));
     a.cmp_w_imm(MJ_SCR1, abi.str_tag_limit.into());
     a.b_cond(Cond::Lo, counted);
@@ -59,6 +86,7 @@ pub(super) fn emit_quiet_release<const COMMIT: bool>(
     a.b_cond(Cond::Ne, miss);
     a.bind(counted);
     a.ldr_slot_payload(MJ_SCR3, base, slot, MJ_SCR4);
+    a.bind(buffered);
     a.ldr(MJ_SCR4, MJ_SCR3, 0);
     a.cmp_imm(MJ_SCR4, 1);
     a.b_cond(Cond::Ls, miss);

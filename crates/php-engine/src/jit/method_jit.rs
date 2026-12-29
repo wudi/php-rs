@@ -1094,26 +1094,11 @@ fn emit_method_code(
             }
 
             Opcode::AssignOp
-                if op.ext == Opcode::Concat as u32
-                    && op.result.is_unused()
-                    && let Operand::Cv(cv) = op.op1
-                    && match op.op2 {
-                        Operand::Cv(i) | Operand::Tmp(i) => i != cv,
-                        Operand::Const(i) => matches!(literals[i as usize], Zval::Str(_)),
-                        _ => false,
-                    } =>
+                if let Operand::Cv(cv) = op.op1
+                    && matches!(op.result, Operand::Unused | Operand::Tmp(_))
+                    && is_readable_op(op.op2)
+                    && scalar_ops.update(&mut a, &mut slow_sites, ip, cv) =>
             {
-                scalar_ops.append(&mut a, &mut slow_sites, ip, cv);
-                ip += 1;
-            }
-
-            Opcode::AssignOp
-                if op.result.is_unused()
-                    && (op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32)
-                    && let Operand::Cv(cv) = op.op1
-                    && is_readable_op(op.op2) =>
-            {
-                scalar_ops.update(&mut a, &mut slow_sites, ip, cv);
                 ip += 1;
             }
 
