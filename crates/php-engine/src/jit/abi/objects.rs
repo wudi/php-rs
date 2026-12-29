@@ -818,28 +818,23 @@ fn mapped_object(
     acquire: impl FnOnce() -> std::rc::Rc<crate::class::ClassEntry>,
 ) -> Option<ZObj> {
     use crate::class::DefaultKind;
-    const ORDER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let count = class.slots.len();
     debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
     let slots = &plan.slots[..args.len()];
-    // Even an argument overwritten by a later assignment must type-check.
-    if !args
-        .iter()
-        .zip(plan.kinds)
-        .all(|(arg, kind)| initializer_accepts(arg, kind))
-    {
-        return None;
-    }
-
-    let start = slots[0] as usize;
-    let end = start + args.len();
     let kind = if class.defaults_ready.get() {
         class.default_kind
     } else {
         DefaultKind::General
     };
-    let contiguous = end <= count && slots == &ORDER[start..end];
-    if contiguous && start == 1 && end == count {
+    const SHIFTED: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    if count == args.len() + 1 && slots == &SHIFTED[..args.len()] {
+        if !args
+            .iter()
+            .zip(&plan.kinds)
+            .all(|(arg, &kind)| initializer_accepts(arg, kind))
+        {
+            return None;
+        }
         // One inherited slot is enough to shift the entire parameter list.
         // Preserve the constant extent through the same ordered tail copier.
         let defaults;
@@ -876,15 +871,14 @@ fn mapped_object(
     };
     let mut props = [implicit; 16];
     let mut missing = (1u32 << count) - 1;
-    if contiguous {
-        // Inherited defaults before or after a contiguous argument run.
-        props[start..end].copy_from_slice(args);
-        missing ^= ((1 << args.len()) - 1) << start;
-    } else {
-        for (&slot, &arg) in slots.iter().zip(args) {
-            props[slot as usize] = arg;
-            missing &= !(1 << slot);
+    // Validate and scatter in one pass. Check even the arguments that
+    // are subsequently overwritten, before acquiring any owners.
+    for ((&slot, &arg), &expected) in slots.iter().zip(args).zip(&plan.kinds) {
+        if !initializer_accepts(arg, expected) {
+            return None;
         }
+        props[slot as usize] = arg;
+        missing &= !(1 << slot);
     }
     // A full permutation needs no defaults borrow. Visit only unassigned
     // slots, regardless of how many parameters the constructor takes.
@@ -930,11 +924,18 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     }) else {
         return 0;
     };
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+    let flags = vm.safepoint.get();
+    if flags & crate::safepoint::OVERFLOW != 0 {
         return 0;
     }
-    unsafe { *out = Zval::Obj(obj) };
-    1 + usize::from(vm.safepoint.get() != 0)
+    // The emitter guards the result as a non-owning scalar. Publishing
+    // cannot run a destructor or change the safepoint word.
+    debug_assert!(matches!(
+        unsafe { &*out },
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ));
+    unsafe { out.write(Zval::Obj(obj)) };
+    1 + usize::from(flags != 0)
 }
 
 /// Fast `New` for plain no-constructor classes. Returns `1` on hit (`*out` written), `0` on OOM.
@@ -1288,4 +1289,52 @@ fn mapped_initializers_preserve_holes_and_validate_overwritten_arguments() {
         ))
         .is_none()
     );
+}
+
+#[test]
+fn mapped_permutation_skips_defaults_and_publishes_only_after_validation() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.run_direct("class Permuted { public $a; public $b; public $c; }"),
+        0
+    );
+    let ce = vm.find_class(b"Permuted").unwrap();
+    vm.init_class_defaults(&ce);
+    let plan = InitPropsPlan {
+        ce_ptr: std::rc::Rc::as_ptr(&ce) as usize,
+        arity: 3,
+        slots: [2, 0, 1, 0, 0, 0, 0, 0],
+        kinds: [4, 2, 3, 0, 0, 0, 0, 0],
+    };
+    let text = ZStr::from_slice(b"value");
+    let value = Zval::Str(text.clone());
+    let mut args = [&value, &Zval::Bool(true), &Zval::Null];
+    let mut out = Zval::Long(-1);
+    let _held = ce.defaults.borrow_mut();
+    let owners = std::rc::Rc::strong_count(&ce);
+    // SAFETY: the class, validated slot map and arguments stay live,
+    // and the independent result remains a scalar until success.
+    unsafe {
+        assert_eq!(
+            jit_new_initialized_obj(&vm, &plan, args.as_ptr(), &mut out),
+            0
+        );
+        assert!(matches!(out, Zval::Long(-1)));
+        assert_eq!(std::rc::Rc::strong_count(&ce), owners);
+        assert_eq!(text.rc_count(), 2);
+        args[2] = &Zval::Double(1.5);
+        assert_eq!(
+            jit_new_initialized_obj(&vm, &plan, args.as_ptr(), &mut out),
+            1
+        );
+    }
+    let Zval::Obj(obj) = out else { unreachable!() };
+    assert!(matches!(
+        &*obj.props.borrow(),
+        [Zval::Bool(true), Zval::Double(1.5), Zval::Str(s)] if ZStr::ptr_eq(s, &text)
+    ));
+    assert_eq!(text.rc_count(), 3);
+    drop(obj);
+    assert_eq!(text.rc_count(), 2);
+    assert_eq!(std::rc::Rc::strong_count(&ce), owners);
 }

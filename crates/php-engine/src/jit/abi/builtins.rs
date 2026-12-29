@@ -244,7 +244,6 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
         return 0;
     }
     // Avoid mask population counts until a span extends past the first chunk.
-    let expected = if accept { 0b1111 } else { 0 };
     let Some((&[b, c, d], rest)) = rest.split_first_chunk::<3>() else {
         return 1 + rest
             .iter()
@@ -252,24 +251,32 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
             .count();
     };
     // The first byte already matched. Test only the other three lanes.
-    let diff = (bit(b) | (bit(c) << 1) | (bit(d) << 2)) ^ (expected >> 1);
+    let diff = (bit(b) | (bit(c) << 1) | (bit(d) << 2)) ^ if accept { 7 } else { 0 };
     if diff != 0 {
         return 1 + diff.trailing_zeros() as usize;
     }
-    4 + mask_span_tail(rest, mask, accept)
+    if rest.is_empty() {
+        return 4;
+    }
+    4 + mask_span_tail(rest, mask, accept, first)
 }
 
 // Keep mask classification and the long scan off the short-span path.
 #[inline(never)]
-fn mask_span_tail(rest: &[u8], mask: &[u64; 4], accept: bool) -> usize {
-    let bit = |b: u8| (mask[usize::from(b >> 6)] >> (b & 63)) & 1;
-    let expected = if accept { 0b1111 } else { 0 };
-    if rest.len() >= 8 {
+fn mask_span_tail(rest: &[u8], mask: &[u64; 4], accept: bool, first: u8) -> usize {
+    let [lo, hi, upper, last] = *mask;
+    // Classifying sparse masks pays off only when there is enough input
+    // for a word or vector search. The first four bytes already matched.
+    if rest.len() >= 32 {
         let count = mask.iter().map(|word| word.count_ones()).sum::<u32>();
         if count == 0 || count == 256 {
             return rest.len();
         }
-        if count == 1 || (!accept && count <= 3) {
+        if accept && count == 1 {
+            // The first byte identifies the sole accepted member.
+            return repeated_span(rest, first);
+        }
+        if !accept && count <= 3 {
             let mut small = [0; 3];
             let mut n = 0;
             for (i, &word) in mask.iter().enumerate() {
@@ -280,14 +287,29 @@ fn mask_span_tail(rest: &[u8], mask: &[u64; 4], accept: bool) -> usize {
                     bits &= bits - 1;
                 }
             }
-            return if accept {
-                repeated_span(rest, small[0])
-            } else {
-                stop_span(rest, &small[..n])
-            };
+            return stop_span(rest, &small[..n]);
         }
     }
 
+    // Keep ASCII words in registers. The range check prevents a high
+    // byte from aliasing a member with the same low six bits.
+    if upper | last == 0 {
+        if hi == 0 {
+            return scan_mask(rest, accept, |b| u64::from(b < 64) & (lo >> (b & 63)));
+        }
+        return scan_mask(rest, accept, |b| {
+            let word = if b & 64 == 0 { lo } else { hi };
+            u64::from(b < 128) & (word >> (b & 63))
+        });
+    }
+    scan_mask(rest, accept, |b| {
+        (mask[usize::from(b >> 6)] >> (b & 63)) & 1
+    })
+}
+
+#[inline(always)]
+fn scan_mask(rest: &[u8], accept: bool, bit: impl Fn(u8) -> u64) -> usize {
+    let expected = if accept { 0b1111 } else { 0 };
     // Pack four independent membership tests into one mismatch bitmap.
     let (groups, tail) = rest.as_chunks::<4>();
     for (i, &[a, b, c, d]) in groups.iter().enumerate() {
@@ -383,27 +405,17 @@ pub(crate) unsafe extern "C" fn jit_substr_compare(
     1
 }
 
-// Share the vectorized scan across the multi-byte candidate probes.
-#[inline(never)]
-fn find_byte(byte: u8, hay: &[u8]) -> Option<usize> {
-    memchr::memchr(byte, hay)
-}
-
-/// Alternate ends after a mismatch so a common first byte doesn't force
-/// a probe at every position. Both windows index the same candidate starts.
+/// Probe only viable starts. After a false positive, let the general
+/// search handle dense candidates, including overlapping matches.
 #[inline]
-fn find_short<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usize> {
-    let end = hay.len() - (N - 1);
-    let mut next = 0;
-    for byte in [0, N - 1, 0, N - 1] {
-        let at = next + find_byte(needle[byte], &hay[next + byte..end + byte])?;
-        if hay[at..].starts_with(needle) {
-            return Some(at);
-        }
-        next = at + 1;
+fn find_short(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let last = hay.len().checked_sub(needle.len())?;
+    let at = memchr::memchr(needle[0], &hay[..=last])?;
+    let tail = &hay[at + 1..];
+    if tail.starts_with(&needle[1..]) {
+        return Some(at);
     }
-    // Both bytes are dense. Preserve overlaps when resuming the general search.
-    memchr::memmem::find(&hay[next..], needle).map(|pos| next + pos)
+    memchr::memmem::find(tail, needle).map(|pos| at + 1 + pos)
 }
 
 /// Direct leaf `strpos` bypassing `jit_eval_fast_builtin` + `eval_other_builtin`.
@@ -419,13 +431,9 @@ pub(crate) unsafe extern "C" fn jit_strpos(
     let hb = h.as_bytes();
     let start = match unsafe { off_or_null.as_ref() } {
         None => 0,
-        Some(Zval::Long(off)) if *off >= 0 => *off as usize,
-        Some(Zval::Long(off)) => {
-            let Some(start) = hb.len().checked_add_signed(*off as isize) else {
-                return 0;
-            };
-            start
-        }
+        // Both out-of-range directions fail the suffix check below.
+        Some(Zval::Long(off)) if *off < 0 => (hb.len() as i64 + off) as usize,
+        Some(Zval::Long(off)) => *off as usize,
         _ => return 0,
     };
     let Some(hay) = hb.get(start..) else {
@@ -434,10 +442,7 @@ pub(crate) unsafe extern "C" fn jit_strpos(
     let pos = match n.as_bytes() {
         [byte] => memchr::memchr(*byte, hay),
         [] => Some(0),
-        needle if needle.len() > hay.len() => None,
-        [a, b] => find_short(hay, &[*a, *b]),
-        [a, b, c] => find_short(hay, &[*a, *b, *c]),
-        [a, b, c, d] => find_short(hay, &[*a, *b, *c, *d]),
+        needle if needle.len() <= 4 => find_short(hay, needle),
         needle => memchr::memmem::find(hay, needle),
     };
     let val = pos.map_or(Zval::Bool(false), |p| Zval::Long((start + p) as i64));
@@ -1574,6 +1579,8 @@ mod tests {
             &[0xff],
             &[0, 255],
             &[1, 2, 3],
+            &[0, 9, 10, 13, 32, 63],
+            &[0, 9, 63, 64, 65, 127],
             &[63, 128, 193],
             &[0, 63, 64, 127, 128, 191, 192, 255],
             b"abcdefghijklmnopqrstuvwxyz",
@@ -1610,6 +1617,28 @@ mod tests {
             assert_eq!(mask_span(&[byte.wrapping_add(1), byte], &words, false), 1);
             assert_eq!(mask_span(&bytes, &[u64::MAX; 4], true), 17);
             assert_eq!(mask_span(&bytes, &[u64::MAX; 4], false), 0);
+        }
+    }
+
+    #[test]
+    fn ascii_masks_do_not_fold_high_bytes_into_low_words() {
+        for members in [&[0, 1, 32, 63][..], &[0, 1, 32, 63, 64, 96, 127]] {
+            let words = mask(members);
+            for accept in [false, true] {
+                for n in [4, 5, 7, 8, 15, 34, 35, 36, 63] {
+                    let mut bytes = [if accept { 32 } else { 160 }; 68];
+                    for byte in 0..=u8::MAX {
+                        bytes[n] = byte;
+                        let expected = if members.contains(&byte) == accept {
+                            bytes.len()
+                        } else {
+                            n
+                        };
+                        assert_eq!(mask_span(&bytes, &words, accept), expected);
+                        assert_eq!(mask_span(&bytes[..=n], &words, accept), expected.min(n + 1));
+                    }
+                }
+            }
         }
     }
 
@@ -1713,6 +1742,21 @@ mod tests {
             let mut out = Zval::Long(91);
             assert_eq!(unsafe { jit_strpos(&hay, &hay, &offset, &mut out) }, 0);
             assert!(matches!(out, Zval::Long(91)));
+        }
+    }
+
+    #[test]
+    fn short_search_resumes_at_overlapping_and_final_candidates() {
+        for needle in [&b"ab"[..], b"aab", b"aaab", b"\0\0\xff"] {
+            let mut hay = vec![needle[0]; 65];
+            for len in 0..=hay.len() {
+                assert_eq!(find_short(&hay[..len], needle), None);
+            }
+            hay.extend_from_slice(needle);
+            for start in 0..=hay.len() {
+                let expected = hay[start..].windows(needle.len()).position(|v| v == needle);
+                assert_eq!(find_short(&hay[start..], needle), expected);
+            }
         }
     }
 

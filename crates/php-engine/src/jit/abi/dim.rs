@@ -340,31 +340,26 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     if matches!(fb, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    // Borrow the bucket only for the copy. Creating a retained read
-    // version would promote the slot even though no borrow escapes.
+    // Unlike FETCH_DIM_R, this destination may already own a value.
+    // Finish the borrowed lookup before releasing that owner.
+    let mut copy = std::mem::MaybeUninit::uninit();
     let found = match c {
-        Zval::Arr(arr) => {
+        Zval::Arr(arr) => match unsafe { &*key } {
             // Boolean offsets are accepted here. Null still needs the VM's
             // deprecation and error handler.
-            let index;
-            let key = match unsafe { &*key } {
-                Zval::Bool(b) => {
-                    index = Zval::Long(i64::from(*b));
-                    &index
-                }
-                key => key,
-            };
-            let Some(found) = arr.read_dimension(key) else {
-                return 0;
-            };
-            found
-        }
-        Zval::Null | Zval::Undef => None,
+            Zval::Bool(b) => arr
+                .query_int(i64::from(*b), |v| copy_slot::<true>(v, &mut copy))
+                .unwrap_or(DimensionCopy::Missing),
+            key => copy_dimension::<true>(arr, key, &mut copy),
+        },
+        Zval::Null | Zval::Undef => DimensionCopy::Missing,
         _ => return 0,
     };
     let value = match found {
-        None | Some(Zval::Undef | Zval::Null) => crate::kernel::vec::clone_slot(fb),
-        Some(value) => value,
+        // SAFETY: only Hit initializes the copy, including dereferenced hits.
+        DimensionCopy::Hit => unsafe { copy.assume_init() },
+        DimensionCopy::Missing => crate::kernel::vec::clone_slot(fb),
+        DimensionCopy::ReferenceKey | DimensionCopy::Unsupported => return 0,
     };
     unsafe { *out = value };
     1
@@ -810,7 +805,7 @@ unsafe fn assign_array_dim(
         if move_rhs != 0 {
             unsafe { std::mem::take(&mut *rhs_slot) }
         } else {
-            unsafe { (&*rhs_slot).clone() }
+            crate::kernel::vec::clone_slot(unsafe { &*rhs_slot })
         }
     };
     let ok = if let Some(array) = ArrayHandle::get_mut(owner) {
@@ -876,10 +871,12 @@ pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const 
     }
 }
 
-#[inline]
+#[inline(always)]
 fn unset_array_dim(owner: &mut ArrayHandle, key: &Zval) -> usize {
     match key {
         Zval::Str(name) => {
+            // numeric_key inlines the prefix check and keeps decimal parsing
+            // out of the ordinary string path.
             if let Some(index) = crate::array::numeric_key(name) {
                 return unset_integer(owner, index);
             }
@@ -1248,6 +1245,90 @@ fn coalescing_dimensions_preserves_owners_and_only_defaults_on_absence() {
         );
     }
     assert!(matches!(out, Zval::Bool(false)));
+}
+
+#[test]
+fn coalescing_copies_referenced_values_and_preserves_output_on_misses() {
+    use crate::zval::ZRef;
+
+    let _request = crate::RequestGuard::begin();
+    let text = ZStr::from_slice(b"stored");
+    let key = Zval::str("01");
+    let mut table = ZArray::new();
+    table.set(
+        Key::from("01"),
+        Zval::Ref(ZRef::new(Zval::Str(text.clone()))),
+    );
+    let array = Zval::arr(table);
+    let mut out = Zval::Undef;
+    let fallback = Zval::Long(42);
+    // SAFETY: all slots are live and the output is distinct from the inputs.
+    unsafe {
+        assert_eq!(jit_coalesce_dim(&array, &key, &fallback, &mut out), 1);
+        assert_eq!(text.rc_count(), 3);
+        for invalid in [Zval::Ref(ZRef::new(key.clone())), Zval::Null] {
+            assert_eq!(jit_coalesce_dim(&array, &invalid, &fallback, &mut out), 0);
+        }
+        assert_eq!(jit_coalesce_dim(&array, &key, &Zval::Undef, &mut out), 0);
+        assert!(matches!(&out, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+        assert_eq!(jit_coalesce_dim(&Zval::Null, &key, &fallback, &mut out), 1);
+        assert!(matches!(out, Zval::Long(42)));
+        assert_eq!(text.rc_count(), 2);
+    }
+}
+
+#[test]
+fn borrowed_writes_keep_rhs_and_unset_separates_only_on_a_releasable_hit() {
+    use crate::zval::ZRef;
+
+    let _request = crate::RequestGuard::begin();
+    let key = Zval::str("item");
+    let mut table = ZArray::new();
+    table.set(Key::from("held"), Zval::Ref(ZRef::new(Zval::Long(1))));
+    let mut container = Zval::arr(table);
+    let text = ZStr::from_slice(b"payload");
+    for mut rhs in [
+        Zval::Long(-7),
+        Zval::Bool(false),
+        Zval::Double(2.5),
+        Zval::Null,
+        Zval::Str(text.clone()),
+    ] {
+        // SAFETY: the key, container and borrowed source are separate slots.
+        assert_eq!(
+            unsafe { jit_assign_dim(&mut container, &key, &mut rhs, 0) },
+            1
+        );
+        let Zval::Arr(array) = &container else {
+            unreachable!()
+        };
+        assert_eq!(
+            array.query_str(b"item", |v| match (v, &rhs) {
+                (Zval::Long(a), Zval::Long(b)) => a == b,
+                (Zval::Double(a), Zval::Double(b)) => a == b,
+                (Zval::Bool(a), Zval::Bool(b)) => a == b,
+                (Zval::Null, Zval::Null) => true,
+                (Zval::Str(a), Zval::Str(b)) => ZStr::ptr_eq(a, b),
+                _ => false,
+            }),
+            Some(true)
+        );
+    }
+    let snapshot = container.clone();
+    let Zval::Arr(original) = &snapshot else {
+        unreachable!()
+    };
+    // SAFETY: the distinct key slots are live for each removal.
+    unsafe {
+        assert_eq!(jit_unset_dim(&mut container, &Zval::str("absent")), 1);
+        assert_eq!(jit_unset_dim(&mut container, &Zval::str("held")), 0);
+        assert_eq!(ArrayHandle::strong_count(original), 2);
+        assert_eq!(jit_unset_dim(&mut container, &key), 1);
+        assert_eq!(ArrayHandle::strong_count(original), 1);
+    }
+    assert_eq!(text.rc_count(), 2);
+    drop(snapshot);
+    assert_eq!(text.rc_count(), 1);
 }
 
 #[test]

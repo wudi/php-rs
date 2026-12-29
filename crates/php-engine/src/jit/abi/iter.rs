@@ -369,7 +369,9 @@ fn commit_array_fetch<const INITIAL: bool>(
         inner.drop_borrow();
         commit_fetch(value_dst, key_dst, key, value, true);
     } else {
-        commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+        // On an initial CV fetch the failed pattern already ruled out
+        // a second reference. There is nothing left to dereference.
+        commit_fetch(value_dst, key_dst, key, value, INITIAL || dst_is_tmp);
     }
 }
 
@@ -455,17 +457,18 @@ fn fetch_initial_spl(
     if !*first {
         return 2;
     }
-    match crate::builtins::spl_array::try_fetch_array(obj, first, key_dst.is_some()) {
-        Some(Some((key, value))) => {
-            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
-            0
-        }
-        Some(None) => {
-            *first = true;
-            1
-        }
-        None => 2,
-    }
+    // Rewind has positioned the cursor. Give the inlined bucket reader
+    // a known first step and publish it only when we commit a value.
+    let mut initial = true;
+    crate::builtins::spl_array::fetch_array_with(obj, &mut initial, key_dst.is_some(), |entry| {
+        let Some((key, value)) = entry else {
+            return 1;
+        };
+        *first = false;
+        commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+        0
+    })
+    .unwrap_or(2)
 }
 
 /// Consume each cursor's success payload in its own arm. Moving the two
@@ -525,6 +528,40 @@ fn fetch_spl_slow(
     0
 }
 
+/// A temporary transfers its snapshot. A CV stays live and needs a
+/// second owner. Only the empty path can require replay before transfer.
+#[inline(always)]
+fn reset_array<T>(
+    slot: &mut Zval,
+    temporary: bool,
+    inspect: impl FnOnce(&ZArray) -> T,
+) -> Result<(ArrayHandle, T), usize> {
+    let Zval::Arr(arr) = slot else {
+        return Err(2);
+    };
+    if arr.is_empty() {
+        if temporary {
+            if ArrayHandle::strong_count(arr) == 1 {
+                return Err(2);
+            }
+            *slot = Zval::Undef;
+        }
+        return Err(1);
+    }
+    // Inspect the same body before any refcount or source-slot writes.
+    // The snapshot keeps an inline view valid across the transfer.
+    let view = inspect(arr);
+    let owned = if temporary {
+        let Zval::Arr(owned) = std::mem::take(slot) else {
+            unreachable!()
+        };
+        owned
+    } else {
+        arr.clone()
+    };
+    Ok((owned, view))
+}
+
 /// Reset a framed array iterator. Return 0 to fetch normally, 1 on
 /// exhaustion, 2 to replay RESET, 3 after also committing FETCH, or 4
 /// when an empty array has no matching iterator or temporary to free.
@@ -536,30 +573,10 @@ pub(in crate::jit) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FRE
     iter_tmp: u32,
     first: Option<&FirstFetch>,
 ) -> usize {
-    let slot = unsafe { &mut *src_slot };
-    let Zval::Arr(arr) = slot else {
-        return 2;
-    };
-    if arr.is_empty() {
-        if is_tmp != 0 {
-            if ArrayHandle::strong_count(arr) == 1 {
-                return 2;
-            }
-            *slot = Zval::Undef;
-        }
-        return if MATCHING_FREE && can_skip_empty_free(unsafe { &*vm }, fi, iter_tmp) {
-            4
-        } else {
-            1
-        };
-    }
-    let owned = if is_tmp != 0 {
-        let Zval::Arr(a) = std::mem::take(slot) else {
-            unreachable!()
-        };
-        a
-    } else {
-        arr.clone()
+    let owned = match reset_array(unsafe { &mut *src_slot }, is_tmp != 0, |_| ()) {
+        Ok((array, ())) => array,
+        Err(1) if MATCHING_FREE && can_skip_empty_free(unsafe { &*vm }, fi, iter_tmp) => return 4,
+        Err(status) => return status,
     };
     let vm = unsafe { &mut *vm };
     let first = first.filter(|_| can_fuse_opcodes(vm));
@@ -683,28 +700,15 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_inline(
     is_tmp: usize,
     fe: *mut JitFeIter,
 ) -> usize {
-    let slot = unsafe { &mut *arr_slot };
-    let Zval::Arr(arr) = slot else {
-        return 2;
+    let (owned, view) = match reset_array(
+        unsafe { &mut *arr_slot },
+        is_tmp != 0,
+        ZArray::jit_fe_read_slice_ptr,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(status) => return status,
     };
-    if arr.is_empty() {
-        if is_tmp != 0 {
-            if ArrayHandle::strong_count(arr) == 1 {
-                return 2;
-            }
-            *slot = Zval::Undef;
-        }
-        return 1;
-    }
-    let owned = if is_tmp != 0 {
-        let Zval::Arr(a) = std::mem::take(slot) else {
-            unreachable!()
-        };
-        a
-    } else {
-        arr.clone()
-    };
-    let (packed_ptr, packed_len) = match owned.jit_fe_read_slice_ptr() {
+    let (packed_ptr, packed_len) = match view {
         Some((p, len, is_hash)) => (p as usize, len | (usize::from(is_hash) << 63)),
         None => (0, 0),
     };
@@ -1101,6 +1105,90 @@ mod tests {
         op.result = Operand::Unused;
         op.op2 = Operand::Tmp(0);
         assert!(FirstFetch::new(&op).is_none());
+    }
+
+    #[test]
+    fn inline_reset_keeps_snapshot_owners_and_replays_unique_empty_temporaries() {
+        let _request = crate::RequestGuard::begin();
+        let mut cursor = JitFeIter {
+            arr_ptr: 0,
+            pos: 0,
+            packed_ptr: 0,
+            packed_len: 0,
+        };
+        // SAFETY: each successful reset owns the cursor until the matching
+        // free. Source, cursor and fetch destinations are distinct.
+        unsafe {
+            let mut empty = Zval::arr(ZArray::filled_packed(3, 0, Zval::Null));
+            assert_eq!(jit_fe_reset_r_inline(&mut empty, 1, &mut cursor), 2);
+            let alias = empty.clone();
+            assert_eq!(jit_fe_reset_r_inline(&mut empty, 1, &mut cursor), 1);
+            assert!(empty.is_undef());
+            assert!(matches!(alias, Zval::Arr(a) if ArrayHandle::strong_count(&a) == 1));
+            assert_eq!(jit_fe_reset_r_inline(&mut empty, 0, &mut cursor), 2);
+            assert_eq!(cursor.arr_ptr, 0);
+            for temporary in [0, 1] {
+                let mut table = ZArray::new();
+                table.set(Key::from("key"), Zval::Long(7));
+                let snapshot = ArrayHandle::new(table);
+                let mut source = Zval::Arr(snapshot.clone());
+                assert_eq!(
+                    jit_fe_reset_r_inline(&mut source, temporary, &mut cursor),
+                    0
+                );
+                assert_eq!(source.is_undef(), temporary != 0);
+                assert_eq!(ArrayHandle::strong_count(&snapshot), 3 - temporary);
+                let mut dst = Zval::Undef;
+                let mut key = Zval::Undef;
+                assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 0);
+                assert!(matches!(dst, Zval::Long(7)));
+                assert!(matches!(&key, Zval::Str(s) if s.as_bytes() == b"key"));
+                jit_fe_free_inline(&mut cursor);
+                assert_eq!(ArrayHandle::strong_count(&snapshot), 2 - temporary);
+            }
+        }
+    }
+
+    #[test]
+    fn initial_spl_fetch_commits_only_a_live_first_entry() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let frame = Frame::new(vm.dummy_func(), None);
+        vm.frames.push(frame);
+        let ce = vm.find_class(b"ArrayIterator").unwrap();
+        let ctor = ce.magic.ctor.clone().unwrap();
+        for empty in [true, false] {
+            let obj = vm.instantiate_raw(&ce);
+            let mut table = ZArray::new();
+            if !empty {
+                table.set(Key::Int(3), Zval::Long(8));
+                table.set(Key::Int(4), Zval::Long(9));
+            }
+            vm.call_method_func(obj.clone(), ctor.clone(), vec![Zval::arr(table)]);
+            crate::builtins::spl_array::it_rewind(&obj);
+            obj.note_possible_root();
+            let mut first = true;
+            let mut value = Zval::Long(-1);
+            let mut key = Zval::Undef;
+            let status = fetch_initial_spl(&obj, &mut first, &mut value, Some(&mut key), false);
+            assert_eq!(status, usize::from(empty));
+            assert_eq!(first, empty);
+            if empty {
+                assert!(matches!(value, Zval::Long(-1)));
+                assert!(key.is_undef());
+            } else {
+                assert!(matches!(value, Zval::Long(8)));
+                assert!(matches!(key, Zval::Long(3)));
+                assert_eq!(
+                    fetch_initial_spl(&obj, &mut first, &mut value, None, false),
+                    2
+                );
+                assert!(matches!(
+                    crate::builtins::spl_array::try_fetch_array(&obj, &mut first, true),
+                    Some(Some((Zval::Long(4), Zval::Long(9))))
+                ));
+            }
+        }
     }
 
     #[test]
