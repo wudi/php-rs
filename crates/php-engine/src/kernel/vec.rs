@@ -973,13 +973,11 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     }
 }
 
-// The slot is already Undef. If freeing its allocation unwinds, clear the
-// unvisited suffix before the stack reservation is returned.
-#[inline(always)]
-fn drop_prefix_owner<T>(owner: T, tail: &mut [Zval]) {
-    let remaining = Remaining(tail.iter_mut());
-    drop(owner);
-    std::mem::forget(remaining);
+// A private, unpromoted scalar table can only free strings and storage.
+// Keep the final header and bucket cleanup out of the shared-owner loop.
+#[inline(never)]
+fn drop_scalar_array(array: crate::array::ArrayHandle) {
+    drop(array);
 }
 
 #[inline(always)]
@@ -1009,14 +1007,15 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         // a payload load, even when interleaved with counted strings.
         if !inert_slot(slot) {
             match slot {
-                Zval::Str(text) if text.rc_count() > 1 => {
-                    // SAFETY: this release only decrements the shared count.
-                    unsafe { ptr::drop_in_place(text) };
-                }
                 Zval::Str(text) => {
-                    let owner = take_slot_owner!(slot, text);
+                    // Detach before releasing the allocation. The same counted
+                    // release as a retired key decrements shared owners inline
+                    // and calls the finalizer only for the last occurrence.
+                    let owner = std::mem::ManuallyDrop::new(take_slot_owner!(slot, text));
+                    let counted = owner.counted().expect("permanent strings are inert");
+                    // SAFETY: owner holds the slot's one count and skips Drop.
+                    unsafe { counted.release_key() };
                     live = &mut live[1..];
-                    drop_prefix_owner(owner, live);
                     continue;
                 }
                 Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
@@ -1024,10 +1023,8 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
                     unsafe { ptr::drop_in_place(array) };
                 }
                 Zval::Arr(array) if array.has_only_scalars() => {
-                    // The private table can only retire strings and storage.
-                    let owner = take_slot_owner!(slot, array);
+                    drop_scalar_array(take_slot_owner!(slot, array));
                     live = &mut live[1..];
-                    drop_prefix_owner(owner, live);
                     continue;
                 }
                 Zval::Obj(object) if object.is_buffered_and_shared() => {
@@ -1041,7 +1038,7 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
                     // SAFETY: the reference is already rooted and remains live.
                     unsafe { ptr::drop_in_place(reference) };
                 }
-                _ => break,
+                _ => return if short { trim_undef_tail(live) } else { live },
             }
         }
         // SAFETY: the slot was scalar or its non-final release completed
@@ -1049,11 +1046,7 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         unsafe { ptr::write(slot, Zval::Undef) };
         live = &mut live[1..];
     }
-    if short && !live.is_empty() {
-        trim_undef_tail(live)
-    } else {
-        live
-    }
+    live
 }
 
 /// The first slot requires general destruction. Guard its suffix only
@@ -1062,7 +1055,9 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
 #[inline(never)]
 fn reset_stack_owners(mut slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
     while let Some((first, tail)) = slots.split_first_mut() {
-        drop_prefix_owner(std::mem::take(first), tail);
+        let remaining = Remaining(tail.iter_mut());
+        drop(std::mem::take(first));
+        std::mem::forget(remaining);
         slots = reset_stack_prefix(tail);
     }
 }
@@ -1499,14 +1494,23 @@ impl KernelU64Buf {
 
     #[inline]
     pub(crate) fn copy_buf(&self) -> Self {
+        self.copy_buf_with(|_| {})
+    }
+
+    /// Patch a fresh copy before publishing it, without a COW ownership check.
+    #[inline]
+    pub(crate) fn copy_buf_with(&self, patch: impl FnOnce(&mut [u64])) -> Self {
         let (ptr, bin) = Self::allocate_words(self.len, Some(self));
         // SAFETY: the new allocation is disjoint and has the same length.
         unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len()) };
-        Self {
+        let copy = Self {
             ptr,
             len: self.len,
             bin,
-        }
+        };
+        // SAFETY: copy is the sole owner and guards the allocation on unwind.
+        patch(unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), self.len()) });
+        copy
     }
 
     #[inline(always)]
@@ -2225,6 +2229,69 @@ mod tests {
         reset_stack_values(owners);
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(shared.rc_count(), 1);
+    }
+
+    #[test]
+    fn stack_prefix_frees_final_storage_before_reusing_short_and_long_frames() {
+        use crate::array::{ArrayHandle, Key, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let large = vec![0xff; crate::kernel::heap::MAX_SMALL_SIZE];
+        for len in [4, 5, 8, 33] {
+            let mut slots = KernelVec::frame_slots_on_stack(len);
+            let base = slots.as_ptr();
+            let usage = crate::mem::usage_now();
+            let text = ZStr::from_slice(b"shared by key and slot");
+            let array = ArrayHandle::new(ZArray::from_entries(vec![
+                (Key::Str(text.clone()), Zval::Str(ZStr::new(vec![1; 64]))),
+                (Key::Int(1), Zval::Long(42)),
+            ]));
+            assert!(array.has_only_scalars());
+            slots[0] = Zval::Str(ZStr::from_slice(b"unique slab"));
+            slots[1] = Zval::Arr(array);
+            slots[2] = Zval::Str(text);
+            slots[3] = Zval::Str(ZStr::from_slice(&large));
+            assert!(crate::mem::usage_now() > usage);
+            assert!(reset_stack_prefix(&mut slots).is_empty());
+            assert!(slots.iter().all(Zval::is_undef));
+            assert_eq!(crate::mem::usage_now(), usage);
+            drop(slots);
+            let reused = KernelVec::frame_slots_on_stack(len);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
+    }
+
+    #[test]
+    fn stack_prefix_keeps_object_and_nested_array_destructors_in_php_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class Marker {
+                function __construct(public string $name, public bool $fail = false) {}
+                function __destruct() {
+                    echo $this->name;
+                    if ($this->fail) { throw new Exception('!'); }
+                }
+            }
+            function retire($a, $b, $c, $d, $e, $f, $g) { echo '['; }
+            foreach ([false, true] as $fail) {
+                try {
+                    retire(str_repeat('x', 40), new Marker('A'), ['key' => str_repeat('y', 96)],
+                           [new Marker('B', $fail), new Marker('C')], str_repeat('z', 20000),
+                           new Marker('D'), ['nested' => [new Marker('E')]]);
+                } catch (Exception $e) { echo $e->getMessage(); }
+                echo ']';
+            }
+            "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(vm.take_output(), b"[ABCDE][ABCDE!]");
     }
 
     #[test]

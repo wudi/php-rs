@@ -246,17 +246,17 @@ impl CountedString<'_> {
         }
     }
 
-    /// SAFETY: the detached bucket owns one count and will not be dropped.
+    /// SAFETY: the detached key or stack slot owns one count and will not be dropped.
     #[inline(always)]
     pub(super) unsafe fn release_key(self) {
-        // Keep the slab and buffer finalizers out of the shared key loop.
+        // Keep slab and buffer finalizers out of both shared-owner loops.
         #[inline(never)]
-        unsafe fn release_last_key(key: CountedString<'_>) {
+        unsafe fn free_last_string(key: CountedString<'_>) {
             unsafe { key.free_last() };
         }
 
         if !unsafe { self.release_shared() } {
-            unsafe { release_last_key(self) };
+            unsafe { free_last_string(self) };
         }
     }
 
@@ -534,15 +534,24 @@ impl StringHandle {
         if a.is_empty() | b.is_empty() {
             return if a.is_empty() { right } else { left }.clone();
         }
-        // Both lengths are bounded by isize::MAX. Keep the handle path
-        // to two copies without dispatching each span by size.
+        // Both lengths are bounded by isize::MAX. A one-byte separator
+        // needs only a load and store, even next to a large span.
         let ptr = Self::alloc_inline(a.len() + b.len(), 0, || left.concat_source(Some(right)));
         // SAFETY: both sources stay live, even for self-concat. The fresh
         // allocation covers their sum and is disjoint from both inputs.
         unsafe {
             let data = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
-            ptr::copy_nonoverlapping(b.as_ptr(), data.add(a.len()), b.len());
+            if let [byte] = a {
+                data.write(*byte);
+            } else {
+                ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
+            }
+            let suffix = data.add(a.len());
+            if let [byte] = b {
+                suffix.write(*byte);
+            } else {
+                ptr::copy_nonoverlapping(b.as_ptr(), suffix, b.len());
+            }
         }
         Self {
             flags: left.concat_flags(right),

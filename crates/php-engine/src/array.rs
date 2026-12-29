@@ -583,8 +583,7 @@ impl ArrayBody {
     }
 
     #[inline(always)]
-    fn can_copy_inline(&self) -> bool {
-        let flags = self.flags.get();
+    fn can_copy_inline(flags: u8) -> bool {
         let no_refs = flags & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
             != Self::MAY_HAVE_DIRECT_REFS;
         no_refs && flags & Self::HAS_PROMOTED_SLOT == 0
@@ -594,17 +593,15 @@ impl ArrayBody {
     #[inline(never)]
     fn copy_nonempty(&self, source: *const ZArray, purpose: CopyPurpose) -> ArrayBody {
         let flags = self.flags.get();
-        let inline = self.can_copy_inline();
-        let scalar = flags & Self::MAY_HAVE_OWNED_VAL == 0;
         // A bulk copy has ruled out direct references, including by a
         // cached scan. Slow copies record the owners that actually survive.
         let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
-        let capacity = self.bucket_capacity();
         let data = match &self.data {
             ArrayData::Packed(slots) => {
-                if scalar {
+                let capacity = self.bucket_capacity();
+                if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
                     ArrayData::Packed(slots.clone_packed_scalars_memcpy(capacity))
-                } else if inline {
+                } else if Self::can_copy_inline(flags) {
                     ArrayData::Packed(slots.clone_packed_no_refs_memcpy(capacity))
                 } else {
                     ArrayData::Packed(Self::copy_shared_slots(
@@ -617,9 +614,9 @@ impl ArrayBody {
             }
             ArrayData::Hash(buckets, ix) => {
                 let capacity = self.hash_copy_capacity(buckets.len(), purpose);
-                let copy = if scalar {
+                let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
                     buckets.clone_hash_scalars(capacity)
-                } else if inline {
+                } else if Self::can_copy_inline(flags) {
                     // Reserve from the source slab for object leaves too.
                     buckets.clone_hash_no_refs_memcpy(capacity)
                 } else {
@@ -636,12 +633,13 @@ impl ArrayBody {
     #[inline]
     fn hash_copy_capacity(&self, used: usize, purpose: CopyPurpose) -> usize {
         let holes = used - self.n_live as usize;
-        let capacity = self.bucket_capacity();
         if holes == 0 {
-            used + usize::from(purpose == CopyPurpose::Insert && used < capacity)
-        } else {
-            used + holes.min(8).min(capacity.saturating_sub(used))
+            return used
+                + usize::from(purpose == CopyPurpose::Insert && used < self.bucket_capacity());
         }
+        used + holes
+            .min(8)
+            .min(self.bucket_capacity().saturating_sub(used))
     }
 
     /// The probe belongs to the source. Keep offsets stable for the index
@@ -661,7 +659,7 @@ impl ArrayBody {
         let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
         let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
             buckets.clone_hash_scalars_removing(capacity, pos)
-        } else if self.can_copy_inline() {
+        } else if Self::can_copy_inline(flags) {
             Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
                 key: ArraySlot::new(bucket.key.inline_key().clone()),
                 val: bucket.val.copy_inline(),
@@ -672,8 +670,14 @@ impl ArrayBody {
                 Self::copy_shared_bucket(bucket, source, &mut copied_flags)
             })
         };
-        let mut index = index.duplicate(CopyPurpose::Remove);
-        Self::remove_index_entry(&mut index, buckets, pos, slot);
+        let index = if let Some(slot) = slot {
+            index.duplicate_removing(slot, pos as u32)
+        } else {
+            // Duplicate names use a reverse scan and have no saved probe.
+            let mut copy = index.duplicate(CopyPurpose::Remove);
+            Self::remove_index_entry(&mut copy, buckets, pos, None);
+            copy
+        };
         let mut body =
             self.copy_with_data::<false>(source, ArrayData::Hash(copy, index), copied_flags);
         body.finish_removal(pos);
@@ -1889,20 +1893,21 @@ impl ArrayBody {
     /// The probe must describe this index or its unchanged COW copy.
     #[inline(always)]
     fn insert_probed(&mut self, key: Key, value: Zval, vacant: Option<index::Vacancy>) -> usize {
-        match (key, vacant) {
-            (Key::Str(name), Some(slot)) => self.insert_string_at(name, value, slot),
-            (key, _) => self.insert_missing(key, value),
+        match vacant {
+            Some(slot) => self.insert_hash_at(key, value, slot),
+            None => self.insert_missing(key, value),
         }
     }
 
     #[inline(never)]
-    fn insert_string_at(&mut self, name: ZStr, value: Zval, slot: index::Vacancy) -> usize {
+    fn insert_hash_at(&mut self, key: Key, value: Zval, slot: index::Vacancy) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
+        if let Key::Int(i) = key {
+            self.bump_next_free(i);
+        }
         self.note_val(&value);
         let compacted = self.maybe_compact();
-        self.append_hash_bucket(Key::Str(name), value, |ix, pos| {
-            ix.insert_probed(slot, pos, compacted)
-        })
+        self.append_hash_bucket(key, value, |ix, pos| ix.insert_probed(slot, pos, compacted))
     }
 
     #[inline]
@@ -1937,7 +1942,23 @@ impl ArrayBody {
     fn probe_write(&self, key: &Key) -> Result<usize, Option<index::Vacancy>> {
         match key {
             Key::Str(name) => self.probe_string_write(name),
-            Key::Int(index) => self.find_int_pos(*index).ok_or(None),
+            Key::Int(i) => {
+                // Reuse the integer probe across separation just like a string
+                // probe. Packed gaps and duplicate keys have no saved slot.
+                if let ArrayData::Hash(buckets, index) = &self.data
+                    && !self.has_duplicate_keys
+                    && self.storage_flags.get() & 1 == 0
+                {
+                    return index
+                        .find_or_vacant(
+                            hash_int(*i),
+                            |p| matches!(*buckets[p as usize].key, Key::Int(k) if k == *i),
+                        )
+                        .map(|pos| pos as usize)
+                        .map_err(Some);
+                }
+                self.find_int_pos(*i).ok_or(None)
+            }
         }
     }
 
@@ -2761,6 +2782,74 @@ mod removal_tests {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn empty_next_free_one_is_shared_uncharged_and_separates_across_requests() {
+        let mut identity = None;
+        for _ in 0..3 {
+            let _request = crate::RequestGuard::begin();
+            crate::mem::reset_request();
+            crate::mem::calibrate();
+            let usage = crate::mem::usage_now();
+            let original = ArrayHandle::empty_next_free_1();
+            let ptr = ArrayHandle::as_ptr(&original);
+            assert_eq!(*identity.get_or_insert(ptr), ptr);
+            assert!(ArrayHandle::strong_count(&original) >= 2);
+            let mut copy = ArrayHandle::empty_next_free_1();
+            assert!(ArrayHandle::ptr_eq(&copy, &original));
+            assert_eq!((copy.len(), copy.next_index(), copy.ip()), (0, 1, 0));
+            copy.for_each_entry(|_, _| panic!("empty table yielded an entry"));
+            assert_eq!(crate::mem::usage_now(), usage);
+
+            assert_eq!(
+                ArrayHandle::make_mut(&mut copy).push(Zval::Long(42)),
+                Some(1)
+            );
+            assert!(!ArrayHandle::ptr_eq(&copy, &original));
+            assert!(copy.query_int(0, |_| ()).is_none());
+            assert!(matches!(
+                copy.query_int(1, Zval::clone),
+                Some(Zval::Long(42))
+            ));
+            assert_eq!(copy.next_index(), 2);
+            assert_eq!((original.len(), original.next_index()), (0, 1));
+            assert!(crate::mem::usage_now() > usage);
+            drop(copy);
+            drop(original);
+            assert_eq!(crate::mem::usage_now(), usage);
+        }
+    }
+
+    #[test]
+    fn integer_write_probes_survive_holes_separation_and_compaction() {
+        let _request = crate::RequestGuard::begin();
+        // Wrap the probe chain, then reuse a tombstone, compact, or rehash.
+        let keys: Vec<_> = (0..).filter(|&i| hash_int(i) & 15 == 15).take(13).collect();
+        for count in [5, 8, 12] {
+            let mut body = ArrayBody::new();
+            body.make_hash();
+            for &key in &keys[..count] {
+                body.set(Key::Int(key), Zval::Long(key));
+            }
+            body.remove(&Key::Int(keys[1]));
+            let key = Key::Int(keys[count]);
+            let vacancy = body.probe_write(&key).unwrap_err();
+            assert!(vacancy.is_some());
+            let mut copy = body.copy(std::ptr::null(), CopyPurpose::Insert);
+            copy.insert_probed(key, Zval::Bool(true), vacancy);
+            assert_eq!(copy.len(), count);
+            assert_eq!(copy.next_index(), keys[count] + 1);
+            assert!(matches!(copy.get_int(keys[count]), Some(Zval::Bool(true))));
+            assert!(body.find_int_pos(keys[count]).is_none());
+            for (i, &k) in keys[..count].iter().enumerate() {
+                assert_eq!(copy.find_int_pos(k).is_some(), i != 1);
+            }
+            copy.set(Key::Int(keys[2]), Zval::Null);
+            assert_eq!(copy.len(), count);
+            assert!(matches!(copy.get_int(keys[2]), Some(Zval::Null)));
+            assert!(matches!(body.get_int(keys[2]), Some(Zval::Long(_))));
+        }
+    }
 
     #[test]
     fn unique_string_builder_owns_only_completed_entries_on_unwind() {

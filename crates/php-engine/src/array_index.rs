@@ -231,18 +231,14 @@ impl HashIndex {
         let slice = self.slots.as_mut_slice();
         let mask = slice.len() - 1;
         let mut i = (hash as u32 as usize) & mask;
-        loop {
-            let pos = slice[i] as u32;
-            // The two highest positions are reserved. Reusing a tombstone
-            // changes the live count but does not extend the probe chain.
-            if pos >= TOMBSTONE {
-                slice[i] = pack(hash, value);
-                self.live += 1;
-                self.used += u32::from(pos == EMPTY);
-                return;
-            }
+        // Both reserved positions are vacant. Only an empty slot extends
+        // the probe chain, so check occupancy once after finding the slot.
+        while (slice[i] as u32) < TOMBSTONE {
             i = (i + 1) & mask;
         }
+        self.used += u32::from(slice[i] as u32 == EMPTY);
+        self.live += 1;
+        slice[i] = pack(hash, value);
     }
 
     /// A preallocated table has no tombstones. Publish the two occupancy
@@ -356,19 +352,41 @@ impl HashIndex {
         }
     }
 
+    /// Apply the saved probe directly to the private words of a separating copy.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(super) fn duplicate_removing(&self, slot: usize, pos: u32) -> Self {
+        let mut used = self.used;
+        let slots = self.slots.copy_buf_with(|slice| {
+            Self::clear_entry(slice, slot, pos, &mut used);
+        });
+        Self {
+            slots,
+            live: self.live - 1,
+            used,
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_entry(&mut self, slot: usize, pos: u32) {
+        Self::clear_entry(self.slots.as_mut_slice(), slot, pos, &mut self.used);
+        self.live -= 1;
+    }
+
     /// A hole at the end of a probe chain can terminate misses immediately.
     /// Interior holes must keep the chain reachable, including across wraparound.
     #[inline]
-    pub(super) fn remove_entry(&mut self, slot: usize, pos: u32) {
-        let slice = self.slots.as_mut_slice();
+    fn clear_entry(slice: &mut [u64], slot: usize, pos: u32, used: &mut u32) {
         debug_assert_eq!(slice[slot] as u32, pos);
         let mask = slice.len() - 1;
-        self.live -= 1;
         if slice[(slot + 1) & mask] as u32 == EMPTY {
             let mut i = slot;
             loop {
                 slice[i] = EMPTY_ENTRY;
-                self.used -= 1;
+                *used -= 1;
                 i = i.wrapping_sub(1) & mask;
                 if slice[i] as u32 != TOMBSTONE {
                     break;
@@ -391,18 +409,14 @@ impl HashIndex {
         let cap_u32 = u32::try_from(new_cap).expect("array hash index capacity overflow");
         let mut new_slots = KernelU64Buf::filled_from(cap_u32, EMPTY_ENTRY, Some(&self.slots));
         let dst = new_slots.as_mut_slice();
-        let mut live = 0u32;
         for &e in self.slots.as_slice() {
-            let pos = e as u32;
-            if pos == EMPTY || pos == TOMBSTONE {
-                continue;
+            if (e as u32) < TOMBSTONE {
+                Self::place_entry(dst, e);
             }
-            Self::place_entry(dst, e);
-            live += 1;
         }
         self.slots = new_slots;
-        self.live = live;
-        self.used = live;
+        // Rehashing discards tombstones and preserves every live entry.
+        self.used = self.live;
     }
 }
 
@@ -426,11 +440,18 @@ mod tests {
         assert!(source.needs_rehash());
         for removed in [0, 2, 5] {
             let (slot, _) = source.find_entry(hash, |&p| p == removed).unwrap();
-            let mut copy = source.duplicate(CopyPurpose::Remove);
-            let storage = copy.slots.as_slice().as_ptr();
+            let mut control = source.duplicate(CopyPurpose::Remove);
+            let storage = control.slots.as_slice().as_ptr();
             assert_ne!(storage, source.slots.as_slice().as_ptr());
-            copy.remove_entry(slot, removed);
-            assert_eq!(storage, copy.slots.as_slice().as_ptr());
+            control.remove_entry(slot, removed);
+            assert_eq!(storage, control.slots.as_slice().as_ptr());
+            let mut copy = source.duplicate_removing(slot, removed);
+            assert_ne!(
+                copy.slots.as_slice().as_ptr(),
+                source.slots.as_slice().as_ptr()
+            );
+            assert_eq!(copy.slots.as_slice(), control.slots.as_slice());
+            assert_eq!((copy.live, copy.used), (control.live, control.used));
             assert_eq!(
                 (copy.live, copy.used),
                 (4, if removed == 5 { 5 } else { 6 })
