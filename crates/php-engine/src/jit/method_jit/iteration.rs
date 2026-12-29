@@ -116,7 +116,12 @@ impl Iteration<'_, '_> {
         }
         let assignment = fe_key_assignment(ops, ip);
         let pair = assignment.filter(|&(key, cv)| {
-            matches!(op.op2, Operand::Cv(_)) && key != iter && key != dst && key != cv && cv != iter
+            matches!(op.op2, Operand::Cv(_))
+                && key != iter
+                && key != dst
+                && key != cv
+                && cv != iter
+                && cv != dst
         });
 
         if let Some(fe_off) = offset {

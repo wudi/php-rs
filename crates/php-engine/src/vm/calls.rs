@@ -3154,10 +3154,6 @@ impl Vm<'_> {
             any(target_arch = "aarch64", target_arch = "x86_64")
         )
     ))]
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "entry point for the JIT closure sender")
-    )]
     pub(crate) fn dispatch_direct_positional_builtin(
         &mut self,
         fi: usize,

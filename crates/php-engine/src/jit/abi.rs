@@ -2508,6 +2508,21 @@ pub(super) extern "C" fn jit_send_closure(
 ) -> SlowOpResult {
     let ip = site.declaration;
     let builtin = if let Some(target) = &site.target {
+        if let Some((call_ip, call)) = &site.invoke
+            && site.argument == 0
+            && !target.arg_by_ref(0)
+            && vm.frames.len() == fi + 1
+            && site.tail.as_ref().is_none_or(|tail| {
+                tail.transform.is_none() && tail.source(&vm.frames[fi].slots, target, 1).is_some()
+            })
+            && !vm.jit_has_pending_events()
+            && !vm.timer.armed()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && let Some(args) =
+                crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
+        {
+            return invoke_closure_builtin(vm, fi, site, target, *call_ip, call, args);
+        }
         // Build the pending call with its final SEND reservation. Stack
         // slots are preinitialized, uncharged and invisible at length zero.
         debug_assert!(site.init);
@@ -2622,6 +2637,57 @@ fn grow_closure_send(vm: &mut Vm<'_>, fi: usize, closure: ZObj) -> bool {
     let pending = state.frames[fi].calls.last_mut().unwrap();
     pending.push_positional(&mut state.slot_pool, Zval::Obj(closure));
     vm.jit_has_pending_events()
+}
+
+/// INIT through the final SEND cannot run PHP on this path. Dispatch the
+/// resolved positional builtin directly without pushing a pending Call.
+fn invoke_closure_builtin(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ClosureSend,
+    target: &crate::func::FuncRef,
+    call_ip: usize,
+    op: &Op,
+    mut args: crate::args::ArgumentValues,
+) -> SlowOpResult {
+    let init = site.declaration - 1;
+    vm.frames[fi].ip = site.declaration as u32;
+    let closure = match vm.create_closure_for_send(fi, &site.func, &site.captures, site.tmp) {
+        Some(obj) if !vm.jit_has_pending_events() => obj,
+        closure => {
+            drop(args);
+            vm.push_resolved_call(fi, init, || crate::vm::Call::new(target.clone()));
+            return match closure {
+                Some(obj) => finish_closure_declaration(vm, fi, site, obj),
+                None if vm.jit_has_pending_events() => finish_committed_op(vm, fi, init),
+                None => resume_slow_op(vm, fi, site.declaration),
+            };
+        }
+    };
+    args.push(Zval::Obj(closure));
+    #[cfg(test)]
+    super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
+    if let Some(tail) = &site.tail {
+        // The declaration only copied captures. Acquire the checked CV
+        // after the closure, in SEND order, without retaining a frame borrow.
+        args.push(crate::kernel::vec::clone_slot(
+            &vm.frames[fi].slots[tail.cv as usize],
+        ));
+        #[cfg(test)]
+        super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
+    }
+    vm.frames[fi].ip = call_ip as u32 + 1;
+    let args = crate::value_buffer::ValueBuffer::from_values(args);
+    vm.dispatch_direct_positional_builtin(fi, op, target.clone(), args);
+    let status = if vm.frames.len() == fi + 1 {
+        usize::from(vm.jit_has_pending_events())
+    } else {
+        finish_pending_child(vm, fi + 1, false)
+    };
+    SlowOpResult {
+        next_ip: call_ip + 1,
+        status,
+    }
 }
 
 /// Before SEND the interpreter expects an empty, unreserved Call. Give
