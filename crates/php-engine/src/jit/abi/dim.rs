@@ -344,14 +344,7 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     // Finish the borrowed lookup before releasing that owner.
     let mut copy = std::mem::MaybeUninit::uninit();
     let found = match c {
-        Zval::Arr(arr) => match unsafe { &*key } {
-            // Boolean offsets are accepted here. Null still needs the VM's
-            // deprecation and error handler.
-            Zval::Bool(b) => arr
-                .query_int(i64::from(*b), |v| copy_slot::<true>(v, &mut copy))
-                .unwrap_or(DimensionCopy::Missing),
-            key => copy_dimension::<true>(arr, key, &mut copy),
-        },
+        Zval::Arr(arr) => copy_dimension::<true, true>(arr, unsafe { &*key }, &mut copy),
         Zval::Null | Zval::Undef => DimensionCopy::Missing,
         _ => return 0,
     };
@@ -359,17 +352,17 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
         // SAFETY: only Hit initializes the copy, including dereferenced hits.
         DimensionCopy::Hit => unsafe { copy.assume_init() },
         DimensionCopy::Missing => crate::kernel::vec::clone_slot(fb),
-        DimensionCopy::ReferenceKey | DimensionCopy::Unsupported => return 0,
+        DimensionCopy::Unsupported => return 0,
     };
     unsafe { *out = value };
     1
 }
 
+// Match the guarded-read ABI so it can return the lookup status directly.
 enum DimensionCopy {
-    Hit,
-    Missing,
-    ReferenceKey,
-    Unsupported,
+    Unsupported = 0,
+    Hit = 1,
+    Missing = 2,
 }
 
 /// Classify the key once and write directly into `out` without staging an
@@ -380,13 +373,12 @@ fn copy_slot<const ISSET: bool>(
     value: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> DimensionCopy {
-    if ISSET && value.is_null() {
-        return DimensionCopy::Missing;
-    }
-    if let Zval::Ref(reference) = value {
-        return copy_ref::<ISSET>(reference, out);
-    }
-    out.write(crate::kernel::vec::clone_slot(value));
+    out.write(match value {
+        Zval::Str(text) => Zval::Str(text.clone()),
+        Zval::Null | Zval::Undef if ISSET => return DimensionCopy::Missing,
+        Zval::Ref(reference) => return copy_ref::<ISSET>(reference, out),
+        other => crate::kernel::vec::clone_slot(other),
+    });
     DimensionCopy::Hit
 }
 
@@ -405,26 +397,33 @@ fn copy_ref<const ISSET: bool>(
 }
 
 #[inline(always)]
-fn copy_dimension<const ISSET: bool>(
+fn copy_dimension<const ISSET: bool, const ALLOW_BOOL: bool>(
     array: &ZArray,
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> DimensionCopy {
-    match key {
-        Zval::Str(name) => array.query_string_offset(
-            name,
-            #[inline(always)]
-            |value| copy_slot::<ISSET>(value, out),
-        ),
-        Zval::Long(index) => array.query_int(
-            *index,
-            #[inline(always)]
-            |value| copy_slot::<ISSET>(value, out),
-        ),
-        Zval::Ref(_) => return DimensionCopy::ReferenceKey,
+    let index = match key {
+        Zval::Str(name) => {
+            return array
+                .query_string_offset(
+                    name,
+                    #[inline(always)]
+                    |value| copy_slot::<ISSET>(value, out),
+                )
+                .unwrap_or(DimensionCopy::Missing);
+        }
+        Zval::Long(index) => *index,
+        // Coalescing also accepts bools. Null still needs the VM diagnostic.
+        Zval::Bool(b) if ALLOW_BOOL => i64::from(*b),
         _ => return DimensionCopy::Unsupported,
-    }
-    .unwrap_or(DimensionCopy::Missing)
+    };
+    array
+        .query_int(
+            index,
+            #[inline(always)]
+            |value| copy_slot::<ISSET>(value, out),
+        )
+        .unwrap_or(DimensionCopy::Missing)
 }
 
 /// Read a dimension without observable side effects. List reads require an array.
@@ -436,9 +435,11 @@ pub(crate) extern "C" fn jit_fetch_dim_r(
     flags: usize,
 ) -> usize {
     if let Zval::Arr(array) = container {
-        return match copy_dimension::<false>(array, key, out) {
+        return match copy_dimension::<false, false>(array, key, out) {
             DimensionCopy::Hit => 1,
-            DimensionCopy::ReferenceKey => fetch_other_dimension(container, key, out, flags),
+            DimensionCopy::Unsupported if key.is_ref() => {
+                fetch_other_dimension(container, key, out, flags)
+            }
             DimensionCopy::Missing if flags & 1 != 0 => {
                 out.write(Zval::Null);
                 1
@@ -529,22 +530,11 @@ pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
     let Zval::Arr(array) = container else {
-        return read_referenced_array(container, |array| guarded_copy::<ISSET>(array, key, out));
+        return read_referenced_array(container, |array| {
+            copy_dimension::<ISSET, false>(array, key, out) as usize
+        });
     };
-    guarded_copy::<ISSET>(array, key, out)
-}
-
-#[inline(always)]
-fn guarded_copy<const ISSET: bool>(
-    array: &ZArray,
-    key: &Zval,
-    out: &mut std::mem::MaybeUninit<Zval>,
-) -> usize {
-    match copy_dimension::<ISSET>(array, key, out) {
-        DimensionCopy::Hit => 1,
-        DimensionCopy::Missing => 2,
-        DimensionCopy::ReferenceKey | DimensionCopy::Unsupported => 0,
-    }
+    copy_dimension::<ISSET, false>(array, key, out) as usize
 }
 
 /// Missing keys produce false and null-valued entries produce true.
@@ -818,12 +808,18 @@ unsafe fn assign_array_dim(
                     next != i64::MAX && array.try_set_int_releasable(next, produce, |_| false)
                 }
             }
-            Some(Zval::Long(i)) => array.try_set_int_releasable(*i, produce, can_replace_dimension),
-            Some(Zval::Str(s)) => match crate::array::numeric_key(s) {
-                Some(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
-                None => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
-            },
-            _ => return 0,
+            Some(key) => {
+                // Keep numeric strings on the same integer writer as longs.
+                let offset = match key {
+                    Zval::Long(i) => Ok(*i),
+                    Zval::Str(s) => crate::array::numeric_key(s).ok_or(s),
+                    _ => return 0,
+                };
+                match offset {
+                    Ok(i) => array.try_set_int_releasable(i, produce, can_replace_dimension),
+                    Err(s) => array.try_set_zstr_releasable(s, produce, can_replace_dimension),
+                }
+            }
         }
     } else {
         assign_shared_dim(owner, key, produce)
@@ -856,7 +852,14 @@ fn assign_shared_dim(
         Some(Zval::Str(s)) => Key::from_zstr(s),
         _ => return false,
     };
-    owner.try_set_shared_releasable(key, produce, |old| !append && can_replace_dimension(old))
+    // A separating copy retains the original bucket in the source table.
+    // Replacing its array copy cannot release the last child owner, even
+    // when that child was unique before the copy. Weak-only detachment
+    // moves the table and still needs the ordinary release check.
+    let copies_table = ArrayHandle::strong_count(owner) > 1;
+    owner.try_set_shared_releasable(key, produce, |old| {
+        !append && ((copies_table && matches!(old, Zval::Arr(_))) || can_replace_dimension(old))
+    })
 }
 
 pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
@@ -1108,6 +1111,91 @@ pub(crate) unsafe extern "C" fn jit_add_array_elem(
     // The literal owns its table. Use the same single-probe replacement
     // and deferred operand transfer as a dimension assignment.
     unsafe { assign_array_dim(owner, key_or_null, val_slot, move_val) }
+}
+
+#[test]
+fn dimension_copies_retain_promoted_owners_and_limit_boolean_offsets_to_coalesce() {
+    use std::mem::MaybeUninit;
+
+    let _request = crate::RequestGuard::begin();
+    let text = ZStr::from_slice(b"payload");
+    let child = ArrayHandle::new(ZArray::new());
+    let rows = ArrayHandle::new(ZArray::from_list(vec![
+        Zval::Str(text.clone()),
+        Zval::Arr(child.clone()),
+    ]));
+    let container = Zval::Arr(rows.clone());
+    let _read = rows.get_int(0).unwrap();
+    let mut out = MaybeUninit::new(Zval::Long(-1));
+    let key = Zval::Bool(true);
+    assert_eq!(jit_fetch_dim_r(&container, &key, &mut out, 1), 0);
+    assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 0);
+    // SAFETY: the misses preserve the sentinel. Each later hit initializes
+    // one owner, consumed before the next lookup.
+    unsafe {
+        assert!(matches!(out.assume_init_ref(), Zval::Long(-1)));
+        assert_eq!(jit_fetch_dim_r(&container, &Zval::str("0"), &mut out, 0), 1);
+        assert_eq!(text.rc_count(), 3);
+        assert!(matches!(out.assume_init(), Zval::Str(s) if ZStr::ptr_eq(&s, &text)));
+        assert_eq!(text.rc_count(), 2);
+        let mut out = MaybeUninit::uninit();
+        assert_eq!(
+            jit_guarded_dim::<true>(&container, &Zval::Long(1), &mut out),
+            1
+        );
+        assert!(matches!(out.assume_init(), Zval::Arr(a) if ArrayHandle::ptr_eq(&a, &child)));
+        let mut dst = Zval::Long(0);
+        assert_eq!(jit_coalesce_dim(&container, &key, &Zval::Null, &mut dst), 1);
+        assert!(matches!(dst, Zval::Arr(a) if ArrayHandle::ptr_eq(&a, &child)));
+    }
+    assert_eq!(ArrayHandle::strong_count(&child), 2);
+}
+
+#[test]
+fn separating_writes_keep_nested_owners_and_decline_weak_only_replacement() {
+    let _request = crate::RequestGuard::begin();
+    let child = Zval::arr(ZArray::from_list(vec![Zval::Long(1), Zval::Long(2)]));
+    let mut owner = ArrayHandle::new(ZArray::from_list(vec![child]));
+    let weak = ArrayHandle::downgrade(&owner);
+    let mut rhs = Zval::str("moved");
+    let key = Zval::str("0");
+    // SAFETY: both input slots are distinct from the writable owner.
+    unsafe {
+        assert_eq!(assign_array_dim(&mut owner, &key, &mut rhs, 1), 0);
+        assert!(matches!(&rhs, Zval::Str(_)));
+        let original = weak.upgrade().unwrap();
+        assert_eq!(assign_array_dim(&mut owner, &key, &mut rhs, 1), 1);
+        assert!(rhs.is_undef());
+        assert_eq!(
+            original.query_int(0, |v| matches!(v, Zval::Arr(a) if a.len() == 2)),
+            Some(true)
+        );
+        assert_eq!(
+            owner.query_int(0, |v| matches!(v, Zval::Str(s) if s.as_bytes() == b"moved")),
+            Some(true)
+        );
+        for (key, expected) in [
+            (Zval::str("01"), 4),
+            (Zval::str("0"), 5),
+            (Zval::Long(1), 6),
+        ] {
+            rhs = Zval::Long(expected);
+            assert_eq!(assign_array_dim(&mut owner, &key, &mut rhs, 0), 1);
+            assert!(matches!(rhs, Zval::Long(n) if n == expected));
+        }
+        assert_eq!(
+            owner.query_str(b"01", |v| matches!(v, Zval::Long(4))),
+            Some(true)
+        );
+        assert_eq!(
+            owner.query_int(0, |v| matches!(v, Zval::Long(5))),
+            Some(true)
+        );
+        assert_eq!(
+            owner.query_int(1, |v| matches!(v, Zval::Long(6))),
+            Some(true)
+        );
+    }
 }
 
 #[test]

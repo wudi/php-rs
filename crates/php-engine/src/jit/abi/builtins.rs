@@ -1356,7 +1356,7 @@ fn contains_delimiter(bytes: &[u8], delimiter: u8) -> bool {
             contains(u64::from_ne_bytes(*bytes.first_chunk().unwrap()))
                 | contains(u64::from_ne_bytes(*bytes.last_chunk().unwrap()))
         }
-        _ => memchr::memchr(delimiter, bytes).is_some(),
+        _ => find_byte(delimiter, bytes).is_some(),
     }
 }
 
@@ -1386,13 +1386,20 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     if bytes.len() > 128 || contains_delimiter(bytes, delimiter) {
         return 0;
     }
-    // An aliased destination already holds a string, so the same scalar
-    // guard covers both aliases and independent destinations.
+    // The fused fetch crosses opcode boundaries. No PHP frame or charged
+    // array is needed, but the skipped call can still hit a stack limit or
+    // sandbox check. Poll once before splitting the two ownership paths.
+    #[cfg(feature = "ext-parallel")]
+    if vm.parallel_interrupt.is_some() {
+        return 0;
+    }
+    if !super::can_fuse_opcodes(vm) || vm.sandbox.is_some() || !vm.jit_frame_context_available() {
+        return 0;
+    }
     // SAFETY: value and any non-null remainder are live emitter slots.
     if !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value })
         || (!remaining.is_null()
             && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*remaining }))
-        || !vm.can_inline_initializer()
     {
         return 0;
     }
@@ -1401,22 +1408,21 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     // it never looks up the thread-local empty array.
     let piece = if remaining.is_null() {
         unsplit_piece(s)
-    } else if std::ptr::eq(input, remaining) && !bytes.is_empty() {
-        // SAFETY: input has had its last read. Transfer its owner to the
-        // snapshot before publishing the distinct value destination.
-        let rest = Zval::Arr(ArrayHandle::empty_next_free_1());
-        let Zval::Str(piece) = std::mem::replace(unsafe { &mut *remaining }, rest) else {
-            unreachable!()
-        };
-        piece
     } else {
-        let piece = unsplit_piece(s);
-        // SAFETY: the non-null remainder passed the scalar guard above.
-        overwrite_scalar_slot(
-            unsafe { &mut *remaining },
-            Zval::Arr(ArrayHandle::empty_next_free_1()),
-        );
-        piece
+        let rest = Zval::Arr(ArrayHandle::empty_next_free_1());
+        if std::ptr::eq(input, remaining) && !bytes.is_empty() {
+            // SAFETY: input has had its last read. Transfer its owner to
+            // the snapshot before publishing the distinct value destination.
+            let Zval::Str(piece) = std::mem::replace(unsafe { &mut *remaining }, rest) else {
+                unreachable!()
+            };
+            piece
+        } else {
+            let piece = unsplit_piece(s);
+            // SAFETY: the non-null remainder passed the scalar guard above.
+            overwrite_scalar_slot(unsafe { &mut *remaining }, rest);
+            piece
+        }
     };
     // SAFETY: input is no longer borrowed and the outputs are distinct.
     unsafe {
@@ -1764,8 +1770,8 @@ mod tests {
     #[test]
     fn singleton_scan_covers_overlapping_words_and_binary_delimiters() {
         for delimiter in 0..=u8::MAX {
-            for len in 0..=17 {
-                let mut bytes = [delimiter.wrapping_add(1); 17];
+            for len in (0..=17).chain([31, 32, 63, 64, 127, 128]) {
+                let mut bytes = [delimiter.wrapping_add(1); 128];
                 assert!(!contains_delimiter(&bytes[..len], delimiter));
                 for i in 0..len {
                     bytes[i] = delimiter;
@@ -1774,6 +1780,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn singleton_split_replays_pending_events_before_transferring_input() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let text = ZStr::from_slice(&[b'x'; 128]);
+        let replay = |vm: &Vm<'_>| {
+            let mut input = Zval::Str(text.clone());
+            let mut value = Zval::Long(11);
+            let mut snapshot = Zval::Long(12);
+            let src = &raw mut input;
+            // SAFETY: only the remainder aliases the live input.
+            assert_eq!(
+                unsafe { jit_explode_singleton(vm, 0, src, src, &mut value, &mut snapshot) },
+                0
+            );
+            assert!(matches!(&input, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+            assert!(matches!(value, Zval::Long(11)));
+            assert!(matches!(snapshot, Zval::Long(12)));
+        };
+        for flag in [crate::safepoint::OVERFLOW, crate::safepoint::DTORS] {
+            vm.safepoint.set(flag);
+            replay(&vm);
+            vm.safepoint.set(0);
+        }
+        vm.delayed_oom = Some(crate::mem::DelayedOom {
+            tried: 1,
+            limit: 1,
+            file: ZStr::empty(),
+            line: 1,
+        });
+        replay(&vm);
+        vm.delayed_oom = None;
+        vm.sandbox = Some(Default::default());
+        replay(&vm);
+        vm.sandbox = None;
+        vm.stack_limit = usize::MAX;
+        replay(&vm);
+        vm.stack_limit = 0;
+        vm.timer.set_timeout(60);
+        replay(&vm);
+        vm.timer.set_timeout(0);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

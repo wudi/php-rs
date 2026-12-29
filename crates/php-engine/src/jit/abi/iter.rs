@@ -713,11 +713,16 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_inline(
         None => (0, 0),
     };
     let raw = unsafe { std::mem::transmute::<ArrayHandle, usize>(owned) };
-    let fe = unsafe { &mut *fe };
-    fe.arr_ptr = raw;
-    fe.pos = 0;
-    fe.packed_ptr = packed_ptr;
-    fe.packed_len = packed_len;
+    // The emitter supplies inactive cursor storage. Publish the complete
+    // snapshot without borrowing any uninitialized view fields.
+    unsafe {
+        fe.write(JitFeIter {
+            arr_ptr: raw,
+            pos: 0,
+            packed_ptr,
+            packed_len,
+        });
+    }
     0
 }
 
@@ -734,37 +739,40 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
     if fe.arr_ptr == 0 {
         return if fe.pos == 1 { 1 } else { 2 };
     }
-    let dst = unsafe { &mut *dst_val };
-    if !crate::vm::execute::can_release_slot(dst) {
+    if std::ptr::eq(dst_val, dst_key) {
         return 2;
     }
-    if !dst_key.is_null() && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*dst_key }) {
+    // SAFETY: the value and optional key are distinct live frame slots.
+    let (dst, key_dst) = unsafe { (&mut *dst_val, dst_key.as_mut()) };
+    if !crate::vm::execute::can_release_slot(dst)
+        || key_dst
+            .as_deref()
+            .is_some_and(|key| !crate::vm::execute::slot_is_safe_overwrite(key))
+    {
         return 2;
     }
     let borrowed = std::mem::ManuallyDrop::new(unsafe {
         std::mem::transmute::<usize, ArrayHandle>(fe.arr_ptr)
     });
-    let Some((next, key, value)) = borrowed.next_valid_entry(fe.pos, !dst_key.is_null()) else {
+    let Some((next, key, value)) = borrowed.next_valid_entry(fe.pos, key_dst.is_some()) else {
         return 1;
     };
     fe.pos = next;
-    *dst = if dst_is_tmp != 0 {
-        value
-    } else {
-        value.unref()
-    };
-    if !dst_key.is_null() {
-        unsafe { *dst_key = key };
-    }
+    commit_fetch(dst, key_dst, key, value, dst_is_tmp != 0);
     0
 }
 
 /// Explicit FE_FREE also releases the iterator TMP. On early native exits
 /// the common slot cleanup already owns this job.
 pub(crate) unsafe extern "C" fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *mut Zval) {
-    unsafe {
-        jit_fe_free_inline(fe);
-        write_iterator_slot(&mut *slot, Zval::Undef);
+    unsafe { jit_fe_free_inline(fe) };
+    let slot = unsafe { &mut *slot };
+    // Split snapshots reach this bridge with a string in the iterator TMP.
+    // Release just that owner without dispatching through general Zval drop.
+    if crate::vm::execute::slot_is_safe_overwrite(slot) {
+        overwrite_scalar_slot(slot, Zval::Undef);
+    } else {
+        replace_iterator_owner(slot, Zval::Undef);
     }
 }
 
@@ -1105,6 +1113,58 @@ mod tests {
         op.result = Operand::Unused;
         op.op2 = Operand::Tmp(0);
         assert!(FirstFetch::new(&op).is_none());
+    }
+
+    #[test]
+    fn inline_fetch_preserves_cursor_on_miss_and_commits_guarded_owners() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"old");
+        let inner = ZRef::new(Zval::Long(42));
+        let outer = ZRef::new(Zval::Ref(inner.clone()));
+        let mut source = Zval::arr(ZArray::from_list(vec![
+            Zval::Ref(outer.clone()),
+            Zval::Ref(outer),
+        ]));
+        let mut cursor = std::mem::MaybeUninit::<JitFeIter>::uninit();
+        let mut dst = Zval::Str(text.clone());
+        let mut key = Zval::new_arr();
+        // SAFETY: successful reset initializes all cursor fields. The
+        // aliased destination must fail before either slot is borrowed.
+        unsafe {
+            assert_eq!(
+                jit_fe_reset_r_inline(&mut source, 1, cursor.as_mut_ptr()),
+                0
+            );
+            let mut cursor = cursor.assume_init();
+            assert!(source.is_undef());
+            assert_eq!(cursor.packed_len, 2);
+            let ptr = &raw mut dst;
+            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, ptr, ptr, 0), 2);
+            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 2);
+            assert_eq!(cursor.pos, 0);
+            key = Zval::Str(text.clone());
+            assert_eq!(jit_fe_fetch_r_inline(&mut cursor, &mut dst, &mut key, 0), 0);
+            assert!(matches!(dst, Zval::Long(42)));
+            assert!(matches!(key, Zval::Long(0)));
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(
+                jit_fe_fetch_r_inline(&mut cursor, &mut dst, std::ptr::null_mut(), 1),
+                0
+            );
+            assert!(matches!(&dst, Zval::Ref(r) if ZRef::ptr_eq(r, &inner)));
+            assert_eq!(cursor.pos, 2);
+            jit_fe_finish_inline(&mut cursor, &mut key);
+            assert!(key.is_undef());
+            assert_eq!(
+                (
+                    cursor.arr_ptr,
+                    cursor.pos,
+                    cursor.packed_ptr,
+                    cursor.packed_len
+                ),
+                (0, 0, 0, 0)
+            );
+        }
     }
 
     #[test]

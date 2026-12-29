@@ -755,15 +755,16 @@ pub(crate) struct InitPropsPlan {
 
 #[inline(always)]
 fn initializer_accepts(arg: &Zval, expected: u8) -> bool {
-    let kind = match arg {
-        Zval::Null => 0,
-        Zval::Long(_) => 1,
-        Zval::Bool(_) => 2,
-        Zval::Double(_) => 3,
-        Zval::Str(_) => 4,
-        _ => return false,
-    };
-    expected == 0 || expected == kind
+    // The plan fixes the expected kind at this site. Test the argument
+    // tag directly, including the full range of string flags.
+    match expected {
+        0 => crate::vm::execute::slot_is_safe_overwrite(arg) && !arg.is_undef(),
+        1 => matches!(arg, Zval::Long(_)),
+        2 => matches!(arg, Zval::Bool(_)),
+        3 => matches!(arg, Zval::Double(_)),
+        4 => matches!(arg, Zval::Str(_)),
+        _ => false,
+    }
 }
 
 /// Keep the argument extent constant through validation and tail allocation.
@@ -800,8 +801,8 @@ fn ordered_object(
 ) -> Option<ZObj> {
     if !args
         .iter()
-        .enumerate()
-        .all(|(i, arg)| initializer_accepts(arg, plan.kinds[i]))
+        .zip(plan.kinds)
+        .all(|(arg, kind)| initializer_accepts(arg, kind))
     {
         return None;
     }
@@ -1193,6 +1194,54 @@ pub(crate) unsafe extern "C" fn jit_assign_static_prop(
     };
     *slot = val;
     1
+}
+
+#[test]
+fn initializer_kinds_reject_conversions_and_ignore_unused_plan_bytes() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.run_direct("class PairSlots { public $a; public $b; }"),
+        0
+    );
+    let ce = vm.find_class(b"PairSlots").unwrap();
+    vm.init_class_defaults(&ce);
+    for (value, kind) in [
+        (Zval::Null, 0),
+        (Zval::Long(0), 1),
+        (Zval::Bool(false), 2),
+        (Zval::Double(0.0), 3),
+        (Zval::str("0"), 4),
+        (Zval::Str(ZStr::interned_empty()), 4),
+    ] {
+        for expected in 0..=4 {
+            assert_eq!(
+                initializer_accepts(&value, expected),
+                expected == 0 || expected == kind
+            );
+        }
+        for offset in [0, 1] {
+            let mut plan = InitPropsPlan {
+                ce_ptr: std::rc::Rc::as_ptr(&ce) as usize,
+                arity: 2 - offset,
+                slots: [u8::MAX; 8],
+                kinds: [u8::MAX; 8],
+            };
+            plan.slots[..2].copy_from_slice(&[offset, 1]);
+            plan.kinds[..2].copy_from_slice(&[kind, kind]);
+            let args = [&value, &value];
+            let obj = initialized_object(&ce, &plan, &args[..plan.arity as usize], || ce.clone())
+                .unwrap();
+            assert_eq!(obj.props.borrow()[1].ty(), value.ty());
+        }
+    }
+    for value in [
+        Zval::Undef,
+        Zval::new_arr(),
+        Zval::Ref(crate::zval::ZRef::new(Zval::Null)),
+    ] {
+        assert!(!initializer_accepts(&value, 0));
+    }
 }
 
 #[test]
