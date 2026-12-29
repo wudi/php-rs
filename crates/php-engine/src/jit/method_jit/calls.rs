@@ -27,6 +27,72 @@ use crate::kernel::stack::{
     VM_STACK_SLOTS_OFFSET,
 };
 
+/// A late receiver need not materialize its caller just to populate the
+/// method cache. The secondary resolver checks visibility and the supplied
+/// by-value prefix before we even read the arguments. Do this after nested
+/// promotion, which needs a known signature for its committed outer call.
+pub(super) fn link_cold_methods(
+    oa: &super::OpArray,
+    scope: Option<super::ClassId>,
+    targets: &[bool],
+    cold_sites: &[u32],
+    calls: &mut super::HashMap<usize, VirtualUserCall>,
+) {
+    for &ip in cold_sites {
+        let ip = ip as usize;
+        let op = &oa.ops[ip];
+        let site = op.ext & !super::METHOD_NAME_LOWERCASE;
+        if op.code != super::Opcode::InitMethodCall
+            || site == 0
+            || op.jmp < 2
+            || calls.contains_key(&ip)
+            || !oa.method_cache.entries_at(site).is_empty()
+        {
+            continue;
+        }
+        let receiver = match op.op1 {
+            Operand::Cv(i) => UserCallReceiver::Cv(i),
+            Operand::Tmp(i) => UserCallReceiver::Tmp(i),
+            _ => continue,
+        };
+        let Some(end) = crate::opcode::adjacent_call_end(&oa.ops, ip) else {
+            continue;
+        };
+        if targets[ip + 1..=end].contains(&true) || end != ip + op.jmp as usize {
+            continue;
+        }
+        let Some(name) = super::dispatch::method_name(oa, op) else {
+            continue;
+        };
+        let args = oa.ops[ip + 1..end]
+            .iter()
+            .map(|send| VirtualArg::Op(send.op1))
+            .collect();
+        calls.insert(
+            ip,
+            VirtualUserCall {
+                init_ip: ip,
+                do_ip: end,
+                receiver,
+                relative_scope: None,
+                arms: Vec::new(),
+                array_predicate: None,
+                property_query: None,
+                builtin_leaf: None,
+                megamorphic_method: Some(super::MethodMiss {
+                    name,
+                    scope,
+                    cold_cache: Some((&oa.method_cache, site)),
+                }),
+                args,
+                produced_tmps: Vec::new(),
+                inter_ops: Vec::new(),
+                nested_user_call: None,
+            },
+        );
+    }
+}
+
 /// Reuse only the last producer's proof. Earlier temporaries may already
 /// have been consumed, for example by an array argument or nested builtin.
 fn plain_send_result(ops: &[VirtualInterOp]) -> Option<u32> {
@@ -482,10 +548,11 @@ pub(super) fn emit_virtual_user_call(
         ucall.receiver,
         UserCallReceiver::DynamicClosureCv(_) | UserCallReceiver::DynamicClosureTmp(_)
     );
+    // All cached arms can share the compact layout when every declaration
+    // accepts the sends in its parameter slots. A secondary lookup checks
+    // its own arity before any argument expression executes.
     let may_have_extra = !ucall.args.is_empty()
         && (is_dynamic_closure
-            || (ucall.megamorphic_method.is_some()
-                && (ucall.arms.len() != 1 || matches!(ucall.receiver, UserCallReceiver::This)))
             || ucall
                 .arms
                 .iter()
@@ -659,7 +726,7 @@ pub(super) fn emit_virtual_user_call(
                 a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             }
             if !may_have_extra {
-                // Keep the single cached arm's compact argument layout. A
+                // Keep the cached arms' compact argument layout. A
                 // different target with fewer parameters needs the VM's
                 // extra-argument storage before any sends are consumed.
                 if !ucall.args.is_empty() {
@@ -1546,4 +1613,34 @@ fn send_guards_reuse_only_live_proofs() {
         dst: 3,
     };
     assert_eq!(size(&[tmp], &[length, list]), size(&[tmp], &[]));
+}
+
+#[test]
+fn late_positional_receivers_validate_each_signature() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let before = crate::jit::TEST_METHOD_RESOLUTIONS.get();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        class A { function run($a, $b) { return $a + $b; } }
+        class B { function run($a, $b, $c = 2) { return $a - $b - $c; } }
+        class C { function run($a) { return func_num_args() + $a; } }
+        class D { function run(&$a, $b) { $a += $b; return $a; } }
+        function maybe($obj, $n) {
+            if (!$obj) return 0;
+            $result = $obj->run($n, 3);
+            return $result * 10 + $n;
+        }
+        for ($i=0; $i<120; ++$i) maybe(null, $i);
+        $a = new A; $b = new B;
+        for ($i=0; $i<120; ++$i) $r = maybe($i % 2 ? $a : $b, 6);
+        echo $r, ',', maybe($b, 6), ',', maybe(new C, 6), ',', maybe(new D, 6);
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"96,16,86,99");
+    assert!(crate::jit::TEST_METHOD_RESOLUTIONS.get() > before);
 }

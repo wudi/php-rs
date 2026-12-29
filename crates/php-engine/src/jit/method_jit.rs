@@ -35,6 +35,7 @@ mod fcall;
 mod foreach;
 mod frame;
 mod framed;
+mod frameless;
 mod guarded_read;
 mod identity;
 mod iteration;
@@ -758,6 +759,17 @@ fn emit_method_code(
         }
     }
 
+    // Framed callers can enter the VM without materializing. Let their
+    // first call probe the specialized function and loop tiers as usual.
+    if mode.is_frameless() {
+        calls::link_cold_methods(
+            oa,
+            scope_id,
+            &jump_targets,
+            &cold_sites,
+            &mut virtual_user_calls,
+        );
+    }
     let mut pinned_consts: Vec<Zval> = Vec::new();
     let mut a = Assembler::new();
 
@@ -861,6 +873,12 @@ fn emit_method_code(
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
 
+        if matches!(
+            ops[ip].code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        ) {
+            frameless::emit_probe(&mut a, &calls, ip, &mut pinned_tables);
+        }
         if let Some(next) = calls.emit(
             &mut a,
             ip,

@@ -73,6 +73,28 @@ pub(super) fn resolved_query(
     }
 }
 
+/// The registered string handlers take a contiguous slice. Stage only
+/// scalar inputs here so a rejected query cannot release an object or
+/// change GC roots before the ordinary SENDs run.
+#[inline(never)]
+pub(crate) fn borrowed_string_query<'a>(
+    func: &FuncRef,
+    inputs: impl ExactSizeIterator<Item = &'a Zval>,
+) -> Option<Zval> {
+    debug_assert_ne!(func.flags & acc::FAST_STRING_QUERY, 0);
+    let mut values = [const { Zval::Undef }; 4];
+    let args = values.get_mut(..inputs.len())?;
+    for (slot, value) in args.iter_mut().zip(inputs) {
+        *slot = match value {
+            Zval::Str(s) => Zval::Str(s.clone()),
+            Zval::Long(n) => Zval::Long(*n),
+            Zval::Null => Zval::Null,
+            _ => return None,
+        };
+    }
+    crate::builtins::string::fast_string_query(func.name.as_bytes(), args)
+}
+
 /// Pure queries return scalars and never consume a borrowed argument.
 #[inline(always)]
 fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {

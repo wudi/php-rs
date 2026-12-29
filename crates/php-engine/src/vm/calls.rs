@@ -3236,7 +3236,6 @@ impl Vm<'_> {
         let count = PositionalBuiltin::reservation(&func);
         if sends.len() > count
             || func.scope.is_some()
-            || func.flags & acc::FAST_STRING_QUERY != 0
             || self.bailout
             || self.exiting
             || self.abandoning
@@ -3255,6 +3254,19 @@ impl Vm<'_> {
             Operand::Const(i) => &literals[i as usize],
             _ => unreachable!(),
         };
+        if func.flags & acc::FAST_STRING_QUERY != 0 {
+            if !by_value {
+                return false;
+            }
+            let Some(result) =
+                super::calls_fast::borrowed_string_query(&func, sends.iter().map(read))
+            else {
+                return false;
+            };
+            self.frames[fi].ip = end as u32 + 1;
+            self.finish_prepared_builtin(fi, op, result);
+            return true;
+        }
         let handler = func.builtin_handler().unwrap();
         if by_value
             && let [first, second] = sends
@@ -5918,7 +5930,7 @@ impl Vm<'_> {
     }
 
     /// The caller has ruled out magic dispatch and unbuffered receivers.
-    fn capture_transform(&self, func: &FuncRef) -> Option<crate::func::FastBuiltin> {
+    pub(crate) fn capture_transform(&self, func: &FuncRef) -> Option<crate::func::FastBuiltin> {
         self.checked_string_transform(func, crate::zval::Ty::Array)
     }
 
