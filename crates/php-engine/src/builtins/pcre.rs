@@ -86,11 +86,18 @@ impl Pce {
 
     #[inline]
     fn match_options(&self, subject: &[u8]) -> u32 {
-        if self.utf() && !subject.is_ascii() {
-            0
-        } else {
-            PCRE2_NO_UTF_CHECK
+        if !self.utf() {
+            return PCRE2_NO_UTF_CHECK;
         }
+        // The same overlapping words select the match set. Together they
+        // cover the whole subject at these lengths, including both ends.
+        let ascii = if (8..=16).contains(&subject.len()) {
+            let [first, last] = subject_ends(subject);
+            (first | last) & 0x8080_8080_8080_8080 == 0
+        } else {
+            subject.is_ascii()
+        };
+        if ascii { PCRE2_NO_UTF_CHECK } else { 0 }
     }
 
     /// `ensure_subpats_table`: group number -> name.
@@ -386,11 +393,15 @@ impl ShortCaptures {
         })
     }
 
+    // Bias before widening so the packed sentinel wraps to zero,
+    // then unbias at native width to recover PCRE2_UNSET.
+    #[inline]
+    fn unpack(v: u8) -> usize {
+        usize::from(v.wrapping_add(1)).wrapping_sub(1)
+    }
+
     fn expand(self) -> [usize; SHORT_OFFSETS] {
-        // Bias before widening so the packed sentinel wraps to zero,
-        // then unbias at native width to recover PCRE2_UNSET.
-        self.offsets
-            .map(|v| usize::from(v.wrapping_add(1)).wrapping_sub(1))
+        self.offsets.map(Self::unpack)
     }
 }
 
@@ -1733,11 +1744,11 @@ pub(crate) fn fast_preg_match_matches(
                     let row = whole_match(subject, usize::from(a), usize::from(b), flags);
                     return Some((Zval::Long(1), row));
                 }
+                let pairs = hit.offsets[..usize::from(hit.len)].as_chunks::<2>().0;
                 if flags == 0 && pce.name_count == 0 {
                     // Read only the live byte pairs into the packed buckets.
                     // Interior holes use the empty string, trailing holes
                     // have already been omitted by the native search.
-                    let pairs = hit.offsets[..usize::from(hit.len)].as_chunks::<2>().0;
                     let row = ZArray::from_exact_values(pairs.iter().map(|&[a, b]| {
                         if a == u8::MAX {
                             Zval::Str(ZStr::interned_empty())
@@ -1747,11 +1758,13 @@ pub(crate) fn fast_preg_match_matches(
                     }));
                     return Some((Zval::Long(1), row));
                 }
-                let ov = &hit.expand()[..usize::from(hit.len)];
-                return Some((
-                    Zval::Long(1),
-                    subpat_array(vm, subject, ov, pce, None, flags),
-                ));
+                // Named and offset captures can also consume packed pairs
+                // directly, without expanding a fixed-size native ovector.
+                let offsets = pairs
+                    .iter()
+                    .map(|&[a, b]| (ShortCaptures::unpack(a), ShortCaptures::unpack(b)));
+                let row = capture_groups(vm, subject, offsets, pce, None, flags);
+                return Some((Zval::Long(1), row));
             }
             _ => {}
         }
@@ -1967,7 +1980,9 @@ fn match_value(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
 fn add_named(ht: &mut ZArray, name: &ZStr, val: Zval, unmatched: bool) {
     // PCRE2 group names cannot start with a decimal digit.
     let k = Key::Str(name.clone());
-    if !unmatched || !ht.contains_key(&k) {
+    if unmatched {
+        ht.lookup_or_insert(k, val);
+    } else {
         ht.set(k, val);
     }
 }
@@ -2042,42 +2057,28 @@ fn subpat_array(
                 .map(|&[a, b]| match_value(s, a, b, false)),
         );
     }
-    let names = (pce.name_count > 0).then(|| pce.subpats_table());
-    capture_groups(
-        vm,
-        s,
-        ov,
-        names,
-        pce.capture_count as usize + 1,
-        mark,
-        flags,
-    )
+    let pairs = ov.as_chunks::<2>().0.iter().map(|&[a, b]| (a, b));
+    capture_groups(vm, s, pairs, pce, mark, flags)
 }
 
 fn capture_groups(
     vm: &Vm,
     s: &[u8],
-    ov: &[usize],
-    names: Option<&CaptureNames>,
-    num_subpats: usize,
+    mut pairs: impl ExactSizeIterator<Item = (usize, usize)>,
+    pce: &Pce,
     mark: Option<&[u8]>,
     flags: i64,
 ) -> ZArray {
-    let count = ov.len() / 2;
+    let names = (pce.name_count > 0).then(|| pce.subpats_table());
+    let count = pairs.len();
     let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
     let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
     let len = if unmatched_as_null {
-        num_subpats
+        pce.capture_count as usize + 1
     } else {
         count
     };
-    let offsets = |i: usize| {
-        if i < count {
-            (ov[2 * i], ov[2 * i + 1])
-        } else {
-            (PCRE2_UNSET, PCRE2_UNSET)
-        }
-    };
+    let offsets = (0..len).map(|_| pairs.next().unwrap_or((PCRE2_UNSET, PCRE2_UNSET)));
     let value = |(a, b)| {
         if offset_capture {
             offset_pair(vm, s, a, b, unmatched_as_null)
@@ -2091,18 +2092,19 @@ fn capture_groups(
     // storage. Count only published names, including unmatched nulls.
     let named = names.map_or(0, |names| names.published(len));
     if named == 0 && mark.is_none() {
-        return ZArray::from_exact_values((0..len).map(offsets).map(value));
+        return ZArray::from_exact_values(offsets.map(value));
     }
     // Named entries precede their numeric aliases. Duplicate names keep
     // the participating capture if a later alternative did not match.
     let mut ht = ZArray::from_unique_str_keys(len + named + usize::from(mark.is_some()), []);
-    for i in 0..len {
-        let pair = offsets(i);
+    for (i, pair) in offsets.enumerate() {
         let v = value(pair);
         if let Some(n) = names.and_then(|n| n.groups[i].as_ref()) {
             add_named(&mut ht, n, v.clone(), pair.0 == PCRE2_UNSET);
         }
-        ht.push(v);
+        // Group numbers are consecutive and cannot collide with a name.
+        // Probe the mixed table once, including for capture zero.
+        ht.lookup_or_insert(Key::Int(i as i64), v);
     }
     if let Some(m) = mark {
         ht.set(Key::Str(ZStr::from("MARK")), Zval::Str(ZStr::from_slice(m)));
@@ -3517,6 +3519,62 @@ mod tests {
             assert!(matches!(
                 fast_preg_match_2(&vm, &regex, b"x"),
                 Some(Zval::Long(0))
+            ));
+        }
+    }
+
+    #[test]
+    fn mixed_capture_hits_keep_duplicate_names_and_numeric_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~(?J)^(?:(?<part>a)|(?<part>b))?(c)?$~");
+        get_compiled(&mut vm, &regex).unwrap();
+        for _ in 0..2 {
+            for text in ["a", "b"] {
+                let (_, row) = fast_preg_match_matches(
+                    &vm,
+                    &regex,
+                    text.as_bytes(),
+                    PREG_UNMATCHED_AS_NULL,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(row.len(), 5);
+                assert_eq!(row.find_str_pos(b"part"), Some(1));
+                assert_eq!(
+                    row.get_str(b"part").unwrap().as_zstr().unwrap().as_bytes(),
+                    text.as_bytes()
+                );
+                assert!(row.get_int(3).unwrap().is_null());
+                assert_eq!(row.next_index(), 4);
+            }
+            let (_, row) = fast_preg_match_matches(&vm, &regex, b"", 0, 0).unwrap();
+            assert_eq!(row.len(), 1);
+            assert!(row.get_int(0).unwrap().as_zstr().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn utf_predicate_checks_every_byte_of_overlapping_words() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let regex = ZStr::from("~^.+$~u");
+        get_compiled(&mut vm, &regex).unwrap();
+        for len in 7..=17 {
+            let mut bytes = vec![b'a'; len];
+            assert!(matches!(
+                fast_preg_match_2(&vm, &regex, &bytes),
+                Some(Zval::Long(1))
+            ));
+            for i in 0..len {
+                bytes[i] = 0xff;
+                assert!(fast_preg_match_2(&vm, &regex, &bytes).is_none());
+                bytes[i] = b'a';
+            }
+            bytes[..2].copy_from_slice("é".as_bytes());
+            assert!(matches!(
+                fast_preg_match_2(&vm, &regex, &bytes),
+                Some(Zval::Long(1))
             ));
         }
     }

@@ -4393,22 +4393,36 @@ impl DeclaredCastKeys {
 
     #[inline]
     fn to_array(&self, props: &[Zval]) -> ZArray {
-        // The separated slot copy handles scalars, strings and arrays inline.
-        // Its out-of-line owner path unwraps only sole property references.
-        let entry = |(key, value): (&ZStr, &Zval)| {
-            (!value.is_undef()).then(|| (key.clone(), Vm::separate_clone_prop(value)))
-        };
         match self {
             Self::Dense(keys) => {
                 let values = &props[..keys.len()];
-                ZArray::from_unique_str_keys(keys.len(), keys.iter().zip(values).filter_map(entry))
+                let entries = keys.iter().zip(values).filter_map(|(key, value)| {
+                    // Only references need separation. Keep ordinary owners,
+                    // including object handles, on the inline slot-copy path.
+                    let copied = match value {
+                        Zval::Undef => return None,
+                        Zval::Ref(_) => Vm::separate_clone_prop(value),
+                        _ => value.clone(),
+                    };
+                    Some((key.clone(), copied))
+                });
+                ZArray::from_unique_str_keys(keys.len(), entries)
             }
-            Self::Indexed(keys) => ZArray::from_unique_str_keys(
-                keys.len(),
-                keys.iter()
-                    .filter_map(|(slot, key)| entry((key, &props[*slot as usize]))),
-            ),
+            Self::Indexed(keys) => Self::indexed_array(keys, props),
         }
+    }
+
+    // Keep the second table builder and its per-slot bounds checks out of
+    // the contiguous copy loop.
+    #[inline(never)]
+    fn indexed_array(keys: &[(u32, ZStr)], props: &[Zval]) -> ZArray {
+        ZArray::from_unique_str_keys(
+            keys.len(),
+            keys.iter().filter_map(|(slot, key)| {
+                let value = &props[*slot as usize];
+                (!value.is_undef()).then(|| (key.clone(), Vm::separate_clone_prop(value)))
+            }),
+        )
     }
 }
 
@@ -4524,6 +4538,36 @@ mod tests {
         assert_eq!(keys[1].as_bytes(), b"\0*\0count");
         assert_eq!(keys[2].as_bytes(), b"visible");
         assert_eq!(keys[4].as_bytes(), b"\0Record\0key");
+    }
+
+    #[test]
+    fn dense_cast_copies_live_owners_and_separates_only_sole_references() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class Container {
+                public $obj, $list = [1], $text = "ab", $only = 2, $alias = 3;
+                public int $pending;
+            }
+            $o = new Container;
+            $o->obj = (object) ['n' => 4];
+            $ref =& $o->alias;
+            $temp =& $o->only;
+            unset($temp);
+            $cast = (array) $o;
+            $cast['obj']->n++;
+            $cast['list'][] = 6;
+            $cast['text'][0] = 'z';
+            $cast['only']++;
+            $cast['alias']++;
+            echo count($cast), '/', $o->obj->n, '/', count($o->list), '/',
+                $o->text, '/', $o->only, '/', $ref;
+            "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(vm.take_output(), b"5/5/1/ab/2/4");
     }
 
     #[test]

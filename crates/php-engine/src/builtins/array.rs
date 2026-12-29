@@ -1068,6 +1068,16 @@ fn map_one(vm: &mut Vm, callback: &FixedCallback<'_, 1>, mut a: ArrayHandle, val
     Zval::arr(ZArray::from_exact_values(std::iter::once(result)))
 }
 
+fn unary_mapper<'a>(
+    vm: &'a Vm,
+    builtin: crate::func::FastBuiltin,
+) -> impl Fn(&Zval) -> Option<Zval> + 'a {
+    #[cfg(not(target_os = "wasi"))]
+    return vm.unary_scalar_prefix(builtin);
+    #[cfg(target_os = "wasi")]
+    move |value| vm.eval_unary_scalar(builtin, value)
+}
+
 fn map_keyed(
     vm: &mut Vm,
     a: &ZArray,
@@ -1093,8 +1103,9 @@ fn map_keyed(
         && let Some(call) = callback.resolved_call()
         && let Some(builtin) = vm.unary_callback_builtin(call)
     {
+        let evaluate = unary_mapper(vm, builtin);
         let _ = a.try_for_each_entry(|key, value| -> Result<(), ()> {
-            let result = vm.eval_unary_scalar(builtin, value).ok_or(())?;
+            let result = evaluate(value).ok_or(())?;
             out.set(key.clone(), result);
             start += 1;
             Ok(())
@@ -1135,8 +1146,9 @@ fn map_packed(vm: &mut Vm, a: &ZArray, callback: &FixedCallback<'_, 1>, n: usize
         if let Some(builtin) = vm.unary_callback_builtin(call) {
             // No PHP callbacks under the table borrow. A coercion or
             // interrupt resumes at the first element still unprocessed.
+            let evaluate = unary_mapper(vm, builtin);
             let _ = a.try_for_each_entry(|_, value| -> Result<(), ()> {
-                let result = vm.eval_unary_scalar(builtin, value).ok_or(())?;
+                let result = evaluate(value).ok_or(())?;
                 append_map_result(&mut out, result);
                 Ok(())
             });
@@ -1681,8 +1693,9 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
                 && a.len() == a.used()
                 && let Some(builtin) = vm.unary_callback_builtin(call)
             {
+                let evaluate = vm.unary_scalar_prefix(builtin);
                 let Some(processed) = a.filter_prefix(&mut out, |value| {
-                    let result = vm.eval_unary_scalar(builtin, value)?;
+                    let result = evaluate(value)?;
                     filter_truth(&result)
                 }) else {
                     return Zval::arr(out);

@@ -745,15 +745,19 @@ pub(crate) fn substr_value(st: &ZStr, start: i64, length: Option<i64>) -> Zval {
     } else {
         start
     };
-    let end = match length {
-        None => len,
-        Some(l) if l < 0 => (len + l).max(start),
-        Some(l) => start.saturating_add(l).min(len),
+    // Clamp against the remaining bytes before converting to usize. Even
+    // the largest positive length needs no saturating end calculation.
+    let available = len - start;
+    let take = match length {
+        Some(n) if n >= 0 => n.min(available),
+        Some(n) => (available + n).max(0),
+        None => available,
     };
-    if start == 0 && end == len {
+    if take == len {
         Zval::Str(st.clone())
     } else {
-        Zval::Str(ZStr::from_slice_fast(&st[start as usize..end as usize]))
+        let tail = &st.as_bytes()[start as usize..];
+        Zval::Str(ZStr::from_slice_fast(&tail[..take as usize]))
     }
 }
 
@@ -1131,6 +1135,15 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     if let ([from], [to]) = (search.as_bytes(), replace.as_bytes()) {
         return Some(translate_single_byte(subject, *from, *to));
     }
+    // A multi-byte needle of the same length has exactly one possible
+    // position. The bounded replacement itself fits without preflight.
+    if search.len() > 1 && search.len() == subject.len() {
+        return Some(Zval::Str(if search == subject {
+            ZStr::from_slice_fast(replace)
+        } else {
+            subject.clone()
+        }));
+    }
     // Only a possible match needs expansion arithmetic or a substring finder.
     let Some(candidate) = replacement_candidate(subject, search) else {
         return Some(Zval::Str(subject.clone()));
@@ -1139,7 +1152,8 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     let growth = replace.len().saturating_sub(search.len());
     let remaining = subject.len() - candidate;
     // Both factors are bounded by LIMIT. Most short replacements need no division.
-    if remaining * growth > LIMIT - subject.len()
+    if growth != 0
+        && remaining as u64 * growth as u64 > (LIMIT - subject.len()) as u64
         && remaining / search.len() > (LIMIT - subject.len()) / growth
     {
         let hits = match search.as_bytes() {
@@ -1211,7 +1225,7 @@ fn replace_bounded(
         }
         // For short literals, filter the remaining candidates by their
         // last byte. A common first byte need not build a substring finder.
-        if search.len() <= 8 {
+        if search.len() <= 16 {
             let last = search.len() - 1;
             return memchr::memchr_iter(search[last], &bytes[pos + search.len()..])
                 .map(|i| pos + 1 + i)
@@ -1224,28 +1238,25 @@ fn replace_bounded(
     let mut find = |bytes: &[u8]| confirm(bytes, replacement_candidate(bytes, search)?);
     let mut rest = &subject[first + search.len()..];
     *count += 1;
+    if search.len() == replace.len() {
+        // The final width is known on the first hit. Copy once even for a
+        // single substitution and search only the unmodified source.
+        let mut out = ZStr::from_slice(subject);
+        let bytes = out.unique_bytes_mut();
+        bytes[first..first + replace.len()].copy_from_slice(replace);
+        let mut end = first + search.len();
+        while let Some(next) = find(&subject[end..]) {
+            let pos = end + next;
+            end = pos + search.len();
+            bytes[pos..end].copy_from_slice(replace);
+            *count += 1;
+        }
+        return Some(out);
+    }
     let Some(second) = find(rest) else {
         let len = first + replace.len() + rest.len();
         return Some(join_pair(&subject[..first], replace, rest, len));
     };
-    if search.len() == replace.len() {
-        // Subsequent searches still read the original, even when the
-        // replacement itself contains the start of the search string.
-        let mut out = ZStr::from_slice(subject);
-        let bytes = out.unique_bytes_mut();
-        bytes[first..first + replace.len()].copy_from_slice(replace);
-        let mut pos = first + search.len() + second;
-        loop {
-            let end = pos + search.len();
-            bytes[pos..end].copy_from_slice(replace);
-            *count += 1;
-            let Some(next) = find(&subject[end..]) else {
-                break;
-            };
-            pos = end + next;
-        }
-        return Some(out);
-    }
     // Both matches are known. Reserve their growth even when no exact
     // preflight was needed, avoiding a reallocation at the original length.
     let capacity = capacity.max(subject.len() + 2 * replace.len().saturating_sub(search.len()));
@@ -6093,6 +6104,56 @@ mod hot_string_tests {
         let mut hits = 2;
         let out = replace_bounded(b"\0a\0", b"\0", b"x", 0, 3, &mut hits).unwrap();
         assert_eq!((out.as_bytes(), hits), (b"xax".as_slice(), 4));
+    }
+
+    #[test]
+    fn substr_clamps_relative_to_the_remaining_binary_input() {
+        let _request = crate::RequestGuard::begin();
+        let input = ZStr::from_slice(b"a\0\xffcd");
+        for (start, length, expected) in [
+            (0, Some(i64::MAX), &input[..]),
+            (i64::MIN, None, &input[..]),
+            (1, Some(i64::MAX), &input[1..]),
+            (2, Some(1), &input[2..3]),
+            (1, Some(-2), &input[1..3]),
+            (-3, Some(-1), &input[2..4]),
+            (4, Some(i64::MIN), &[]),
+            (5, Some(0), &[]),
+            (i64::MAX, None, &[]),
+        ] {
+            let result = substr_value(&input, start, length);
+            let text = result.as_zstr().unwrap();
+            assert_eq!(text.as_bytes(), expected);
+            assert_eq!(ZStr::ptr_eq(text, &input), expected.len() == input.len());
+            assert_eq!(text.is_interned(), expected.len() < 2);
+        }
+    }
+
+    #[test]
+    fn multi_byte_replacements_handle_false_prefixes_and_whole_strings() {
+        let _request = crate::RequestGuard::begin();
+        for (needle, replacement, text) in [
+            ("abcdefghij", "0123456789", "abc-abcdefghij-abc"),
+            ("abcdefghij", "x", "aabcdabcdefghijabcdefghij"),
+            ("abcdefghij", "x", "abcdefghik"),
+            ("abcdefghij", "x", "abcdefghij"),
+            ("aa", "ab", "aaaaa"),
+            ("a\0", "xb", "aa\0a\0"),
+        ] {
+            let input = ZStr::from(text);
+            let result =
+                fast_str_replace(&ZStr::from(needle), &ZStr::from(replacement), &input).unwrap();
+            let output = result.as_zstr().unwrap();
+            assert_eq!(
+                output.as_bytes(),
+                text.replace(needle, replacement).as_bytes()
+            );
+            assert_eq!(ZStr::ptr_eq(output, &input), !text.contains(needle));
+            assert_eq!(
+                output.is_interned(),
+                text == needle && replacement.len() == 1
+            );
+        }
     }
 
     #[test]

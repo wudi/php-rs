@@ -477,6 +477,31 @@ thread_local! {
 }
 
 impl Vm<'_> {
+    /// A resolved unary builtin cannot change frames, arm a timer or run
+    /// PHP during the borrowed traversal. Check frame eligibility once, but
+    /// poll for interrupts and recheck allocation headroom for every value.
+    pub(crate) fn unary_scalar_prefix(
+        &self,
+        builtin: FastBuiltin,
+    ) -> impl Fn(&Zval) -> Option<Zval> + '_ {
+        let ready = self.can_omit_direct_call();
+        move |value| {
+            if !ready
+                || !self.direct_call_events_clear()
+                || value.is_undef()
+                || !slot_is_safe_overwrite(value)
+            {
+                return None;
+            }
+            let len = value.as_zstr().map_or(0, ZStr::len);
+            let bound = super::unary_scalar_bound(builtin, len)?;
+            if !crate::mem::has_string_result_headroom(bound) {
+                return None;
+            }
+            self.eval_fast_fused_builtin(builtin, &[value])
+        }
+    }
+
     fn filter_body<'a>(
         &self,
         func: &'a FuncRef,
@@ -734,7 +759,9 @@ impl Vm<'_> {
             return 0;
         }
         let Some(processed) = input.filter_prefix(out, |value| {
-            if !self.direct_call_events_clear() || crate::mem::overflow_pending() {
+            // The VM's safepoint word mirrors heap overflow, including
+            // allocations made while copying the preceding bucket.
+            if !self.direct_call_events_clear() {
                 return None;
             }
             let keep = test(value)?;
@@ -772,6 +799,46 @@ mod tests {
         assert_eq!(status, 0, "{output}");
         assert_eq!(output, expected);
         assert_eq!(FAST_VALUES.get(), fast_values);
+    }
+
+    #[test]
+    fn prefix_stops_at_heap_overflow_and_resumes_after_consumption() {
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let input = ZArray::from_list(vec![Zval::Long(1), Zval::Long(2)]);
+        let mut out = ZArray::new();
+        let unary = vm.unary_scalar_prefix(FastBuiltin::Strlen);
+        let text = Zval::str("abc");
+        assert!(matches!(unary(&text), Some(Zval::Long(3))));
+        let pos = vm.run_filter_prefix(&input, &mut out, |_| {
+            assert!(crate::mem::demand_add(usize::MAX));
+            Some(true)
+        });
+        assert_eq!((pos, out.len()), (1, 1));
+        assert!(crate::mem::overflow_pending());
+        assert_ne!(vm.safepoint.get() & crate::safepoint::OVERFLOW, 0);
+        assert!(unary(&text).is_none());
+        assert_eq!(crate::mem::take_overflow(), Some(usize::MAX));
+        assert_eq!(vm.safepoint.get() & crate::safepoint::OVERFLOW, 0);
+        assert!(matches!(unary(&text), Some(Zval::Long(3))));
+        assert!(unary(&Zval::Long(3)).is_none());
+        let mut out = ZArray::new();
+        assert_eq!(vm.run_filter_prefix(&input, &mut out, |_| Some(true)), 2);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn unary_callbacks_resume_at_coercions_and_preserve_keys() {
+        check_filter(
+            r#"<?php
+            $a = ['x'=>'', 'y'=>'abc', 'z'=>12, 'w'=>'d'];
+            echo implode(',', array_map('strlen', $a)), '/';
+            echo implode('', array_keys(array_filter($a, 'strlen'))), '/';
+            echo implode(',', array_map('strlen', array_values($a)));
+            "#,
+            "0,3,2,1/yzw/0,3,2,1",
+            0,
+        );
     }
 
     #[test]
