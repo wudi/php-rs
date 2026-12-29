@@ -772,7 +772,7 @@ pub(crate) fn compile_loop(
             return None;
         }
         let sample_ce = crate::class::class_by_id(expected_ce_id);
-        let scope_id = frame.scope.as_ref().map(|s| s.id);
+        let scope_id = frame.scope;
         for &p_ip in &prop_reads {
             if ops[p_ip].op1 == Operand::Cv(obj_val_cv) {
                 let pop = &ops[p_ip];
@@ -3010,7 +3010,7 @@ fn analyze_inlined_method_call(
     if site == 0 {
         return None;
     }
-    let scope_id = frame.scope.as_ref().map(|s| s.id);
+    let scope_id = frame.scope;
     let method_idx = oa.method_cache.get_scoped(site, obj.ce().id, scope_id)?;
     let (_, func) = obj.ce().methods.get_index(method_idx)?;
     let func = func.clone();

@@ -399,14 +399,13 @@ fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // "called_scope" of this function is the class the caller was called on:
     // when it derives from the target's calling scope, late static binding
     // keeps using it (basic_functions.c:1561)
-    if let Some(cs) = vm.frames[fi].called_scope.clone()
-        && call
-            .func
-            .scope
-            .map(|s| cs.instance_of(&crate::class::class_by_id(s)))
-            .unwrap_or(false)
+    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope, call.func.scope)
+        && crate::class::query_class_by_id(called, |ce| {
+            crate::vm::typecheck::matches_class_id(ce, scope)
+        })
+        .unwrap_or(false)
     {
-        call.called_scope = Some(cs);
+        call.called_scope = Some(called);
     }
     vm.invoke_call_values(call, rest).unwrap_or(Zval::Null)
 }
@@ -421,14 +420,13 @@ fn forward_static_call_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
-    if let Some(cs) = vm.frames[fi].called_scope.clone()
-        && call
-            .func
-            .scope
-            .map(|s| cs.instance_of(&crate::class::class_by_id(s)))
-            .unwrap_or(false)
+    if let (Some(called), Some(scope)) = (vm.frames[fi].called_scope, call.func.scope)
+        && crate::class::query_class_by_id(called, |ce| {
+            crate::vm::typecheck::matches_class_id(ce, scope)
+        })
+        .unwrap_or(false)
     {
-        call.called_scope = Some(cs);
+        call.called_scope = Some(called);
     }
     vm.invoke_call_named(call, &params).unwrap_or(Zval::Null)
 }
@@ -785,7 +783,7 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     nf.scope = Some(new_scope.id);
     let mut call = crate::vm::Call::new(FuncRef::new(nf));
     call.this = Some(new_this);
-    call.called_scope = Some(new_scope);
+    call.called_scope = Some(new_scope.id);
     call.magic_name = magic_name;
     call.extra_named = extra_named;
     if (!fake || func.is_user()) && call.magic_name.is_none() {
@@ -905,7 +903,7 @@ pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut call = crate::vm::Call::new(f);
     call.this = vm.frames.last().and_then(|f| f.this.clone());
-    call.called_scope = vm.frames.last().and_then(|f| f.called_scope.clone());
+    call.called_scope = vm.frames.last().and_then(|f| f.called_scope);
     vm.invoke_call_values(call, args.to_values())
         .unwrap_or(Zval::Null)
 }

@@ -1245,7 +1245,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
     crate::vm::Call {
         func: c.func.clone(),
         this: c.this.clone(),
-        called_scope: c.called_scope.clone(),
+        called_scope: c.called_scope,
         closure: c.closure.clone(),
         args: crate::value_buffer::ValueBuffer::new(),
         named: None,

@@ -119,7 +119,7 @@ fn computed_array_key(
     let (Operand::Cv(_), Key::Int(index)) = (key_cv, key) else {
         return None;
     };
-    let oa = frame.oa.as_ref()?;
+    let oa = frame.oa()?;
     let mut input = key_cv;
     let mut number = *index;
     let fetch = oa.ops.get(ip)?;
@@ -135,7 +135,7 @@ fn computed_array_key(
         {
             return None;
         }
-        let scope = frame.scope.as_ref().map(|ce| ce.id);
+        let scope = frame.scope;
         let slot = oa.property_cache.get(fetch.ext, object.ce().id, scope)?;
         let Zval::Long(base) = object.props.borrow()[slot] else {
             return None;
@@ -239,7 +239,9 @@ impl GeneratorData {
         if self.delegate.is_some() {
             return false;
         }
-        let Some(oa) = &frame.oa else { return false };
+        let Some(oa) = frame.func.op_array() else {
+            return false;
+        };
         let mut ip = frame.ip as usize;
         // A discarded yield expression has a FREE for its null send slot.
         // Validate the whole sequence before changing either slot or ip.
@@ -330,7 +332,7 @@ impl GeneratorData {
     #[inline(never)]
     fn yield_numeric(&mut self, numeric_ip: usize, free: Option<usize>) -> bool {
         let frame = self.frame.as_mut().unwrap();
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.func.op_array().unwrap();
         let numeric = &oa.ops[numeric_ip];
         let Operand::Tmp(tmp) = numeric.result else {
             return false;
@@ -407,7 +409,7 @@ impl GeneratorData {
     /// before committing the iterator position, CVs or suspension point.
     fn yield_array_loop(&mut self, fetch_ip: usize, free: Option<usize>) -> bool {
         let frame = self.frame.as_mut().unwrap();
-        let ops = &frame.oa.as_ref().unwrap().ops;
+        let ops = &frame.oa().unwrap().ops;
         let Some(fetch) = ops.get(fetch_ip) else {
             return false;
         };
@@ -520,7 +522,7 @@ impl GeneratorData {
     #[inline(never)]
     fn yield_int_loop(&mut self, start_ip: usize, free: Option<usize>) -> bool {
         let frame = self.frame.as_mut().unwrap();
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.func.op_array().unwrap();
         let ops = &oa.ops;
         let literals = &oa.literals;
 
@@ -1079,7 +1081,7 @@ impl Vm<'_> {
             let Some(frame) = g.frame.as_ref() else {
                 return false;
             };
-            let Some(oa) = frame.oa.as_ref() else {
+            let Some(oa) = frame.oa() else {
                 return false;
             };
             let mut ip = frame.ip as usize;
@@ -1172,7 +1174,7 @@ impl Vm<'_> {
                 return None;
             }
             let frame = g.frame.as_ref()?;
-            let oa = frame.oa.as_ref()?;
+            let oa = frame.oa()?;
             // A discarded yield typically leaves a FREE before the next
             // expression. Moving the frame just for that FREE cannot help
             // when the expression immediately needs the full caller chain.
@@ -1483,7 +1485,7 @@ impl Vm<'_> {
                 // and exception dispatch identify the throwing op as ip - 1.
                 let frame = &mut self.frames[fi];
                 debug_assert_eq!(
-                    frame.oa.as_ref().unwrap().ops[frame.ip as usize - 1].code,
+                    frame.oa().unwrap().ops[frame.ip as usize - 1].code,
                     Opcode::YieldFrom
                 );
                 frame.ip -= 1;
@@ -1863,7 +1865,7 @@ impl Vm<'_> {
         // never ran, so closing the generator must not call D::__destruct
         // (GH-9750).
         Self::mark_unfinished_ctors(&frame);
-        let oa = frame.oa.clone().unwrap();
+        let oa = frame.oa().cloned().unwrap();
         let op_num = frame.ip;
         let mut cur: Option<usize> = None;
         for (i, tc) in oa.try_catch.iter().enumerate() {
@@ -1926,7 +1928,7 @@ impl Vm<'_> {
     /// A `NEW` whose `DO_FCALL` has not run yet. `object_store_ctor_failed`
     /// skips the destructor.
     fn mark_unfinished_ctors(frame: &Frame) {
-        let Some(oa) = &frame.oa else { return };
+        let Some(oa) = frame.oa() else { return };
         let op_num = frame.ip;
         for op in &oa.ops {
             if op.code != Opcode::New || op_num >= op.jmp {
@@ -1951,7 +1953,9 @@ impl Vm<'_> {
     /// array has defined at this point). CVs stay, as PHP keeps them until
     /// `generator_close` frees the frame.
     fn cleanup_live_temps(frame: &mut Frame, finally_op: u32) {
-        let Some(oa) = frame.oa.clone() else { return };
+        let Some(oa) = frame.oa().cloned() else {
+            return;
+        };
         let op_num = frame.ip as usize;
         for (&t, &def) in &oa.tmp_def {
             if def >= op_num {
@@ -2047,7 +2051,7 @@ impl Vm<'_> {
     /// FAST_RET with neither a return address nor an exception: a forced
     /// close finished a finally block; continue outward or end the generator.
     pub(crate) fn finish_forced_finally(&mut self, fi: usize, op: &Op, ip: u32) {
-        let oa = self.frames[fi].oa.clone().unwrap();
+        let oa = self.frames[fi].oa().cloned().unwrap();
         let outer = if op.ext == 0 {
             None
         } else {
@@ -2370,7 +2374,7 @@ impl Vm<'_> {
                     self,
                     func,
                     oa,
-                    Some(ce.clone()),
+                    Some(ce.id),
                     Some(receiver),
                     0,
                     [],

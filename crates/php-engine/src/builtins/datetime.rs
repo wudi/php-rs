@@ -1421,7 +1421,7 @@ fn date_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// The class a static method was called on (`execute_data->This.value.ce`).
 fn called_class(vm: &Vm) -> Option<Rc<ClassEntry>> {
-    vm.frames.last().and_then(|f| f.called_scope.clone())
+    vm.frames.last().and_then(|f| f.called_scope_entry())
 }
 
 /// `object_init_ex(return_value, called class)`: an abstract subclass of a date
@@ -1441,7 +1441,7 @@ fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let immutable = vm
         .frames
         .last()
-        .and_then(|f| f.called_scope.clone())
+        .and_then(|f| f.called_scope_entry())
         .map(|c| is_immutable(&c))
         .unwrap_or(false);
     let ce = called_class(vm);

@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use crate::args::Arguments;
 use crate::array::ZArray;
-use crate::class::ClassEntry;
+use crate::class::{ClassEntry, ClassId};
 use crate::func::{Func, FuncBody, FuncRef};
 use crate::object::ZObj;
 use crate::opcode::{OpArrayRef, Operand};
@@ -107,7 +107,7 @@ pub mod fflags {
 pub struct Call {
     pub func: FuncRef,
     pub this: Option<ZObj>,
-    pub called_scope: Option<Rc<ClassEntry>>,
+    pub called_scope: Option<ClassId>,
     pub closure: Option<ZObj>,
     pub args: crate::value_buffer::ValueBuffer,
     /// named args not matching a parameter (collected by variadics)
@@ -200,7 +200,7 @@ fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::
 }
 
 /// Cold, rarely populated per-frame state moved out of `Frame` so hot user
-/// frames stay compact (~152 bytes instead of 304 bytes).
+/// frames stay compact.
 #[derive(Clone, Default)]
 pub struct FrameCold {
     pub path: Path,
@@ -228,15 +228,14 @@ pub struct FrameCold {
 #[derive(Clone)]
 pub struct Frame {
     pub func: FuncRef,
-    pub oa: Option<OpArrayRef>,
     pub ip: u32,
     /// User opcode slots, or original ZPP scalar values for an Ev native frame.
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
-    pub scope: Option<Rc<ClassEntry>>,
+    pub scope: Option<ClassId>,
     /// late static binding class
-    pub called_scope: Option<Rc<ClassEntry>>,
+    pub called_scope: Option<ClassId>,
     pub calls: call_buffer::CallBuffer<Call>,
     /// Builtins store all arguments here. User functions store extras
     /// here unless EXTRA_SCALAR places the only extra in the slot tail.
@@ -251,21 +250,48 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The function is the sole bytecode owner in a frame. Existing callers
+    /// that supply a body must supply the same one.
     pub fn new(func: FuncRef, oa: Option<OpArrayRef>) -> Frame {
-        let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
-        let scope = func.scope.map(crate::class::class_by_id);
-        Self::with_slots_and_scope(func, oa, ValueBuffer::undef(n), scope)
+        debug_assert!(match (func.op_array(), oa.as_ref()) {
+            (Some(body), Some(code)) => OpArrayRef::ptr_eq(body, code),
+            (None, None) => true,
+            _ => false,
+        });
+        Self::from_func(func)
     }
 
-    fn main(oa: OpArrayRef) -> Frame {
+    fn from_func(func: FuncRef) -> Frame {
+        let slots = ValueBuffer::undef(func.op_array().map_or(0, |o| o.num_slots as usize));
+        let scope = func.scope;
+        Self::with_slots_and_scope(func, slots, scope)
+    }
+
+    #[inline(always)]
+    pub fn oa(&self) -> Option<&OpArrayRef> {
+        self.func.op_array()
+    }
+
+    // Class IDs refer to the request's class arena, including for suspended frames.
+    #[inline(always)]
+    pub fn scope_entry(&self) -> Option<Rc<ClassEntry>> {
+        self.scope.map(crate::class::class_by_id)
+    }
+
+    #[inline(always)]
+    pub fn called_scope_entry(&self) -> Option<Rc<ClassEntry>> {
+        self.called_scope.map(crate::class::class_by_id)
+    }
+
+    fn script(oa: OpArrayRef, scope: Option<ClassId>) -> Frame {
         let main = FuncRef::new(Func {
             name: ZStr::empty(),
-            scope: None,
+            scope,
             flags: 0,
             params: Vec::new(),
             required: 0,
             ret_type: None,
-            body: FuncBody::User(oa.clone()),
+            body: FuncBody::User(oa),
             attrs: Vec::new(),
             doc: None,
             line_start: 0,
@@ -274,8 +300,11 @@ impl Frame {
             hook: None,
             statics: Default::default(),
         });
-        let slots = ValueBuffer::undef(oa.num_slots as usize);
-        let mut frame = Self::with_slots_and_scope(main, Some(oa), slots, None);
+        Self::from_func(main)
+    }
+
+    fn main(oa: OpArrayRef) -> Frame {
+        let mut frame = Self::script(oa, None);
         frame.flags = fflags::MAIN | fflags::NESTED;
         frame
     }
@@ -283,16 +312,14 @@ impl Frame {
     #[inline(always)]
     pub(crate) fn with_slots_and_scope(
         func: FuncRef,
-        oa: Option<OpArrayRef>,
         slots: crate::value_buffer::ValueBuffer,
-        scope: Option<Rc<ClassEntry>>,
+        scope: Option<ClassId>,
     ) -> Frame {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.frames);
-        debug_assert!(slots.len() >= oa.as_ref().map_or(0, |o| o.num_slots as usize));
+        debug_assert!(slots.len() >= func.op_array().map_or(0, |o| o.num_slots as usize));
         Frame {
             func,
-            oa,
             ip: 0,
             slots,
             this: None,
@@ -388,14 +415,13 @@ impl Frame {
         debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
         self.slots.clamp_frame_len(used);
         // These fields own nothing. Remove their normal and unwind cleanup
-        // before dropping the leading owners. Rust still drops any receiver
-        // and both class handles in declaration order, even on unwind.
+        // before dropping the leading owners. Rust still drops the receiver
+        // after the slots, even on unwind.
         std::mem::forget(self.calls);
         std::mem::forget(self.args);
         std::mem::forget(self.closure);
         std::mem::forget(self.cold);
         drop(self.func);
-        drop(self.oa);
         drop(self.slots);
     }
 
@@ -419,12 +445,12 @@ impl Frame {
     }
 
     pub fn is_user(&self) -> bool {
-        self.oa.is_some()
+        self.oa().is_some()
     }
 
     /// Current source line (line of the op being executed).
     pub fn line(&self) -> u32 {
-        match &self.oa {
+        match self.oa() {
             Some(oa) => {
                 let i = (self.ip as usize).saturating_sub(1);
                 oa.ops.get(i).map(|o| o.line).unwrap_or(oa.line_start)
@@ -1818,7 +1844,7 @@ impl Vm<'_> {
     fn call_autoloader(&mut self, l: &crate::builtins::classobj::Autoloader, name: &[u8]) {
         let mut call = Call::new(l.func.clone());
         call.this = l.this.clone();
-        call.called_scope = l.called_scope.clone();
+        call.called_scope = l.called_scope;
         call.closure = l.closure.clone();
         call.magic_name = l.magic_name.clone();
         let _ = self.invoke_call(call, vec![Zval::Str(ZStr::from_slice(name))]);
@@ -2149,7 +2175,7 @@ impl Vm<'_> {
         match idx {
             Some(i) => {
                 let f = &self.frames[i];
-                (f.oa.as_ref().unwrap().filename.clone(), f.line())
+                (f.oa().unwrap().filename.clone(), f.line())
             }
             None if self.main_finished => (ZStr::from("[no active file]"), 0),
             None => (self.main_file.clone(), 0),
@@ -2167,7 +2193,7 @@ impl Vm<'_> {
         match idx {
             Some(i) => {
                 let f = &self.frames[i];
-                let oa = f.oa.as_ref().unwrap();
+                let oa = f.oa().unwrap();
                 let line = oa
                     .ops
                     .get(f.ip as usize)
@@ -2246,7 +2272,7 @@ impl Vm<'_> {
         let mut i = fi;
         loop {
             let f = &self.frames[i];
-            if let Some(oa) = &f.oa
+            if let Some(oa) = f.oa()
                 && let Some(s) = oa.var_index(name)
             {
                 return (i, Some(s));
@@ -2342,7 +2368,7 @@ impl Vm<'_> {
                 a.set(k, v);
             }
         }
-        if let Some(oa) = &f.oa {
+        if let Some(oa) = f.oa() {
             for (i, n) in oa.vars.iter().enumerate() {
                 let v = &f.slots[i];
                 if v.is_undef() {
@@ -2561,7 +2587,7 @@ impl Vm<'_> {
         if first {
             if self.frames.is_empty() {
                 let mut frame =
-                    Frame::with_slots_and_scope(self.dummy_func(), None, ValueBuffer::new(), None);
+                    Frame::with_slots_and_scope(self.dummy_func(), ValueBuffer::new(), None);
                 frame.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(frame);
             }
@@ -2828,7 +2854,7 @@ impl Vm<'_> {
                 // frame with the compiled script's CV layout.
                 let carried = self.frame_symbols(0);
                 self.frames.clear();
-                self.frames.push(Frame::main(oa.clone()));
+                self.frames.push(Frame::main(oa));
                 self.main_finished = false;
                 self.attach_symbols(carried);
                 self.create_jit_globals();
@@ -3789,11 +3815,7 @@ impl Vm<'_> {
             // the main execute_data is already gone, so its temporaries are
             // not roots. A `new` passed into a call otherwise keeps that
             // object alive until this sweep and its destructor runs too late
-            let ncv = self.frames[0]
-                .oa
-                .as_ref()
-                .map(|o| o.vars.len())
-                .unwrap_or(0);
+            let ncv = self.frames[0].oa().map(|o| o.vars.len()).unwrap_or(0);
             let n = self.frames[0].slots.len();
             for i in (ncv..n).rev() {
                 let old = std::mem::take(&mut self.frames[0].slots[i]);
@@ -3990,7 +4012,7 @@ impl Vm<'_> {
                 );
                 return;
             }
-            let scope = self.frames.last().and_then(|f| f.scope.clone());
+            let scope = self.frames.last().and_then(|f| f.scope_entry());
             let ok = match &scope {
                 None => false,
                 Some(s) => {
@@ -4243,6 +4265,73 @@ mod request_state_tests {
     }
 
     #[test]
+    fn suspended_anonymous_method_keeps_both_scopes_across_eval() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let code = r#"
+            class Base {
+                private const TOKEN = 'base';
+                public static function probe() {
+                    yield self::TOKEN;
+                    yield eval('return static::TOKEN;');
+                    yield (static fn() => get_called_class() === static::class)();
+                }
+            }
+            $child = new class extends Base { public const TOKEN = 'child'; };
+            $gen = $child::probe();
+            echo $gen->current(), '/';
+            unset($child);
+            eval('class More {}');
+            $gen->next();
+            echo $gen->current(), '/';
+            $gen->next();
+            echo (int)$gen->current();
+        "#;
+        assert_eq!(vm.run_direct(code), 0);
+        assert_eq!(vm.take_output(), b"base/child/1");
+    }
+
+    #[test]
+    fn pending_calls_and_backtrace_frames_do_not_retain_classes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct("class A { static function test() {} } class B extends A {}"),
+            0
+        );
+        let base = &vm.classes[b"a".as_slice()];
+        let child = &vm.classes[b"b".as_slice()];
+        let counts = || (Rc::strong_count(base), Rc::strong_count(child));
+        let before = counts();
+        let func = base.methods[b"test".as_slice()].clone();
+        let mut call = Call::new(func.clone());
+        call.called_scope = Some(child.id);
+        let mut frame = Frame::from_func(func);
+        frame.called_scope = call.called_scope;
+        frame.calls.push(call);
+        let snapshot = frame.clone();
+        assert!(Rc::ptr_eq(&snapshot.scope_entry().unwrap(), base));
+        assert!(Rc::ptr_eq(&snapshot.called_scope_entry().unwrap(), child));
+        assert_eq!(snapshot.calls.last().unwrap().called_scope, Some(child.id));
+        assert_eq!(counts(), before);
+    }
+
+    #[test]
+    fn trampoline_function_owns_the_trace_location() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.push_trampoline_frame_strict(ZStr::from("attribute.php"), 42, true);
+        let frame = vm.frame();
+        let body = frame.func.op_array().unwrap();
+        assert!(OpArrayRef::ptr_eq(frame.oa().unwrap(), body));
+        assert_eq!(body.filename.as_bytes(), b"attribute.php");
+        assert!(body.strict_types);
+        assert_eq!(frame.line(), 42);
+        assert_eq!(frame.flags, fflags::TRAMPOLINE);
+    }
+
+    #[test]
     fn class_owned_objects_are_released_after_shutdown() {
         let request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
@@ -4323,11 +4412,11 @@ mod request_state_tests {
 #[cfg(test)]
 mod buffer_layout_tests {
     #[test]
-    fn legacy_call_and_frame_buffer_layouts() {
+    fn call_and_frame_buffer_layouts() {
         #[cfg(target_pointer_width = "64")]
         {
             assert!(size_of::<super::Call>() <= 104);
-            assert!(size_of::<super::Frame>() <= 176);
+            assert_eq!(size_of::<super::Frame>(), 160);
             assert_eq!(align_of::<super::Call>(), 8);
             assert_eq!(align_of::<super::Frame>(), 8);
         }

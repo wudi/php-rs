@@ -989,7 +989,7 @@ pub(in crate::jit) extern "C" fn jit_send_array<const KEYED: bool>(
     call: &Op,
 ) -> SlowOpResult {
     let frame = &mut vm.frames[fi];
-    let oa = frame.oa.as_ref().unwrap();
+    let oa = frame.func.op_array().unwrap();
     match build_array_prefix::<KEYED>(&mut frame.slots, oa, start, send) {
         0 => {
             let (next_ip, status) = vm.exec_single_op_for_jit(fi, start, Vm::try_jit_dispatch);

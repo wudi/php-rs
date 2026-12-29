@@ -829,7 +829,7 @@ pub static NODISCARD: BuiltinClass =
 
 fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
     let fi = vm.caller_frame_idx();
-    vm.frames[fi].scope.clone()
+    vm.frames[fi].scope_entry()
 }
 
 fn get_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -890,7 +890,7 @@ fn get_parent_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn get_called_class(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let fi = vm.caller_frame_idx();
-    match vm.frames[fi].called_scope.clone() {
+    match vm.frames[fi].called_scope_entry() {
         Some(c) => Zval::Str(c.name.clone()),
         None => {
             vm.plain_error("get_called_class() must be called from within a class");
@@ -1572,7 +1572,7 @@ fn spl_object_hash(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 pub struct Autoloader {
     pub func: crate::func::FuncRef,
     pub this: Option<ZObj>,
-    pub called_scope: Option<Rc<ClassEntry>>,
+    pub called_scope: Option<crate::class::ClassId>,
     pub closure: Option<ZObj>,
     /// the `__call` trampoline's original method name
     pub magic_name: Option<ZStr>,
@@ -1593,10 +1593,7 @@ impl Autoloader {
             (None, None) => true,
             _ => false,
         };
-        if !obj
-            || !closure
-            || self.called_scope.as_ref().map(|c| c.id) != other.called_scope.as_ref().map(|c| c.id)
-        {
+        if !obj || !closure || self.called_scope != other.called_scope {
             return false;
         }
         match (&self.magic_name, &other.magic_name) {
@@ -1637,7 +1634,7 @@ fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
                 Some(_) => {
                     let first = match (&call.this, &call.called_scope) {
                         (Some(o), _) => Zval::Obj(o.clone()),
-                        (None, Some(c)) => Zval::Str(c.name.clone()),
+                        (None, Some(id)) => Zval::Str(crate::class::class_by_id(*id).name.clone()),
                         _ => Zval::Str(
                             crate::class::class_by_id(call.func.scope.unwrap())
                                 .name
@@ -2079,8 +2076,8 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `clone(...)` made inside a method therefore still sees that method's
     // private `__clone`.
     let user = vm.user_frame_idx();
-    let scope = user.and_then(|i| vm.frames[i].scope.clone());
-    let strict = user.is_some_and(|i| vm.frames[i].oa.as_ref().is_some_and(|o| o.strict_types));
+    let scope = user.and_then(|i| vm.frames[i].scope_entry());
+    let strict = user.is_some_and(|i| vm.frames[i].oa().is_some_and(|o| o.strict_types));
     let Some(n) = vm.clone_object_scoped(&o, scope.as_ref()) else {
         return Zval::Null;
     };

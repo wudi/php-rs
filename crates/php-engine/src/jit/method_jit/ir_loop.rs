@@ -92,7 +92,9 @@ unsafe extern "C" fn run_ir_loop(
         return fallback;
     }
     let frame = &mut vm.frames[fi];
-    let Some(oa) = &frame.oa else { return fallback };
+    let Some(oa) = frame.oa() else {
+        return fallback;
+    };
     let literals = oa.literals.as_ptr();
     let oa = oa.as_ptr();
     let slots = frame.slots.as_mut_ptr();

@@ -748,7 +748,7 @@ fn run_user(
 /// at file scope (`get_active_function_name` is NULL there).
 fn docref_name(vm: &crate::vm::Vm) -> String {
     if let Some(op) = vm.frames.last().and_then(|f| {
-        f.oa.as_ref()
+        f.oa()
             .and_then(|oa| oa.ops.get((f.ip as usize).saturating_sub(1)))
     }) && op.code == crate::opcode::Opcode::IncludeOrEval
     {

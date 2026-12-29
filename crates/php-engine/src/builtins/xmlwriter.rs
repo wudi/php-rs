@@ -199,7 +199,7 @@ fn done(ret: c_int) -> Zval {
 /// `object_init_with_constructor(Z_CE_P(THIS), 0, NULL)`: the class the
 /// static method was called on, its constructor run if it has one.
 fn new_static(vm: &mut Vm, ptr: ffi::xmlTextWriterPtr, out: *mut WriterOut, memory: bool) -> Zval {
-    let Some(ce) = vm.frames.last().and_then(|f| f.called_scope.clone()) else {
+    let Some(ce) = vm.frames.last().and_then(|f| f.called_scope_entry()) else {
         unsafe { ffi::xmlFreeTextWriter(ptr) };
         return Zval::Null;
     };

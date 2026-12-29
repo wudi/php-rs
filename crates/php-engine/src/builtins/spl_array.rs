@@ -1075,7 +1075,7 @@ fn props_fallback(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     if !array_as_props(o) {
         return None;
     }
-    let scope = vm.frames.last().and_then(|f| f.scope.clone());
+    let scope = vm.frames.last().and_then(|f| f.scope_entry());
     let ce = o.ce().clone();
     let has = match vm.prop_lookup_inner(&ce, name.as_bytes(), scope.as_ref(), true) {
         crate::vm::objects::PropLookup::Slot(i, _) => !o.props.borrow()[i].is_undef(),
@@ -2401,7 +2401,7 @@ fn get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(ctor) = ce.magic.ctor.clone() {
         let mut call = crate::vm::Call::new(ctor);
         call.this = Some(iter.clone());
-        call.called_scope = Some(ce);
+        call.called_scope = Some(ce.id);
         call.is_ctor = true;
         vm.invoke_call(call, vec![v, Zval::Long(flags)]);
         if vm.exception.is_some() {

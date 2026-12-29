@@ -11,7 +11,7 @@ use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::args::{ArgumentValues, Arguments};
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::class::ClassEntry;
+use crate::class::{ClassEntry, ClassId};
 use crate::compile::expr::{
     SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_THIS, SEND_USER, SEND_VAL_EX,
 };
@@ -25,35 +25,28 @@ impl Frame {
     /// visibility by lexical scope and dispatch by the late-bound class.
     /// Only cache self:: when lookup and forwarding select the same class.
     #[inline]
-    pub(super) fn cached_static_method(&self, op: &Op) -> Option<(Rc<ClassEntry>, usize)> {
-        let cache = &self.oa.as_ref()?.static_method_cache;
-        if op.op1.is_unused() {
-            let ce = self.called_scope.as_ref()?;
-            let scope = self.scope.as_ref()?.id;
-            let index = cache.get_scoped(op.jmp, ce.id, Some(scope))?;
-            Some((ce.clone(), index))
+    pub(super) fn cached_static_method(&self, op: &Op) -> Option<(ClassId, u32, FuncRef)> {
+        let cache = &self.oa()?.static_method_cache;
+        let (id, index) = if op.op1.is_unused() {
+            let id = self.called_scope?;
+            (id, cache.get_scoped(op.jmp, id, Some(self.scope?))?)
         } else {
-            let (cid, index) = cache.get_named(op.jmp)?;
-            let ce = self
-                .called_scope
-                .as_ref()
-                .filter(|ce| ce.id == cid)
-                .or_else(|| self.scope.as_ref().filter(|ce| ce.id == cid))
-                .cloned()
-                .unwrap_or_else(|| crate::class::class_by_id(cid));
-            Some((ce, index))
-        }
+            cache.get_named(op.jmp)?
+        };
+        crate::class::query_class_by_id(id, |ce| {
+            Some((id, ce.flags, ce.methods.get_index(index)?.1.clone()))
+        })?
     }
 
     fn cache_static_method(&self, op: &Op, ce: &ClassEntry, name: &[u8], func: &FuncRef) {
         let scope = if op.op1.is_unused() {
-            let (Some(scope), Some(called)) = (&self.scope, &self.called_scope) else {
+            let (Some(scope), Some(called)) = (self.scope, self.called_scope) else {
                 return;
             };
-            if called.id != ce.id {
+            if called != ce.id {
                 return;
             }
-            Some(scope.id)
+            Some(scope)
         } else if func.flags & acc::PUBLIC != 0 {
             None
         } else {
@@ -65,7 +58,7 @@ impl Frame {
         let lc = super::lowercase_lookup_name(name, &mut buffer);
         if let Some((index, _, method)) = ce.methods.get_full(lc.as_ref())
             && FuncRef::ptr_eq(method, func)
-            && let Some(oa) = &self.oa
+            && let Some(oa) = self.oa()
         {
             oa.static_method_cache
                 .insert_scoped(op.jmp, ce.id, scope, index);
@@ -303,9 +296,12 @@ impl Call {
     }
 
     #[inline]
-    fn take_slots_with_extra(&mut self, num_slots: usize) -> crate::value_buffer::ValueBuffer {
-        let extra = self.args.len() - 1;
-        let mut slots = self.args.take_frame_slots(num_slots + 1);
+    fn take_slots_with_extra(
+        args: &mut crate::value_buffer::ValueBuffer,
+        num_slots: usize,
+    ) -> crate::value_buffer::ValueBuffer {
+        let extra = args.len() - 1;
+        let mut slots = args.take_frame_slots(num_slots + 1);
         slots.swap(extra, num_slots);
         slots
     }
@@ -477,14 +473,14 @@ pub(crate) enum FixedCallback<'a, const N: usize> {
     Resolved {
         call: &'a Call,
         body: Option<&'a crate::opcode::OpArrayRef>,
-        scope: Option<Rc<ClassEntry>>,
+        scope: Option<ClassId>,
     },
     Closure {
         func: FuncRef,
         this: Option<ZObj>,
-        called_scope: Option<Rc<ClassEntry>>,
+        called_scope: Option<ClassId>,
         closure: ZObj,
-        scope: Option<Rc<ClassEntry>>,
+        scope: Option<ClassId>,
         needs_setup: bool,
     },
 }
@@ -492,9 +488,9 @@ pub(crate) enum FixedCallback<'a, const N: usize> {
 struct CallbackBinding<'a> {
     func: &'a FuncRef,
     body: Option<&'a crate::opcode::OpArrayRef>,
-    scope: &'a Option<Rc<ClassEntry>>,
+    scope: Option<ClassId>,
     this: &'a Option<ZObj>,
-    called_scope: Option<&'a Rc<ClassEntry>>,
+    called_scope: Option<ClassId>,
     closure: Option<&'a ZObj>,
     needs_setup: bool,
 }
@@ -534,9 +530,9 @@ impl<const N: usize> FixedCallback<'_, N> {
             Self::Resolved { call, body, scope } => CallbackBinding {
                 func: &call.func,
                 body: *body,
-                scope,
+                scope: *scope,
                 this: &call.this,
-                called_scope: call.called_scope.as_ref().or(scope.as_ref()),
+                called_scope: call.called_scope.or(*scope),
                 closure: call.closure.as_ref(),
                 needs_setup: call.closure.is_some(),
             },
@@ -550,9 +546,9 @@ impl<const N: usize> FixedCallback<'_, N> {
             } => CallbackBinding {
                 func,
                 body: func.op_array(),
-                scope,
+                scope: *scope,
                 this,
-                called_scope: called_scope.as_ref().or(scope.as_ref()),
+                called_scope: called_scope.or(*scope),
                 closure: Some(closure),
                 needs_setup: *needs_setup,
             },
@@ -605,7 +601,7 @@ impl<const N: usize> FixedCallback<'_, N> {
             ))]
             frameless_scope: binding.this.is_some()
                 || binding.called_scope.is_none()
-                || binding.called_scope.map(|c| c.id) == binding.scope.as_ref().map(|s| s.id),
+                || binding.called_scope == binding.scope,
             binding,
         }
     }
@@ -811,14 +807,14 @@ impl Vm<'_> {
     ) -> Option<Rc<ClassEntry>> {
         match o {
             Operand::Unused => match kind {
-                fetch_class::SELF => match self.frames[fi].scope.clone() {
+                fetch_class::SELF => match self.frames[fi].scope_entry() {
                     Some(s) => Some(s),
                     None => {
                         self.plain_error("Cannot access \"self\" when no class scope is active");
                         None
                     }
                 },
-                fetch_class::PARENT => match self.frames[fi].scope.clone() {
+                fetch_class::PARENT => match self.frames[fi].scope_entry() {
                     Some(s) => {
                         match s.parent.clone() {
                             Some(p) => Some(p),
@@ -833,7 +829,7 @@ impl Vm<'_> {
                         None
                     }
                 },
-                _ => match self.frames[fi].called_scope.clone() {
+                _ => match self.frames[fi].called_scope_entry() {
                     Some(s) => Some(s),
                     None => {
                         self.plain_error("Cannot access \"static\" when no class scope is active");
@@ -885,11 +881,7 @@ impl Vm<'_> {
         let Operand::Const(i) = op.op2 else { return };
         // a hit never goes stale: declared functions are never removed
         let opi = self.frames[fi].ip as usize - 1;
-        if let Some(f) = self.frames[fi]
-            .oa
-            .as_ref()
-            .and_then(|oa| oa.cached_function(opi))
-        {
+        if let Some(f) = self.frames[fi].oa().and_then(|oa| oa.cached_function(opi)) {
             self.push_call_with(fi, || Call::new(f));
             return;
         }
@@ -906,7 +898,7 @@ impl Vm<'_> {
         }
         match f {
             Some(f) => {
-                if let Some(oa) = self.frames[fi].oa.as_ref() {
+                if let Some(oa) = self.frames[fi].oa() {
                     oa.set_cached_function(opi, f.clone());
                 }
                 self.push_call_with(fi, || Call::new(f))
@@ -964,7 +956,7 @@ impl Vm<'_> {
         if let Operand::Cv(i) = op.op2
             && let Zval::Str(name) = &frame.slots[i as usize]
             && self.exception.is_none()
-            && let Some(oa) = &frame.oa
+            && let Some(oa) = frame.oa()
             && let Some(func) = oa.cached_dynamic_function(ip, name)
         {
             let mut call = Call::new(func);
@@ -985,7 +977,7 @@ impl Vm<'_> {
                 && matches!(call.func.body, FuncBody::User(_))
                 && call.magic_name.is_none()
                 && call.called_scope.is_none()
-                && let Some(oa) = &self.frames[fi].oa
+                && let Some(oa) = self.frames[fi].oa()
                 && let Some(previous) = oa.set_cached_function(ip, call.func.clone())
             {
                 let mut fallback = oa.dynamic_call_fallback.borrow_mut();
@@ -1169,7 +1161,7 @@ impl Vm<'_> {
                     Some(f) => {
                         let mut c = Call::new(f);
                         c.this = Some(o.clone());
-                        c.called_scope = Some(o.ce().clone());
+                        c.called_scope = Some(o.ce().id);
                         Some(c)
                     }
                     None => {
@@ -1287,8 +1279,8 @@ impl Vm<'_> {
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let frame = &self.frames[fi];
-        let oa = frame.oa.as_ref().unwrap();
-        let caller_scope = frame.scope.as_ref().map(|s| s.id);
+        let oa = frame.oa().unwrap();
+        let caller_scope = frame.scope;
         if let Some(index) = oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)
             && let Some((_, function)) = ce.methods.get_index(index)
         {
@@ -1298,7 +1290,7 @@ impl Vm<'_> {
             self.push_call_with(fi, || {
                 let mut call = Call::new(func);
                 call.implicit_this = op.op1.is_unused();
-                call.called_scope = Some(o.ce().clone());
+                call.called_scope = Some(o.ce().id);
                 call.this = Some(o);
                 call
             });
@@ -1326,12 +1318,12 @@ impl Vm<'_> {
         }
     }
 
-    fn instance_call(f: FuncRef, o: &ZObj, ce: Rc<ClassEntry>, wants_this: bool) -> Call {
+    fn instance_call(f: FuncRef, o: &ZObj, wants_this: bool) -> Call {
         let mut c = Call::new(f);
         if wants_this {
             c.this = Some(o.clone());
         }
-        c.called_scope = Some(ce);
+        c.called_scope = Some(o.ce().id);
         c
     }
 
@@ -1350,7 +1342,7 @@ impl Vm<'_> {
         name: &[u8],
         cache_info: u32,
     ) -> Option<Call> {
-        let ce = o.ce().clone();
+        let ce = o.ce();
         // FFI resolves C symbols before its builtin methods (for example, memset).
         #[cfg(not(target_os = "wasi"))]
         if ce.lcname.as_bytes() == b"ffi"
@@ -1359,22 +1351,22 @@ impl Vm<'_> {
         {
             let mut call = Call::new(function);
             call.this = Some(o.clone());
-            call.called_scope = Some(ce);
+            call.called_scope = Some(ce.id);
             return Some(call);
         }
-        match self.find_instance_method_in_frame(&ce, name, fi, cache_info) {
+        match self.find_instance_method_in_frame(ce, name, fi, cache_info) {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
                 let wants_this = Self::method_wants_this(&f);
                 #[cfg(feature = "ext-libxml")]
                 let wants_this = wants_this || crate::builtins::xmlreader::wants_this(&f);
-                Some(Self::instance_call(f, o, ce, wants_this))
+                Some(Self::instance_call(f, o, wants_this))
             }
             MethodLookup::Magic(f) => {
                 let mut c = Call::new(f);
                 c.this = Some(o.clone());
-                c.called_scope = Some(ce);
+                c.called_scope = Some(ce.id);
                 c.magic_name = Some(Self::trampoline_name(name));
                 Some(c)
             }
@@ -1385,7 +1377,7 @@ impl Vm<'_> {
                 {
                     let mut c = Call::new(f);
                     c.this = Some(o.clone());
-                    c.called_scope = Some(ce);
+                    c.called_scope = Some(ce.id);
                     return Some(c);
                 }
                 if self.exception.is_some() {
@@ -1399,7 +1391,7 @@ impl Vm<'_> {
                     if !c.func.is_static() {
                         c.this = Some(inner.clone());
                     }
-                    c.called_scope = Some(inner.ce().clone());
+                    c.called_scope = Some(inner.ce().id);
                     return Some(c);
                 }
                 let mut m = b"Call to undefined method ".to_vec();
@@ -1517,11 +1509,11 @@ impl Vm<'_> {
         }
         let mut c = Call::new(f.clone());
         if f.is_static() {
-            c.called_scope = Some(ce.clone());
+            c.called_scope = Some(ce.id);
         } else {
             match receiver(self) {
                 Some(t) if t.ce().instance_of(ce) => {
-                    c.called_scope = Some(t.ce().clone());
+                    c.called_scope = Some(t.ce().id);
                     c.this = Some(t);
                 }
                 _ => {
@@ -1551,7 +1543,7 @@ impl Vm<'_> {
             let callf = t.ce().magic.call.clone().unwrap();
             let mut c = Call::new(callf);
             c.this = Some(t.clone());
-            c.called_scope = Some(t.ce().clone());
+            c.called_scope = Some(t.ce().id);
             c.magic_name = Some(Self::trampoline_name(name));
             return Some(c);
         }
@@ -1570,38 +1562,11 @@ impl Vm<'_> {
                 }
             }
             let mut c = Call::new(cs);
-            c.called_scope = Some(ce.clone());
+            c.called_scope = Some(ce.id);
             c.magic_name = Some(Self::trampoline_name(name));
             return Some(c);
         }
         None
-    }
-
-    #[inline(always)]
-    pub(crate) fn resolve_scope_ce(
-        &self,
-        fi: usize,
-        sid: crate::class::ClassId,
-        called_scope: Option<&Rc<ClassEntry>>,
-    ) -> Rc<ClassEntry> {
-        if let Some(cs) = called_scope {
-            if cs.id == sid {
-                return cs.clone();
-            }
-            let mut cur = cs.parent.as_ref();
-            while let Some(p) = cur {
-                if p.id == sid {
-                    return p.clone();
-                }
-                cur = p.parent.as_ref();
-            }
-        }
-        if let Some(caller_scope) = self.frames.get(fi).and_then(|f| f.scope.as_ref())
-            && caller_scope.id == sid
-        {
-            return caller_scope.clone();
-        }
-        crate::class::class_by_id(sid)
     }
 
     #[inline(always)]
@@ -1684,11 +1649,6 @@ impl Vm<'_> {
             }
             return;
         }
-        let oa = oa.clone();
-        let scope = call
-            .func
-            .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
         #[cfg(all(
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
@@ -1715,10 +1675,7 @@ impl Vm<'_> {
             {
                 call.args = crate::value_buffer::ValueBuffer::from_values(values);
             }
-            match oa
-                .jit()
-                .try_call_pending(self, &mut call, &oa, scope.as_ref())
-            {
+            match crate::jit::OpArrayJit::try_call_pending(self, &mut call) {
                 crate::jit::FramelessCallOutcome::Returned(value) => {
                     drop(call);
                     if op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
@@ -1735,23 +1692,20 @@ impl Vm<'_> {
                 crate::jit::FramelessCallOutcome::Skipped(()) => {}
             }
         }
-        self.install_pending_frame(call, oa, scope, op);
+        self.install_pending_frame(call, op);
     }
 
     // Keep frame assembly, extra argument storage and closure setup off the
     // native stack while a compiled pending call runs or materializes.
     #[inline(never)]
-    fn install_pending_frame(
-        &mut self,
-        mut call: Call,
-        oa: crate::opcode::OpArrayRef,
-        scope: Option<Rc<ClassEntry>>,
-        op: &Op,
-    ) {
+    fn install_pending_frame(&mut self, mut call: Call, op: &Op) {
+        let scope = call.func.scope;
+        let oa = call.func.op_array().unwrap();
+        let is_generator = oa.is_generator;
         let num_slots = oa.num_slots as usize;
         let nparams = call.func.num_params();
         let n = call.args.len();
-        let called_scope = call.called_scope.take();
+        let called_scope = call.called_scope;
         let mut extra_args = None;
         let mut extra_scalar = false;
         let slots = if n == 0 && call.args.is_on_stack() && call.args.capacity() == num_slots {
@@ -1761,15 +1715,15 @@ impl Vm<'_> {
             call.args
         } else if n <= nparams {
             call.args.take_frame_slots(num_slots)
-        } else if !oa.is_generator && call.has_extra_scalar(nparams) {
+        } else if !is_generator && call.has_extra_scalar(nparams) {
             extra_scalar = true;
-            call.take_slots_with_extra(num_slots)
+            Call::take_slots_with_extra(&mut call.args, num_slots)
         } else {
             let mut slots = crate::value_buffer::ValueBuffer::undef(num_slots);
             extra_args = Some(Arguments::take_extras(call.args, &mut slots[..nparams]));
             slots
         };
-        let implicit_this = call.implicit_this && !oa.is_generator;
+        let implicit_this = call.implicit_this && !is_generator;
         let entry = if n == 0 {
             0
         } else {
@@ -1787,7 +1741,7 @@ impl Vm<'_> {
             if implicit_this {
                 f.flags |= fflags::BORROWED_THIS;
             }
-            f.called_scope = called_scope.or_else(|| f.scope.clone());
+            f.called_scope = called_scope.or(f.scope);
             f.ret_op = op.result;
             f.call_line = op.line;
             if op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
@@ -1802,13 +1756,13 @@ impl Vm<'_> {
         };
         let Some(closure) = call.closure else {
             self.frames.push_with(|| {
-                let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
+                let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
                 configure(&mut f);
                 f
             });
             return;
         };
-        let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
+        let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
         configure(&mut f);
         self.setup_closure_frame(&mut f, closure);
         self.frames.push(f);
@@ -1964,11 +1918,10 @@ impl Vm<'_> {
             return self.init_parent_hook_call(fi, op);
         }
         if op.jmp != 0
-            && let Some((ce, midx)) = self.frames[fi].cached_static_method(op)
-            && let Some((_, func)) = ce.methods.get_index(midx)
+            && let Some((id, _, func)) = self.frames[fi].cached_static_method(op)
         {
-            let mut c = Call::new(func.clone());
-            c.called_scope = Some(ce);
+            let mut c = Call::new(func);
+            c.called_scope = Some(id);
             self.push_call(fi, c);
             return;
         }
@@ -2016,10 +1969,10 @@ impl Vm<'_> {
                         && t.ce().instance_of(&ce)
                         && !c.func.is_static()
                     {
-                        c.called_scope = Some(t.ce().clone());
+                        c.called_scope = Some(t.ce().id);
                         c.this = Some(t.clone());
                     } else {
-                        c.called_scope = Some(ce.clone());
+                        c.called_scope = Some(ce.id);
                     }
                     self.push_call(fi, c);
                 }
@@ -2047,8 +2000,9 @@ impl Vm<'_> {
         }
         // parent::/self::/static:: forward the late static binding scope
         if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
-            if let Some(cs) = self.frames[fi].called_scope.clone()
-                && cs.instance_of(&ce)
+            if let Some(cs) = self.frames[fi].called_scope
+                && crate::class::query_class_by_id(cs, |class| class.instance_of(&ce))
+                    .unwrap_or(false)
             {
                 c.called_scope = Some(cs);
             }
@@ -2056,7 +2010,7 @@ impl Vm<'_> {
             && matches!(op.op1, Operand::Unused)
             && kind == fetch_class::STATIC
         {
-            c.called_scope = Some(ce.clone());
+            c.called_scope = Some(ce.id);
         }
         self.push_call(fi, c);
     }
@@ -2067,7 +2021,8 @@ impl Vm<'_> {
     fn init_parent_hook_call(&mut self, fi: usize, op: &Op) {
         let is_set = op.ext & 1 != 0;
         let scope = self.frames[fi].func.scope;
-        let Some(parent) = scope.and_then(|s| self.resolve_scope_ce(fi, s, None).parent.clone())
+        let Some(parent) = scope
+            .and_then(|s| crate::class::query_class_by_id(s, |ce| ce.parent.clone()).flatten())
         else {
             self.plain_error("Cannot use \"parent\" when current class scope has no parent");
             return;
@@ -2100,7 +2055,7 @@ impl Vm<'_> {
             }
         };
         c.this = self.frames[fi].this.clone();
-        c.called_scope = Some(parent);
+        c.called_scope = Some(parent.id);
         self.push_call(fi, c);
     }
 
@@ -2161,7 +2116,7 @@ impl Vm<'_> {
     fn resolve_new_class(&mut self, fi: usize, ip: usize, op: &Op) -> Option<Rc<ClassEntry>> {
         let ce = self.resolve_class_operand(fi, op.op1, op.ext & 0xff)?;
         if matches!(op.op1, Operand::Const(_))
-            && let Some(oa) = self.frames[fi].oa.as_ref()
+            && let Some(oa) = self.frames[fi].oa()
         {
             oa.set_cached_class(ip, &ce);
         }
@@ -2175,10 +2130,7 @@ impl Vm<'_> {
             scope.as_ref().map(|s| s.id) == ctor.scope
         } else {
             ctor.scope.is_some_and(|s| {
-                super::objects::check_protected(
-                    &self.resolve_scope_ce(fi, s, Some(o.ce())),
-                    scope.as_ref(),
-                )
+                super::objects::check_protected(&crate::class::class_by_id(s), scope.as_ref())
             })
         };
         if !ok {
@@ -2200,7 +2152,7 @@ impl Vm<'_> {
         let op = cursor.op;
         let ip = cursor.ip;
         let ce = if matches!(op.op1, Operand::Const(_))
-            && let Some(ce) = self.frames[fi].oa.as_ref().unwrap().cached_class(ip)
+            && let Some(ce) = self.frames[fi].oa().unwrap().cached_class(ip)
         {
             ce
         } else {
@@ -2263,22 +2215,18 @@ impl Vm<'_> {
                     let DirectConstructor::Frame(oa) = plan else {
                         return;
                     };
-                    // Only a real frame needs its own function and code owners.
-                    let oa = oa.clone();
-                    let ctor = ctor.clone();
                     let slots = positional_slots(&self.frames[fi], sends, oa.num_slots as usize);
-                    let ce = o.ce().clone();
-                    let scope = ctor
-                        .scope
-                        .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce)));
+                    let ctor = ctor.clone();
+                    let scope = ctor.scope;
+                    let id = o.ce().id;
                     self.frames.push_with(|| {
-                        let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
+                        let mut frame = Frame::with_slots_and_scope(ctor, slots, scope);
                         frame.num_args = len - 1;
                         if frame.num_args != 0 {
                             frame.ip = frame.func.positional_entry(frame.num_args);
                         }
                         frame.this = Some(o);
-                        frame.called_scope = Some(ce);
+                        frame.called_scope = Some(id);
                         frame.flags |= fflags::CTOR;
                         frame.ret_op = call.result;
                         frame.call_line = call.line;
@@ -2290,11 +2238,11 @@ impl Vm<'_> {
                     return;
                 }
                 let ctor = ctor.clone();
-                let ce = o.ce().clone();
+                let id = o.ce().id;
                 self.push_call_with(fi, || {
                     let mut call = Call::new(ctor);
                     call.this = Some(o);
-                    call.called_scope = Some(ce);
+                    call.called_scope = Some(id);
                     call.is_ctor = true;
                     call
                 });
@@ -2363,9 +2311,9 @@ impl Vm<'_> {
             },
             _ => return None,
         };
-        let oa = frame.oa.as_ref()?;
+        let oa = frame.func.op_array()?;
         let literals = &oa.literals;
-        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let scope = frame.scope;
         if use_op.code == Opcode::SendVarEx {
             let call = frame.calls.last_mut()?;
             let argno = (use_op.ext & SEND_ARGS) as usize;
@@ -2497,7 +2445,7 @@ impl Vm<'_> {
         }
         let key_op = ops[end - 1].op2;
         let key = match key_op {
-            Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &frame.func.op_array().unwrap().literals[i as usize],
             Operand::Cv(i) => &frame.slots[i as usize],
             Operand::Tmp(i) => match &frame.slots[i as usize] {
                 v @ (Zval::Long(_) | Zval::Str(_)) => v,
@@ -2524,8 +2472,8 @@ impl Vm<'_> {
             };
             let Some(slot) = super::objects::path_property_slot(
                 object,
-                frame.scope.as_ref().map(|s| s.id),
-                frame.oa.as_ref().unwrap(),
+                frame.scope,
+                frame.func.op_array().unwrap(),
                 &ops[ip + 1],
                 false,
             ) else {
@@ -2552,7 +2500,7 @@ impl Vm<'_> {
         let Some(call) = frame.calls.last_mut() else {
             return false;
         };
-        let literals = &frame.oa.as_ref().unwrap().literals;
+        let literals = &frame.func.op_array().unwrap().literals;
         call.try_send_positional(&mut state.slot_pool, &mut frame.slots, literals, op)
     }
 
@@ -3237,7 +3185,7 @@ impl Vm<'_> {
         }
         let by_value = func.accepts_positional_values(sends.len());
         let frame = &mut self.frames[fi];
-        let literals = &frame.oa.as_ref().unwrap().literals;
+        let literals = &frame.oa().unwrap().literals;
         let read = |send: &Op| match send.op1 {
             Operand::Cv(i) => &frame.slots[i as usize],
             Operand::Const(i) => &literals[i as usize],
@@ -3803,17 +3751,15 @@ impl Vm<'_> {
     #[cold]
     #[inline(never)]
     fn op_do_fcall_delayed_oom(&mut self, fi: usize, call: Call) {
-        let func = if let Some(name) = &call.magic_name {
-            let mut f = (*call.func).clone();
-            f.name = name.clone();
-            FuncRef::new(f)
-        } else {
-            call.func.clone()
-        };
-        let scope = func
-            .scope
-            .map(|id| self.resolve_scope_ce(fi, id, call.called_scope.as_ref()));
-        let mut f = Frame::with_slots_and_scope(func, None, Default::default(), scope);
+        // The diagnostic frame has no opcode slots, even for a user call.
+        let mut func = call.func;
+        let diagnostic = FuncRef::make_mut(&mut func);
+        if let Some(name) = call.magic_name {
+            diagnostic.name = name;
+        }
+        diagnostic.body = FuncBody::None;
+        let scope = func.scope;
+        let mut f = Frame::with_slots_and_scope(func, Default::default(), scope);
         f.args = call.args.into();
         f.num_args = f.args.len() as u32;
         f.this = call.this;
@@ -3929,13 +3875,10 @@ impl Vm<'_> {
                     self.set(fi, ret, value);
                     return None;
                 }
-                let oa = oa.clone();
                 let nparams = func.num_params();
                 let n = call.args.len();
-                let called_scope = call.called_scope.take();
-                let scope = func
-                    .scope
-                    .map(|sid| self.resolve_scope_ce(fi, sid, called_scope.as_ref()));
+                let called_scope = call.called_scope;
+                let scope = func.scope;
                 // Positional/named parameter slots already have the compiler's
                 // CV order. Move their exclusively owned buffer into the frame
                 // instead of allocating a second vector and moving each zval.
@@ -3947,7 +3890,7 @@ impl Vm<'_> {
                     && call.has_extra_scalar(nparams);
                 let mut f = if (n <= nparams || extra_scalar) && oa.auto_globals.is_empty() {
                     let slots = if extra_scalar {
-                        call.take_slots_with_extra(oa.num_slots as usize)
+                        Call::take_slots_with_extra(&mut call.args, oa.num_slots as usize)
                     } else {
                         call.args.take_frame_slots(oa.num_slots as usize)
                     };
@@ -3964,19 +3907,16 @@ impl Vm<'_> {
                     } else {
                         0
                     };
-                    let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
+                    let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
                     f.ip = entry;
                     if extra_scalar {
                         f.flags |= fflags::EXTRA_SCALAR;
                     }
                     f
                 } else {
-                    let mut f = Frame::with_slots_and_scope(
-                        call.func,
-                        Some(oa.clone()),
-                        crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize),
-                        scope,
-                    );
+                    let slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
+                    let mut f = Frame::with_slots_and_scope(call.func, slots, scope);
+                    let oa = f.func.op_array().unwrap();
                     for &i in &oa.auto_globals {
                         let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
                         f.slots[i as usize] = Zval::Ref(r);
@@ -3997,10 +3937,10 @@ impl Vm<'_> {
                     f.cold_mut().named_extra = Some(named);
                 }
                 f.this = call.this.take();
-                if call.implicit_this && f.oa.as_ref().is_some_and(|oa| !oa.is_generator) {
+                if call.implicit_this && f.oa().is_some_and(|oa| !oa.is_generator) {
                     f.flags |= fflags::BORROWED_THIS;
                 }
-                f.called_scope = called_scope.or_else(|| f.scope.clone());
+                f.called_scope = called_scope.or(f.scope);
                 if let Some(c) = call.closure.take() {
                     self.setup_closure_frame(&mut f, c);
                 }
@@ -4057,13 +3997,7 @@ impl Vm<'_> {
         nested: bool,
     ) -> Option<Zval> {
         let func = call.func.clone();
-        let scope = func.scope.map(|id| {
-            let called = call
-                .called_scope
-                .as_ref()
-                .or_else(|| call.this.as_ref().map(ZObj::ce));
-            self.resolve_scope_ce(fi, id, called)
-        });
+        let scope = func.scope;
         let bundled = self.bundled_function_semantics(&func);
         let checked = if bundled && func.scope.is_none() && !call.has_named && call.named.is_none()
         {
@@ -4093,7 +4027,7 @@ impl Vm<'_> {
             frame.flags |= fflags::ERROR_HANDLER;
         }
         frame.this = call.this;
-        frame.called_scope = call.called_scope.or_else(|| frame.scope.clone());
+        frame.called_scope = call.called_scope.or(frame.scope);
         frame.closure = call.closure;
         if let Some(named) = call.named {
             frame.cold_mut().named_extra = Some(named);
@@ -4127,7 +4061,9 @@ impl Vm<'_> {
             return None;
         }
         if self.sandbox.is_some() {
-            let scope_name = self.frames[idx].scope.as_ref().map(|ce| ce.name.clone());
+            let scope_name = self.frames[idx]
+                .scope
+                .and_then(|id| crate::class::query_class_by_id(id, |ce| ce.name.clone()));
             if !crate::sandbox::check_builtin(self, func.name.as_bytes(), scope_name.as_deref()) {
                 self.frames.pop();
                 return None;
@@ -4155,15 +4091,13 @@ impl Vm<'_> {
             args,
             dynamic,
         }: PositionalBuiltin,
-        scope: Option<Rc<ClassEntry>>,
+        scope: Option<ClassId>,
         (call_line, unused): (u32, bool),
         supplied: usize,
     ) -> &mut Frame {
         // Only the immediate caller's declare(strict_types) applies.
         let caller = self.frames.get(fi);
-        let strict = caller
-            .and_then(|f| f.oa.as_ref())
-            .is_some_and(|o| o.strict_types);
+        let strict = caller.and_then(|f| f.oa()).is_some_and(|o| o.strict_types);
         let mut flags = fflags::INTERNAL;
         if dynamic {
             flags |= fflags::DYNAMIC;
@@ -4185,7 +4119,7 @@ impl Vm<'_> {
             args.into()
         };
         self.frames.push_with(|| {
-            let mut frame = Frame::with_slots_and_scope(func, None, Default::default(), scope);
+            let mut frame = Frame::with_slots_and_scope(func, Default::default(), scope);
             frame.flags = flags;
             frame.num_args = num_args;
             frame.args = args;
@@ -4330,9 +4264,9 @@ impl Vm<'_> {
         func: &FuncRef,
     ) {
         let saved = args.take_or_copy_values();
-        let scope = self.frames[idx].scope.take();
+        let scope = self.frames[idx].scope;
         self.retire_builtin_frame(idx, args);
-        self.assign_promoted_params(&receiver, func, &saved, scope.as_ref());
+        self.assign_promoted_params(&receiver, func, &saved, scope);
         drop(receiver);
     }
 
@@ -4356,14 +4290,15 @@ impl Vm<'_> {
         o: &ZObj,
         f: &FuncRef,
         args: &[Zval],
-        scope: Option<&Rc<ClassEntry>>,
+        scope: Option<ClassId>,
     ) {
         for (i, p) in f.params.iter().enumerate() {
             if p.promoted == 0 {
                 continue;
             }
             let Some(v) = args.get(i) else { continue };
-            self.write_property_scoped(o, &p.name, v.clone(), scope, false);
+            let scope = scope.map(crate::class::class_by_id);
+            self.write_property_scoped(o, &p.name, v.clone(), scope.as_ref(), false);
         }
     }
 
@@ -4942,7 +4877,7 @@ impl Vm<'_> {
         let variadic = func.is_variadic();
         #[cfg(all(unix, feature = "ext-ev"))]
         let preserve_ev_scalars = !bundled
-            && self.frames[idx].scope.as_ref().is_some_and(|class| {
+            && self.frames[idx].scope_entry().is_some_and(|class| {
                 self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
             });
         let custom_argument_check = if func.flags & acc::CUSTOM_ARGUMENT_CHECK != 0 {
@@ -5089,32 +5024,34 @@ impl Vm<'_> {
     /// the declaration index and match the lexical scope on every read.
     pub(super) fn cached_parameter_default(
         oa: &crate::opcode::OpArray,
-        scope: Option<&ClassEntry>,
+        scope: Option<ClassId>,
         op: &Op,
     ) -> Option<Zval> {
         let scope = scope?;
-        let index = oa.class_constant_cache.get(op.jmp, scope.id)?;
+        let index = oa.class_constant_cache.get(op.jmp, scope)?;
         let (parent, _) = op.lexical_default(&oa.cexprs)?;
-        let class = if parent {
-            scope.parent.as_deref()?
-        } else {
-            scope
-        };
-        let (_, constant) = class.consts.get_index(index)?;
-        Some(constant.value.borrow().clone())
+        crate::class::query_class_by_id(scope, |scope| {
+            let class = if parent {
+                scope.parent.as_deref()?
+            } else {
+                scope
+            };
+            let (_, constant) = class.consts.get_index(index)?;
+            Some(constant.value.borrow().clone())
+        })?
     }
 
     fn eval_parameter_default(&mut self, fi: usize, op: &Op) -> Option<Zval> {
         let frame = &self.frames[fi];
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.oa().unwrap();
         if op.jmp != 0
-            && let Some(value) = Self::cached_parameter_default(oa, frame.scope.as_deref(), op)
+            && let Some(value) = Self::cached_parameter_default(oa, frame.scope, op)
         {
             return Some(value);
         }
         let oa = oa.clone();
-        let scope = frame.scope.clone();
-        let called = frame.called_scope.clone();
+        let scope = frame.scope_entry();
+        let called = frame.called_scope_entry();
         let expr = &oa.cexprs[(op.ext - 1) as usize];
         let value = self.eval_const_expr(expr, scope.as_ref(), called.as_ref())?;
         // Publish only after successful evaluation, including any deprecation
@@ -5146,7 +5083,7 @@ impl Vm<'_> {
     pub(crate) fn op_recv(&mut self, fi: usize, op: &Op) {
         let Operand::Const(li) = op.op1 else { return };
         let frame = &self.frames[fi];
-        let argno = match frame.oa.as_ref().unwrap().literals[li as usize] {
+        let argno = match frame.oa().unwrap().literals[li as usize] {
             Zval::Long(l) => l as usize,
             _ => return,
         };
@@ -5156,7 +5093,7 @@ impl Vm<'_> {
             let value = &frame.slots[i];
             if !value.is_undef()
                 && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
-                    let cache = frame.oa.as_deref().and_then(|o| o.param_ce_cache.get(i));
+                    let cache = frame.oa().and_then(|o| o.param_ce_cache.get(i));
                     accepts_received_value(ty, value, cache)
                 })
             {
@@ -5169,7 +5106,7 @@ impl Vm<'_> {
             // handles straight into the array, retaining the frame arguments
             // for func_get_args and backtraces. A miss leaves every slot intact.
             if param.ty.as_ref().is_none_or(|ty| {
-                let cache = frame.oa.as_ref().unwrap().param_ce_cache.get(i);
+                let cache = frame.oa().unwrap().param_ce_cache.get(i);
                 let count = frame.args.len();
                 !param.by_ref
                     && frame.args.matching_prefix(count, |value| {
@@ -5182,11 +5119,7 @@ impl Vm<'_> {
             }
         }
         let func = frame.func.clone();
-        let strict_caller = fi > 0
-            && self.frames[fi - 1]
-                .oa
-                .as_ref()
-                .is_some_and(|o| o.strict_types);
+        let strict_caller = fi > 0 && self.frames[fi - 1].oa().is_some_and(|o| o.strict_types);
         match op.code {
             Opcode::Recv => {
                 if i >= num_args {
@@ -5344,7 +5277,7 @@ impl Vm<'_> {
         let caller_user = fi > 0 && self.frames[fi - 1].is_user();
         let msg = if caller_user {
             let cf = &self.frames[fi - 1];
-            let file = cf.oa.as_ref().unwrap().filename.to_string_lossy();
+            let file = cf.oa().unwrap().filename.to_string_lossy();
             let line = cf.line();
             format!(
                 "Too few arguments to function {}(), {n} passed in {file} on line {line} and {exact} {req} expected",
@@ -5517,7 +5450,7 @@ impl Vm<'_> {
             }
             return;
         }
-        let strict = self.frames[fi].oa.as_ref().is_some_and(|o| o.strict_types);
+        let strict = self.frames[fi].oa().is_some_and(|o| o.strict_types);
         // An undefined CV warns here, before the type check. A handler that
         // throws stops the return (`ZVAL_UNDEFINED_OP1` in VERIFY_RETURN_TYPE).
         let undef_cv = match op.op1 {
@@ -5536,7 +5469,7 @@ impl Vm<'_> {
         };
         let frame = &self.frames[fi];
         let t = frame.func.ret_type.as_ref().unwrap();
-        let ret_cache = frame.oa.as_deref().map(|o| &o.ret_ce_cache);
+        let ret_cache = frame.oa().map(|o| &o.ret_ce_cache);
         if accepts_plain_value_cached(t, &raw, ret_cache) {
             // PHP's VERIFY_RETURN_TYPE checks the CV in place without
             // materializing it, so the subsequent RETURN reads the still-undef
@@ -5766,13 +5699,11 @@ impl Vm<'_> {
             return None;
         }
         let frame = &self.frames[base];
-        let oa = frame.oa.as_ref()?;
+        let oa = frame.oa()?;
         if oa.is_generator || frame.func.returns_ref() || frame.func.flags & acc::CTOR != 0 {
             return None;
         }
-        let entry = oa
-            .jit()
-            .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))?;
+        let entry = oa.jit().fast_method_entry(frame.scope)?;
         let start = frame.ip as usize;
         // A slow opcode can pop the frame while native code is active.
         // A fixed callback already keeps the body alive across that exit.
@@ -6047,9 +5978,7 @@ impl Vm<'_> {
         let func = &call.func;
         let body = Self::positional_user_body(func, N)
             .filter(|_| call.magic_name.is_none() && N <= func.num_params() + 1);
-        let scope = body.and(func.scope).map(|sid| {
-            self.resolve_scope_ce(self.frames.len() - 1, sid, call.called_scope.as_ref())
-        });
+        let scope = body.and(func.scope);
         FixedCallback::Resolved { call, body, scope }
     }
 
@@ -6078,14 +6007,11 @@ impl Vm<'_> {
         {
             return None;
         }
-        let scope = c
-            .func
-            .scope
-            .map(|sid| self.resolve_scope_ce(self.frames.len() - 1, sid, c.called_scope.as_ref()));
+        let scope = c.func.scope;
         Some(FixedCallback::Closure {
             func: c.func.clone(),
             this: c.this.clone(),
-            called_scope: c.called_scope.clone(),
+            called_scope: c.called_scope.as_ref().map(|ce| ce.id),
             closure: closure.clone(),
             // The receiver and called scope came from this very closure.
             // Only a missing declaration scope can need a further lookup.
@@ -6177,7 +6103,7 @@ impl Vm<'_> {
                     self,
                     func,
                     oa,
-                    binding.scope.clone(),
+                    binding.scope,
                     binding.this.as_ref(),
                     closure_ptr,
                     args,
@@ -6250,12 +6176,7 @@ impl Vm<'_> {
             .map_or(invoker.entry, |i| i as u32);
         let line = self.frames.last().unwrap().line();
         let build = || {
-            let mut frame = Frame::with_slots_and_scope(
-                binding.func.clone(),
-                Some(oa.clone()),
-                slots,
-                binding.scope.clone(),
-            );
+            let mut frame = Frame::with_slots_and_scope(binding.func.clone(), slots, binding.scope);
             frame.ip = entry;
             frame.num_args = N as u32;
             if invoker.extra {
@@ -6267,7 +6188,7 @@ impl Vm<'_> {
                 }
             }
             frame.this = binding.this.clone();
-            frame.called_scope = binding.called_scope.cloned();
+            frame.called_scope = binding.called_scope;
             frame.call_line = line;
             frame
         };
@@ -6380,11 +6301,15 @@ impl Vm<'_> {
     /// An omitted optional parameter still executes RECV_INIT in the callee.
     /// Only the supplied prefix needs to accept positional values.
     #[inline]
-    fn direct_instance_body(&self, func: &FuncRef, n: usize) -> Option<crate::opcode::OpArrayRef> {
+    fn direct_instance_body<'a>(
+        &self,
+        func: &'a FuncRef,
+        n: usize,
+    ) -> Option<&'a crate::opcode::OpArrayRef> {
         if func.is_static() || n < func.required as usize || n > func.params.len() {
             return None;
         }
-        self.direct_user_body(func, n).cloned()
+        self.direct_user_body(func, n)
     }
 
     /// VM clients such as iterators already resolved the method. A cached
@@ -6466,13 +6391,11 @@ impl Vm<'_> {
         &mut self,
         o: ZObj,
         func: FuncRef,
-        oa: crate::opcode::OpArrayRef,
         args: impl ExactSizeIterator<Item = Zval>,
     ) -> Option<Zval> {
         let fi = self.frames.len() - 1;
-        let scope = func
-            .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
+        let scope = func.scope;
+        let oa = func.op_array().unwrap();
         let n = args.len() as u32;
         #[cfg(all(
             not(target_os = "wasi"),
@@ -6493,7 +6416,7 @@ impl Vm<'_> {
         ))]
         let (o, native) = if n == 0
             && native
-            && self.frames[fi].oa.is_some()
+            && self.frames[fi].oa().is_some()
             && func.trait_scope.is_none()
             && func.flags & (acc::CLOSURE | acc::FAKE_CLOSURE | acc::CTOR) == 0
         {
@@ -6502,8 +6425,8 @@ impl Vm<'_> {
                 fi,
                 0,
                 &func,
-                &oa,
-                scope.clone(),
+                oa,
+                scope,
                 Some(o),
                 false,
                 0,
@@ -6535,20 +6458,18 @@ impl Vm<'_> {
             // warm their entry. Count these calls before probing the same
             // reserved-slot ABI used by ordinary pending method calls.
             oa.jit()
-                .maybe_compile_frameless(self, &func, &oa, scope.as_ref(), Some(&o));
+                .maybe_compile_frameless(self, &func, oa, scope, Some(&o));
             let mut call = Call::new(func);
-            call.called_scope = Some(o.ce().clone());
+            call.called_scope = Some(o.ce().id);
             call.this = Some(o);
             call.args = slots;
             call.args.clamp_frame_len(n as usize);
-            match oa
-                .jit()
-                .try_call_pending(self, &mut call, &oa, scope.as_ref())
-            {
+            match crate::jit::OpArrayJit::try_call_pending(self, &mut call) {
                 crate::jit::FramelessCallOutcome::Returned(value) => return Some(value),
                 crate::jit::FramelessCallOutcome::Unwound => return None,
                 crate::jit::FramelessCallOutcome::Skipped(()) => {
-                    call.args.resize_undef(oa.num_slots as usize);
+                    call.args
+                        .resize_undef(call.func.op_array().unwrap().num_slots as usize);
                     (call.this.unwrap(), call.func, call.args)
                 }
             }
@@ -6562,10 +6483,10 @@ impl Vm<'_> {
         };
         let line = self.frames[fi].line();
         self.execute_nested_frame::<true>(None, || {
-            let mut frame = Frame::with_slots_and_scope(func, Some(oa), slots, scope);
+            let mut frame = Frame::with_slots_and_scope(func, slots, scope);
             frame.ip = entry;
             frame.num_args = n;
-            frame.called_scope = Some(o.ce().clone());
+            frame.called_scope = Some(o.ce().id);
             frame.this = Some(o);
             frame.call_line = line;
             frame
@@ -6573,7 +6494,7 @@ impl Vm<'_> {
     }
 
     pub(super) fn call_set_hook(&mut self, o: &ZObj, setter: &FuncRef, value: Zval) -> Option<()> {
-        if let Some(oa) = self.direct_instance_body(setter, 1) {
+        if self.direct_instance_body(setter, 1).is_some() {
             // The writer keeps the receiver alive. A side exit materializes
             // the hook before reentry, including its scope and backing write.
             // An unbuffered receiver needs the ordinary frame's GC notification.
@@ -6587,11 +6508,12 @@ impl Vm<'_> {
                 && self.const_expr_loc.is_none()
                 && self.can_omit_prefix_frame()
             {
+                let oa = setter.op_array().unwrap();
                 match oa.jit().try_call_frameless_args(
                     self,
                     setter,
-                    &oa,
-                    Some(o.ce().clone()),
+                    oa,
+                    Some(o.ce().id),
                     Some(o),
                     0,
                     [value],
@@ -6607,7 +6529,7 @@ impl Vm<'_> {
                 value
             };
             return self
-                .enter_instance_method(o.clone(), setter.clone(), oa, std::iter::once(value))
+                .enter_instance_method(o.clone(), setter.clone(), std::iter::once(value))
                 .map(drop);
         }
         self.call_method_func_args(o.clone(), setter.clone(), [value])
@@ -6637,11 +6559,11 @@ impl Vm<'_> {
     ) -> Option<Zval> {
         if let Some(oa) = self.direct_instance_body(&f, args.len()) {
             if args.len() == 0
-                && let Some(value) = self.nested_method_result(&o, &f, &oa)
+                && let Some(value) = self.nested_method_result(&o, &f, oa)
             {
                 return Some(value);
             }
-            return self.enter_instance_method(o, f, oa, args);
+            return self.enter_instance_method(o, f, args);
         }
         self.call_method_func_args(o, f, args)
     }
@@ -6653,7 +6575,7 @@ impl Vm<'_> {
         args: impl IntoIterator<Item = Zval>,
     ) -> Option<Zval> {
         let mut call = Call::new(f);
-        call.called_scope = Some(o.ce().clone());
+        call.called_scope = Some(o.ce().id);
         if Self::method_wants_this(&call.func) {
             call.this = Some(o);
         }
@@ -6663,7 +6585,7 @@ impl Vm<'_> {
     /// `call_method_func` when the argument list has string keys.
     pub fn call_method_func_named(&mut self, o: ZObj, f: FuncRef, args: &ZArray) -> Option<Zval> {
         let mut call = Call::new(f.clone());
-        call.called_scope = Some(o.ce().clone());
+        call.called_scope = Some(o.ce().id);
         if Self::method_wants_this(&f) {
             call.this = Some(o);
         }
@@ -6685,7 +6607,7 @@ impl Vm<'_> {
                 if let Some(c) = o.ce().magic.call.clone() {
                     let mut call = Call::new(c);
                     call.this = Some(o.clone());
-                    call.called_scope = Some(o.ce().clone());
+                    call.called_scope = Some(o.ce().id);
                     call.magic_name = Some(ZStr::from_slice(lcname));
                     return self.invoke_call(call, args);
                 }
@@ -6770,11 +6692,7 @@ impl Vm<'_> {
                 && (method.flags & acc::PUBLIC != 0
                     || (!self.main_finished
                         && method.scope.is_some()
-                        && method.scope
-                            == self
-                                .frames
-                                .last()
-                                .and_then(|f| f.scope.as_ref().map(|s| s.id)))))
+                        && method.scope == self.frames.last().and_then(|f| f.scope))))
             .then(|| method.clone())
         })?
     }
@@ -6879,8 +6797,9 @@ impl Vm<'_> {
         if !Self::is_relative_callable_class(name) {
             return;
         }
-        if let Some(cs) = self.frames[fi].called_scope.clone()
-            && cs.instance_of(lookup)
+        if let Some(cs) = self.frames[fi].called_scope
+            && crate::class::query_class_by_id(cs, |class| class.instance_of(lookup))
+                .unwrap_or(false)
         {
             call.called_scope = Some(cs);
         }
@@ -6930,7 +6849,7 @@ impl Vm<'_> {
         let resolved = match what {
             "self" => Some(scope),
             "parent" => scope.parent.clone(),
-            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
+            _ => self.frames[fi].called_scope_entry().or(Some(scope)),
         };
         if !suppress && resolved.is_some() {
             self.error(
@@ -7159,14 +7078,13 @@ mod adjacent_call_tests {
         let weak = receiver.downgrade();
         let mut frame = Frame::with_slots_and_scope(
             func.clone(),
-            None,
             crate::value_buffer::ValueBuffer::undef(1),
-            Some(ce.clone()),
+            Some(ce.id),
         );
         frame.slots[0] = Zval::Obj(receiver.clone());
         frame.this = Some(receiver.clone());
         frame.closure = Some(receiver.clone());
-        frame.called_scope = Some(ce);
+        frame.called_scope = Some(ce.id);
         frame.args.push(Zval::Obj(receiver.clone()));
         frame.cold_mut().path.base = super::super::PathBase::Value(Zval::Obj(receiver));
         frame.calls.push(Call::new(func.clone()));
@@ -7183,7 +7101,6 @@ mod adjacent_call_tests {
 
         vm.frames.push(Frame::with_slots_and_scope(
             func.clone(),
-            None,
             Default::default(),
             None,
         ));
@@ -7249,7 +7166,6 @@ mod adjacent_call_tests {
         let text = ZStr::from_slice(b"live");
         let mut frame = Frame::with_slots_and_scope(
             func.clone(),
-            None,
             crate::value_buffer::ValueBuffer::undef(3),
             None,
         );
@@ -7262,7 +7178,7 @@ mod adjacent_call_tests {
 
         let slots = crate::value_buffer::ValueBuffer::undef(3);
         assert!(slots.iter().all(Zval::is_undef));
-        let mut frame = Frame::with_slots_and_scope(func, None, slots, None);
+        let mut frame = Frame::with_slots_and_scope(func, slots, None);
         frame.args.push(Zval::Str(text.clone()));
         vm.frames.push(frame);
         vm.pop_or_recycle_frame_used(0, 0);
@@ -7385,8 +7301,7 @@ mod adjacent_call_tests {
         let mut vm = Vm::new();
         let strlen = vm.find_function(b"strlen").unwrap();
         let map = vm.find_function(b"array_map").unwrap();
-        let mut caller =
-            Frame::with_slots_and_scope(strlen.clone(), None, ValueBuffer::undef(1), None);
+        let mut caller = Frame::with_slots_and_scope(strlen.clone(), ValueBuffer::undef(1), None);
         caller.calls.push(Call::new(map.clone()));
         vm.frames.push(caller);
         let op = Op::new(

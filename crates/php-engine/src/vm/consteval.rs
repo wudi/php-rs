@@ -93,7 +93,7 @@ impl Vm<'_> {
         }
         let mut c = super::Call::new(f);
         // `create_fake_closure(fptr, fptr->scope, called_scope, NULL)`
-        c.called_scope = Some(ce.clone());
+        c.called_scope = Some(ce.id);
         Some(c)
     }
 
@@ -401,7 +401,7 @@ impl Vm<'_> {
                 if let Some(ctor) = ce.magic.ctor.clone() {
                     let mut call = super::Call::new(ctor);
                     call.this = Some(o.clone());
-                    call.called_scope = Some(ce.clone());
+                    call.called_scope = Some(ce.id);
                     call.is_ctor = true;
                     let fi = self.frames.len().saturating_sub(1);
                     let _ = fi;

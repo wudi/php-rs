@@ -84,7 +84,7 @@ pub(super) extern "C" fn resolve(
     let Some(obj) = obj else {
         return std::ptr::null();
     };
-    let scope = frame.scope.as_ref().map(|s| s.id);
+    let scope = frame.scope;
     if write != 0 {
         // The cache includes class, live scope, setter access and the type
         // proof. A carried bool must be valid for both true and false.
@@ -1543,7 +1543,7 @@ pub(super) extern "C" fn writable_property_array(
         _ => None,
     };
     let Some(obj) = obj else { return miss };
-    let scope = frame.scope.as_ref().map(|s| s.id);
+    let scope = frame.scope;
     let Some(slot) = oa.property_cache.get(site, obj.ce().id, scope) else {
         return miss;
     };

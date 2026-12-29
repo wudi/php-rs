@@ -1834,7 +1834,7 @@ fn rm_create_from_method_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ce = vm
         .frames
         .last()
-        .and_then(|f| f.called_scope.clone())
+        .and_then(|f| f.called_scope_entry())
         .or_else(|| vm.find_class_noload(b"reflectionmethod"));
     let Some(ce) = ce else {
         return Zval::Null;
@@ -2008,7 +2008,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
     if let Some(a) = named_params.as_ref() {
         if f.is_static() {
             let mut call = Call::new(f);
-            call.called_scope = data(&this(vm), |d| d.lookup.clone());
+            call.called_scope = data(&this(vm), |d| d.lookup.as_ref().map(|ce| ce.id));
             return vm.invoke_call_named(call, a).unwrap_or(Zval::Null);
         }
         let Some(o) = obj else {
@@ -2033,7 +2033,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
     }
     if f.is_static() {
         let mut call = Call::new(f);
-        call.called_scope = data(&this(vm), |d| d.lookup.clone());
+        call.called_scope = data(&this(vm), |d| d.lookup.as_ref().map(|ce| ce.id));
         if variadic
             && vm
                 .frames
@@ -6775,7 +6775,7 @@ fn rgen_get_executing_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
 }
 fn rgen_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rgen_open(vm) {
-        Some(g) => match Vm::gen_frame(vm, &g).and_then(|f| f.oa.clone()) {
+        Some(g) => match Vm::gen_frame(vm, &g).and_then(|f| f.oa().cloned()) {
             Some(oa) => Zval::Str(oa.filename.clone()),
             None => Zval::Null,
         },
@@ -7046,7 +7046,7 @@ fn rfib_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = rfib_open(vm) else {
         return Zval::Null;
     };
-    match rfib_prev_user(vm, &f).and_then(|fr| fr.oa.clone()) {
+    match rfib_prev_user(vm, &f).and_then(|fr| fr.oa().cloned()) {
         Some(oa) => Zval::Str(oa.filename.clone()),
         None => Zval::Null,
     }
@@ -7419,7 +7419,7 @@ fn attribute_object_ex(
     }
     if let Some(f) = ce.magic.ctor.clone() {
         let mut call = Call::new(f);
-        call.called_scope = Some(ce.clone());
+        call.called_scope = Some(ce.id);
         if !call.func.is_static() {
             call.this = Some(o.clone());
         }

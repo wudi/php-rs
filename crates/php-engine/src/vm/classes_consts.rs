@@ -114,7 +114,7 @@ impl Vm<'_> {
             return Some(v);
         };
         let ctx = super::typecheck::TypeCtx {
-            scope: Some(scope.clone()),
+            scope: Some(scope.id),
             called: None,
             strict: true,
             internal: None,
@@ -378,8 +378,8 @@ impl Vm<'_> {
             // Typed class constants never coerce (no `__toString` for a
             // `string` constant): `verify_class_constant_type` is strict.
             let ctx = super::typecheck::TypeCtx {
-                scope: Some(owner.clone()),
-                called: Some(ce.clone()),
+                scope: Some(owner.id),
+                called: Some(ce.id),
                 strict: true,
                 internal: None,
 

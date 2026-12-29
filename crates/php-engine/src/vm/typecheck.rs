@@ -2,12 +2,10 @@
 //! coercion (`verify_scalar_type_hint`), and the arg/return/property
 //! error messages.
 
-use std::rc::Rc;
-
 use super::Vm;
 use super::fflags;
 use super::ops::{Num, NumInfo, fits_long, is_numeric_str};
-use crate::class::{ClassEntry, PropInfo, PropInfoRef};
+use crate::class::{ClassEntry, ClassId, PropInfo, PropInfoRef, query_class_by_id};
 use crate::func::{Func, FuncRef};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -72,8 +70,8 @@ pub(crate) fn auto_init_array_in_ref_error(vm: &mut Vm, info: &PropInfo) {
 }
 
 pub(crate) struct TypeCtx {
-    pub scope: Option<Rc<ClassEntry>>,
-    pub called: Option<Rc<ClassEntry>>,
+    pub scope: Option<ClassId>,
+    pub called: Option<ClassId>,
     pub strict: bool,
     /// internal function arg: (arg number, param name, function)
     pub internal: Option<(usize, ZStr, crate::func::FuncRef)>,
@@ -82,22 +80,28 @@ pub(crate) struct TypeCtx {
     pub declared: Option<String>,
 }
 
+#[inline]
+pub(crate) fn matches_class_id(actual: &ClassEntry, id: ClassId) -> bool {
+    actual.id == id || query_class_by_id(id, |class| actual.instance_of(class)).unwrap_or(false)
+}
+
 impl Vm<'_> {
     fn class_matches(&mut self, o: &crate::object::ZObj, n: &ZStr, ctx: &TypeCtx) -> bool {
         let name = n.as_bytes();
         let actual = o.ce();
         if name.eq_ignore_ascii_case(b"self") {
-            return ctx
-                .scope
-                .as_ref()
-                .is_some_and(|class| actual.instance_of(class));
+            return ctx.scope.is_some_and(|id| matches_class_id(actual, id));
         }
         if name.eq_ignore_ascii_case(b"parent") {
-            return ctx
-                .scope
-                .as_ref()
-                .and_then(|scope| scope.parent.as_ref())
-                .is_some_and(|class| actual.instance_of(class));
+            return ctx.scope.is_some_and(|id| {
+                query_class_by_id(id, |scope| {
+                    scope
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| actual.instance_of(parent))
+                })
+                .unwrap_or(false)
+            });
         }
         actual.lcname.eq_ignore_ascii_case(name)
             || self
@@ -131,8 +135,8 @@ impl Vm<'_> {
                     }
                 }
                 if m & mask::STATIC != 0
-                    && let Some(c) = &ctx.called
-                    && o.ce().instance_of(c)
+                    && let Some(id) = ctx.called
+                    && matches_class_id(o.ce(), id)
                 {
                     return true;
                 }
@@ -365,7 +369,7 @@ impl Vm<'_> {
         let scope = func
             .scope
             .map(crate::class::class_by_id)
-            .or_else(|| self.frames.get(fi).and_then(|f| f.scope.clone()));
+            .or_else(|| self.frames.get(fi).and_then(|f| f.scope_entry()));
         let sn = scope.as_ref().map(|s| s.name.to_vec());
         let pn = scope
             .as_ref()
@@ -374,7 +378,7 @@ impl Vm<'_> {
         let called = self
             .frames
             .get(fi)
-            .and_then(|f| f.called_scope.clone())
+            .and_then(|f| f.called_scope_entry())
             .map(|c| c.name.to_vec());
         t.to_string_resolved(sn.as_deref(), pn.as_deref(), called.as_deref(), false)
     }
@@ -492,13 +496,9 @@ impl Vm<'_> {
         v: Zval,
         strict: bool,
     ) -> Option<Zval> {
-        let scope = func
-            .scope
-            .map(crate::class::class_by_id)
-            .or_else(|| self.frames[fi].scope.clone());
         let ctx = TypeCtx {
-            scope,
-            called: self.frames[fi].called_scope.clone(),
+            scope: func.scope.or(self.frames[fi].scope),
+            called: self.frames[fi].called_scope,
             strict,
             internal: None,
 
@@ -525,7 +525,7 @@ impl Vm<'_> {
                     let cf = &self.frames[fi - 1];
                     msg.push_str(&format!(
                         ", called in {} on line {}",
-                        cf.oa.as_ref().unwrap().filename.to_string_lossy(),
+                        cf.oa().unwrap().filename.to_string_lossy(),
                         cf.line()
                     ));
                 }
@@ -546,13 +546,9 @@ impl Vm<'_> {
         if t.is_void() {
             return Some(v);
         }
-        let scope = func
-            .scope
-            .map(crate::class::class_by_id)
-            .or_else(|| self.frames[fi].scope.clone());
         let ctx = TypeCtx {
-            scope,
-            called: self.frames[fi].called_scope.clone(),
+            scope: func.scope.or(self.frames[fi].scope),
+            called: self.frames[fi].called_scope,
             strict,
             internal: None,
 
@@ -594,9 +590,8 @@ impl Vm<'_> {
         v: Zval,
         strict: bool,
     ) -> Option<Zval> {
-        let decl = crate::class::class_by_id(info.ce);
         let ctx = TypeCtx {
-            scope: Some(decl.clone()),
+            scope: Some(info.ce),
             called: None,
             strict,
             internal: None,
@@ -607,6 +602,7 @@ impl Vm<'_> {
             Ok(v) => Some(v),
             Err(v) => {
                 if self.exception.is_none() {
+                    let decl = crate::class::class_by_id(info.ce);
                     self.type_error(format!(
                         "Cannot assign {} to property {}::${} of type {}",
                         v.value_name(),
@@ -692,7 +688,7 @@ impl Vm<'_> {
         for info in &sources {
             let Some(t) = &info.ty else { continue };
             let ctx = TypeCtx {
-                scope: Some(crate::class::class_by_id(info.ce)),
+                scope: Some(info.ce),
                 called: None,
                 strict,
                 internal: None,

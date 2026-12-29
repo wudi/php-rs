@@ -146,11 +146,7 @@ impl Vm<'_> {
         {
             return false;
         }
-        let Some(plan) = frame
-            .oa
-            .as_ref()
-            .and_then(|oa| SplitFirst::resolve(self, oa, ip))
-        else {
+        let Some(plan) = frame.oa().and_then(|oa| SplitFirst::resolve(self, oa, ip)) else {
             return false;
         };
         if !frame.slots[plan.array as usize].is_undef()

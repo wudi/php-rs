@@ -1200,7 +1200,7 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     let called = vm
         .frames
         .last()
-        .and_then(|f| f.called_scope.clone())
+        .and_then(|f| f.called_scope_entry())
         .or_else(|| vm.find_class_noload(b"pdo"))?;
     let dsn = vm.zval_to_bytes_silent(&arg(args, 0));
     let mut data_source = dsn;

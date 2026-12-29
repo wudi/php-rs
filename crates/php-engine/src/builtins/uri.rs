@@ -275,7 +275,7 @@ fn want_errors(args: &CallArgs, idx: usize) -> bool {
 
 /// `Z_CE_P(THIS)` for a static call, `Z_OBJCE_P(THIS)` otherwise.
 fn called_class(vm: &mut Vm, fallback: &str) -> Option<Rc<ClassEntry>> {
-    if let Some(c) = vm.frames.last().and_then(|f| f.called_scope.clone()) {
+    if let Some(c) = vm.frames.last().and_then(|f| f.called_scope_entry()) {
         return Some(c);
     }
     vm.find_class_noload(fallback.as_bytes())

@@ -290,7 +290,7 @@ fn tokenize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let class = vm
         .frames
         .last()
-        .and_then(|f| f.called_scope.clone())
+        .and_then(|f| f.called_scope_entry())
         .or_else(|| vm.find_class(b"phptoken"));
     // abstract classes are rejected up front, before the first token exists
     if let Some(ce) = &class {

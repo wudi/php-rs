@@ -3,7 +3,6 @@
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
 use crate::byte_buffer::ByteBuffer;
-use crate::func::{Func, FuncBody, FuncRef};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
@@ -1429,7 +1428,7 @@ impl Vm<'_> {
         let caller = self
             .frames
             .get(fi)
-            .and_then(|f| f.oa.as_ref())
+            .and_then(|f| f.oa())
             .map(|oa| oa.filename.clone());
         if let Some(caller) = caller {
             if caller
@@ -2102,24 +2101,9 @@ impl Vm<'_> {
     /// Execute an indexed file with top-level statements in an isolated frame
     /// (without attaching/ref-wrapping the caller's local variables).
     pub(crate) fn exec_isolated_file(&mut self, oa: OpArrayRef) {
-        let main = FuncRef::new(Func {
-            name: ZStr::empty(),
-            scope: None,
-            flags: 0,
-            params: Vec::new(),
-            required: 0,
-            ret_type: None,
-            body: FuncBody::User(oa.clone()),
-            attrs: Vec::new(),
-            doc: None,
-            line_start: 0,
-            line_end: 0,
-            trait_scope: None,
-            hook: None,
-            statics: Default::default(),
-        });
-        let mut f = Frame::new(main, Some(oa.clone()));
+        let mut f = Frame::script(oa, None);
         f.flags = fflags::NESTED | fflags::INCLUDE;
+        let oa = f.func.op_array().unwrap();
         let has_auto = !oa.auto_globals.is_empty() && !self.frames.is_empty();
         if has_auto {
             for &slot_idx in &oa.auto_globals {
@@ -2159,25 +2143,9 @@ impl Vm<'_> {
 
     fn exec_compiled_include(&mut self, fi: usize, oa: OpArrayRef, is_eval: bool) -> Option<Zval> {
         // run the included code sharing the includer's variables
-        let main = FuncRef::new(Func {
-            name: ZStr::empty(),
-            scope: self.frames[fi].func.scope,
-            flags: 0,
-            params: Vec::new(),
-            required: 0,
-            ret_type: None,
-            body: FuncBody::User(oa.clone()),
-            attrs: Vec::new(),
-            doc: None,
-            line_start: 0,
-            line_end: 0,
-            trait_scope: None,
-            hook: None,
-            statics: Default::default(),
-        });
-        let mut f = Frame::new(main, Some(oa.clone()));
-        f.scope = self.frames[fi].scope.clone();
-        f.called_scope = self.frames[fi].called_scope.clone();
+        let mut f = Frame::script(oa.clone(), self.frames[fi].func.scope);
+        f.scope = self.frames[fi].scope;
+        f.called_scope = self.frames[fi].called_scope;
         f.this = self.frames[fi].this.clone();
         f.flags = fflags::NESTED
             | fflags::ATTACHED
@@ -2292,24 +2260,8 @@ impl Vm<'_> {
             .expect("the empty shell scope compiles");
         let globals = self.frame_symbols(0);
         self.frames.clear();
-        let main = FuncRef::new(Func {
-            name: ZStr::empty(),
-            scope: None,
-            flags: 0,
-            params: Vec::new(),
-            required: 0,
-            ret_type: None,
-            body: FuncBody::User(oa.clone()),
-            attrs: Vec::new(),
-            doc: None,
-            line_start: 0,
-            line_end: 0,
-            trait_scope: None,
-            hook: None,
-            statics: Default::default(),
-        });
-        let mut f = Frame::new(main, Some(oa));
-        f.flags = fflags::MAIN | fflags::NESTED | fflags::SHELL;
+        let mut f = Frame::main(oa);
+        f.flags |= fflags::SHELL;
         self.frames.push(f);
         self.attach_symbols(globals);
         self.create_jit_globals();
@@ -2335,23 +2287,7 @@ impl Vm<'_> {
         let Some(oa) = self.compile_source(&src, filename, true) else {
             return;
         };
-        let main = FuncRef::new(Func {
-            name: ZStr::empty(),
-            scope: None,
-            flags: 0,
-            params: Vec::new(),
-            required: 0,
-            ret_type: None,
-            body: FuncBody::User(oa.clone()),
-            attrs: Vec::new(),
-            doc: None,
-            line_start: 0,
-            line_end: 0,
-            trait_scope: None,
-            hook: None,
-            statics: Default::default(),
-        });
-        let mut f = Frame::new(main, Some(oa.clone()));
+        let mut f = Frame::script(oa.clone(), None);
         f.flags = fflags::NESTED | fflags::EVAL | fflags::ATTACHED;
         // a NULL scope shares the global symbol table: every CV of the
         // snippet is the same variable the previous snippets used

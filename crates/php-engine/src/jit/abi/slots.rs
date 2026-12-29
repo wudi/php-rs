@@ -539,17 +539,16 @@ unsafe fn push_materialized_frameless_frame(
     };
     let called_scope = if inherited {
         debug_assert!(this.is_none() && meta.func.is_static());
-        Some(crate::class::class_by_id(context as ClassId))
+        Some(context as ClassId)
     } else {
         this.as_ref()
-            .map(|o| o.ce().clone())
-            .or_else(|| meta.scope.clone())
+            .map(|o| o.ce().id)
+            .or_else(|| meta.scope.as_ref().map(|ce| ce.id))
     };
     let mut frame = crate::vm::Frame::with_slots_and_scope(
         meta.func.clone(),
-        Some(meta.oa.clone()),
         frame_slots,
-        meta.scope.clone(),
+        meta.scope.as_ref().map(|ce| ce.id),
     );
     frame.ip = ip as u32;
     frame.num_args = nargs;
@@ -621,7 +620,7 @@ unsafe fn push_materialized_frameless_frame(
         match outer.receiver {
             PendingReceiver::This => {
                 let receiver = vm.frames[base].this.as_ref().expect("guarded receiver");
-                call.called_scope = Some(receiver.ce().clone());
+                call.called_scope = Some(receiver.ce().id);
                 call.this = Some(receiver.clone());
                 call.implicit_this = true;
             }
@@ -631,7 +630,7 @@ unsafe fn push_materialized_frameless_frame(
                 let Zval::Obj(receiver) = &vm.frames[base].slots[slot as usize] else {
                     unreachable!("guarded local receiver")
                 };
-                call.called_scope = Some(receiver.ce().clone());
+                call.called_scope = Some(receiver.ce().id);
                 call.this = Some(receiver.clone());
             }
             PendingReceiver::Constructor(slot) => {
@@ -640,12 +639,12 @@ unsafe fn push_materialized_frameless_frame(
                 let Zval::Obj(receiver) = &vm.frames[base].slots[slot as usize] else {
                     unreachable!("live constructor result")
                 };
-                call.called_scope = Some(receiver.ce().clone());
+                call.called_scope = Some(receiver.ce().id);
                 call.this = Some(receiver.clone());
                 call.is_ctor = true;
             }
             PendingReceiver::None => {
-                call.called_scope = outer.func.scope.map(crate::class::class_by_id);
+                call.called_scope = outer.func.scope;
             }
         }
         for &index in &outer.literals {

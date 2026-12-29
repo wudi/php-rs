@@ -306,11 +306,7 @@ impl Vm<'_> {
                 let undef = self.frames[fi].slots[i as usize].is_undef();
                 // `_get_zval_ptr_cv`: a plain write is silent; R/RW/UNSET warn
                 if undef && !matches!(mode, FetchMode::W | FetchMode::Ref | FetchMode::RefAssign) {
-                    let nvars = self.frames[fi]
-                        .oa
-                        .as_ref()
-                        .map(|o| o.vars.len())
-                        .unwrap_or(0);
+                    let nvars = self.frames[fi].oa().map(|o| o.vars.len()).unwrap_or(0);
                     if (i as usize) < nvars {
                         self.undefined_cv(fi, i);
                         if self.exception.is_some() {
@@ -1456,9 +1452,8 @@ impl Vm<'_> {
                     let v = r.get().deref();
                     let strict = self.frame_strict(fi);
                     if r.has_sources() {
-                        let decl = crate::class::class_by_id(info.ce);
                         let ctx = super::typecheck::TypeCtx {
-                            scope: Some(decl),
+                            scope: Some(info.ce),
                             called: None,
                             strict,
                             internal: None,
@@ -1483,7 +1478,7 @@ impl Vm<'_> {
                         &v,
                         t,
                         &super::typecheck::TypeCtx {
-                            scope: Some(crate::class::class_by_id(info.ce)),
+                            scope: Some(info.ce),
                             called: None,
                             strict,
                             internal: None,
@@ -1545,9 +1540,8 @@ impl Vm<'_> {
         // typed properties is checked, not coerced, against this one
         let held = r.0.sources.borrow().first().cloned();
         if let Some(held) = held {
-            let decl = crate::class::class_by_id(info.ce);
             let ctx = super::typecheck::TypeCtx {
-                scope: Some(decl),
+                scope: Some(info.ce),
                 called: None,
                 strict,
                 internal: None,
@@ -1621,7 +1615,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_assign_dim(&mut self, fi: usize, op: &Op, ip: usize) {
-        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let data = self.frames[fi].oa().unwrap().ops[ip + 1].op1;
         let compound = op.code == Opcode::AssignDimOp;
         let plain_write = !compound && op.result == Operand::Unused;
         // Defined integer CVs and literals have no fetch diagnostics or
@@ -1631,7 +1625,7 @@ impl Vm<'_> {
             let long = |operand| {
                 match operand {
                     Operand::Cv(i) => frame.slots.get(i as usize),
-                    Operand::Const(i) => frame.oa.as_ref()?.literals.get(i as usize),
+                    Operand::Const(i) => frame.oa()?.literals.get(i as usize),
                     _ => None,
                 }
                 .and_then(|value| match value {
@@ -2268,7 +2262,7 @@ impl Vm<'_> {
 
     pub(crate) fn op_assign_obj(&mut self, fi: usize, op: &Op, ip: usize) {
         let frame = &self.frames[fi];
-        let data = frame.oa.as_ref().unwrap().ops[ip + 1].op1;
+        let data = frame.oa().unwrap().ops[ip + 1].op1;
         if op.op1 == Operand::Unused
             && let Some((name, true)) = &frame.func.hook
             && let Operand::Cv(cv) = data
@@ -2292,8 +2286,8 @@ impl Vm<'_> {
             return None;
         }
         let (object, slot, accepted) = super::objects::cached_write_target(
-            frame.oa.as_ref()?,
-            frame.scope.as_ref().map(|scope| scope.id),
+            frame.oa()?,
+            frame.scope,
             frame.this.as_ref(),
             &frame.slots,
             op,
@@ -2414,7 +2408,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_assign_static_prop(&mut self, fi: usize, op: &Op, ip: usize) {
-        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let data = self.frames[fi].oa().unwrap().ops[ip + 1].op1;
         let compound = op.code == Opcode::AssignStaticPropOp;
         let cext = if compound {
             (op.ext >> 8) & 0xff

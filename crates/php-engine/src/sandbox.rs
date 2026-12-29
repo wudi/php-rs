@@ -204,7 +204,7 @@ impl SandboxPolicy {
             if !frame.is_user() {
                 continue;
             }
-            let Some(oa) = frame.oa.as_ref() else {
+            let Some(oa) = frame.oa() else {
                 continue;
             };
             if oa.filename.is_empty() {

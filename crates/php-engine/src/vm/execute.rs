@@ -1922,9 +1922,8 @@ fn cached_static_property(
     frame: &super::Frame,
     op: &Op,
 ) -> Option<(Rc<std::cell::RefCell<Zval>>, u32)> {
-    let cache = &frame.oa.as_ref()?.property_cache;
-    let scope = frame.scope.as_deref();
-    let scope_id = scope.map(|s| s.id);
+    let cache = &frame.oa()?.property_cache;
+    let scope_id = frame.scope;
     let cell = |class: &crate::class::ClassEntry, index: usize, mask: u32| {
         if !class.statics_ready.get() {
             return None;
@@ -1935,13 +1934,24 @@ fn cached_static_property(
         let (id, index, mask) = cache.named_static(op.jmp, scope_id)?;
         return crate::class::query_class_by_id(id, |class| cell(class, index, mask))?;
     }
-    let class = match op.ext & 0xff {
-        fetch_class::SELF => scope?,
-        fetch_class::PARENT => scope?.parent.as_deref()?,
-        _ => frame.called_scope.as_deref()?,
-    };
-    let (index, write) = cache.get_write(op.jmp, class.id, scope_id)?;
-    cell(class, index, write.mask)
+    let id = relative_class_id(op, scope_id, frame.called_scope)?;
+    let (index, write) = cache.get_write(op.jmp, id, scope_id)?;
+    crate::class::query_class_by_id(id, |class| cell(class, index, write.mask))?
+}
+
+#[inline]
+fn relative_class_id(
+    op: &Op,
+    scope: Option<crate::class::ClassId>,
+    called: Option<crate::class::ClassId>,
+) -> Option<crate::class::ClassId> {
+    match op.ext & 0xff {
+        fetch_class::SELF => scope,
+        fetch_class::PARENT => {
+            crate::class::query_class_by_id(scope?, |ce| ce.parent.as_ref().map(|p| p.id))?
+        }
+        _ => called,
+    }
 }
 
 impl Vm<'_> {
@@ -1949,11 +1959,11 @@ impl Vm<'_> {
 
     #[inline(always)]
     pub(crate) fn lit(&self, fi: usize, i: u32) -> Zval {
-        self.frames[fi].oa.as_ref().unwrap().literals[i as usize].clone()
+        self.frames[fi].oa().unwrap().literals[i as usize].clone()
     }
 
     pub(crate) fn undefined_cv(&mut self, fi: usize, i: u32) {
-        let name = self.frames[fi].oa.as_ref().unwrap().vars[i as usize].clone();
+        let name = self.frames[fi].oa().unwrap().vars[i as usize].clone();
         // an auto-global that was unset is reported as a global variable
         // (execute.c:undefined_offset_names / `$GLOBALS` fetch)
         if crate::compile::walk::is_auto_global(name.as_bytes()) {
@@ -2040,7 +2050,7 @@ impl Vm<'_> {
         }
         let mut holders = 1;
         while fi > 0 && self.frames[fi].flags & fflags::ATTACHED != 0 {
-            let code = self.frames[fi].oa.as_ref().unwrap();
+            let code = self.frames[fi].oa().unwrap();
             let name = code.vars[cv as usize].as_bytes();
             let caller = if code.auto_globals.contains(&cv) {
                 0
@@ -2080,7 +2090,7 @@ impl Vm<'_> {
     fn int_operand(&self, fi: usize, operand: Operand) -> Option<i64> {
         let value = match operand {
             Operand::Cv(_) | Operand::Tmp(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => return None,
         };
         match value {
@@ -2094,7 +2104,7 @@ impl Vm<'_> {
     fn num_operand(&self, fi: usize, operand: Operand) -> Option<(f64, bool)> {
         let value = match operand {
             Operand::Cv(_) | Operand::Tmp(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => return None,
         };
         match value {
@@ -2108,7 +2118,7 @@ impl Vm<'_> {
     fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
         let value = match operand {
             Operand::Cv(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => return None,
         };
         match value {
@@ -2292,7 +2302,7 @@ impl Vm<'_> {
                 }
             }
             let fi = self.frames.len() - 1;
-            let oa = match &self.frames[fi].oa {
+            let oa = match self.frames[fi].oa() {
                 Some(o) => o.clone(),
                 None => break,
             };
@@ -2343,7 +2353,7 @@ impl Vm<'_> {
                 && let Operand::Tmp(i) = ret
                 && state.safepoint.get() == 0
                 && !matches!(value, Zval::Undef | Zval::Ref(_))
-                && let Some(code) = caller.oa.as_ref()
+                && let Some(code) = caller.func.op_array()
                 && let Some(next) = code.ops.get(caller.ip as usize)
                 && caller.slots[i as usize].is_undef()
             {
@@ -2401,7 +2411,7 @@ impl Vm<'_> {
             && !self.abandoning
             && self.frames.len() == fi
         {
-            return Some((fi - 1, self.frames[fi - 1].oa.clone()?));
+            return Some((fi - 1, self.frames[fi - 1].oa().cloned()?));
         }
         None
     }
@@ -2502,7 +2512,7 @@ impl Vm<'_> {
                                     && !self.bailout
                                     && !self.abandoning
                                     && self.frames.len() == fi
-                                    && let Some(next_oa) = self.frames[fi - 1].oa.clone()
+                                    && let Some(next_oa) = self.frames[fi - 1].oa().cloned()
                                 {
                                     fi -= 1;
                                     oa = next_oa;
@@ -2527,7 +2537,7 @@ impl Vm<'_> {
                                 && !self.abandoning
                             {
                                 let top = self.frames.len() - 1;
-                                if let Some(next_oa) = self.frames[top].oa.clone() {
+                                if let Some(next_oa) = self.frames[top].oa().cloned() {
                                     fi = top;
                                     oa = next_oa;
                                     continue 'frame;
@@ -2705,7 +2715,7 @@ impl Vm<'_> {
                     }
                     let frame = &mut state.frames[fi];
                     let property_this = frame.this.as_ref();
-                    let property_scope = frame.scope.as_ref().map(|scope| scope.id);
+                    let property_scope = frame.scope;
                     let slots: &mut [Zval] = &mut frame.slots;
                     'pure: loop {
                         let op = &ops[ip];
@@ -3231,7 +3241,7 @@ impl Vm<'_> {
                                         } else if recv.jmp != 0
                                             && let Some(value) = Self::cached_parameter_default(
                                                 &oa,
-                                                frame.scope.as_deref(),
+                                                frame.scope,
                                                 recv,
                                             )
                                             && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
@@ -3278,7 +3288,7 @@ impl Vm<'_> {
                                     && state.exception.is_none()
                                     && let Some(next) = try_integer_property_update(
                                         &oa,
-                                        frame.scope.as_ref().map(|s| s.id),
+                                        frame.scope,
                                         frame.this.as_ref(),
                                         slots,
                                         ip,
@@ -3288,7 +3298,7 @@ impl Vm<'_> {
                                 continue;
                             }
                             Opcode::AssignObj if op.jmp != 0 => {
-                                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                                let scope_id = frame.scope;
                                 let this_ref = frame.this.as_ref();
                                 // The receiver can only be $this or a local. Split
                                 // off OP_DATA so a temporary can move after all
@@ -3346,7 +3356,7 @@ impl Vm<'_> {
                                 }
                             }
                             Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
-                                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                                let scope_id = frame.scope;
                                 // Only $this and CV receivers have literal property sites.
                                 if let Some(o) = super::objects::property_receiver(
                                     frame.this.as_ref(),
@@ -3736,8 +3746,8 @@ impl Vm<'_> {
                                     && slot_is_safe_overwrite(&slots[dst as usize])
                                     && let Some(value) = Self::cached_class_constant(
                                         &oa,
-                                        frame.scope.as_deref(),
-                                        frame.called_scope.as_deref(),
+                                        frame.scope,
+                                        frame.called_scope,
                                         op,
                                     )
                                 {
@@ -4936,9 +4946,7 @@ impl Vm<'_> {
                     Opcode::InitStaticMethodCall
                         if op.jmp != 0 && op.ext & crate::opcode::PARENT_HOOK == 0 =>
                     {
-                        if let Some((ce, midx)) = self.frames[fi].cached_static_method(op)
-                            && let Some((_, func)) = ce.methods.get_index(midx)
-                        {
+                        if let Some((id, flags, func)) = self.frames[fi].cached_static_method(op) {
                             if func.is_static()
                                 && matches!(func.body, crate::func::FuncBody::User(_))
                             {
@@ -4946,13 +4954,14 @@ impl Vm<'_> {
                                 direct_call = self.try_direct_fused_static_method_call(
                                     fi,
                                     &mut cursor,
-                                    &ce,
-                                    func,
+                                    id,
+                                    flags,
+                                    &func,
                                 );
                             }
                             if !direct_call {
-                                let mut c = super::Call::new(func.clone());
-                                c.called_scope = Some(ce);
+                                let mut c = super::Call::new(func);
+                                c.called_scope = Some(id);
                                 self.frames[fi].calls.push(c);
                                 ip += 1;
                                 continue;
@@ -4972,7 +4981,7 @@ impl Vm<'_> {
                         if let Some(o) = recv {
                             let ce = o.ce();
                             let cache_slot = op.ext & !crate::opcode::METHOD_NAME_LOWERCASE;
-                            let caller_scope = frame.scope.as_ref().map(|s| s.id);
+                            let caller_scope = frame.scope;
                             if !ce.has_internal_handlers
                                 && let Some(index) =
                                     oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)
@@ -4981,7 +4990,7 @@ impl Vm<'_> {
                                 && !func.is_static()
                             {
                                 let mut c = super::Call::new(func.clone());
-                                c.called_scope = Some(ce.clone());
+                                c.called_scope = Some(ce.id);
                                 #[cfg(feature = "vm-profile")]
                                 crate::vm_profile::count(|c| &c.method_pending);
                                 c.implicit_this = op.op1.is_unused();
@@ -5123,7 +5132,7 @@ impl Vm<'_> {
                     timeout_countdown = cursor.timeout_countdown;
                     if self.frames.len() > depth {
                         let next_fi = self.frames.len() - 1;
-                        if let Some(next_oa) = self.frames[next_fi].oa.clone() {
+                        if let Some(next_oa) = self.frames[next_fi].oa().cloned() {
                             fi = next_fi;
                             oa = next_oa;
                             continue 'frame;
@@ -5169,7 +5178,7 @@ impl Vm<'_> {
                         && self.frames.len() > base
                     {
                         let next_fi = self.frames.len() - 1;
-                        if let Some(next_oa) = self.frames[next_fi].oa.clone() {
+                        if let Some(next_oa) = self.frames[next_fi].oa().cloned() {
                             fi = next_fi;
                             oa = next_oa;
                             continue 'frame;
@@ -5263,7 +5272,7 @@ impl Vm<'_> {
         let Some(call) = frame.calls.last_mut() else {
             return false;
         };
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.func.op_array().unwrap();
         let op = &oa.ops[ip];
         debug_assert!(op.code == Opcode::SendVal && op.op2.is_unused());
         if call.args.len() >= call.args.capacity()
@@ -5433,7 +5442,7 @@ impl Vm<'_> {
         handler: impl FnOnce(&mut Self, usize, &mut DispatchCursor<'_>) -> bool,
     ) -> (usize, usize) {
         let frame = &mut self.frames[fi];
-        let Some(oa) = frame.oa.clone() else {
+        let Some(oa) = frame.oa().cloned() else {
             return (0, 2);
         };
         let ops: &[Op] = &oa.ops;
@@ -5489,11 +5498,10 @@ impl Vm<'_> {
             {
                 self.frames[fi]
                     .cached_static_method(op)
-                    .is_some_and(|(ce, midx)| {
-                        ce.methods.get_index(midx).is_some_and(|(_, func)| {
-                            func.is_static()
-                                && self.try_direct_fused_static_method_call(fi, cursor, &ce, func)
-                        })
+                    .is_some_and(|(id, flags, func)| {
+                        func.is_static()
+                            && self
+                                .try_direct_fused_static_method_call(fi, cursor, id, flags, &func)
                     })
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName
@@ -5553,7 +5561,7 @@ impl Vm<'_> {
             return;
         }
         let frame = &self.frames[fi];
-        let Some(oa) = &frame.oa else { return };
+        let Some(oa) = frame.oa() else { return };
         if oa.is_generator
             || frame.func.returns_ref()
             || frame.flags
@@ -5568,10 +5576,7 @@ impl Vm<'_> {
         {
             return;
         }
-        let Some(entry) = oa
-            .jit()
-            .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))
-        else {
+        let Some(entry) = oa.jit().fast_method_entry(frame.scope) else {
             return;
         };
 
@@ -5910,11 +5915,11 @@ impl Vm<'_> {
                 return false;
             }
             let fi = self.frames.len() - 1;
-            if self.frames[fi].oa.is_none() {
+            if self.frames[fi].oa().is_none() {
                 return false;
             }
             let mut throw_op = self.frames[fi].ip.saturating_sub(1);
-            let oa = self.frames[fi].oa.clone().unwrap();
+            let oa = self.frames[fi].oa().cloned().unwrap();
             // HANDLE_EXCEPTION: a loop var freed on return carries the
             // distance to the loop's own FE_FREE, because an exception from
             // destroying it is logically thrown at the end of the loop
@@ -6376,7 +6381,7 @@ impl Vm<'_> {
         }
         let consumer = &cursor.ops[cursor.ip + 1];
         let operand = |operand| match operand {
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => self.slot(fi, operand),
         };
         let mut consumed = Operand::Unused;
@@ -6550,7 +6555,7 @@ impl Vm<'_> {
                     let borrow_plain = |operand: Operand| -> Option<&Zval> {
                         match operand {
                             Operand::Const(i) => {
-                                Some(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                                Some(&self.frames[fi].oa().unwrap().literals[i as usize])
                             }
                             Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
                                 Zval::Undef | Zval::Ref(_) => None,
@@ -7062,7 +7067,7 @@ impl Vm<'_> {
                 // PHP's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
                 if !is && let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
-                    let scope = self.frames[fi].scope.clone();
+                    let scope = self.frames[fi].scope_entry();
                     let obj = self.frames[fi].slots[i as usize].clone();
                     if let Zval::Obj(o) = obj {
                         let name = self.lit(fi, li);
@@ -7155,8 +7160,7 @@ impl Vm<'_> {
                     let shared = self.frames[fi].flags & fflags::SHARED_SYMBOLS != 0 && fi > 0;
                     if shared {
                         let name = self.frames[fi]
-                            .oa
-                            .as_ref()
+                            .oa()
                             .and_then(|oa| oa.vars.get(i as usize))
                             .cloned();
                         if let Some(n) = name {
@@ -7386,7 +7390,7 @@ impl Vm<'_> {
                     Zval::Long(n) => self.frames[fi].ip = n as u32 + 1,
                     Zval::Obj(ex) => {
                         self.exception = Some(ex);
-                        let oa = self.frames[fi].oa.clone().unwrap();
+                        let oa = self.frames[fi].oa().cloned().unwrap();
                         let outer = if op.ext == 0 {
                             None
                         } else {
@@ -7478,12 +7482,12 @@ impl Vm<'_> {
                 }
             }
             DeclareClass => {
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let decl = oa.classes[op.ext as usize].clone();
                 self.declare_class_ref(&decl, false);
             }
             DeclareAnonClass => {
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let decl = oa.classes[op.ext as usize].clone();
                 let lc = decl.name.to_ascii_lowercase();
                 let ce = match self.classes.get(&lc) {
@@ -7495,21 +7499,21 @@ impl Vm<'_> {
                 }
             }
             DeclareFunction => {
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let f = oa.funcs[op.ext as usize].clone();
                 self.declare_function(f);
             }
             DeclareLambdaFunction => {
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let f = oa.funcs[op.ext as usize].clone();
                 let c = self.create_closure_from_decl(fi, f);
                 self.set(fi, op.result, Zval::Obj(c));
             }
             DeclareConst => {
                 let name = self.rd(fi, op.op1);
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let e = oa.cexprs[op.ext as usize].clone();
-                let scope = self.frames[fi].scope.clone();
+                let scope = self.frames[fi].scope_entry();
                 let Some(v) = self.eval_const_expr(&e, scope.as_ref(), None) else {
                     return;
                 };
@@ -7541,10 +7545,9 @@ impl Vm<'_> {
                     {
                         type_check(&self.frames[fi].slots[i as usize], op.ext)
                     }
-                    Operand::Const(i) => type_check(
-                        &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
-                        op.ext,
-                    ),
+                    Operand::Const(i) => {
+                        type_check(&self.frames[fi].oa().unwrap().literals[i as usize], op.ext)
+                    }
                     Operand::Tmp(_) => {
                         // FREE_OP1 releases the reference container, if any,
                         // rather than cloning and dropping its referenced value.
@@ -7567,7 +7570,7 @@ impl Vm<'_> {
                 let size = match op.op1 {
                     Operand::Cv(i) => array_count(&self.frames[fi].slots[i as usize]),
                     Operand::Const(i) => {
-                        array_count(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                        array_count(&self.frames[fi].oa().unwrap().literals[i as usize])
                     }
                     _ => None,
                 };
@@ -7592,7 +7595,7 @@ impl Vm<'_> {
                         string_length(&self.frames[fi].slots[i as usize])
                     }
                     Operand::Const(i) => {
-                        string_length(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                        string_length(&self.frames[fi].oa().unwrap().literals[i as usize])
                     }
                     _ => None,
                 };
@@ -7677,7 +7680,7 @@ impl Vm<'_> {
         if self.exception.is_some() || self.bailout {
             return;
         }
-        let strict = self.frames[fi].oa.as_ref().unwrap().strict_types;
+        let strict = self.frames[fi].oa().unwrap().strict_types;
         let length = if strict {
             None
         } else if matches!(value, Zval::Null) {
@@ -7704,7 +7707,7 @@ impl Vm<'_> {
     #[inline(never)]
     fn try_read_dimension(&mut self, fi: usize, op: &Op) -> bool {
         let key = match op.op2 {
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => self.slot(fi, op.op2),
         };
         let Some(result) = DimensionRead::for_op(op).query(self.slot(fi, op.op1), key) else {
@@ -7724,7 +7727,7 @@ impl Vm<'_> {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.general_key_tests);
         let operand = |operand| match operand {
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frames[fi].oa().unwrap().literals[i as usize],
             _ => self.slot(fi, operand),
         };
         let found = array_key_exists_fast(operand(op.op2), operand(op.op1))
@@ -7872,7 +7875,6 @@ impl Vm<'_> {
         line: u32,
         strict: bool,
     ) -> bool {
-        let func = self.dummy_func();
         let mut oa = crate::opcode::OpArray {
             filename: file,
             strict_types: strict,
@@ -7885,8 +7887,8 @@ impl Vm<'_> {
             crate::opcode::Operand::Unused,
             line,
         ));
-        let mut f = crate::vm::Frame::new(func, Some(OpArrayRef::new(oa)));
-        f.flags |= fflags::TRAMPOLINE;
+        let mut f = super::Frame::script(OpArrayRef::new(oa), None);
+        f.flags = fflags::TRAMPOLINE;
         f.ip = 1;
         f.call_line = line;
         self.frames.push(f);
@@ -8147,13 +8149,9 @@ impl Vm<'_> {
     fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
         let frame = &self.frames[fi];
         if op.jmp != 0
-            && let Some(oa) = frame.oa.as_ref()
-            && let Some(value) = Self::cached_class_constant(
-                oa,
-                frame.scope.as_deref(),
-                frame.called_scope.as_deref(),
-                op,
-            )
+            && let Some(oa) = frame.oa()
+            && let Some(value) =
+                Self::cached_class_constant(oa, frame.scope, frame.called_scope, op)
         {
             self.set(fi, op.result, value);
             return;
@@ -8177,9 +8175,9 @@ impl Vm<'_> {
         if op.jmp != 0
             && matches!(op.op1, Operand::Const(_))
             && !self.unresolved_variance.contains(&ce.id)
-            && let Some(oa) = self.frames[fi].oa.as_ref()
+            && let Some(oa) = self.frames[fi].oa()
             && let Some(value) =
-                Self::cache_class_constant(oa, self.frames[fi].scope.as_deref(), op.jmp, &ce, &name)
+                Self::cache_class_constant(oa, self.frames[fi].scope, op.jmp, &ce, &name)
         {
             self.set(fi, op.result, value);
             return;
@@ -8193,14 +8191,13 @@ impl Vm<'_> {
     /// A rebound closure or a late static call can change it between hits.
     pub(crate) fn cached_class_constant(
         oa: &OpArray,
-        scope: Option<&crate::class::ClassEntry>,
-        called_scope: Option<&crate::class::ClassEntry>,
+        scope: Option<crate::class::ClassId>,
+        called_scope: Option<crate::class::ClassId>,
         op: &Op,
     ) -> Option<Zval> {
         let cache = &oa.class_constant_cache;
-        let scope_id = scope.map(|s| s.id);
         if !op.op1.is_unused() {
-            if let Some(value) = cache.get_named_const_value(op.jmp, scope_id) {
+            if let Some(value) = cache.get_named_const_value(op.jmp, scope) {
                 return Some(value);
             }
             let (id, index) = cache.get_named(op.jmp)?;
@@ -8208,29 +8205,27 @@ impl Vm<'_> {
                 Self::cached_class_constant_value(scope, class, index)
             })?;
         }
-        let class = match op.ext & 0xff {
-            fetch_class::SELF => scope?,
-            fetch_class::PARENT => scope?.parent.as_deref()?,
-            _ => called_scope?,
-        };
-        if let Some(value) = cache.get_const_value(op.jmp, class.id, scope_id) {
+        let id = relative_class_id(op, scope, called_scope)?;
+        if let Some(value) = cache.get_const_value(op.jmp, id, scope) {
             return Some(value);
         }
-        if let Some(index) = cache.get(op.jmp, class.id) {
-            return Self::cached_class_constant_value(scope, class, index);
-        }
-        let Operand::Const(literal) = op.op2 else {
-            return None;
-        };
-        let Zval::Str(name) = &oa.literals[literal as usize] else {
-            return None;
-        };
-        Self::cache_class_constant(oa, scope, op.jmp, class, name)
+        crate::class::query_class_by_id(id, |class| {
+            if let Some(index) = cache.get(op.jmp, id) {
+                return Self::cached_class_constant_value(scope, class, index);
+            }
+            let Operand::Const(literal) = op.op2 else {
+                return None;
+            };
+            let Zval::Str(name) = &oa.literals[literal as usize] else {
+                return None;
+            };
+            Self::cache_class_constant(oa, scope, op.jmp, class, name)
+        })?
     }
 
     #[inline]
     fn cached_class_constant_value(
-        scope: Option<&crate::class::ClassEntry>,
+        scope: Option<crate::class::ClassId>,
         class: &crate::class::ClassEntry,
         index: usize,
     ) -> Option<Zval> {
@@ -8246,7 +8241,7 @@ impl Vm<'_> {
 
     #[inline]
     fn direct_constant_access(
-        scope: Option<&crate::class::ClassEntry>,
+        scope: Option<crate::class::ClassId>,
         constant: &crate::class::ClassConst,
     ) -> bool {
         use crate::func::acc;
@@ -8256,15 +8251,15 @@ impl Vm<'_> {
         let Some(scope) = scope else {
             return false;
         };
-        if scope.id == constant.ce {
+        if scope == constant.ce {
             return true;
         }
         if constant.flags & acc::PROTECTED != 0 {
-            if scope.instance_of_id(constant.ce) {
-                return true;
-            }
-            return crate::class::query_class_by_id(constant.ce, |decl| {
-                decl.instance_of_id(scope.id)
+            return crate::class::query_class_by_id(scope, |scope| {
+                crate::class::query_class_by_id(constant.ce, |decl| {
+                    scope.instance_of(decl) || decl.instance_of(scope)
+                })
+                .unwrap_or(false)
             })
             .unwrap_or(false);
         }
@@ -8273,7 +8268,7 @@ impl Vm<'_> {
 
     fn cache_class_constant(
         oa: &OpArray,
-        scope: Option<&crate::class::ClassEntry>,
+        scope: Option<crate::class::ClassId>,
         site: u32,
         class: &crate::class::ClassEntry,
         name: &[u8],
@@ -8312,7 +8307,7 @@ impl Vm<'_> {
         };
         let is_public =
             constant.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) == 0;
-        let cached_scope = if is_public { None } else { scope.map(|s| s.id) };
+        let cached_scope = if is_public { None } else { scope };
         // A literal class name binds once after a successful linked lookup.
         // Preload clears this index and cached value before carrying bytecode
         // into another request.
@@ -8326,9 +8321,9 @@ impl Vm<'_> {
         match op.op1 {
             Operand::Unused => {
                 let ce = match op.ext {
-                    fetch_class::SELF => self.frames[fi].scope.clone(),
+                    fetch_class::SELF => self.frames[fi].scope_entry(),
                     fetch_class::PARENT => {
-                        match self.frames[fi].scope.clone() {
+                        match self.frames[fi].scope_entry() {
                             Some(s) => match s.parent.clone() {
                                 Some(p) => Some(p),
                                 None => {
@@ -8339,7 +8334,7 @@ impl Vm<'_> {
                             None => None,
                         }
                     }
-                    _ => self.frames[fi].called_scope.clone(),
+                    _ => self.frames[fi].called_scope_entry(),
                 };
                 match ce {
                     Some(c) => self.set(fi, op.result, Zval::Str(c.name.clone())),
@@ -8443,14 +8438,14 @@ impl Vm<'_> {
         ext: u32,
     ) -> Option<Rc<crate::class::ClassEntry>> {
         match (o, ext) {
-            (Operand::Unused, fetch_class::SELF) => match self.frames[fi].scope.clone() {
+            (Operand::Unused, fetch_class::SELF) => match self.frames[fi].scope_entry() {
                 Some(s) => Some(s),
                 None => {
                     self.plain_error("Cannot access \"self\" when no class scope is active");
                     None
                 }
             },
-            (Operand::Unused, fetch_class::PARENT) => match self.frames[fi].scope.clone() {
+            (Operand::Unused, fetch_class::PARENT) => match self.frames[fi].scope_entry() {
                 Some(s) => match s.parent.clone() {
                     Some(p) => Some(p),
                     None => {
@@ -8465,7 +8460,7 @@ impl Vm<'_> {
                     None
                 }
             },
-            (Operand::Unused, _) => match self.frames[fi].called_scope.clone() {
+            (Operand::Unused, _) => match self.frames[fi].called_scope_entry() {
                 Some(s) => Some(s),
                 None => {
                     self.plain_error("Cannot access \"static\" when no class scope is active");

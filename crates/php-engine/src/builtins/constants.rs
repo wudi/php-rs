@@ -573,8 +573,8 @@ fn called_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
         if let Some(o) = &f.this {
             return Some(o.ce().clone());
         }
-        if let Some(c) = &f.called_scope {
-            return Some(c.clone());
+        if let Some(c) = f.called_scope_entry() {
+            return Some(c);
         }
         if f.is_user() || f.scope.is_some() {
             return None;

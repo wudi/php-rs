@@ -598,7 +598,7 @@ fn promoted_this_properties_commit_at_poll_overflow_and_break() {
         Extra::None,
     );
     let mut frame = Frame::new(func, Some(oa.clone()));
-    frame.scope = Some(class);
+    frame.scope = Some(class.id);
     frame.this = Some(obj.clone());
     frame.slots[0] = Zval::Long(100);
     let fi = vm.frames.len();
@@ -1184,7 +1184,7 @@ fn property_scanner_folds_bytes_and_short_circuits_string_tests() {
         vec![text(b"Ababxz")],
         crate::object::Extra::None,
     ));
-    frame.scope = Some(class);
+    frame.scope = Some(class.id);
     frame.slots[0] = Zval::Long(0);
     frame.slots[1] = Zval::Long(0);
     let fi = vm.frames.len();

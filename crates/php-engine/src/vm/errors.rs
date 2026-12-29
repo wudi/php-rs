@@ -912,17 +912,14 @@ impl Vm<'_> {
                 // top-level call frame, so the caller has no file/line
                 _ if call.flags & fflags::EXC_HANDLER != 0 => {}
                 Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
-                    let file = p.oa.as_ref().unwrap().filename.clone();
+                    let file = p.oa().unwrap().filename.clone();
                     filename = Some(file.clone());
                     frame.set(Key::from("file"), Zval::Str(file));
                     frame.set(Key::from("line"), Zval::Long(p.line() as i64));
                 }
                 // the trampoline dummy frame reports its synthetic line
                 Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
-                    let file =
-                        p.oa.as_ref()
-                            .map(|oa| oa.filename.clone())
-                            .unwrap_or_default();
+                    let file = p.oa().map(|oa| oa.filename.clone()).unwrap_or_default();
                     filename = Some(file.clone());
                     frame.set(Key::from("file"), Zval::Str(file));
                     frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
@@ -989,7 +986,7 @@ impl Vm<'_> {
                 } else if call.flags & fflags::INCLUDE != 0 {
                     // the include kind is recorded on the including op
                     prev.and_then(|p| {
-                        p.oa.as_ref().and_then(|oa| {
+                        p.oa().and_then(|oa| {
                             oa.ops
                                 .get((p.ip as usize).saturating_sub(1))
                                 .map(|op| match op.ext {
@@ -1075,7 +1072,7 @@ impl Vm<'_> {
     /// The include pseudo-function name for a frame whose current op is
     /// INCLUDE_OR_EVAL (`fetch_debug_backtrace`'s include_kind switch).
     fn include_kind_at(f: &crate::vm::Frame) -> Option<&'static str> {
-        let oa = f.oa.as_ref()?;
+        let oa = f.oa()?;
         let op = oa.ops.get((f.ip as usize).saturating_sub(1))?;
         if op.code != crate::opcode::Opcode::IncludeOrEval {
             return None;

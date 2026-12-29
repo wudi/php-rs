@@ -624,7 +624,7 @@ extern "C" fn object_new(env: Env, class: Bytes, arguments: Value, result: *mut 
         let vm = c.vm()?;
         let class = vm.find_class(name.as_bytes()).ok_or(NOT_FOUND)?;
         if let Some(constructor) = &class.magic.ctor {
-            let scope = vm.frames.last().and_then(|frame| frame.scope.clone());
+            let scope = vm.frames.last().and_then(|frame| frame.scope_entry());
             let owner = constructor.scope.map(crate::class::class_by_id);
             let private = constructor.flags & crate::func::acc::PRIVATE != 0;
             let protected = constructor.flags & crate::func::acc::PROTECTED != 0;
@@ -661,7 +661,7 @@ extern "C" fn property_get(env: Env, object: Value, name: Bytes, result: *mut Va
         let object = c.object(object)?;
         let name = ZStr::from_slice(unsafe { input(name)? });
         let vm = c.vm()?;
-        let scope = vm.frames.last().and_then(|frame| frame.scope.clone());
+        let scope = vm.frames.last().and_then(|frame| frame.scope_entry());
         let value = vm.read_property(&object, &name, scope.as_ref(), false);
         c.completed()?;
         let value = c.put(value)?;

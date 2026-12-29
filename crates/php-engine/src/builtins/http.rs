@@ -633,7 +633,7 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
     };
     let exists = {
         let f = &vm.frames[fi];
-        f.oa.as_ref().is_some_and(|oa| oa.var_index(name).is_some())
+        f.oa().is_some_and(|oa| oa.var_index(name).is_some())
             || f.sym().is_some_and(|s| s.get_str(name).is_some())
     };
     if exists {
@@ -2265,7 +2265,7 @@ fn http_build_query(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         v => vm.zval_to_bytes_silent(&v),
     };
     let raw = crate::vm::ops::to_long(&arg(a, 3)) == 2;
-    let scope = vm.frames[vm.caller_frame_idx()].scope.clone();
+    let scope = vm.frames[vm.caller_frame_idx()].scope_entry();
     let mut q = QueryEnc {
         arg_sep: &sep,
         raw,

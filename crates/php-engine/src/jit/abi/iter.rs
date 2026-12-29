@@ -134,7 +134,7 @@ pub(in crate::jit) extern "C" fn jit_reset_iterator(
         && can_fuse_opcodes(vm)
         && vm.const_expr_loc.is_none()
         && !vm.main_finished
-        && let Some(oa) = &vm.frames[fi].oa
+        && let Some(oa) = vm.frames[fi].oa()
         && let Some(fetch) = oa.ops.get(next_ip)
         && fetch.code == crate::opcode::Opcode::FeFetchR
         && fetch.op1 == oa.ops[ip].result

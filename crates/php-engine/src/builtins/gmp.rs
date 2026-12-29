@@ -1401,10 +1401,7 @@ fn convert_zstr_quiet(s: &[u8], base: i64) -> Option<BigInt> {
 fn caller_strict(vm: &Vm) -> bool {
     let n = vm.frames.len();
     if n >= 2 {
-        vm.frames[n - 2]
-            .oa
-            .as_ref()
-            .is_some_and(|oa| oa.strict_types)
+        vm.frames[n - 2].oa().is_some_and(|oa| oa.strict_types)
     } else {
         false
     }

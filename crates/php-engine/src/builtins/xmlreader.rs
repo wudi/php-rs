@@ -250,7 +250,7 @@ fn new_static(
     ptr: ffi::xmlTextReaderPtr,
     input: ffi::xmlParserInputBufferPtr,
 ) -> Zval {
-    let Some(ce) = vm.frames.last().and_then(|f| f.called_scope.clone()) else {
+    let Some(ce) = vm.frames.last().and_then(|f| f.called_scope_entry()) else {
         discard(ptr, input);
         return Zval::Null;
     };

@@ -428,12 +428,12 @@ pub(crate) fn plain_stdclass(o: &ZObj) -> bool {
 
 impl Vm<'_> {
     pub(crate) fn frame_strict(&self, fi: usize) -> bool {
-        match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
+        match self.frames.get(fi).and_then(|f| f.oa()) {
             Some(oa) => oa.strict_types,
             None => {
                 // internal frame: strictness of the calling user code
                 self.user_frame_idx()
-                    .and_then(|i| self.frames[i].oa.as_ref())
+                    .and_then(|i| self.frames[i].oa())
                     .map(|o| o.strict_types)
                     .unwrap_or(false)
             }
@@ -441,7 +441,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn scope_of(&self, fi: usize) -> Option<Rc<ClassEntry>> {
-        self.frames.get(fi).and_then(|f| f.scope.clone())
+        self.frames.get(fi).and_then(|f| f.scope_entry())
     }
 
     /// `get_property_offset`.
@@ -783,10 +783,9 @@ impl Vm<'_> {
         if object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
             return None;
         }
-        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let scope = frame.scope;
         let offset = frame
-            .oa
-            .as_ref()?
+            .oa()?
             .property_cache
             .get(op.ext, object.ce().id, scope)?;
         let props = object.props.borrow();
@@ -801,11 +800,10 @@ impl Vm<'_> {
         let Some(o) = direct_property_receiver(frame, op.op1) else {
             return false;
         };
-        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let scope = frame.scope;
         let offset = if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0 {
             frame
-                .oa
-                .as_ref()
+                .oa()
                 .unwrap()
                 .property_cache
                 .get(op.ext, o.ce().id, scope)
@@ -964,8 +962,7 @@ impl Vm<'_> {
                     {
                         let scope = scope.map(|scope| scope.id);
                         self.frames[fi]
-                            .oa
-                            .as_ref()
+                            .oa()
                             .unwrap()
                             .property_cache
                             .insert(site, ce.id, scope, info.slot);
@@ -1001,7 +998,7 @@ impl Vm<'_> {
                     && cacheable_property_object(o)
                     && let Some(value) = defined_property(o, info.slot as usize)
                 {
-                    self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
+                    self.frames[fi].oa().unwrap().property_cache.insert(
                         site,
                         ce.id,
                         scope.map(|s| s.id),
@@ -1187,7 +1184,7 @@ impl Vm<'_> {
             {
                 let strict = g.op_array().is_some_and(|oa| oa.strict_types);
                 let ctx = super::typecheck::TypeCtx {
-                    scope: Some(o.ce().clone()),
+                    scope: Some(o.ce().id),
                     called: None,
                     strict,
                     internal: None,
@@ -1228,8 +1225,8 @@ impl Vm<'_> {
     pub(super) fn try_cached_integer_update(&self, fi: usize, op: &Op, rhs: i64) -> Option<i64> {
         let frame = &self.frames[fi];
         update_integer_property(
-            frame.oa.as_ref()?,
-            frame.scope.as_ref().map(|scope| scope.id),
+            frame.oa()?,
+            frame.scope,
             frame.this.as_ref(),
             &frame.slots,
             op,
@@ -1247,8 +1244,8 @@ impl Vm<'_> {
     ) -> Result<(), Zval> {
         let frame = &self.frames[fi];
         let Some((o, slot, accepted)) = cached_write_target(
-            frame.oa.as_ref().unwrap(),
-            frame.scope.as_ref().map(|scope| scope.id),
+            frame.oa().unwrap(),
+            frame.scope,
             frame.this.as_ref(),
             &frame.slots,
             op,
@@ -1350,21 +1347,16 @@ impl Vm<'_> {
         }
         let mask = property_write_mask(info);
         if mask != 0 || verified_class.is_some() {
-            self.frames[fi]
-                .oa
-                .as_ref()
-                .unwrap()
-                .property_cache
-                .insert_write(
-                    site,
-                    o.ce().id,
-                    scope.map(|scope| scope.id),
-                    info.slot,
-                    PropertyWrite {
-                        mask,
-                        classes: verified_class.map(|id| [id; 2]),
-                    },
-                );
+            self.frames[fi].oa().unwrap().property_cache.insert_write(
+                site,
+                o.ce().id,
+                scope.map(|scope| scope.id),
+                info.slot,
+                PropertyWrite {
+                    mask,
+                    classes: verified_class.map(|id| [id; 2]),
+                },
+            );
         }
     }
 
@@ -3121,7 +3113,7 @@ impl Vm<'_> {
                 .get(info.slot as usize)
                 .is_some_and(|p| PropInfoRef::ptr_eq(p, info))
         {
-            self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
+            self.frames[fi].oa().unwrap().property_cache.insert(
                 site,
                 o.ce().id,
                 scope.map(|s| s.id),
@@ -3274,21 +3266,16 @@ impl Vm<'_> {
             && (op.code != Opcode::AssignStaticProp
                 || (!info.is_readonly() && Self::has_set_access(&info, scope.as_ref())))
         {
-            self.frames[fi]
-                .oa
-                .as_ref()
-                .unwrap()
-                .property_cache
-                .insert_write(
-                    op.jmp,
-                    ce.id,
-                    scope.as_ref().map(|s| s.id),
-                    info.slot,
-                    PropertyWrite {
-                        mask: property_write_mask(&info),
-                        classes: None,
-                    },
-                );
+            self.frames[fi].oa().unwrap().property_cache.insert_write(
+                op.jmp,
+                ce.id,
+                scope.as_ref().map(|s| s.id),
+                info.slot,
+                PropertyWrite {
+                    mask: property_write_mask(&info),
+                    classes: None,
+                },
+            );
         }
         Some((cell, info))
     }
@@ -3421,7 +3408,7 @@ impl Vm<'_> {
             && let Some((index, _, f)) = method
             // CHANGED can select a caller's private ancestor method.
             && f.flags & (acc::PPP_MASK | acc::CHANGED | acc::STATIC | acc::ABSTRACT) == acc::PUBLIC
-            && let Some(oa) = &self.frames[fi].oa
+            && let Some(oa) = self.frames[fi].oa()
         {
             oa.method_cache
                 .insert_scoped(cache_slot, obj_ce.id, None, index);
@@ -3437,8 +3424,8 @@ impl Vm<'_> {
             && resolved_f.flags & (acc::STATIC | acc::ABSTRACT) == 0
             && let Some((index, _, table_f)) = method
             && std::ptr::eq(&**resolved_f, &**table_f)
-            && let Some(caller_scope) = self.frames[fi].scope.as_ref().map(|s| s.id)
-            && let Some(oa) = &self.frames[fi].oa
+            && let Some(caller_scope) = self.frames[fi].scope
+            && let Some(oa) = self.frames[fi].oa()
         {
             oa.method_cache
                 .insert_scoped(cache_slot, obj_ce.id, Some(caller_scope), index);

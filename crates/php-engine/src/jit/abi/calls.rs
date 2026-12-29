@@ -1,7 +1,5 @@
 //! Direct and pending calls, method links and closure ownership.
 
-use std::borrow::Cow;
-
 use super::{
     METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, SlowOpResult, ZvalAbi, can_fuse_opcodes,
     finish_committed_op, jit_note_obj_possible_root, resume_slow_op,
@@ -134,7 +132,7 @@ fn cached_pending_call(
     use crate::opcode::{METHOD_NAME_LOWERCASE, Opcode};
     use crate::vm::Call;
 
-    let oa = frame.oa.as_ref()?;
+    let oa = frame.func.op_array()?;
     let op = &oa.ops[ip];
     let (func, called_scope, this, implicit_this) = match op.code {
         Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
@@ -142,14 +140,10 @@ fn cached_pending_call(
         }
         Opcode::InitStaticMethodCall => {
             let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
-            let ce = frame
-                .scope
-                .as_ref()
-                .filter(|scope| scope.id == id)
-                .cloned()
-                .unwrap_or_else(|| crate::class::class_by_id(id));
-            let func = ce.methods.get_index(index)?.1.clone();
-            (func, Some(ce), None, false)
+            let func = crate::class::query_class_by_id(id, |ce| {
+                ce.methods.get_index(index).map(|(_, func)| func.clone())
+            })??;
+            (func, Some(id), None, false)
         }
         Opcode::InitMethodCall => {
             let receiver = match op.op1 {
@@ -164,13 +158,11 @@ fn cached_pending_call(
             if ce.has_internal_handlers {
                 return None;
             }
-            let index = oa.method_cache.get_scoped(
-                op.ext & !METHOD_NAME_LOWERCASE,
-                ce.id,
-                frame.scope.as_ref().map(|s| s.id),
-            )?;
+            let index =
+                oa.method_cache
+                    .get_scoped(op.ext & !METHOD_NAME_LOWERCASE, ce.id, frame.scope)?;
             let func = ce.methods.get_index(index)?.1.clone();
-            let called_scope = ce.clone();
+            let called_scope = ce.id;
             // Transfer a temporary only after the last possible miss.
             let this = if let Operand::Tmp(i) = op.op1 {
                 let Zval::Obj(o) = std::mem::take(&mut frame.slots[i as usize]) else {
@@ -351,24 +343,17 @@ fn enter_reserved_method(
     use crate::vm::fflags;
     let mut call = vm.frames[fi].calls.pop().unwrap();
     let oa = call.func.op_array().unwrap();
-    // The detached call owns the called class through native execution.
-    // Retain a second handle only if we actually install a lexical scope.
-    let scope = call.func.scope.map(|sid| match &call.called_scope {
-        Some(ce) if ce.id == sid => Cow::Borrowed(ce),
-        called => Cow::Owned(vm.resolve_scope_ce(fi, sid, called.as_ref())),
-    });
+    let scope = call.func.scope;
     let entry = if let Some(entry) = entry {
         entry
     } else {
         // Borrow the code through the detached function owner. As in
         // try_call_pending, materialization must recover the called scope
         // from the receiver or declaration and see only defined values.
-        let scope_matches = match (&call.this, &call.called_scope) {
-            (Some(obj), Some(ce)) => obj.ce().id == ce.id,
+        let scope_matches = match (&call.this, call.called_scope) {
+            (Some(obj), Some(ce)) => obj.ce().id == ce,
             (None, None) => scope.is_none(),
-            (None, Some(ce)) => {
-                call.func.is_static() && scope.as_ref().is_some_and(|s| s.id == ce.id)
-            }
+            (None, Some(ce)) => call.func.is_static() && scope == Some(ce),
             _ => false,
         };
         if scope_matches
@@ -382,7 +367,7 @@ fn enter_reserved_method(
                 vm,
                 &call.func,
                 oa,
-                scope.as_deref(),
+                scope,
                 &mut call.this,
                 call.implicit_this,
                 call.is_ctor,
@@ -423,23 +408,20 @@ fn enter_reserved_method(
         };
         entry
     };
-    let scope = scope.map(Cow::into_owned);
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
     call.args.resize_undef(oa.num_slots as usize);
-    // Build directly in the reserved frame slot. Keep the code owner
-    // used by run_pending_entry independent of the child's lifetime.
-    let oa = oa.clone();
-    let child_oa = oa.clone();
+    // A slow exit can retire the child before native code returns. Borrow
+    // its code from the pending function and give the frame one function handle.
+    let func = call.func.clone();
     vm.frames.push_with(
         #[inline(always)]
         move || {
-            let mut child =
-                crate::vm::Frame::with_slots_and_scope(call.func, Some(child_oa), call.args, scope);
+            let mut child = crate::vm::Frame::with_slots_and_scope(func, call.args, scope);
             child.ip = start;
             child.num_args = count;
             child.this = call.this;
-            child.called_scope = call.called_scope.or_else(|| child.scope.clone());
+            child.called_scope = call.called_scope.or(child.scope);
             child.ret_op = op.result;
             child.call_line = op.line;
             if call.implicit_this {
@@ -456,7 +438,7 @@ fn enter_reserved_method(
     );
     #[cfg(test)]
     crate::jit::TEST_PREPARED_METHODS.set(crate::jit::TEST_PREPARED_METHODS.get() + 1);
-    run_pending_entry(vm, fi + 1, &oa, entry, start);
+    run_pending_entry(vm, fi + 1, oa, entry, start);
     PendingDispatch::Entered
 }
 
@@ -480,21 +462,18 @@ fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
         return;
     }
     let frame = &vm.frames[fi];
-    let Some(oa) = &frame.oa else { return };
+    let Some(oa) = frame.oa() else { return };
     if oa.is_generator || frame.func.returns_ref() || frame.flags & crate::vm::fflags::CTOR != 0 {
         return;
     }
-    let Some(entry) = oa
-        .jit()
-        .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))
-    else {
+    let Some(entry) = oa.jit().fast_method_entry(frame.scope) else {
         return;
     };
     // Keep the code alive across reentry and match the execution depth
     // seen by nested calls, including destructors run during frame teardown.
-    let oa = oa.clone();
+    let func = frame.func.clone();
     let start = frame.ip;
-    run_pending_entry(vm, fi, &oa, entry, start);
+    run_pending_entry(vm, fi, func.op_array().unwrap(), entry, start);
 }
 
 fn run_pending_entry(
@@ -999,7 +978,7 @@ pub(in crate::jit) extern "C" fn jit_positional_run<const INIT: bool>(
     if can_fuse_opcodes(vm) {
         let state: &mut crate::vm::VmState = vm;
         let frame = &mut state.frames[fi];
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.func.op_array().unwrap();
         let end = next - usize::from(invoke.is_some());
         if let Some(call) = frame.calls.last_mut()
             && !call.has_named
@@ -1176,10 +1155,7 @@ unsafe fn jit_call_user_framed_must_complete(
         Some((*borrowed).clone())
     };
     let mut call = crate::vm::Call::new(func.clone());
-    call.called_scope = this
-        .as_ref()
-        .map(|o| o.ce().clone())
-        .or_else(|| func.scope.map(crate::class::class_by_id));
+    call.called_scope = this.as_ref().map(|o| o.ce().id).or(func.scope);
     call.this = this;
     call.is_ctor = is_ctor;
     let argv = unsafe { target.arguments() };
@@ -1362,8 +1338,13 @@ unsafe fn call_fixed(
     caller.ip = site.resume;
     let oa = &site.oa;
     // Published and paused entries both skip the compilation state borrow.
-    oa.jit()
-        .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
+    oa.jit().maybe_compile_frameless(
+        vm,
+        &site.func,
+        oa,
+        site.scope.as_ref().map(|ce| ce.id),
+        this.as_ref(),
+    );
     #[cfg(test)]
     crate::jit::TEST_SHORT_CALLS.set(crate::jit::TEST_SHORT_CALLS.get() + 1);
     let argc = args.len();
@@ -1380,7 +1361,7 @@ unsafe fn call_fixed(
     let target = DirectFrame {
         func: &site.func,
         oa,
-        scope: site.scope.as_ref().map(Cow::Borrowed),
+        scope: site.scope.as_ref().map(|ce| ce.id),
         entry: site.entry,
         line: site.line,
         extra: false,
@@ -1460,15 +1441,11 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
         Some((*borrowed).clone())
     };
-    // Inherited methods can usually resolve their declaring class from
-    // the receiver's parent chain without consulting the class arena.
-    let scope = func
-        .scope
-        .map(|sid| vm.resolve_scope_ce(fi, sid, this.as_ref().map(ZObj::ce)));
+    let scope = func.scope;
     // Allow hot callees invoked through `jit_call_user_framed_direct` to
     // graduate to the frameless ABI so subsequent calls bypass this helper.
     oa.jit()
-        .maybe_compile_frameless(vm, func, oa, scope.as_ref(), this.as_ref());
+        .maybe_compile_frameless(vm, func, oa, scope, this.as_ref());
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
@@ -1491,7 +1468,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let frame = DirectFrame {
         func,
         oa,
-        scope: scope.map(Cow::Owned),
+        scope,
         entry: func.positional_entry(argc as u32),
         line: target.call_line,
         extra,
@@ -1510,12 +1487,11 @@ fn install_extra_argument(frame: &mut crate::vm::Frame, count: usize) {
     }
 }
 
-/// A fixed site pins its lexical class through native entry. Only a real
-/// frame needs a clone. Packet calls transfer their resolved handle.
+/// The compiled site or call packet retains the function during native entry.
 struct DirectFrame<'a> {
     func: &'a crate::func::FuncRef,
     oa: &'a crate::opcode::OpArrayRef,
-    scope: Option<Cow<'a, std::rc::Rc<crate::class::ClassEntry>>>,
+    scope: Option<ClassId>,
     entry: u32,
     line: u32,
     // Only packet calls can supply a surplus argument. Keep this fact
@@ -1566,9 +1542,7 @@ impl DirectCall {
         // Pass `self` by value into the cold helper so the hot framed path
         // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
         let call = if oa.jit().frameless_entry.get() != 0 && !extra {
-            match unsafe {
-                self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
-            } {
+            match unsafe { self.try_run_frameless_reserved(vm, fi, func, oa, scope, out) } {
                 Ok(status) => return status,
                 Err(call) => call,
             }
@@ -1579,15 +1553,11 @@ impl DirectCall {
         vm.frames.push_with(
             #[inline(always)]
             move || {
-                let mut frame = crate::vm::Frame::with_slots_and_scope(
-                    func.clone(),
-                    Some(oa.clone()),
-                    call.slots,
-                    scope.map(Cow::into_owned),
-                );
+                let mut frame =
+                    crate::vm::Frame::with_slots_and_scope(func.clone(), call.slots, scope);
                 frame.called_scope = match &call.this {
-                    Some(receiver) => Some(receiver.ce().clone()),
-                    None => frame.scope.clone(),
+                    Some(receiver) => Some(receiver.ce().id),
+                    None => frame.scope,
                 };
                 frame.ip = entry;
                 frame.num_args = num_args;
@@ -1611,7 +1581,7 @@ impl DirectCall {
         fi: usize,
         func: &crate::func::FuncRef,
         oa: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<ClassId>,
         out: *mut Zval,
     ) -> Result<usize, Self> {
         use crate::jit::FramelessCallOutcome;
@@ -1991,10 +1961,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_prepare_method_call(
 /// The called class is stable for this activation, including after an
 /// interpreter round trip. Reserve zero for frames without a called class.
 pub(crate) extern "C" fn jit_called_scope(vm: &Vm<'_>, fi: usize) -> usize {
-    vm.frames[fi]
-        .called_scope
-        .as_ref()
-        .map_or(0, |ce| ce.id as usize + 1)
+    vm.frames[fi].called_scope.map_or(0, |id| id as usize + 1)
 }
 
 /// The active frame carries the late-bound class, including forwarded static
@@ -2002,8 +1969,8 @@ pub(crate) extern "C" fn jit_called_scope(vm: &Vm<'_>, fi: usize) -> usize {
 pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot: usize) -> usize {
     let frame = &vm.frames[fi];
     usize::from(matches!(
-        (&frame.slots[slot], &frame.called_scope),
-        (Zval::Obj(object), Some(called)) if object.ce().instance_of(called)
+        (&frame.slots[slot], frame.called_scope),
+        (Zval::Obj(object), Some(called)) if crate::vm::typecheck::matches_class_id(object.ce(), called)
     ))
 }
 
@@ -2117,7 +2084,7 @@ pub(crate) unsafe extern "C" fn jit_declare_lambda_framed(
     dst: *mut Zval,
 ) -> usize {
     let vm = unsafe { &mut *vm };
-    let Some(oa) = vm.frames.get(fi).and_then(|f| f.oa.as_ref()) else {
+    let Some(oa) = vm.frames.get(fi).and_then(|f| f.oa()) else {
         return 0;
     };
     let Some(f) = oa.funcs.get(func_idx).cloned() else {

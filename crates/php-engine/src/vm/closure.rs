@@ -336,13 +336,11 @@ impl Vm<'_> {
         } else {
             fr.this.clone()
         };
-        let scope = fr.scope.clone();
+        let scope = fr.scope_entry();
         let called_scope = fr
-            .called_scope
-            .as_ref()
-            .or_else(|| this.as_ref().map(ZObj::ce))
-            .cloned();
-        let func = self.scoped_closure_func(f, scope.as_ref().map(|s| s.id));
+            .called_scope_entry()
+            .or_else(|| this.as_ref().map(|o| o.ce().clone()));
+        let func = self.scoped_closure_func(f, fr.scope);
         let statics = init(self, &func);
         self.allocate_closure(ClosureData {
             func,
@@ -485,7 +483,7 @@ impl Vm<'_> {
             func: f,
             this: call.this,
             scope: scope.clone(),
-            called_scope: call.called_scope.or(scope),
+            called_scope: call.called_scope.map(crate::class::class_by_id).or(scope),
             statics,
             fake: true,
             magic_name: call.magic_name,
@@ -566,7 +564,7 @@ impl Vm<'_> {
         let Extra::Closure(c) = &*e else { return None };
         let mut call = Call::new(c.func.clone());
         call.this = c.this.clone();
-        call.called_scope = c.called_scope.clone();
+        call.called_scope = c.called_scope.as_ref().map(|ce| ce.id);
         call.magic_name = c.magic_name.clone();
         call.extra_named = c.extra_named;
         if !c.fake || c.func.is_user() {
@@ -582,13 +580,13 @@ impl Vm<'_> {
     pub(crate) fn setup_closure_frame(&mut self, f: &mut Frame, c: ZObj) {
         if let Extra::Closure(d) = &*c.extra.borrow() {
             if f.scope.is_none() {
-                f.scope = d.scope.clone();
+                f.scope = d.scope.as_ref().map(|ce| ce.id);
             }
             if f.this.is_none() {
                 f.this = d.this.clone();
             }
             if f.called_scope.is_none() {
-                f.called_scope = d.called_scope.clone();
+                f.called_scope = d.called_scope.as_ref().map(|ce| ce.id);
             }
         }
         f.closure = Some(c);
@@ -619,10 +617,9 @@ impl Vm<'_> {
             match &self.frames[fi].slots[cv as usize] {
                 Zval::Undef => {
                     // the warning names the closure's own line, not the call
-                    let name = self.frames[fi].oa.as_ref().unwrap().vars[cv as usize].clone();
+                    let name = self.frames[fi].oa().unwrap().vars[cv as usize].clone();
                     let file = self.frames[fi]
-                        .oa
-                        .as_ref()
+                        .oa()
                         .map(|o| o.filename.clone())
                         .unwrap_or_default();
                     self.error_at(
@@ -707,12 +704,12 @@ impl Vm<'_> {
                 // by-value use of an undefined variable was bound as null
                 st.borrow_mut()[idx] = Zval::Null;
             } else {
-                let oa = self.frames[fi].oa.clone().unwrap();
+                let oa = self.frames[fi].oa().cloned().unwrap();
                 let init = oa.statics.get(idx).and_then(|s| s.init.clone());
                 let v = match init {
                     Some(e) => {
-                        let scope = self.frames[fi].scope.clone();
-                        let called = self.frames[fi].called_scope.clone();
+                        let scope = self.frames[fi].scope_entry();
+                        let called = self.frames[fi].called_scope_entry();
                         match self.eval_const_expr(&e, scope.as_ref(), called.as_ref()) {
                             Some(v) => v,
                             None => return,

@@ -112,7 +112,7 @@ fn setlocale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cat = to_long(&arg(a, 0)) as libc::c_int;
     // each $locales is array|string|null; strict mode rejects ints outright,
     // weak mode converts scalars and objects with __toString()
-    let strict = vm.frames.last().is_some_and(|f| match &f.oa {
+    let strict = vm.frames.last().is_some_and(|f| match f.oa() {
         Some(oa) => oa.strict_types,
         None => false,
     }) || vm
@@ -120,7 +120,7 @@ fn setlocale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         .iter()
         .rev()
         .skip(1)
-        .find_map(|f| f.oa.as_ref())
+        .find_map(|f| f.oa())
         .is_some_and(|oa| oa.strict_types);
     for (i, loc_arg) in a.iter().skip(1).enumerate() {
         let ok = match loc_arg.deref() {

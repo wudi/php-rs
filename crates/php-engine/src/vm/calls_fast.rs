@@ -13,7 +13,7 @@ use super::calls::{MAX_FRAMES, accepts_plain_object, accepts_plain_value_cached}
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::builtins::string::{explode_value, substr_value};
-use crate::class::ClassEntry;
+use crate::class::{ClassEntry, ClassId, cflags};
 use crate::func::{FastBuiltin, FuncBody, FuncRef, ReferencePlan, acc};
 use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand};
@@ -404,9 +404,8 @@ pub(crate) fn can_replace_matches(value: &Zval) -> bool {
 /// parameter slots directly. No pending Call owns these operands.
 struct FusedCallee {
     func: FuncRef,
-    oa: super::OpArrayRef,
-    scope: Option<Rc<ClassEntry>>,
-    called_scope: Option<Rc<ClassEntry>>,
+    scope: Option<ClassId>,
+    called_scope: Option<ClassId>,
     this: Option<ZObj>,
     closure: Option<ZObj>,
 }
@@ -437,7 +436,7 @@ fn plain_operands(frame: &Frame, sends: &[Op]) -> bool {
 pub(crate) fn has_extra_scalar(frame: &Frame, sends: &[Op]) -> bool {
     match sends.last().map(|s| s.op1) {
         Some(Operand::Const(i)) => matches!(
-            &frame.oa.as_ref().unwrap().literals[i as usize],
+            &frame.oa().unwrap().literals[i as usize],
             Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
         ),
         Some(Operand::Cv(i)) => matches!(
@@ -483,7 +482,7 @@ pub(super) fn positional_slots(
     }
     fill_positional_slots(
         &mut slots,
-        &caller.oa.as_ref().unwrap().literals,
+        &caller.oa().unwrap().literals,
         sends,
         |_, cv| caller.slots[cv].clone(),
     );
@@ -537,7 +536,7 @@ impl Frame {
     pub(super) fn bind_sends(&mut self, sends: &[Op], mask: u8, slots: &mut [Zval]) {
         fill_positional_slots(
             slots,
-            &self.oa.as_ref().unwrap().literals,
+            &self.func.op_array().unwrap().literals,
             sends,
             |arg, cv| {
                 let slot = &mut self.slots[cv];
@@ -645,10 +644,7 @@ impl Vm<'_> {
                 Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
             )
             && let Operand::Tmp(temp) = call.result
-            && let Some(next) = self.frames[fi]
-                .oa
-                .as_ref()
-                .and_then(|oa| oa.ops.get(end + 1))
+            && let Some(next) = self.frames[fi].oa().and_then(|oa| oa.ops.get(end + 1))
             && next.code == Opcode::Assign
             && next.op2 == Operand::Tmp(temp)
             && next.result.is_unused()
@@ -947,7 +943,7 @@ impl Vm<'_> {
         let value = |send: &Op| -> Option<&Zval> {
             match send.op1 {
                 Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                 _ => None,
             }
         };
@@ -1152,7 +1148,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             let Zval::Str(string) = value else {
@@ -1193,7 +1189,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             let Zval::Str(string) = value else {
@@ -1222,7 +1218,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match send.op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             return self.string_transform_leaf(fi, func, result, key, builtin, value);
@@ -1252,7 +1248,7 @@ impl Vm<'_> {
             let value = |send: &Op| -> Option<&Zval> {
                 match send.op1 {
                     Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                     _ => None,
                 }
             };
@@ -1316,7 +1312,7 @@ impl Vm<'_> {
             let value = |send: &Op| -> Option<&Zval> {
                 match send.op1 {
                     Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                     _ => None,
                 }
             };
@@ -1356,7 +1352,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             let Zval::Arr(array) = value else {
@@ -1388,7 +1384,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             if value.is_undef()
@@ -1423,7 +1419,7 @@ impl Vm<'_> {
             let value = |send: &Op| -> Option<&Zval> {
                 match send.op1 {
                     Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                     _ => None,
                 }
             };
@@ -1464,7 +1460,7 @@ impl Vm<'_> {
             let value = |send: &Op| -> Option<&Zval> {
                 match send.op1 {
                     Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                     _ => None,
                 }
             };
@@ -1503,7 +1499,7 @@ impl Vm<'_> {
             let value = |send: &Op| -> Option<&Zval> {
                 match send.op1 {
                     Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa()?.literals[i as usize]),
                     _ => None,
                 }
             };
@@ -1524,7 +1520,7 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             return self.unary_numeric_leaf_value(fi, func, code, value, result);
@@ -1533,14 +1529,14 @@ impl Vm<'_> {
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                Operand::Const(i) => &frame.oa()?.literals[i as usize],
                 _ => return None,
             };
             return self.conditional_numeric_leaf_value(
                 fi,
                 func,
                 plan,
-                &frame.oa.as_ref()?.literals,
+                &frame.oa()?.literals,
                 value,
                 result,
             );
@@ -1552,7 +1548,7 @@ impl Vm<'_> {
         let frame = &self.frames[fi];
         let value = match sends[0].op1 {
             Operand::Cv(n) => &frame.slots[n as usize],
-            Operand::Const(n) => &frame.oa.as_ref()?.literals[n as usize],
+            Operand::Const(n) => &frame.oa()?.literals[n as usize],
             _ => return None,
         };
         let kind = super::typecheck::plain_type_mask(value);
@@ -1582,7 +1578,7 @@ impl Vm<'_> {
                     let accepts = if input & mask::STRING == 0 {
                         input & !mask::NULL == mask::LONG
                             && output & mask::LONG != 0
-                            && !frame.oa.as_ref()?.strict_types
+                            && !frame.oa()?.strict_types
                     } else {
                         output & !mask::NULL == mask::LONG && !func.op_array()?.strict_types
                     };
@@ -1640,7 +1636,7 @@ impl Vm<'_> {
         let arg = |i: usize| {
             let value = match sends[i].op1 {
                 Operand::Cv(n) => &frame.slots[n as usize],
-                Operand::Const(n) => &frame.oa.as_ref()?.literals[n as usize],
+                Operand::Const(n) => &frame.oa()?.literals[n as usize],
                 _ => return None,
             };
             if !matches!(
@@ -1698,7 +1694,7 @@ impl Vm<'_> {
         }
         let value = |send: &Op| match send.op1 {
             Operand::Cv(i) => &frame.slots[i as usize],
-            Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &frame.oa().unwrap().literals[i as usize],
             _ => unreachable!(),
         };
         let Zval::Arr(container) = value(array) else {
@@ -1773,7 +1769,7 @@ impl Vm<'_> {
                 ConstructorArgs::Prepared(args) => &args[i],
                 ConstructorArgs::Sends(sends) => match sends[i].op1 {
                     Operand::Cv(cv) => &caller.slots[cv as usize],
-                    Operand::Const(index) => &caller.oa.as_ref()?.literals[index as usize],
+                    Operand::Const(index) => &caller.oa()?.literals[index as usize],
                     _ => return None,
                 },
             };
@@ -1863,8 +1859,8 @@ impl Vm<'_> {
             return self.try_reflection_method(fi, end, site);
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
-        let caller_oa = frame.oa.as_ref().unwrap();
-        let caller_scope = frame.scope.as_ref().map(|s| s.id);
+        let caller_oa = frame.oa().unwrap();
+        let caller_scope = frame.scope;
         let Some(index) = caller_oa
             .method_cache
             .get_scoped(cache_slot, ce.id, caller_scope)
@@ -2139,14 +2135,7 @@ impl Vm<'_> {
         // SEND list needs no parameter plan, even for reference defaults.
         if nargs != 0 {
             if let Some(plan) = func.adjacent_references(nargs) {
-                return self.try_reference_frame(
-                    fi,
-                    ip,
-                    site,
-                    func.clone(),
-                    Some(ce.clone()),
-                    plan,
-                );
+                return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.id), plan);
             }
             if !plain_operands(frame, sends) {
                 return false;
@@ -2177,10 +2166,7 @@ impl Vm<'_> {
 
         // Everything validated: try frameless JIT, else execute zero-Call direct user frame push.
         let func = func.clone();
-        let callee_oa = callee_oa.clone();
-        let scope = func
-            .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, Some(ce)));
+        let scope = func.scope;
         let this = Some(if let Operand::Tmp(i) = op.op1 {
             let slot = &mut self.frames[fi].slots[i as usize];
             let Zval::Obj(object) = std::mem::take(slot) else {
@@ -2196,13 +2182,14 @@ impl Vm<'_> {
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
         let this = if nonempty_ip == 0 {
+            let callee_oa = func.op_array().unwrap();
             match callee_oa.jit().try_call_frameless_sends(
                 self,
                 fi,
                 ip + site.len(),
                 &func,
-                &callee_oa,
-                scope.clone(),
+                callee_oa,
+                scope,
                 this,
                 op.op1.is_unused(),
                 0,
@@ -2227,10 +2214,8 @@ impl Vm<'_> {
             site,
             FusedCallee {
                 func,
-                oa: callee_oa,
                 scope,
-                // Only a materialized frame needs a separate class owner.
-                called_scope: this.as_ref().map(|o| o.ce().clone()),
+                called_scope: this.as_ref().map(|o| o.ce().id),
                 this,
                 closure: None,
             },
@@ -2267,7 +2252,7 @@ impl Vm<'_> {
         let Operand::Const(id) = op.op2 else {
             return false;
         };
-        let Zval::Str(literal) = &frame.oa.as_ref().unwrap().literals[id as usize] else {
+        let Zval::Str(literal) = &frame.oa().unwrap().literals[id as usize] else {
             return false;
         };
         let mut buffer = [0; 64];
@@ -2296,7 +2281,7 @@ impl Vm<'_> {
             }
             let value = match send.op1 {
                 Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
-                Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+                Operand::Const(i) => &frame.oa().unwrap().literals[i as usize],
                 _ => return false,
             };
             // The supported queries only take a string, null or flags.
@@ -2343,11 +2328,12 @@ impl Vm<'_> {
         &mut self,
         fi: usize,
         cursor: &mut super::execute::DispatchCursor<'_>,
-        ce: &Rc<ClassEntry>,
+        id: ClassId,
+        flags: u32,
         func: &FuncRef,
     ) -> bool {
         cursor.try_adjacent_call(cursor.op.class_call_span(), |ip, site| {
-            self.try_static_method_at(fi, ip, site, ce, func)
+            self.try_static_method_at(fi, ip, site, id, flags, func)
         })
     }
 
@@ -2356,7 +2342,8 @@ impl Vm<'_> {
         fi: usize,
         ip: usize,
         site: &[Op],
-        ce: &Rc<ClassEntry>,
+        id: ClassId,
+        flags: u32,
         func: &FuncRef,
     ) -> bool {
         let [_, sends @ .., call] = site else {
@@ -2364,7 +2351,7 @@ impl Vm<'_> {
         };
         if !self.can_enter_direct_call()
             || !func.is_static()
-            || ce.is_trait()
+            || flags & cflags::TRAIT != 0
             || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
             || func.is_variadic()
         {
@@ -2391,7 +2378,7 @@ impl Vm<'_> {
         }
         let frame = &self.frames[fi];
         if let Some(plan) = func.adjacent_references(nargs) {
-            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()), plan);
+            return self.try_reference_frame(fi, ip, site, func.clone(), Some(id), plan);
         }
         if !plain_operands(frame, sends) {
             return false;
@@ -2404,9 +2391,9 @@ impl Vm<'_> {
         // array test neither consults late static binding nor calls the OR tail.
         let plan = callee_oa.leaf_plan();
         if plan.accepts_value_args(sends.len())
-            && (ce.is_final()
+            && (flags & cflags::FINAL != 0
                 || func.flags & (acc::FINAL | acc::PRIVATE) != 0
-                || (func.scope == Some(ce.id)
+                || (func.scope == Some(id)
                     && matches!(plan, crate::opcode::LeafPlan::ArrayPredicate { .. })))
             && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
         {
@@ -2414,7 +2401,7 @@ impl Vm<'_> {
             return true;
         }
         if let crate::opcode::LeafPlan::ArrayKeyLookup { missing } = callee_oa.leaf_plan()
-            && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+            && (flags & cflags::FINAL != 0 || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
             && let Some(value) = self.array_key_prefix(
                 fi,
                 func,
@@ -2426,25 +2413,19 @@ impl Vm<'_> {
             return true;
         }
 
-        let func = func.clone();
-        let callee_oa = callee_oa.clone();
-        let ce_rc = ce.clone();
-        let scope = func
-            .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
-
+        let scope = func.scope;
         #[cfg(all(
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if func.scope == Some(ce_rc.id) {
+        if func.scope == Some(id) {
             match callee_oa.jit().try_call_frameless_sends(
                 self,
                 fi,
                 ip + site.len(),
-                &func,
-                &callee_oa,
-                scope.clone(),
+                func,
+                callee_oa,
+                scope,
                 None,
                 false,
                 0,
@@ -2467,10 +2448,9 @@ impl Vm<'_> {
             ip,
             site,
             FusedCallee {
-                func,
-                oa: callee_oa,
+                func: func.clone(),
                 scope,
-                called_scope: Some(ce_rc),
+                called_scope: Some(id),
                 this: None,
                 closure: None,
             },
@@ -2543,15 +2523,14 @@ impl Vm<'_> {
         }
         let mut frame = Frame::with_slots_and_scope(
             func.clone(),
-            Some(oa.clone()),
             positional_slots(
                 caller,
                 &prefix[..fixed.min(prefix.len())],
                 oa.num_slots as usize,
             ),
-            c.scope.clone(),
+            c.scope.as_ref().map(|ce| ce.id),
         );
-        frame.called_scope = c.called_scope.clone().or_else(|| c.scope.clone());
+        frame.called_scope = c.called_scope.as_ref().map(|ce| ce.id).or(frame.scope);
         frame.this = c.this.clone();
         frame.closure = Some(obj.clone());
         frame.ip = func.positional_entry(nargs as u32);
@@ -2562,7 +2541,7 @@ impl Vm<'_> {
             for arg in &prefix[fixed..] {
                 let value = match arg.op1 {
                     Operand::Cv(i) => &caller.slots[i as usize],
-                    Operand::Const(i) => &caller.oa.as_ref().unwrap().literals[i as usize],
+                    Operand::Const(i) => &caller.oa().unwrap().literals[i as usize],
                     _ => unreachable!(),
                 };
                 frame.args.push(value.clone());
@@ -2594,7 +2573,7 @@ impl Vm<'_> {
         };
         let (func, scope, this, called_scope) = match &frame.slots[i as usize] {
             Zval::Str(name) if matches!(op.op2, Operand::Cv(_)) => {
-                let Some(oa) = &frame.oa else { return false };
+                let Some(oa) = frame.oa() else { return false };
                 let Some(func) = oa.cached_dynamic_function(ip, name) else {
                     return false;
                 };
@@ -2637,9 +2616,9 @@ impl Vm<'_> {
                 }
                 (
                     c.func.clone(),
-                    c.scope.clone(),
+                    c.scope.as_ref().map(|ce| ce.id),
                     c.this.clone(),
-                    c.called_scope.clone(),
+                    c.called_scope.as_ref().map(|ce| ce.id),
                 )
             }
             _ => return false,
@@ -2677,8 +2656,7 @@ impl Vm<'_> {
             return false;
         }
 
-        let callee_oa = callee_oa.clone();
-        let called_scope = called_scope.or_else(|| scope.clone());
+        let called_scope = called_scope.or(scope);
         let caller = &mut self.frames[fi];
         let closure = match &caller.slots[i as usize] {
             Zval::Str(_) => None,
@@ -2696,18 +2674,15 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        let this = if this.is_some()
-            || called_scope.is_none()
-            || called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
-        {
+        let this = if this.is_some() || called_scope.is_none() || called_scope == scope {
             let closure_ptr = closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
             match callee_oa.jit().try_call_frameless_sends(
                 self,
                 fi,
                 ip + site.len(),
                 &func,
-                &callee_oa,
-                scope.clone(),
+                callee_oa,
+                scope,
                 this,
                 false,
                 closure_ptr,
@@ -2731,7 +2706,6 @@ impl Vm<'_> {
         };
         let callee = FusedCallee {
             func,
-            oa: callee_oa,
             scope,
             called_scope,
             this,
@@ -2768,7 +2742,7 @@ impl Vm<'_> {
         let Some(call_ip) = self.frames[fi].ip.checked_sub(1).map(|ip| ip as usize) else {
             return false;
         };
-        let Some(oa) = self.frames[fi].oa.as_ref() else {
+        let Some(oa) = self.frames[fi].oa() else {
             return false;
         };
         if call_ip < 3 || oa.ops[call_ip - 3].ext != crate::opcode::FUSE_PURE_NUMERIC_CALL {
@@ -2874,7 +2848,7 @@ impl Vm<'_> {
         {
             return None;
         }
-        let oa = frame.oa.as_ref()?;
+        let oa = frame.oa()?;
         let func = oa.cached_function(ip)?;
         let builtin = func.fast_builtin()?;
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
@@ -2882,7 +2856,7 @@ impl Vm<'_> {
         {
             return None;
         }
-        let scope = frame.scope.as_ref().map(|ce| ce.id);
+        let scope = frame.scope;
         // property_call_span checked the path shapes and positional sends.
         // Keep each borrow alive only until the builtin returns.
         let mut guards = [const { None }; 5];
@@ -2927,11 +2901,7 @@ impl Vm<'_> {
         if !self.can_enter_direct_call() {
             return false;
         }
-        let Some(func) = self.frames[fi]
-            .oa
-            .as_ref()
-            .and_then(|oa| oa.cached_function(ip))
-        else {
+        let Some(func) = self.frames[fi].oa().and_then(|oa| oa.cached_function(ip)) else {
             return false;
         };
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
@@ -3027,7 +2997,7 @@ impl Vm<'_> {
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
                 }
-                let scope = func.scope.map(|id| self.resolve_scope_ce(fi, id, None));
+                let scope = func.scope;
                 #[cfg(all(
                     not(target_os = "wasi"),
                     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -3047,7 +3017,7 @@ impl Vm<'_> {
                         ip + site.len(),
                         &func,
                         callee_oa,
-                        scope.clone(),
+                        scope,
                         None,
                         false,
                         0,
@@ -3065,11 +3035,9 @@ impl Vm<'_> {
                         crate::jit::FramelessCallOutcome::Skipped(_) => {}
                     }
                 }
-                let callee_oa = callee_oa.clone();
-                let called_scope = scope.clone();
+                let called_scope = scope;
                 let callee = FusedCallee {
                     func,
-                    oa: callee_oa,
                     scope,
                     called_scope,
                     this: None,
@@ -3135,7 +3103,7 @@ impl Vm<'_> {
 
     #[inline]
     fn elide_scalar_array_dimension_write(&mut self, fi: usize, ip: usize, call: &Op) -> bool {
-        let caller = self.frames[fi].oa.as_ref().unwrap();
+        let caller = self.frames[fi].oa().unwrap();
         let Some(dim) = caller.ops.get(ip + 2) else {
             return false;
         };
@@ -3181,7 +3149,7 @@ impl Vm<'_> {
             return None;
         }
         let frame = &self.frames[fi];
-        let literals = &frame.oa.as_ref()?.literals;
+        let literals = &frame.oa()?.literals;
         let read = |send: &Op| match send.op1 {
             Operand::Cv(i) => Some(&frame.slots[i as usize]),
             Operand::Const(i) => Some(&literals[i as usize]),
@@ -3271,7 +3239,7 @@ impl Vm<'_> {
             && let Operand::Cv(matches_cv) = sends[2].op1
         {
             let frame = &self.frames[fi];
-            let lits = &frame.oa.as_ref().unwrap().literals;
+            let lits = &frame.oa().unwrap().literals;
             let resolve_zstr = |opnd: Operand| -> Option<&ZStr> {
                 let v = match opnd {
                     Operand::Cv(i) => &frame.slots[i as usize],
@@ -3330,7 +3298,7 @@ impl Vm<'_> {
         if !func.accepts_positional_values(nargs) {
             return false;
         }
-        let literals = &frame.oa.as_ref().unwrap().literals;
+        let literals = &frame.oa().unwrap().literals;
         let value = with_query_args(
             sends,
             |send| send_value(send, &frame.slots, literals),
@@ -3781,7 +3749,7 @@ impl Vm<'_> {
         ip: usize,
         site: &[Op],
         func: FuncRef,
-        called_scope: Option<Rc<ClassEntry>>,
+        called_scope: Option<ClassId>,
         plan: ReferencePlan,
     ) -> bool {
         let [init, sends @ .., _] = site else {
@@ -3826,13 +3794,10 @@ impl Vm<'_> {
         // Bind and snapshot in source order, including repeated uses of a CV.
         let mut slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
         caller.bind_sends(sends, plan.mask, &mut slots);
-        let scope = func
-            .scope
-            .map(|id| self.resolve_scope_ce(fi, id, called_scope.as_ref()));
+        let scope = func.scope;
         let callee = FusedCallee {
-            oa: oa.clone(),
             func,
-            called_scope: called_scope.or_else(|| scope.clone()),
+            called_scope: called_scope.or(scope),
             scope,
             this,
             closure: None,
@@ -3852,7 +3817,7 @@ impl Vm<'_> {
         callee: FusedCallee,
     ) {
         let sends = &site[1..site.len() - 1];
-        let num_slots = callee.oa.num_slots as usize;
+        let num_slots = callee.func.op_array().unwrap().num_slots as usize;
         let mut slots = positional_slots(
             &self.frames[fi],
             sends,
@@ -3881,13 +3846,13 @@ impl Vm<'_> {
             unreachable!()
         };
         let dynamic = init.code == Opcode::InitDynamicCall;
-        let implicit_this =
-            init.code == Opcode::InitMethodCall && init.op1.is_unused() && !callee.oa.is_generator;
+        let implicit_this = init.code == Opcode::InitMethodCall
+            && init.op1.is_unused()
+            && !callee.func.op_array().unwrap().is_generator;
         self.frames[fi].ip = (ip + site.len()) as u32;
 
         self.frames.push_with(|| {
-            let mut f =
-                Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);
+            let mut f = Frame::with_slots_and_scope(callee.func, slots, callee.scope);
             f.ip = entry;
             f.called_scope = callee.called_scope;
             f.this = callee.this;
@@ -4071,7 +4036,7 @@ mod tests {
             br#"<?php class Target {} $r = new ReflectionClass(Target::class); $r->isInstantiable();"#,
             b"reflection.php", false, true,
         );
-        let oa = vm.frame().oa.clone().unwrap();
+        let oa = vm.frame().oa().cloned().unwrap();
         let ip = oa
             .ops
             .iter()

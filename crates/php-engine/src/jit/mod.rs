@@ -566,7 +566,7 @@ impl OpArrayJit {
         vm: &Vm<'_>,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this_obj: Option<&ZObj>,
     ) {
         if self.frameless_entry.get() != 0 || self.frameless_pause.get() != 0 {
@@ -726,14 +726,14 @@ impl OpArrayJit {
 
     #[cold]
     fn refresh_inherited_entry(&self, vm: &Vm<'_>, frame: &crate::vm::Frame) -> bool {
-        let (Some(receiver), Some(scope), Some(oa)) = (&frame.this, &frame.scope, &frame.oa) else {
+        let (Some(receiver), Some(scope), Some(oa)) = (&frame.this, frame.scope, frame.oa()) else {
             return false;
         };
         let ce = receiver.ce();
         // Plain subclass layouts already pass the generic property guard.
         // Spend at most the first refresh on a guarded subclass arm. The
         // compiler still checks the inherited slots, hooks and handlers.
-        if ce.id == scope.id
+        if ce.id == scope
             || ce.flags & crate::class::cflags::NONPLAIN_PROPS == 0
             || ce.has_internal_property_handlers
             || self.frameless_recompiles.get() != 0
@@ -747,13 +747,13 @@ impl OpArrayJit {
             vm,
             &frame.func,
             oa,
-            frame.scope.clone(),
+            frame.scope_entry(),
             Some(ce.id),
         ) else {
             return false;
         };
         // Resolving nested calls can invalidate a shared trait op array.
-        if self.compiled_scope.get() != Self::encode_scope(Some(scope.id)) {
+        if self.compiled_scope.get() != Self::encode_scope(Some(scope)) {
             return false;
         }
         self.frameless_hits.set(0);
@@ -899,10 +899,10 @@ impl OpArrayJit {
         vm: &Vm<'_>,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this_obj: Option<&ZObj>,
     ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
-        if self.frameless_unsupported.get() || !self.check_or_bind_scope(scope.map(|s| s.id)) {
+        if self.frameless_unsupported.get() || !self.check_or_bind_scope(scope) {
             return None;
         }
         if self.has_compiled_loop.get() {
@@ -926,7 +926,7 @@ impl OpArrayJit {
         vm: &Vm<'_>,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this_obj: Option<&ZObj>,
     ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
         let recompile_cold = {
@@ -964,7 +964,7 @@ impl OpArrayJit {
             vm,
             func,
             oa_ref,
-            scope.cloned(),
+            scope.map(crate::class::class_by_id),
             this_obj.map(|o| o.ce().id),
         ) {
             Some(f) => {
@@ -1004,7 +1004,7 @@ impl OpArrayJit {
         {
             return None;
         }
-        if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
+        if !self.check_or_bind_scope(vm.frames[fi].scope) {
             return None;
         }
         let fast_entry = self.method_entry.get();
@@ -1091,7 +1091,7 @@ impl OpArrayJit {
                     vm,
                     &frame.func,
                     oa_ref,
-                    frame.scope.as_ref().map(|s| s.id),
+                    frame.scope,
                     frame.this.as_ref(),
                     can_inline_return_caller,
                 );
@@ -1112,7 +1112,7 @@ impl OpArrayJit {
                         vm,
                         &frame.func,
                         oa_ref,
-                        frame.scope.clone(),
+                        frame.scope_entry(),
                         frame.this.as_ref().map(|o| o.ce().id),
                     ) {
                         self.replace_frameless_state(FramelessState::Compiled(f));
@@ -1205,7 +1205,7 @@ impl OpArrayJit {
             #[cfg(test)]
             if out_ret.untouched != 0 {
                 let frame = &vm.frames[fi];
-                let end = frame.oa.as_ref().unwrap().num_slots as usize;
+                let end = frame.oa().unwrap().num_slots as usize;
                 assert!(
                     frame.slots[end - out_ret.untouched as usize..end]
                         .iter()
@@ -1239,13 +1239,13 @@ impl OpArrayJit {
     /// VmStack. Borrow that reservation only after all fallback checks pass.
     #[inline]
     pub(crate) fn try_call_pending(
-        &self,
         vm: &mut Vm<'_>,
         call: &mut crate::vm::Call,
-        oa: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
     ) -> FramelessCallOutcome {
-        if self.frameless_entry.get() == 0
+        let oa = call.func.op_array().unwrap();
+        let jit = oa.jit();
+        let scope = call.func.scope;
+        if jit.frameless_entry.get() == 0
             || !call.args.is_on_stack()
             || call.dynamic
             || call.closure.is_some()
@@ -1254,10 +1254,10 @@ impl OpArrayJit {
         }
         // Materialization derives called_scope from the receiver or the
         // declaration. Static forwarding can require a different scope.
-        match (&call.this, &call.called_scope) {
-            (Some(obj), Some(ce)) if obj.ce().id == ce.id => {}
+        match (&call.this, call.called_scope) {
+            (Some(obj), Some(ce)) if obj.ce().id == ce => {}
             (None, None) if scope.is_none() => {}
-            (None, Some(ce)) if call.func.is_static() && scope.is_some_and(|s| s.id == ce.id) => {}
+            (None, Some(ce)) if call.func.is_static() && scope == Some(ce) => {}
             _ => return FramelessCallOutcome::Skipped(()),
         }
         let nargs = call.args.len();
@@ -1268,7 +1268,7 @@ impl OpArrayJit {
         {
             return FramelessCallOutcome::Skipped(());
         }
-        let outcome = self.try_call_reserved(
+        let outcome = jit.try_call_reserved(
             vm,
             &call.func,
             oa,
@@ -1299,7 +1299,7 @@ impl OpArrayJit {
         vm: &mut Vm<'_>,
         func: &FuncRef,
         oa: &crate::opcode::OpArrayRef,
-        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this: &mut Option<ZObj>,
         implicit_this: bool,
         is_ctor: bool,
@@ -1369,7 +1369,7 @@ impl OpArrayJit {
         caller_resume_ip: usize,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this: Option<ZObj>,
         implicit_this: bool,
         closure_ptr: usize,
@@ -1379,7 +1379,7 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(this);
         }
         let Some((entry, num_slots, value_params)) =
-            self.get_or_compile_frameless(vm, func, oa_ref, scope.as_ref(), this.as_ref())
+            self.get_or_compile_frameless(vm, func, oa_ref, scope, this.as_ref())
         else {
             return FramelessCallOutcome::Skipped(this);
         };
@@ -1402,7 +1402,7 @@ impl OpArrayJit {
         let slots_ptr = nn_slots.as_ptr();
         {
             let frame = &mut vm.frames[fi];
-            let caller_oa = frame.oa.as_ref().unwrap();
+            let caller_oa = frame.func.op_array().unwrap();
             let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
             for (i, send) in sends.iter().enumerate() {
                 let idx = if i == params { num_slots as usize } else { i };
@@ -1465,7 +1465,7 @@ impl OpArrayJit {
             return None;
         }
         let oa: &OpArray = oa_ref;
-        if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
+        if !self.check_or_bind_scope(vm.frames[fi].scope) {
             return None;
         }
         let mut need_recompile = false;
@@ -1504,7 +1504,7 @@ impl OpArrayJit {
                     vm,
                     &frame.func,
                     oa_ref,
-                    frame.scope.as_ref().map(|s| s.id),
+                    frame.scope,
                     frame.this.as_ref(),
                     false,
                 );
@@ -1568,7 +1568,7 @@ impl OpArrayJit {
         vm: &mut Vm<'_>,
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
-        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        scope: Option<crate::class::ClassId>,
         this_obj: Option<&ZObj>,
         closure_ptr: usize,
         args: [Zval; N],
@@ -1577,7 +1577,7 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(args);
         }
         let Some((entry, num_slots, value_params)) =
-            self.get_or_compile_frameless(vm, func, oa_ref, scope.as_ref(), this_obj)
+            self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj)
         else {
             return FramelessCallOutcome::Skipped(args);
         };
@@ -1750,7 +1750,7 @@ impl OpArrayJit {
     ) -> Option<Zval> {
         let compiled = self.get_or_compile_func(vm, func, oa, this_obj)?;
         let frame = &vm.frames[fi];
-        let caller_literals = &frame.oa.as_ref()?.literals;
+        let caller_literals = &frame.oa()?.literals;
 
         match compiled {
             func_jit::CompiledFunc::IntFunc {

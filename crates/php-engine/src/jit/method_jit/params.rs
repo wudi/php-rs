@@ -29,7 +29,7 @@ extern "C" fn bind_global(vm: &Vm<'_>, name: &crate::zval::ZStr, dst: &mut Zval)
         *dst = Zval::Ref(r.clone());
         1
     };
-    if let Some(i) = main.oa.as_ref().and_then(|oa| oa.var_index(name)) {
+    if let Some(i) = main.oa().and_then(|oa| oa.var_index(name)) {
         bind(&main.slots[i as usize])
     } else {
         main.sym()

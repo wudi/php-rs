@@ -24,7 +24,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_declared_prop(
     let oa = unsafe { &*oa };
     let frame = &vm.frames[fi];
     let op = &oa.ops[op_ip];
-    let scope_id = frame.scope.as_ref().map(|s| s.id);
+    let scope_id = frame.scope;
     let obj = match op.op1 {
         Operand::Unused => frame.this.as_ref(),
         Operand::Cv(cv) => match frame.slots.get(cv as usize) {
@@ -138,7 +138,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_prop_packed_write(
     let frame = &vm.frames[fi];
     let begin = &oa.ops[begin_ip];
     let prop_op = &oa.ops[begin_ip + 1];
-    let scope_id = frame.scope.as_ref().map(|s| s.id);
+    let scope_id = frame.scope;
     let obj = match begin.op1 {
         Operand::Unused => frame.this.as_ref(),
         Operand::Cv(cv) => match frame.slots.get(cv as usize) {
@@ -230,7 +230,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
     if !ce.statics_ready.get() {
         return std::ptr::null_mut();
     }
-    let scope = vm.frames[fi].scope.as_deref();
+    let scope = vm.frames[fi].scope;
     let Some(info) = ce.props.get(pname) else {
         return std::ptr::null_mut();
     };
@@ -241,9 +241,9 @@ pub(crate) unsafe extern "C" fn jit_resolve_static_prop(
     let visible = if info.flags & crate::func::acc::PUBLIC != 0 {
         true
     } else if info.flags & crate::func::acc::PRIVATE != 0 {
-        scope.is_some_and(|s| s.id == info.ce)
+        scope == Some(info.ce)
     } else {
-        scope.is_some_and(|s| s.id == ce.id || s.id == info.ce)
+        scope.is_some_and(|id| id == ce.id || id == info.ce)
     };
     if !visible {
         return std::ptr::null_mut();

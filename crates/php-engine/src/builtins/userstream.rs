@@ -84,7 +84,7 @@ impl UserStream {
             Some(f) => {
                 let mut call = crate::vm::Call::new(f);
                 call.this = Some(obj.clone());
-                call.called_scope = Some(obj.ce().clone());
+                call.called_scope = Some(obj.ce().id);
                 call
             }
             None if obj.ce().magic.call.is_some() => {

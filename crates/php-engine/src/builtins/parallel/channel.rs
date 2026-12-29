@@ -97,13 +97,7 @@ pub(super) fn channel_new(vm: &mut Vm, args: &mut Arguments) -> Zval {
             || file.to_string_lossy(),
             |frame| crate::vm::errors::func_display_name(&frame.func),
         );
-    let op = caller.and_then(|frame| {
-        frame
-            .oa
-            .as_ref()?
-            .ops
-            .get(frame.ip.saturating_sub(1) as usize)
-    });
+    let op = caller.and_then(|frame| frame.oa()?.ops.get(frame.ip.saturating_sub(1) as usize));
     let address = op.map_or(std::ptr::null(), std::ptr::from_ref);
     let channel = loop {
         let id = vm.parallel_channels.next.fetch_add(1, Ordering::Relaxed) + 1;

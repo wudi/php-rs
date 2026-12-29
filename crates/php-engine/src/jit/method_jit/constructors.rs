@@ -549,7 +549,7 @@ impl BuiltinConstructor {
             let v = match *input {
                 Input::Method(_) => unreachable!(),
                 Input::Local(i) => &caller.slots[i as usize],
-                Input::Literal(i) => &caller.oa.as_ref()?.literals[i as usize],
+                Input::Literal(i) => &caller.func.op_array()?.literals[i as usize],
                 Input::Property { owner, slot, .. } => {
                     let this = caller.this.as_ref()?;
                     if this.ce().id != owner || this.slot_flag(slot) != 0 {
@@ -578,13 +578,10 @@ impl BuiltinConstructor {
         let Some(this) = &frame.this else {
             return Status::Arguments;
         };
-        let oa = frame.oa.as_ref().unwrap();
+        let oa = frame.oa().unwrap();
         let site = oa.ops[self.ip + 1].ext & !super::METHOD_NAME_LOWERCASE;
         let ce = this.ce();
-        let Some(index) =
-            oa.method_cache
-                .get_scoped(site, ce.id, frame.scope.as_ref().map(|c| c.id))
-        else {
+        let Some(index) = oa.method_cache.get_scoped(site, ce.id, frame.scope) else {
             return Status::Arguments;
         };
         let Some((_, method)) = ce.methods.get_index(index) else {
@@ -614,7 +611,7 @@ impl BuiltinConstructor {
         {
             return Status::Arguments;
         }
-        let scope = method.scope.map(crate::class::class_by_id);
+        let scope = method.scope;
         let receiver = this.clone();
         let method = method.clone();
         let body = body.clone();
@@ -672,7 +669,7 @@ impl BuiltinConstructor {
         vm.frames[fi].slots[self.dst as usize] = Zval::Obj(object.clone());
         let mut call = Call::new(ctor.clone());
         call.is_ctor = true;
-        call.called_scope = Some(ce);
+        call.called_scope = Some(ce.id);
         call.this = Some(object);
         let status = if vm.jit_has_pending_events() {
             Status::Arguments
@@ -780,14 +777,10 @@ unsafe extern "C" fn jit_new_builtin(
     };
     let mut frame = Frame::with_slots_and_scope(
         meta.func.clone(),
-        Some(meta.oa.clone()),
         crate::value_buffer::ValueBuffer::undef(meta.num_slots as usize),
-        meta.scope.clone(),
+        meta.scope.as_ref().map(|ce| ce.id),
     );
-    frame.called_scope = receiver
-        .as_ref()
-        .map(|o| o.ce().clone())
-        .or_else(|| meta.scope.clone());
+    frame.called_scope = receiver.as_ref().map(|o| o.ce().id).or(frame.scope);
     frame.this = receiver;
     frame.num_args = nargs;
     frame.flags = fflags::NESTED;

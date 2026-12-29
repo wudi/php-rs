@@ -79,7 +79,7 @@ extern "C" fn send_offset<const SPAN: usize>(
         && vm.frames.len() == fi + 1
         && !vm.jit_has_pending_events()
         && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        && let Some(oa) = vm.frames[fi].oa.clone()
+        && let Some(oa) = vm.frames[fi].oa().cloned()
         && vm.try_send_dimension(fi, &oa.ops, ip, send)
     {
         #[cfg(test)]

@@ -164,10 +164,7 @@ pub(crate) fn method_frame(receiver: crate::opcode::Operand, frame: &crate::vm::
     use crate::opcode::Operand;
     let implicit = receiver.is_unused();
     let zero = frame.num_args == 0;
-    let same = frame
-        .called_scope
-        .as_ref()
-        .is_some_and(|ce| frame.func.scope == Some(ce.id));
+    let same = frame.called_scope.is_some() && frame.called_scope == frame.func.scope;
     count(|c| &c.method_frames);
     if zero {
         count(|c| &c.method_zero_args);
@@ -198,7 +195,7 @@ pub(crate) fn retire(frame: &crate::vm::Frame, used: usize) {
         let stack = frame.slots.is_on_stack();
         let slots = &frame.slots[..used.min(frame.slots.len())];
         // Exclude extra arguments and frame storage beyond the op array.
-        let temps = frame.oa.as_ref().map_or(0..0, |oa| {
+        let temps = frame.oa().map_or(0..0, |oa| {
             oa.vars.len()..slots.len().min(oa.num_slots as usize)
         });
         let mut undef_temps = 0;

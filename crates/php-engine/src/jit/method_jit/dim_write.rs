@@ -20,7 +20,7 @@ use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
 fn native_map(vm: &super::Vm<'_>, fi: usize, ip: usize) -> Option<super::ZObj> {
     use super::acc;
     let frame = &vm.frames[fi];
-    let oa = frame.oa.as_ref()?;
+    let oa = frame.oa()?;
     let [base, prop, dim, rest @ ..] = oa.ops.get(ip..)? else {
         return None;
     };
@@ -76,8 +76,7 @@ fn native_map(vm: &super::Vm<'_>, fi: usize, ip: usize) -> Option<super::ZObj> {
         || info.flags
             & (acc::STATIC | acc::CHANGED | acc::DEPRECATED | acc::PRIVATE_SET | acc::PROTECTED_SET)
             != 0
-        || (info.visibility() != acc::PUBLIC
-            && frame.scope.as_ref().map(|ce| ce.id) != Some(info.ce))
+        || (info.visibility() != acc::PUBLIC && frame.scope != Some(info.ce))
         || info.has_hooks()
         || info.is_readonly()
         || info.is_virtual()
@@ -348,7 +347,7 @@ extern "C" fn insert_global(
                 .then_some(())
         })
     };
-    let written = if let Some(i) = main.oa.as_ref().and_then(|oa| oa.var_index(name_str)) {
+    let written = if let Some(i) = main.oa().and_then(|oa| oa.var_index(name_str)) {
         insert(&mut main.slots[i as usize])
     } else {
         main.cold
