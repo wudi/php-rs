@@ -394,7 +394,7 @@ impl ShortCaptures {
 }
 
 // Keep the candidates compact. The word is exact for up to
-// eight bytes. Longer keys also compare the saved subject in full.
+// eight bytes. Longer keys also need bytes from the saved subject.
 const INLINE_SUBJECT: usize = 8;
 
 #[derive(Default)]
@@ -419,8 +419,8 @@ fn subject_ends(subject: &[u8]) -> [u64; 2] {
 }
 
 // Both PHP strings and borrowed byte slices select a set with bounded
-// loads. Longer inputs need a full byte comparison on a candidate hit,
-// so avoid hashing the whole subject before comparing it again.
+// loads. For long inputs, avoid hashing the entire subject before
+// comparing it again on a candidate hit.
 #[inline(always)]
 fn subject_word(subject: &[u8]) -> u64 {
     match subject {
@@ -441,7 +441,7 @@ fn subject_word(subject: &[u8]) -> u64 {
             }
             // Cover every byte through length 40. Sampling just the middle
             // and ends leaves gaps where varying fields can all map to a
-            // single set. A hit still verifies the full subject.
+            // single set. A hit still requires exact equality.
             let word = |at: usize| u64::from_le_bytes(*subject[at..].first_chunk().unwrap());
             let middle = word((subject.len() - 8) / 2).rotate_left(43);
             if subject.len() <= 24 {
@@ -449,6 +449,18 @@ fn subject_word(subject: &[u8]) -> u64 {
             }
             ends ^ middle ^ word(8).rotate_left(13) ^ word(subject.len() - 16).rotate_left(53)
         }
+    }
+}
+
+// For equal keys, patterns and search modes, subject_word is equal.
+// Through 16 bytes the first word then determines the last by XOR.
+// Through 24 bytes both ends determine the middle in the same way.
+#[inline(always)]
+fn same_subject(saved: &[u8; CACHED_SUBJECT], subject: &[u8]) -> bool {
+    match subject.len() {
+        9..=16 => saved.first_chunk::<8>() == subject.first_chunk::<8>(),
+        17..=24 => subject_ends(&saved[..subject.len()]) == subject_ends(subject),
+        len => cached_bytes_equal(&saved[..len], subject),
     }
 }
 
@@ -1181,10 +1193,7 @@ impl MatchState {
                 && entry.search == search
                 && entry.pattern.ptr_eq(&pce.identity)
                 && (subject.len() <= INLINE_SUBJECT
-                    || cached_bytes_equal(
-                        &self.subjects[MATCH_WAYS * set + i][..subject.len()],
-                        subject,
-                    ))
+                    || same_subject(&self.subjects[MATCH_WAYS * set + i], subject))
             {
                 return (Some(slot(i as u8)), Some(&entry.result));
             }
@@ -1467,17 +1476,34 @@ pub(crate) fn cached_callback_replace(
     if subject.len() > SHORT_SUBJECT || !crate::mem::has_string_result_headroom(3 * SHORT_SUBJECT) {
         return None;
     }
+    use crate::func::FastBuiltin;
+    if matches!(builtin, FastBuiltin::Strtolower | FastBuiltin::Strtoupper) {
+        // ASCII case conversion preserves byte offsets. Work directly in
+        // the result so no unchanged span passes through scratch storage.
+        let mut result = ZStr::from_slice(subject);
+        let bytes = result.unique_bytes_mut();
+        for (start, end) in run.pairs() {
+            if builtin == FastBuiltin::Strtolower {
+                bytes[start..end].make_ascii_lowercase();
+            } else {
+                bytes[start..end].make_ascii_uppercase();
+            }
+        }
+        return Some((Zval::Str(result), run.len));
+    }
     let mut out = [0; 3 * SHORT_SUBJECT];
     let mut len = 0;
     let mut copied = 0;
+    let mut append = |span: &[u8]| {
+        let end = len + span.len();
+        super::string::copy_short_span(&mut out[len..end], span);
+        len = end;
+    };
     for (start, end) in run.pairs() {
-        let next = len + (start - copied);
-        super::string::copy_short_span(&mut out[len..next], &subject[copied..start]);
-        len = next;
-        super::string::transform_bytes(builtin, &subject[start..end], |byte| {
-            out[len] = byte;
-            len += 1;
-        })?;
+        if copied < start {
+            append(&subject[copied..start]);
+        }
+        super::string::transform_url_bytes(builtin, &subject[start..end], &mut append)?;
         copied = end;
     }
     let tail = &subject[copied..];
@@ -1520,9 +1546,8 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
 }
 
 impl MatchState {
-    /// Keep the set probe and capture handling out of the byte predicate
-    /// path. Errors retry in the framed handler to publish the PCRE error.
-    #[inline(never)]
+    /// Errors retry in the framed handler to publish the PCRE error.
+    #[inline]
     fn test_pattern<const KEEP_CAPTURES: bool>(
         &mut self,
         pce: &Pce,
@@ -1637,14 +1662,17 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             // Each bit proves one exact length under the active limits.
             // Longer subjects still use the ordinary exact-search cache.
-            let class = pce
-                .byte_class
-                .as_deref()
-                .filter(|_| subject.len() < u64::BITS as usize);
-            if class.is_some_and(|c| c.accepts(subject, g.limits_rev)) {
-                return Some(Zval::Long(1));
+            if subject.len() < u64::BITS as usize
+                && let Some(class) = pce.byte_class.as_deref()
+            {
+                if class.accepts(subject, g.limits_rev) {
+                    return Some(Zval::Long(1));
+                }
+                // ByteClass::recognize excludes UTF patterns.
+                g.test_pattern::<false>(pce, subject, PCRE2_NO_UTF_CHECK, Some(class))?
+            } else {
+                g.test_pattern::<false>(pce, subject, pce.match_options(subject), None)?
             }
-            g.test_pattern::<false>(pce, subject, pce.match_options(subject), class)?
         };
         Some(Zval::Long(matched.into()))
     })
@@ -3341,6 +3369,20 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_subject_comparisons_reject_colliding_words() {
+        let saved = [0; CACHED_SUBJECT];
+        for (len, at, shift) in [(16, 8, 29), (24, 8, 43)] {
+            // Cancel the low bit of the first word in the rotated word.
+            let mut other = saved;
+            other[0] = 1;
+            other[at..at + 8].copy_from_slice(&1u64.rotate_right(shift).to_le_bytes());
+            assert_eq!(subject_word(&saved[..len]), subject_word(&other[..len]));
+            assert!(!same_subject(&saved, &other[..len]));
+            assert!(same_subject(&saved, &saved[..len]));
+        }
+    }
 
     #[test]
     fn match_context_follows_the_active_ini_map_across_requests() {
