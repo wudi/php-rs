@@ -35,26 +35,30 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline(always)]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Clear even inert slots: stack reservations are reused as Undef.
-        // Dispatch the moved payload once. A string handle knows whether
-        // its view is permanent or still needs a counted release.
-        match std::mem::take(slot) {
-            scalar @ (Zval::Undef
-            | Zval::Null
-            | Zval::Bool(_)
-            | Zval::Long(_)
-            | Zval::Double(_)) => {
-                std::mem::forget(scalar);
+        // Test the tag and count in place. A final closure must stay in
+        // its original slot until the guarded suffix takes ownership.
+        match slot {
+            Zval::Undef => continue,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                std::mem::forget(std::mem::take(slot));
             }
-            Zval::Str(s) => drop(s),
-            Zval::Arr(a) if ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() => drop(a),
-            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
-            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
-            owner => {
-                // Restore the first guarded owner before retiring the suffix.
-                std::mem::forget(std::mem::replace(slot, owner));
-                return &mut values[i..];
+            Zval::Str(_) => drop(std::mem::take(slot)),
+            Zval::Arr(a) if ArrayHandle::strong_count(a) > 1 || a.has_only_scalars() => {
+                drop(std::mem::take(slot));
             }
+            Zval::Obj(o) if o.refcount() > 1 => {
+                let Zval::Obj(o) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                o.drop_borrow();
+            }
+            Zval::Ref(r) if r.refcount() > 1 => {
+                let Zval::Ref(r) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                r.drop_borrow();
+            }
+            _ => return &mut values[i..],
         }
     }
     &mut []
@@ -108,9 +112,20 @@ impl Storage {
         // Retire handles before the unpromoted tail. Only the prefix has
         // already been cleared in the backing when stable slots exist.
         let mut backing = std::mem::take(&mut self.backing);
-        if self.slots.is_empty() && clear_builtin_values(&mut backing) {
-            backing.clamp_frame_len(0);
-            return;
+        if self.slots.is_empty() {
+            // The stack destructor already resets scalar tags, skips
+            // permanent strings and releases counted strings in order.
+            // Avoid a second walk of longer or mixed argument lists.
+            if backing.is_empty()
+                || (backing.is_on_stack()
+                    && matches!(&*backing, [v] if crate::vm::execute::slot_is_safe_overwrite(v)))
+            {
+                return;
+            }
+            if clear_builtin_values(&mut backing) {
+                backing.clamp_frame_len(0);
+                return;
+            }
         }
         self.release_remaining(backing);
     }
@@ -334,6 +349,15 @@ impl Arguments {
 
     #[inline(never)]
     fn retire_unpooled(self) {
+        // An exported view owns the storage independently. Releasing our
+        // count cannot release a PHP value or register a possible GC root.
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| KernelRc::strong_count(storage) > 1)
+        {
+            return;
+        }
         crate::vm::gc::suppress_roots(|| drop(self));
     }
 

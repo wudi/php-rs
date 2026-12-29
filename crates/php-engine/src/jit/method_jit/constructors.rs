@@ -13,6 +13,25 @@ use super::{
     TypeDecl, Vm, ZObj, ZObject, Zval, acc, cflags, is_frameless_eligible, mask,
 };
 
+/// A framed caller already exposes its slots. Keep allocation separate
+/// from argument evaluation and never replay a committed NEW on an event.
+pub(super) extern "C" fn jit_new_pending(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> abi::SlowOpResult {
+    if !vm.begin_cached_constructor(fi, ip) {
+        return abi::resume_slow_op(vm, fi, ip);
+    }
+    if vm.jit_has_pending_events() {
+        return abi::finish_committed_op(vm, fi, ip);
+    }
+    abi::SlowOpResult {
+        next_ip: ip + 1,
+        status: 0,
+    }
+}
+
 /// Prove that the entire constructor just copies each required argument
 /// into the corresponding declared slot. No conversions, hooks, default-value
 /// destruction or observable PHP calls may be skipped.
@@ -133,6 +152,170 @@ fn initializer_plan_with(
         }
         _ => None,
     }
+}
+
+struct ExpressionInitializer {
+    properties: InitPropsPlan,
+    frame_slots: usize,
+}
+
+/// The first argument is produced after NEW. Only a straight-line tail
+/// of local or literal arguments may follow it. Pass those two borrowed
+/// values in registers, keeping the owning temporary in its original slot.
+fn expression_plan(
+    oa: &OpArray,
+    ip: usize,
+    send: usize,
+    end: usize,
+) -> Option<ExpressionInitializer> {
+    let ce = oa.cached_class(ip)?;
+    let Operand::Tmp(dst) = oa.ops[ip].result else {
+        return None;
+    };
+    let Operand::Tmp(tmp) = oa.ops[send].op1 else {
+        return None;
+    };
+    if dst == tmp
+        || end - send > 3
+        || oa.ops[ip].jmp as usize != end + 1
+        || !oa.ops[end].result.is_unused()
+        || oa.ops[send + 1..end]
+            .iter()
+            .any(|op| matches!(op.op1, Operand::Cv(i) if i == tmp))
+    {
+        return None;
+    }
+    let plan = initializer_plan_with(&ce, |ty| match ty {
+        Some(t) if t.classes.is_empty() && t.mask == mask::ARRAY => Some(5),
+        _ => simple_param_kind(ty),
+    })?;
+    (plan.arity as usize == end - send).then_some(ExpressionInitializer {
+        properties: plan,
+        frame_slots: ce.magic.ctor.as_ref()?.op_array()?.num_slots as usize,
+    })
+}
+
+pub(super) fn begin_initializer(
+    a: &mut Assembler,
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    ip: usize,
+    send: usize,
+    end: usize,
+    sites: &mut Vec<SlowSite>,
+) -> Option<abi::PendingOuter> {
+    let plan = expression_plan(oa, ip, send, end)?;
+    let Operand::Tmp(dst) = oa.ops[ip].result else {
+        return None;
+    };
+    let func = oa.cached_class(ip)?.magic.ctor.clone()?;
+    let miss = make_slow(a, sites, ip, ip + 1);
+    emit_guard_scalar_slot(a, ZvalAbi::get(), MJ_SLOTS, dst, miss);
+    super::calls::emit_new(a, plan.properties.ce_ptr, dst);
+    a.cbz(RET0, miss);
+    let exit = make_dtor_exit(a, sites, ip + 1);
+    a.mov_imm64(MJ_SCR0, vm.safepoint.as_ptr() as u64);
+    a.ldrb(MJ_SCR1, MJ_SCR0, 0);
+    a.cbnz_w(MJ_SCR1, exit);
+    // Every exit from here to the first SEND restores the second receiver
+    // handle. No producer or allocation is replayed after it commits.
+    Some(abi::PendingOuter {
+        resume: ip + 1..=send,
+        func,
+        receiver: abi::PendingReceiver::Constructor(dst),
+        literals: Box::default(),
+    })
+}
+
+pub(super) fn emit_initializer_tail(
+    a: &mut Assembler,
+    oa: &OpArray,
+    init: usize,
+    send: usize,
+    end: usize,
+    dst: u32,
+    sites: &mut Vec<SlowSite>,
+    tables: &mut PinnedTables,
+) -> Option<usize> {
+    let plan = expression_plan(oa, init, send, end)?;
+    let args = &oa.ops[send..end];
+    let miss = make_slow(a, sites, send, end + 1);
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, tables.pin(plan) as u64);
+    a.slot_addr(ARG2, MJ_SLOTS, dst);
+    super::emit_operand_ptr(a, args[0].op1, ARG3);
+    for (i, reg) in [(1, ARG4), (2, super::ARG5)] {
+        if let Some(arg) = args.get(i) {
+            super::emit_operand_ptr(a, arg.op1, reg);
+        } else {
+            a.mov(reg, ARG2);
+        }
+    }
+    a.call_abs(CALL_TMP, finish_initializer as *const () as usize);
+    a.cbz(RET0, miss);
+    let exit = make_dtor_exit(a, sites, end + 1);
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Eq, exit);
+    Some(end + 1)
+}
+
+extern "C" fn finish_initializer(
+    vm: &Vm<'_>,
+    initializer: &ExpressionInitializer,
+    receiver: &Zval,
+    first: &mut Zval,
+    second: &Zval,
+    third: &Zval,
+) -> usize {
+    let Zval::Obj(obj) = receiver else { return 0 };
+    let plan = &initializer.properties;
+    let ce = obj.ce();
+    if Rc::as_ptr(ce) as usize != plan.ce_ptr
+        || obj.flags() & BLOCKED_OBJ_FLAGS != 0
+        || vm.abandoning
+        || vm.jit_has_pending_events()
+        || abi::jit_can_inline_leaf(vm, initializer.frame_slots) == 0
+    {
+        return 0;
+    }
+    let n = plan.arity as usize;
+    let values = [&*first, second, third];
+    for (i, value) in values[..n].iter().enumerate() {
+        let kind = match value {
+            Zval::Null => 0,
+            Zval::Long(_) => 1,
+            Zval::Bool(_) => 2,
+            Zval::Double(_) => 3,
+            Zval::Str(_) => 4,
+            Zval::Arr(a) if a.has_only_scalars() => 5,
+            _ => return 0,
+        };
+        if (plan.kinds[i] != 0 && plan.kinds[i] != kind)
+            || obj.slot_flag(plan.slots[i] as usize) != 0
+        {
+            return 0;
+        }
+    }
+    // Every assignment is now infallible. Transfer the temporary and
+    // acquire shared inputs only after checking the complete signature.
+    let mut props = obj.props.borrow_mut();
+    props[plan.slots[0] as usize] = std::mem::take(first);
+    if n > 1 {
+        props[plan.slots[1] as usize] = second.clone();
+    }
+    if n > 2 {
+        props[plan.slots[2] as usize] = third.clone();
+    }
+    drop(props);
+    obj.note_possible_root();
+    #[cfg(test)]
+    EXPRESSION_INITIALIZERS.set(EXPRESSION_INITIALIZERS.get() + 1);
+    1 + usize::from(vm.jit_has_pending_events())
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPRESSION_INITIALIZERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A single array argument built from consecutive declared property reads.
@@ -951,4 +1134,76 @@ Typed property Collection::$items must not be accessed before initialization
             property_list_initializer(oa, Some(source.id), 0, &collect_jump_targets(oa)).unwrap();
         assert_eq!(&*plan.reads, &[0, 1, 0]);
     }
+}
+
+#[test]
+fn pending_constructors_keep_earlier_arguments_and_failed_receivers() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            class Record {
+                function __construct(public $first, public array $row, public $last) {}
+            }
+            class Checked {
+                function __construct($n) {
+                    if ($n < 0) throw new Exception('bad');
+                }
+                function __destruct() { echo 'd'; }
+            }
+            function assemble($n, $change) {
+                return new Record($n, [$change($n), $n], $n);
+            }
+            $bump = static function (&$n) { return ++$n; };
+            for ($i = 0; $i < 160; ++$i) $row = assemble($i, $bump);
+            echo $row->first, '/', implode(',', $row->row), '/', $row->last, '/';
+            $type = Record::class;
+            $copy = new $type(1, $row->row, 3);
+            echo $copy->first, $copy->last, '/';
+            $n = -2; try { new Checked($bump($n)); } catch (Throwable $e) { echo $e->getMessage(); }
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"159/160,160/160/13/bad");
+}
+
+#[test]
+fn expression_initializer_moves_array_and_checks_later_arguments_before_writing() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let before = EXPRESSION_INITIALIZERS.get();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            class Row {
+                function __construct(public array $a, public int $b, public $c) {}
+            }
+            function buildRow($x, $y) {
+                return new Row([$x, $x + 1], $y, '!');
+            }
+            for ($i = 0; $i < 160; ++$i) $r = buildRow($i, $i);
+            echo implode(',', $r->a), '/', $r->b, $r->c;
+            try { buildRow(1, []); } catch (TypeError $e) { echo '/bad'; }
+            echo '/', buildRow(1, '3')->b;
+            class Source {
+                public $n = 0;
+                function next() { return ++$this->n; }
+            }
+            function nextRow($s, $b) {
+                return new Row([$s->next()], $b, '?');
+            }
+            $s = new Source;
+            for ($i = 0; $i < 100; ++$i) $r = nextRow($s, 3);
+            try { nextRow($s, []); } catch (TypeError $e) { echo '/', $s->n; }
+            echo '/', nextRow($s, 1)->a[0];
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"159,160/159!/bad/3/101/102");
+    assert!(EXPRESSION_INITIALIZERS.get() - before > 100);
 }

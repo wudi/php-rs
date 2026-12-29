@@ -5,6 +5,63 @@ use super::{FuncBody, Op, OpArray, Opcode, Operand, VirtualArg, Vm, Zval, nested
 use crate::jit::abi::{SlowOpResult, can_fuse_opcodes, finish_committed_op, resume_slow_op};
 use crate::object::ZObj;
 
+impl crate::jit::OpArrayJit {
+    /// Only a pure integer entry can be retried without a callback frame.
+    /// In particular, an object factory can allocate a visible handle.
+    #[inline]
+    pub(crate) fn integer_callback(
+        &self,
+        vm: &Vm<'_>,
+        func: &crate::func::FuncRef,
+        oa: &crate::opcode::OpArrayRef,
+        args: &mut [Zval],
+    ) -> Option<Zval> {
+        if !crate::jit::enabled()
+            || matches!(self.func_state.get(), crate::jit::FuncState::Unsupported)
+            || !args.iter().all(|v| matches!(v, Zval::Long(_)))
+            || !Self::can_enter_frameless(vm)
+            || crate::jit::abi::jit_can_inline_leaf(vm, oa.num_slots as usize) == 0
+        {
+            return None;
+        }
+        let compiled = self.get_or_compile_func(vm, func, oa, None)?;
+        if !matches!(compiled, crate::jit::ir::CompiledFunc::IntFunc { .. }) {
+            return None;
+        }
+        let result = self.invoke_compiled_func(vm, compiled, None, args)?;
+        #[cfg(test)]
+        INTEGER_CALLBACKS.set(INTEGER_CALLBACKS.get() + 1);
+        Some(result)
+    }
+
+    /// Hoist the entry lookup out of a non-reentrant map. Cold callbacks
+    /// warm up through the ordinary invoker with the builtin frame present.
+    pub(crate) fn integer_mapper<'a>(
+        &'a self,
+        vm: &'a Vm<'_>,
+    ) -> Option<impl Fn(i64) -> Option<Zval> + 'a> {
+        let crate::jit::FuncState::Compiled(
+            compiled @ crate::jit::ir::CompiledFunc::IntFunc { num_params: 1, .. },
+        ) = self.func_state.get()
+        else {
+            return None;
+        };
+        Some(move |x| {
+            let result = self.invoke_compiled_func(vm, compiled, None, &mut [Zval::Long(x)])?;
+            #[cfg(test)]
+            MAPPED_INTEGERS.set(MAPPED_INTEGERS.get() + 1);
+            Some(result)
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRANSFORMED_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAPPED_INTEGERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INTEGER_CALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Captures have consecutive static indices. Require consecutive local
 /// destinations too, so a single range can be filled without aliasing.
 /// Ordinary static initializers and independent entries end the run.
@@ -199,9 +256,19 @@ impl ClosureTail {
 
     /// A nested builtin needs access to the VM after the closure SEND.
     #[inline(never)]
-    fn transformed(&self, vm: &Vm<'_>, fi: usize, index: usize) -> Option<Zval> {
+    fn transformed(
+        &self,
+        vm: &Vm<'_>,
+        fi: usize,
+        index: usize,
+        direct: Option<&crate::func::Func>,
+    ) -> Option<Zval> {
         let frame = &vm.frames[fi];
-        let value = self.source(&frame.slots, &frame.calls.last()?.func, index)?;
+        let target = match direct {
+            Some(func) => func,
+            None => &frame.calls.last()?.func,
+        };
+        let value = self.source(&frame.slots, target, index)?;
         let (builtin, tmp) = self.transform?;
         if !frame.slots[tmp as usize].is_undef()
             || vm.sandbox.is_some()
@@ -238,9 +305,10 @@ pub(in crate::jit) fn jit_send_closure(
             && site.argument == 0
             && !target.arg_by_ref(0)
             && vm.frames.len() == fi + 1
-            && site.tail.as_ref().is_none_or(|tail| {
-                tail.transform.is_none() && tail.source(&vm.frames[fi].slots, target, 1).is_some()
-            })
+            && site
+                .tail
+                .as_ref()
+                .is_none_or(|tail| tail.source(&vm.frames[fi].slots, target, 1).is_some())
             && can_fuse_opcodes(vm)
             && let Some(args) =
                 crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
@@ -332,7 +400,7 @@ pub(in crate::jit) fn jit_send_closure(
                 pending.args.push(value.clone());
                 grew
             } else {
-                let Some(value) = tail.transformed(vm, fi, site.argument + 1) else {
+                let Some(value) = tail.transformed(vm, fi, site.argument + 1, None) else {
                     return resume;
                 };
                 vm.frames[fi].calls.last_mut().unwrap().args.push(value);
@@ -394,9 +462,22 @@ fn invoke_closure_builtin(
     if let Some(tail) = &site.tail {
         // The declaration only copied captures. Acquire the checked CV
         // after the closure, in SEND order, without retaining a frame borrow.
-        args.push(crate::kernel::vec::clone_slot(
-            &vm.frames[fi].slots[tail.cv as usize],
-        ));
+        if tail.transform.is_some() {
+            let Some(value) = tail.transformed(vm, fi, 1, Some(target)) else {
+                let send = site.declaration + 1 + site.captures.len();
+                return restore_closure_call(vm, fi, send, target, args);
+            };
+            args.push(value);
+            #[cfg(test)]
+            TRANSFORMED_SENDS.set(TRANSFORMED_SENDS.get() + 1);
+            if vm.jit_has_pending_events() {
+                return restore_closure_call(vm, fi, call_ip - 1, target, args);
+            }
+        } else {
+            args.push(crate::kernel::vec::clone_slot(
+                &vm.frames[fi].slots[tail.cv as usize],
+            ));
+        }
         #[cfg(test)]
         crate::jit::TEST_CLOSURE_TAILS.set(crate::jit::TEST_CLOSURE_TAILS.get() + 1);
     }
@@ -411,6 +492,31 @@ fn invoke_closure_builtin(
     SlowOpResult {
         next_ip: call_ip + 1,
         status,
+    }
+}
+
+/// The closure has already acquired its handle and captures. Publish
+/// exactly the committed SENDs before resuming the nested expression.
+#[cold]
+fn restore_closure_call(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    send: usize,
+    target: &crate::func::FuncRef,
+    args: crate::args::ArgumentValues,
+) -> SlowOpResult {
+    vm.push_resolved_call(fi, send, || {
+        crate::vm::Call::with_args(
+            target.clone(),
+            crate::value_buffer::ValueBuffer::from_values(args),
+        )
+    });
+    if vm.jit_has_pending_events() {
+        return finish_committed_op(vm, fi, send);
+    }
+    SlowOpResult {
+        next_ip: send + 1,
+        status: 0,
     }
 }
 
@@ -451,4 +557,64 @@ fn finish_closure_declaration(
     }
     vm.frames[fi].slots[site.tmp] = Zval::Obj(closure);
     finish_committed_op(vm, fi, site.declaration)
+}
+
+#[test]
+fn pure_integer_callbacks_and_framed_coercions_preserve_results() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let before = INTEGER_CALLBACKS.get();
+    let mapped = MAPPED_INTEGERS.get();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            function shiftValue(int $v): int { return $v + 3; }
+            $adjust = static fn(int $v): int => $v + 2;
+            for ($i = 0; $i < 80; ++$i) {
+                $a = array_map($adjust, [$i, 2, 3]);
+                $b = array_map('shiftValue', $a);
+            }
+            echo implode(',', $b), '/', implode(',', array_map($adjust, [1, '4', 6]));
+            $empty = [1, 2];
+            unset($empty[0], $empty[1]);
+            $out = array_map($adjust, $empty);
+            $out[] = 4;
+            echo '/', array_key_first($out);
+            try { array_map($adjust, [2, [], 3]); }
+            catch (TypeError $e) { echo '/', $e->getTrace()[1]['function']; }
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"84,7,8/3,6,8/2/array_map");
+    assert!(INTEGER_CALLBACKS.get() - before > 100);
+    assert!(MAPPED_INTEGERS.get() - mapped > 100);
+}
+
+#[test]
+fn transformed_closure_send_keeps_the_committed_closure_on_a_miss() {
+    let before = TRANSFORMED_SENDS.get();
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            function addToValues($values, $n) {
+                static $calls = 0;
+                ++$calls;
+                return array_map(static fn($v) => $v + $n, array_values($values));
+            }
+            for ($i = 0; $i < 120; ++$i) $a = addToValues(['x' => 3], $i);
+            echo $a[0];
+            try { addToValues(null, 2); }
+            catch (TypeError $e) { echo '/', $e->getTrace()[0]['function']; }
+            echo '/', addToValues([5], 2)[0];
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"122/array_values/7");
+    assert!(TRANSFORMED_SENDS.get() - before > 50);
 }

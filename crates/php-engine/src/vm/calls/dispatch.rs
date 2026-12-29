@@ -821,10 +821,30 @@ impl Vm<'_> {
             };
             if c.fake
                 || c.magic_name.is_some()
+                || c.extra_named
                 || c.this.as_ref().is_some_and(|o| o.gc_idx.get() == 0)
             {
                 None
+            } else if input.is_empty() && self.can_omit_direct_call() {
+                // No invocation can observe the internal frame. The resolved
+                // closure would have been released before argument cleanup.
+                drop(extra);
+                callback.note_possible_root();
+                return Some(BuiltinDispatch::Return(Zval::Arr(input.clone())));
             } else {
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                if c.this.is_none()
+                    && c.scope.is_none()
+                    && c.called_scope.is_none()
+                    && let Some(result) = self.map_integer_closure(&c.func, input)
+                {
+                    drop(extra);
+                    callback.note_possible_root();
+                    return Some(BuiltinDispatch::Return(result));
+                }
                 self.checked_string_transform(&c.func, crate::zval::Ty::String)
             }
         };
@@ -832,6 +852,53 @@ impl Vm<'_> {
             return Some(BuiltinDispatch::Return(result));
         }
         Some(BuiltinDispatch::Map(callback.clone(), input.clone()))
+    }
+
+    /// Stage a short packed map in local storage. A type miss or integer
+    /// overflow can restart at row zero because only pure entries run here.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn map_integer_closure(&self, func: &FuncRef, input: &ZArray) -> Option<Zval> {
+        let oa = func.op_array()?;
+        let map = oa.jit().integer_mapper(self)?;
+        let n = input.len();
+        if !(1..=8).contains(&n)
+            || !input.is_packed()
+            || input.used() != n
+            || !oa.statics.is_empty()
+            || func.num_params() != 1
+            || func.scope.is_some()
+            || func.hook.is_some()
+            || func.flags & (acc::FAKE_CLOSURE | acc::DEPRECATED | acc::NODISCARD) != 0
+            || !func.accepts_positional_values(1)
+            || !self.can_omit_direct_call()
+            || self.frames.len() + 1 >= self.frames.capacity().min(MAX_FRAMES)
+            || !crate::kernel::stack::frame_slots_available(oa.num_slots as usize)
+        {
+            return None;
+        }
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
+        let mut rows = [const { Zval::Undef }; 8];
+        // The integer entry has no VM or array access. Borrow the packed
+        // table once and release it before allocating or falling back.
+        let mut next = rows[..n].iter_mut();
+        input
+            .try_for_each_entry(|_, value| {
+                let Zval::Long(x) = value else { return Err(()) };
+                *next.next().ok_or(())? = map(*x).ok_or(())?;
+                Ok(())
+            })
+            .ok()?;
+        if !crate::mem::has_reference_headroom() {
+            return None;
+        }
+        let result = ZArray::from_exact_values(rows.into_iter().take(n));
+        crate::mem::has_reference_headroom().then(|| Zval::arr(result))
     }
 
     /// A complete, non-reentrant map needs neither an internal frame nor

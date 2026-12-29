@@ -16,10 +16,7 @@ impl Frame {
     /// visibility by lexical scope and dispatch by the late-bound class.
     /// Only cache self:: when lookup and forwarding select the same class.
     #[inline]
-    pub(in crate::vm) fn cached_static_method(
-        &self,
-        op: &Op,
-    ) -> Option<(ClassId, u32, vm::FrameFunc)> {
+    pub(crate) fn cached_static_method(&self, op: &Op) -> Option<(ClassId, u32, vm::FrameFunc)> {
         let cache = &self.oa()?.static_method_cache;
         let (id, index) = if op.op1.is_unused() {
             let id = self.called_scope()?;
@@ -693,9 +690,10 @@ impl Vm<'_> {
         if op.jmp != 0
             && let Some((id, _, func)) = self.frames[fi].cached_static_method(op)
         {
-            let mut c = Call::new(func.to_func_ref());
-            c.called_scope = Some(id);
-            self.push_call(fi, c);
+            self.push_call_with(fi, || Call {
+                called_scope: Some(id),
+                ..Call::new(func.to_func_ref())
+            });
             return;
         }
         let kind = op.ext & 0xff;
@@ -841,12 +839,12 @@ impl Vm<'_> {
         cursor: &vm::execute::DispatchCursor<'_>,
         ctor: &'a FuncRef,
         receiver: &ZObj,
+        len: u32,
     ) -> Option<DirectConstructor<'a>> {
         // Internal constructors always need their parameter parser.
         let FuncBody::User(oa) = &ctor.body else {
             return None;
         };
-        let len = cursor.op.class_call_span();
         if len == 0
             || cursor.timeout_countdown <= len
             || ctor.flags
@@ -921,6 +919,93 @@ impl Vm<'_> {
         ok
     }
 
+    /// The receiver is already visible in the NEW result. Defer the first
+    /// reservation until SEND so nested arguments can use the whole VM stack.
+    #[inline]
+    fn push_constructor(&mut self, fi: usize, receiver: ZObj) {
+        self.push_call_with(fi, || {
+            let ce = receiver.ce();
+            let ctor = ce.magic.ctor.as_ref().unwrap().clone();
+            Call {
+                called_scope: Some(ce.id),
+                this: Some(receiver),
+                is_ctor: true,
+                ..Call::new(ctor)
+            }
+        });
+    }
+
+    /// Non-adjacent NEW sites must publish the receiver before running any
+    /// argument expression. Leave visibility, autoload and native allocation
+    /// to op_new. No guard can fail after allocating the object.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn begin_cached_constructor(&mut self, fi: usize, ip: usize) -> bool {
+        let frame = &self.frames[fi];
+        let Some(oa) = frame.oa() else { return false };
+        let op = &oa.ops[ip];
+        let Operand::Tmp(dst) = op.result else {
+            return false;
+        };
+        if !matches!(op.op1, Operand::Const(_))
+            || !frame.slots[dst as usize].is_undef()
+            || self.exception.is_some()
+        {
+            return false;
+        }
+        let Some(ce) = oa.cached_class(ip) else {
+            return false;
+        };
+        if !ce.plain_instantiation
+            || !ce.defaults_ready.get()
+            || !ce.statics_ready.get()
+            || !ce
+                .magic
+                .ctor
+                .as_ref()
+                .is_some_and(|ctor| ctor.visibility() == acc::PUBLIC && ctor.is_user())
+        {
+            return false;
+        }
+        self.frames[fi].ip = ip as u32 + 1;
+        let receiver = ZObj::from_defaults_owned(ce);
+        if self.exception.is_none() {
+            self.frames[fi].slots[dst as usize] = Zval::Obj(receiver.clone());
+            self.push_constructor(fi, receiver);
+        }
+        true
+    }
+
+    /// A prepared positional call has already evaluated its arguments in
+    /// SEND order. Share the VM's property and parameter guards with the JIT.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn init_prepared_constructor(
+        &self,
+        fi: usize,
+        call: &Call,
+        body: &vm::OpArrayRef,
+    ) -> bool {
+        call.args.len() == call.func.params.len()
+            && body.ops.len() <= 3 * call.args.len() + 1
+            && call.this.as_ref().is_some_and(|receiver| {
+                self.init_constructor_properties(
+                    fi,
+                    &call.func,
+                    body,
+                    receiver,
+                    ConstructorArgs::Prepared(&call.args),
+                )
+                .is_some()
+            })
+    }
+
     pub(crate) fn op_new(&mut self, fi: usize, cursor: &mut vm::execute::DispatchCursor<'_>) {
         let op = cursor.op;
         let ip = cursor.ip;
@@ -976,8 +1061,16 @@ impl Vm<'_> {
                 {
                     return;
                 }
-                if let Some(plan) = self.direct_constructor(fi, cursor, ctor, &o) {
-                    let len = op.class_call_span();
+                // Only literal class names have a precomputed span. After
+                // resolving a relative or dynamic class the same positional
+                // proof applies to its live constructor.
+                let len = if matches!(op.op1, Operand::Const(_)) {
+                    op.class_call_span()
+                } else {
+                    crate::opcode::adjacent_call_end(cursor.ops, ip)
+                        .map_or(0, |end| (end - ip) as u32)
+                };
+                if let Some(plan) = self.direct_constructor(fi, cursor, ctor, &o, len) {
                     let end = ip + len as usize;
                     let sends = &cursor.ops[ip + 1..end];
                     let call = &cursor.ops[end];
@@ -1010,15 +1103,7 @@ impl Vm<'_> {
                     });
                     return;
                 }
-                let ctor = ctor.clone();
-                let id = o.ce().id;
-                self.push_call_with(fi, || {
-                    let mut call = Call::new(ctor);
-                    call.this = Some(o);
-                    call.called_scope = Some(id);
-                    call.is_ctor = true;
-                    call
-                });
+                self.push_constructor(fi, o);
             }
         }
     }

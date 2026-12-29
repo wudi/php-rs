@@ -116,7 +116,7 @@ impl Calls<'_, '_> {
             plan.emit(a, abi, done);
         }
 
-        if self.defer_argument(ip) {
+        if self.defer_argument(ip) || self.defer_expression(a, ip, slow_sites).is_some() {
             return Some(ip + 1);
         }
 
@@ -169,7 +169,21 @@ impl Calls<'_, '_> {
         }
 
         // Direct calls share the same resume labels as the framed bridges.
-        if let Some(ucall) = virtual_user_calls.get(&ip) {
+        let tail = self.expression_tail(ip);
+        if let Some((init, end, abi::PendingReceiver::Constructor(dst))) = tail {
+            return super::constructors::emit_initializer_tail(
+                a,
+                oa,
+                init,
+                ip,
+                end,
+                dst,
+                slow_sites,
+                pinned_tables,
+            );
+        }
+        let deferred = tail.and_then(|(_, end, _)| self.static_tail(ip, end, pinned_tables));
+        if let Some(ucall) = virtual_user_calls.get(&ip).or(deferred.as_ref()) {
             if let Some(query) = &ucall.property_query {
                 let miss = a.label();
                 let result = query.emit(a, vm, ucall, literals, miss);
@@ -339,6 +353,182 @@ impl Calls<'_, '_> {
             a.b(done);
             a.bind(miss);
         }
+    }
+
+    /// A named static call or a newly allocated receiver can be recovered
+    /// from immutable metadata and the NEW result. Never postpone a CV
+    /// snapshot across a later expression.
+    fn defer_expression(
+        &mut self,
+        a: &mut Assembler,
+        ip: usize,
+        slow_sites: &mut Vec<SlowSite>,
+    ) -> Option<()> {
+        let oa = self.control.oa;
+        let ops = &oa.ops;
+        let init = &ops[ip];
+        if !matches!(init.code, Opcode::InitStaticMethodCall | Opcode::New)
+            || !matches!(init.op1, Operand::Const(_))
+            || init.jmp == 0
+            || (init.code == Opcode::InitStaticMethodCall
+                && init.ext & crate::opcode::PARENT_HOOK != 0)
+            || self.users.contains_key(&ip)
+        {
+            return None;
+        }
+        let pending = self.pending_outer.as_deref_mut()?;
+        let start = ip + 1;
+        let mut send = start;
+        while send < start + 32 {
+            let op = ops.get(send)?;
+            if matches!(op.code, Opcode::SendVal | Opcode::SendVarEx) {
+                break;
+            }
+            if let Some(inner) = self.users.get(&send) {
+                if inner.nested_user_call.is_some() {
+                    return None;
+                }
+                send = inner.do_ip + 1;
+            } else if let Some(inner) = self.builtins.get(&send) {
+                if inner.nested_user_call.is_some() {
+                    return None;
+                }
+                send = inner.do_ip + 1;
+            } else if matches!(
+                op.code,
+                Opcode::InitArray
+                    | Opcode::AddArrayElement
+                    | Opcode::FetchClassConstant
+                    | Opcode::FetchObjR
+                    | Opcode::FetchDimR
+                    | Opcode::Concat
+                    | Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::Mul
+            ) {
+                send += 1;
+            } else {
+                return None;
+            }
+        }
+        if send == start
+            || !matches!(ops.get(send)?.code, Opcode::SendVal | Opcode::SendVarEx)
+            || !matches!(ops[send].op1, Operand::Tmp(_))
+            || pending
+                .iter()
+                .any(|p| *p.resume.start() <= send && start <= *p.resume.end())
+        {
+            return None;
+        }
+        let end = expression_send_end(ops, send)?;
+        if self.control.targets[start..=end].contains(&true) {
+            return None;
+        }
+        if init.code == Opcode::New {
+            let site =
+                super::constructors::begin_initializer(a, self.vm, oa, ip, send, end, slow_sites)?;
+            pending.push(site);
+            return Some(());
+        }
+        let (id, index) = oa.static_method_cache.get_named(init.jmp)?;
+        let func = crate::class::query_class_by_id(id, |ce| {
+            ce.methods.get_index(index).map(|(_, f)| f.clone())
+        })??;
+        let body = func.op_array()?;
+        let n = end - send;
+        if !func.is_static()
+            || func.scope != Some(id)
+            || func.hook.is_some()
+            || func.is_variadic()
+            || n < func.required as usize
+            || n > func.num_params()
+            || func.num_params() > body.num_slots as usize
+            || !func.accepts_positional_values(n)
+            || !super::is_frameless_eligible(&func, body)
+        {
+            return None;
+        }
+        body.jit().compile_frameless_for_class(
+            self.vm,
+            &func,
+            body,
+            Some(crate::class::class_by_id(id)),
+            None,
+        );
+        pending.push(abi::PendingOuter {
+            resume: start..=send,
+            func,
+            receiver: abi::PendingReceiver::None,
+            literals: Box::default(),
+        });
+        Some(())
+    }
+
+    fn expression_tail(&self, ip: usize) -> Option<(usize, usize, abi::PendingReceiver)> {
+        let ops = &self.control.oa.ops;
+        if !matches!(ops[ip].code, Opcode::SendVal | Opcode::SendVarEx) {
+            return None;
+        }
+        let site = self.pending_outer.as_ref()?.last()?;
+        let init = site.resume.start().checked_sub(1)?;
+        if *site.resume.end() != ip
+            || *site.resume.start() >= ip
+            || self.users.contains_key(&init)
+            || !site.literals.is_empty()
+            || !matches!(
+                (ops[init].code, site.receiver),
+                (Opcode::InitStaticMethodCall, abi::PendingReceiver::None)
+                    | (Opcode::New, abi::PendingReceiver::Constructor(_))
+            )
+        {
+            return None;
+        }
+        Some((init, expression_send_end(ops, ip)?, site.receiver))
+    }
+
+    fn static_tail(
+        &self,
+        ip: usize,
+        end: usize,
+        tables: &mut PinnedTables,
+    ) -> Option<VirtualUserCall> {
+        let ops = &self.control.oa.ops;
+        let func = &self.pending_outer.as_ref()?.last()?.func;
+        let body = func.op_array()?;
+        let packet = self.control.mode.has_frame_packet();
+        Some(VirtualUserCall {
+            init_ip: ip,
+            do_ip: end,
+            receiver: super::UserCallReceiver::None,
+            relative_scope: None,
+            arms: vec![super::UserCallArm {
+                ce_id: None,
+                entry_slot_ptr: body.jit().frameless_entry_ptr() as usize,
+                callee_num_slots: body.num_slots,
+                callee_num_params: func.num_params() as u32,
+                func_ptr: if packet {
+                    tables.pin(func.clone()) as usize
+                } else {
+                    0
+                },
+                oa_ptr: if packet {
+                    tables.pin(body.clone()) as usize
+                } else {
+                    0
+                },
+            }],
+            args: ops[ip..end]
+                .iter()
+                .map(|op| VirtualArg::Op(op.op1))
+                .collect(),
+            produced_tmps: Vec::new(),
+            inter_ops: Vec::new(),
+            array_predicate: None,
+            property_query: None,
+            builtin_leaf: None,
+            megamorphic_method: None,
+            nested_user_call: None,
+        })
     }
 
     fn defer_argument(&mut self, ip: usize) -> bool {
@@ -621,6 +811,39 @@ impl Calls<'_, '_> {
             return Some(next);
         }
 
+        // NEW and relative static calls can have a non-adjacent argument
+        // expression. Publish only INIT and let the usual native lowering
+        // handle each producer, including nested calls and array literals.
+        let init = &ops[ip];
+        if init.class_call_span() == 0 {
+            let handler = match init.code {
+                Opcode::New if matches!(init.op1, Operand::Const(_)) => {
+                    Some(super::constructors::jit_new_pending as *const ())
+                }
+                Opcode::InitStaticMethodCall
+                    if init.jmp != 0
+                        && init.op1.is_unused()
+                        && init.ext & crate::opcode::PARENT_HOOK == 0 =>
+                {
+                    Some(abi::jit_frame_op::<{ abi::PENDING_INIT }> as *const ())
+                }
+                _ => None,
+            };
+            if let Some(handler) = handler {
+                super::emit_framed_handler(
+                    a,
+                    handler as usize,
+                    ip,
+                    ip + 1,
+                    op_labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
+                );
+                return Some(ip + 1);
+            }
+        }
+
         if let Some((start, next)) = positional_run(ops, ip, jump_targets) {
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
@@ -657,6 +880,34 @@ impl Calls<'_, '_> {
     }
 }
 
+/// Only the first argument may consume a temporary. Every later argument
+/// is read at its original SEND, after the producer has completed.
+fn expression_send_end(ops: &[Op], start: usize) -> Option<usize> {
+    use crate::compile::expr::{SEND_ARGS, SEND_FROM_CALL, SEND_VAL_EX};
+    for (i, op) in ops
+        .get(start..)?
+        .iter()
+        .take(crate::opcode::MAX_ADJACENT_ARGS as usize + 1)
+        .enumerate()
+    {
+        if op.code == Opcode::DoFcall {
+            return (i != 0 && matches!(op.result, Operand::Tmp(_) | Operand::Unused))
+                .then_some(start + i);
+        }
+        if !matches!(
+            op.code,
+            Opcode::SendVal | Opcode::SendVarEx | Opcode::SendVar
+        ) || !op.op2.is_unused()
+            || op.ext & !(SEND_ARGS | SEND_FROM_CALL | SEND_VAL_EX) != 0
+            || op.ext & SEND_ARGS != i as u32 + 1
+            || (i != 0 && !matches!(op.op1, Operand::Cv(_) | Operand::Const(_)))
+        {
+            return None;
+        }
+    }
+    None
+}
+
 /// Non-adjacent calls can start with an argument expression instead of
 /// a SEND. Resolve the target before moving a temporary receiver.
 #[inline(always)]
@@ -674,11 +925,8 @@ fn cached_pending_call(
             (oa.cached_function(ip)?, None, None, false)
         }
         Opcode::InitStaticMethodCall => {
-            let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
-            let func = crate::class::query_class_by_id(id, |ce| {
-                ce.methods.get_index(index).map(|(_, func)| func.clone())
-            })??;
-            (func, Some(id), None, false)
+            let (id, _, func) = frame.cached_static_method(op)?;
+            (func.to_func_ref(), Some(id), None, false)
         }
         Opcode::InitMethodCall => {
             let receiver = match op.op1 {
@@ -789,13 +1037,21 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         || call.args.len() > call.func.num_params()
         || vm.frames.len() == vm.frames.capacity()
         || vm.depth >= 24
-        // dispatch_framed_call already verified that fi is the top frame.
+        // Both entry paths must still be executing the caller.
+        || vm.frames.len() != fi + 1
         || !vm.jit_frame_context_available()
         || !pending_context_allowed(vm)
     {
         return pending_user_fallback(vm, fi, op, call, oa);
     }
     let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+    if call.is_ctor && op.result.is_unused() && vm.init_prepared_constructor(fi, call, oa) {
+        // Retire the CVs before the receiver, exactly as on a VM return.
+        let call = vm.frames[fi].calls.pop().unwrap();
+        drop(call.args);
+        drop(call.this);
+        return PendingDispatch::Entered;
+    }
     let can_omit = native
         && if call.is_ctor {
             op.result.is_unused()
@@ -965,9 +1221,8 @@ fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
     };
     // Keep the code alive across reentry and match the execution depth
     // seen by nested calls, including destructors run during frame teardown.
-    let func = frame.func_ref();
     let start = frame.ip;
-    run_pending_entry(vm, fi, func.op_array().unwrap(), entry, start);
+    vm.with_jit_body(fi, |vm, oa| run_pending_entry(vm, fi, oa, entry, start));
 }
 
 fn run_pending_entry(
@@ -1044,29 +1299,51 @@ pub(super) fn dispatch_framed_call(
     }
     debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
     vm.frames[fi].ip = ip as u32 + 1;
-    // Classify the pending target once. Only a user body that declined
-    // prepared entry needs the VM's positional-call fast path.
-    let dispatch = if known_builtin {
-        PendingDispatch::General
-    } else {
-        enter_prepared_method(vm, fi, op)
-    };
-    let entered_user = match dispatch {
-        PendingDispatch::Entered => false,
-        PendingDispatch::User => {
-            vm.enter_pending_user(fi, op);
-            true
-        }
-        PendingDispatch::Restored if vm.try_fast_do_fcall_user(fi, op) => true,
-        _ => {
-            vm.op_do_fcall(fi, op);
-            false
-        }
-    };
+    let entered_user = vm.dispatch_jit_call(fi, op, known_builtin);
     if vm.frames.len() == depth {
         return usize::from(vm.jit_has_pending_events());
     }
     finish_pending_child(vm, depth, entered_user)
+}
+
+impl crate::vm::Frame {
+    /// Use the same borrowed-function flag as generated frame entry. If
+    /// layout detection failed, keep an independent owner across dispatch.
+    #[inline(always)]
+    pub(crate) fn jit_borrows_declaration(&self) -> bool {
+        self.closure.is_none()
+            && ZvalAbi::get()
+                .frame
+                .as_ref()
+                .is_some_and(|layout| self.flags & layout.borrowed != 0)
+    }
+}
+
+impl Vm<'_> {
+    /// Both a fused VM tail and a native SEND run with DO_FCALL published.
+    /// Return whether the VM installed a user frame for the caller to run.
+    #[inline]
+    pub(crate) fn dispatch_jit_call(&mut self, fi: usize, op: &Op, known_builtin: bool) -> bool {
+        // Classify the pending target once. Only a user body that declined
+        // prepared entry needs the VM's positional-call fast path.
+        let dispatch = if known_builtin {
+            PendingDispatch::General
+        } else {
+            enter_prepared_method(self, fi, op)
+        };
+        match dispatch {
+            PendingDispatch::Entered => false,
+            PendingDispatch::User => {
+                self.enter_pending_user(fi, op);
+                true
+            }
+            PendingDispatch::Restored if self.try_fast_do_fcall_user(fi, op) => true,
+            _ => {
+                self.op_do_fcall(fi, op);
+                false
+            }
+        }
+    }
 }
 
 /// Keep child entry and interpreter resumption off the stack of calls
@@ -1137,4 +1414,70 @@ fn pending_user_fallback_checks_shape_and_live_events_before_consuming_arguments
     assert_eq!(vm.frames[fi].ip, 5);
     assert!(vm.frames[fi].calls.is_empty());
     assert!(matches!(vm.frames[fi].slots[0], Zval::Long(42)));
+}
+
+#[test]
+fn static_expression_tail_resumes_after_producers_once() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            class Target {
+                public static function pair(array $values, $suffix) {
+                    return $values["a"] . $values["b"] . $suffix;
+                }
+            }
+            function pairWith($v, $s) {
+                return Target::pair(["a" => $v, "b" => $v + 1], $s);
+            }
+            for ($i = 0; $i < 160; $i++) $result = pairWith($i, "!");
+            echo $result, "/";
+            $v = 4;
+            $alias = &$v;
+            echo pairWith($alias, "?"), "/";
+            try { pairWith([], "!"); } catch (TypeError $e) { echo "caught"; }
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"159160!/45?/caught");
+    let f = vm.find_function(b"pairwith").unwrap();
+    let state = f.op_array().unwrap().jit().frameless_state.borrow();
+    let crate::jit::FramelessState::Compiled(code) = &*state else {
+        panic!("expected compiled static caller");
+    };
+    assert!(!code.meta.pending_outer.is_empty());
+}
+
+#[test]
+fn relative_static_calls_preserve_forwarding_across_a_computed_argument() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            class Base {
+                protected static function label($v) { return static::class . $v[0]; }
+                static function run($x) {
+                    static $count = 0;
+                    ++$count;
+                    return static::label([$x + 1]) . '/' . self::label([$x + 2]);
+                }
+            }
+            class Child extends Base {
+                protected static function label($v) { return 'C' . $v[0]; }
+            }
+            for ($i = 0; $i < 120; ++$i) {
+                $a = Base::run($i);
+                $b = Child::run($i);
+            }
+            echo $a, '/', $b;
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"Base120/Base121/C120/Child121");
 }

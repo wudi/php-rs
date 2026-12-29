@@ -205,31 +205,35 @@ impl Vm<'_> {
             return None;
         }
         let frame = &self.frames[base];
-        let oa = frame.oa()?;
+        let oa = callback_body.or_else(|| frame.oa())?;
         if oa.is_generator || frame.func.returns_ref() || frame.func.flags & acc::CTOR != 0 {
             return None;
         }
         let entry = oa.jit().fast_method_entry(frame.scope())?;
         let start = frame.ip as usize;
-        // A slow opcode can pop the frame while native code is active.
-        // A fixed callback already keeps the body alive across that exit.
-        let owned;
-        let oa = if let Some(body) = callback_body {
-            debug_assert!(crate::opcode::OpArrayRef::ptr_eq(oa, body));
-            body
-        } else {
-            owned = oa.clone();
-            &owned
-        };
+        let num_slots = oa.num_slots;
         let saved_nested = std::mem::take(&mut self.nested_ret);
         let mut countdown = crate::timer::POLL_INTERVAL;
         self.depth += 1;
-        match oa
-            .jit()
-            .run_compiled_method(self, base, entry, start, &mut countdown)
-        {
+        // Fixed callbacks own the body for the entire operation. Other
+        // entries can use the declaration pin across a slow opcode exit.
+        let mut run = |vm: &mut Self, body: &crate::opcode::OpArrayRef| {
+            body.jit()
+                .run_compiled_method(vm, base, entry, start, &mut countdown)
+        };
+        let outcome = match callback_body {
+            Some(body) => {
+                debug_assert!(crate::opcode::OpArrayRef::ptr_eq(
+                    self.frames[base].oa().unwrap(),
+                    body
+                ));
+                run(self, body)
+            }
+            None => self.with_jit_body(base, run).flatten(),
+        };
+        match outcome {
             Some(MethodRunOutcome::Returned(output)) => {
-                self.retire_compiled_frame(base, (oa.num_slots - output.untouched) as usize);
+                self.retire_compiled_frame(base, (num_slots - output.untouched) as usize);
                 if self.safepoint.get() & crate::safepoint::DTORS != 0 {
                     self.run_dtors_safe();
                 }

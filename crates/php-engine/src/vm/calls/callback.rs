@@ -51,6 +51,11 @@ pub(crate) struct CallbackInvoker<'a, const N: usize> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     frameless_scope: bool,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    integer_candidate: bool,
 }
 
 impl<const N: usize> CallbackInvoker<'_, N> {
@@ -144,6 +149,16 @@ impl<const N: usize> FixedCallback<'_, N> {
             frameless_scope: binding.this.is_some()
                 || binding.called_scope.is_none()
                 || binding.called_scope == binding.scope,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            integer_candidate: (1..=4).contains(&N)
+                && binding.this.is_none()
+                && !binding.needs_setup
+                && binding.func.scope.is_none()
+                && binding.func.num_params() == N
+                && binding.body.is_some_and(|oa| oa.statics.is_empty()),
             binding,
         }
     }
@@ -484,6 +499,12 @@ impl Vm<'_> {
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
             let args = if invoker.frameless_scope {
+                let mut args = args;
+                if invoker.integer_candidate
+                    && let Some(value) = oa.jit().integer_callback(self, func, oa, &mut args)
+                {
+                    return Some(value);
+                }
                 let closure_ptr = binding.closure.map_or(0, |c| c.as_ptr() as usize);
                 match oa.jit().try_call_frameless_args(
                     self,
@@ -593,4 +614,40 @@ impl Vm<'_> {
             frame
         })
     }
+}
+
+#[test]
+fn callback_frames_preserve_captures_arguments_and_exception_order() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+            class Bound {
+                public int $offset = 3;
+                function mapper(&$seen) {
+                    return function ($v) use (&$seen) {
+                        static $count = 0;
+                        $seen[] = ++$count;
+                        if ($v === 7) throw new Exception('stop');
+                        return func_get_args()[0] + $this->offset;
+                    };
+                }
+            }
+            $seen = [];
+            $f = (new Bound)->mapper($seen);
+            for ($i = 0; $i < 80; ++$i) $a = array_map($f, [1, 2]);
+            try { array_map($f, [6, 7, 8]); }
+            catch (Exception $e) { echo $e->getTrace()[1]['function'], '/'; }
+            echo implode(',', $a), '/', end($seen), '/';
+            $values = [4, 2, 3];
+            usort($values, static fn($a, $b) => $a <=> $b);
+            echo implode(',', $values), '/';
+            echo implode(',', array_filter($values, static fn($v) => $v > 2));
+            "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"array_map/4,5/162/2,3,4/3,4");
 }

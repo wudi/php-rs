@@ -2,10 +2,32 @@
 
 use super::DispatchCursor;
 use super::slots::write_slot_fast;
-use crate::opcode::{Op, OpArray, Opcode, Operand};
-use crate::vm::{Vm, fflags};
+use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
+use crate::vm::{FrameFunc, Vm, fflags};
 
 impl Vm<'_> {
+    /// A borrowed declaration is pinned by the request or the synchronous
+    /// native caller. A closure may instead be anchored by this frame alone.
+    /// Scope the uncounted handle to this entry, including any side exit.
+    #[inline(always)]
+    pub(crate) fn with_jit_body<R>(
+        &mut self,
+        fi: usize,
+        run: impl FnOnce(&mut Self, &OpArrayRef) -> R,
+    ) -> Option<R> {
+        let frame = &self.frames[fi];
+        let declaration;
+        let owned;
+        let body = if frame.jit_borrows_declaration() {
+            declaration = FrameFunc::borrowed(frame.func.as_func_ref());
+            declaration.op_array()?
+        } else {
+            owned = frame.oa()?.clone();
+            &owned
+        };
+        Some(run(self, body))
+    }
+
     #[inline(always)]
     fn jit_fusion_enabled(&self, cursor: &DispatchCursor<'_>) -> bool {
         cursor.can_fuse
@@ -152,9 +174,7 @@ impl Vm<'_> {
                     cursor.op = op;
                     cursor.ip = ip;
                     self.frames[fi].ip = ip as u32 + 1;
-                    if !self.try_fast_do_fcall_user(fi, op) {
-                        self.op_do_fcall(fi, op);
-                    }
+                    self.dispatch_jit_call(fi, op, false);
                     return true;
                 }
                 _ => break,
@@ -211,13 +231,21 @@ impl Vm<'_> {
         ip: usize,
         handler: impl FnOnce(&mut Self, usize, &mut DispatchCursor<'_>) -> bool,
     ) -> (usize, usize) {
-        let frame = &mut self.frames[fi];
-        let Some(oa) = frame.oa().cloned() else {
-            return (0, 2);
-        };
+        self.with_jit_body(fi, |vm, oa| vm.exec_jit_op(fi, ip, oa, handler))
+            .unwrap_or((0, 2))
+    }
+
+    #[inline(always)]
+    fn exec_jit_op(
+        &mut self,
+        fi: usize,
+        ip: usize,
+        oa: &OpArray,
+        handler: impl FnOnce(&mut Self, usize, &mut DispatchCursor<'_>) -> bool,
+    ) -> (usize, usize) {
         let ops: &[Op] = &oa.ops;
         let op = &ops[ip];
-        frame.ip = ip as u32 + 1;
+        self.frames[fi].ip = ip as u32 + 1;
         let mut cursor = DispatchCursor {
             ops,
             op,
@@ -245,9 +273,9 @@ impl Vm<'_> {
             if cursor.timeout_countdown > 1 && !self.jit_has_pending_events() {
                 return (self.frames[fi].ip as usize, 0);
             }
-            return self.finish_jit_events(fi, &oa, &cursor);
+            return self.finish_jit_events(fi, oa, &cursor);
         }
-        self.finish_jit_dispatch(fi, &oa, &mut cursor)
+        self.finish_jit_dispatch(fi, oa, &mut cursor)
     }
 
     pub(crate) fn try_jit_dispatch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) -> bool {
@@ -301,7 +329,10 @@ impl Vm<'_> {
                 self.jit_fetch_and_echo(fi, cursor, echo);
                 true
             }
-            Opcode::DoFcall => self.try_fast_do_fcall_user(fi, op),
+            Opcode::DoFcall => {
+                self.dispatch_jit_call(fi, op, false);
+                true
+            }
             _ => false,
         }
     }
@@ -349,41 +380,36 @@ impl Vm<'_> {
 
         // Keep the code alive if a slow opcode pops the frame. Match execute's
         // depth through return cleanup, including reentrant destructors.
-        let oa = oa.clone();
         let start = frame.ip as usize;
+        let num_slots = oa.num_slots;
         let mut countdown = crate::timer::POLL_INTERVAL;
         self.depth += 1;
-        match oa
-            .jit()
-            .run_compiled_method(self, fi, entry, start, &mut countdown)
-        {
+        let outcome = self.with_jit_body(fi, |vm, body| {
+            body.jit()
+                .run_compiled_method(vm, fi, entry, start, &mut countdown)
+        });
+        match outcome.flatten() {
             Some(MethodRunOutcome::Returned(output)) => {
                 let frame = &self.frames[fi];
-                let used = (oa.num_slots - output.untouched) as usize;
+                let used = (num_slots - output.untouched) as usize;
                 let ctor = frame.flags & fflags::CTOR != 0;
-                if !ctor && frame.ret_op.is_unused() {
-                    // Discarded results need the pre-pop destructor boundary.
-                    self.deliver_return(fi, fi, oa, output.untouched, output.value);
-                } else {
-                    // The caller is still running native code. There is no
-                    // interpreter continuation or return chain to resolve.
-                    if ctor {
-                        // NEW already published the object in the caller.
-                        drop(output.value);
-                        self.retire_compiled_frame(fi, used);
-                    } else {
-                        let ret = frame.ret_op;
-                        self.retire_compiled_frame(fi, used);
-                        if let Operand::Tmp(dst) | Operand::Cv(dst) = ret {
-                            write_slot_fast(
-                                &mut self.frames[fi - 1].slots[dst as usize],
-                                output.value,
-                            );
-                        }
-                    }
-                    if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                let ret = frame.ret_op;
+                if ctor || ret.is_unused() {
+                    // NEW already published the receiver. Other discarded
+                    // results can run a destructor with the callee visible.
+                    drop(output.value);
+                    if !ctor && self.safepoint.get() & crate::safepoint::DTORS != 0 {
                         self.run_dtors_safe();
                     }
+                    self.retire_compiled_frame(fi, used);
+                } else {
+                    self.retire_compiled_frame(fi, used);
+                    if let Operand::Tmp(dst) | Operand::Cv(dst) = ret {
+                        write_slot_fast(&mut self.frames[fi - 1].slots[dst as usize], output.value);
+                    }
+                }
+                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    self.run_dtors_safe();
                 }
             }
             Some(MethodRunOutcome::ResumeAt(ip)) if self.frames.len() > fi => {
