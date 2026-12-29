@@ -14,6 +14,110 @@ use super::{
 use crate::array::{ArrayHandle, Key};
 use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
 
+/// An object dimension can miss the array writer even when the declared
+/// property lookup succeeded. Only take a native map with an object key:
+/// this path never calls a user offset handler or converts an operand.
+fn native_map(vm: &super::Vm<'_>, fi: usize, ip: usize) -> Option<super::ZObj> {
+    use super::acc;
+    let frame = &vm.frames[fi];
+    let oa = frame.oa.as_ref()?;
+    let [base, prop, dim, rest @ ..] = oa.ops.get(ip..)? else {
+        return None;
+    };
+    let (Operand::Const(name), Operand::Cv(key) | Operand::Tmp(key)) = (prop.op2, dim.op2) else {
+        return None;
+    };
+    if !matches!(frame.slots[key as usize], Zval::Obj(_))
+        || dim.ext != 0
+        || vm.frames.len() != fi + 1
+        || vm.timer.armed()
+        || vm.main_finished
+        || vm.const_expr_loc.is_some()
+        || vm.jit_has_pending_events()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        || frame.cold.as_ref().is_some_and(|c| {
+            !matches!(c.path.base, crate::vm::PathBase::None) || !c.path.segs.is_empty()
+        })
+    {
+        return None;
+    }
+    if dim.code == Opcode::AssignDim {
+        let data = rest.first()?;
+        let rhs = match data.op1 {
+            Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
+            Operand::Const(i) => &oa.literals[i as usize],
+            _ => return None,
+        };
+        if data.code != Opcode::OpData
+            || rhs.is_undef()
+            || !crate::vm::execute::slot_is_safe_overwrite(rhs)
+        {
+            return None;
+        }
+    } else if dim.code != Opcode::UnsetDim {
+        return None;
+    }
+    let obj = match base.op1 {
+        Operand::Unused => frame.this.as_ref()?,
+        Operand::Cv(i) => match &frame.slots[i as usize] {
+            Zval::Obj(obj) => obj,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Zval::Str(name) = &oa.literals[name as usize] else {
+        return None;
+    };
+    let ce = obj.ce();
+    let info = ce.props.get(name)?;
+    let slot = info.slot as usize;
+    if ce.has_internal_property_handlers
+        || obj.flags() & super::BLOCKED_OBJ_FLAGS != 0
+        || info.flags
+            & (acc::STATIC | acc::CHANGED | acc::DEPRECATED | acc::PRIVATE_SET | acc::PROTECTED_SET)
+            != 0
+        || (info.visibility() != acc::PUBLIC
+            && frame.scope.as_ref().map(|ce| ce.id) != Some(info.ce))
+        || info.has_hooks()
+        || info.is_readonly()
+        || info.is_virtual()
+        || obj.slot_flag(slot) != 0
+    {
+        return None;
+    }
+    let props = obj.props.try_borrow().ok()?;
+    let Zval::Obj(map) = props.get(slot)? else {
+        return None;
+    };
+    crate::builtins::classobj::is_weakmap(map).then(|| map.clone())
+}
+
+/// Keep the frame at the dimension opcode for allocation and destructor
+/// events. Once a map operation commits, never replay the property path.
+pub(super) extern "C" fn property_dimension(
+    vm: &mut super::Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> crate::jit::abi::SlowOpResult {
+    let Some(map) = native_map(vm, fi, ip) else {
+        return crate::jit::abi::jit_property_dimension(vm, fi, ip);
+    };
+    #[cfg(test)]
+    MAP_WRITES.set(MAP_WRITES.get() + 1);
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip + 2, move |vm, fi, cursor| {
+        let key = vm.rd(fi, cursor.op.op2);
+        if cursor.op.code == Opcode::UnsetDim {
+            crate::builtins::classobj::unset_dim(vm, &map, &key);
+        } else {
+            let value = vm.rd_raw(fi, cursor.ops[ip + 3].op1);
+            crate::builtins::classobj::set_dim(vm, &map, Some(key), value.clone());
+            vm.set(fi, cursor.op.result, value);
+        }
+        true
+    });
+    crate::jit::abi::SlowOpResult { next_ip, status }
+}
+
 enum Container {
     Local(u32),
     This(usize),
@@ -95,6 +199,7 @@ extern "C" fn incdec_property(
 
 #[cfg(test)]
 thread_local! {
+    static MAP_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INCDECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -103,7 +208,7 @@ thread_local! {
 /// Mutating elements of an existing array preserves its `array` type and any
 /// typed property sources; a busy cell or non-array falls back to the VM.
 #[inline]
-fn with_array_container_mut<T>(
+pub(super) fn with_array_container_mut<T>(
     container: &mut Zval,
     update: impl FnOnce(&mut ArrayHandle) -> Option<T>,
 ) -> Option<T> {
@@ -591,6 +696,50 @@ impl Writes<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_keyed_dimensions_keep_results_weak_ownership_and_fallbacks() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = MAP_WRITES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Box {
+                public $items;
+                function put($k, $n) {
+                    static $calls = 0; ++$calls;
+                    return $this->items[$k] = $n + 1;
+                }
+                function remove($box, $k) {
+                    static $calls = 0; ++$calls;
+                    unset($box->items[$k]);
+                }
+            }
+            $b = new Box;
+            $b->items = new WeakMap;
+            $k = new stdClass;
+            for ($i=0; $i<160; ++$i) {
+                $n = $b->put($k, $i);
+                $b->remove($b, $k);
+            }
+            echo $n, count($b->items), '|';
+            echo $b->put($k, 2), $b->items[$k];
+            unset($k);
+            echo count($b->items), '|';
+            try { $b->put(0, 1); } catch (TypeError $e) { echo 'key'; }
+            $b->items = [];
+            echo $b->put('k', 3), $b->items['k'];
+            $b->remove($b, 'k');
+            echo count($b->items);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"1600|330|key440");
+        assert!(MAP_WRITES.get() - before > 160);
+    }
 
     fn property_source(source: &str, framed: bool, this: bool) -> String {
         source

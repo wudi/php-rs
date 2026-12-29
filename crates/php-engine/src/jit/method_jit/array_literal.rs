@@ -10,6 +10,95 @@ use super::{
 use crate::array::ZArray;
 use crate::jit::abi::jit_init_array;
 
+/// A private literal immediately consumed by RESET needs just the fetched
+/// value and the snapshot's string owner. Preserve all three original entry
+/// points for guard misses and for the loop backedge.
+struct LiteralLoop {
+    value: Operand,
+    array: u32,
+    iter: u32,
+    fetch: super::foreach::Singleton,
+}
+
+pub(super) fn emit_literal_loop(
+    a: &mut Assembler,
+    control: &super::ScalarOps<'_>,
+    ip: usize,
+    tables: &mut super::PinnedTables,
+) {
+    let [init, reset, fetch, _, ..] = &control.oa.ops[ip..] else {
+        return;
+    };
+    let (Operand::Tmp(array), Operand::Tmp(iter)) = (init.result, reset.result) else {
+        return;
+    };
+    if !control.oa.try_catch.is_empty()
+        || init.ext != 0
+        || !init.op2.is_unused()
+        || !matches!(init.op1, Operand::Cv(_) | Operand::Tmp(_))
+        || reset.code != Opcode::FeResetR
+        || reset.op1 != init.result
+        || fetch.code != Opcode::FeFetchR
+        || fetch.op1 != reset.result
+        || array == iter
+        || init.op1 == reset.result
+    {
+        return;
+    }
+    let Some(fetch) = super::foreach::Singleton::new(fetch) else {
+        return;
+    };
+    let plan = tables.pin(LiteralLoop {
+        value: init.op1,
+        array,
+        iter,
+        fetch,
+    });
+    a.mov(ARG0, super::MJ_VM);
+    super::load_fi_or_depth(a, ARG1);
+    a.mov_imm64(ARG2, plan as u64);
+    a.add_imm(ARG3, SP, super::foreach::VIEW as u16);
+    a.call_abs(CALL_TMP, literal_loop as *const () as usize);
+    a.cbnz(RET0, control.labels[ip + 3]);
+}
+
+extern "C" fn literal_loop(
+    vm: &mut super::Vm<'_>,
+    fi: usize,
+    plan: &LiteralLoop,
+    view: &mut std::mem::MaybeUninit<super::foreach::FramedCursor>,
+) -> usize {
+    let frame = &vm.frames[fi];
+    let (Operand::Cv(src) | Operand::Tmp(src)) = plan.value else {
+        unreachable!()
+    };
+    let value = &frame.slots[src as usize];
+    if value.is_undef()
+        || !crate::vm::execute::slot_is_safe_overwrite(value)
+        || (src != plan.array && !frame.slots[plan.array as usize].is_undef())
+        || !plan.fetch.ready(frame, plan.iter)
+        || !vm.can_inline_initializer()
+        || !crate::mem::has_reference_headroom()
+    {
+        return 0;
+    }
+    let value = vm.rd_raw(fi, plan.value);
+    let snapshot = match &value {
+        Zval::Str(s) => Zval::Str(s.clone()),
+        _ => Zval::Undef,
+    };
+    plan.fetch
+        .install(&mut vm.frames[fi], plan.iter, snapshot, value, view);
+    #[cfg(test)]
+    ELIDED.set(ELIDED.get() + 1);
+    1
+}
+
+#[cfg(test)]
+thread_local! {
+    static ELIDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A speculative argument always borrows its inputs. A standalone literal
 /// owns its temporary inputs and must leave them untouched on guard failure.
 pub(super) fn emit_init(
@@ -226,6 +315,33 @@ mod tests {
         // SAFETY: the wrapper accepts one live slot array and returns the
         // bridge status. All embedded code lives until request teardown.
         unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn literal_loop_keeps_the_value_across_calls_and_replays_reference_writes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        let before = ELIDED.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function one($s, &$target, $bind) {
+                static $n=0; ++$n;
+                if ($bind) $v =& $target;
+                foreach ([$s] as $s) $out = strtoupper($s);
+                foreach ([$s . '!'] as $k => $v) $out .= $k . $v;
+                foreach ([$k] as $w) $out .= $w;
+                return $out;
+            }
+            for ($i=0; $i<160; ++$i) $out = one('a', $v, false);
+            echo $out, one('b', $v, true), $v;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"A0a!0B0b!0b!");
+        assert!(ELIDED.get() - before > 160);
     }
 
     #[test]

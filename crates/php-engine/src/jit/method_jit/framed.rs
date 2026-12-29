@@ -64,6 +64,45 @@ pub(super) fn positional_run(ops: &[Op], ip: usize, targets: &[bool]) -> Option<
     Some((start, end + usize::from(invoke)))
 }
 
+/// A final by-value offset argument can finish a pending call without
+/// dispatching PATH_BEGIN. A failed probe keeps the path and key intact.
+extern "C" fn send_offset<const SPAN: usize>(
+    vm: &mut super::Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> crate::jit::abi::SlowOpResult {
+    use crate::jit::abi::SlowOpResult;
+    let send = ip + SPAN;
+    if !vm.timer.armed()
+        && !vm.main_finished
+        && vm.const_expr_loc.is_none()
+        && vm.frames.len() == fi + 1
+        && !vm.jit_has_pending_events()
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && let Some(oa) = vm.frames[fi].oa.clone()
+        && vm.try_send_dimension(fi, &oa.ops, ip, send)
+    {
+        #[cfg(test)]
+        OFFSET_SENDS.set(OFFSET_SENDS.get() + 1);
+        // Growing the argument buffer can request an event at SEND.
+        if vm.jit_has_pending_events() {
+            let (next_ip, status) = vm.exec_single_op_for_jit(fi, send, |_, _, _| true);
+            return SlowOpResult { next_ip, status };
+        }
+        return SlowOpResult {
+            next_ip: send + 2,
+            status: jit_do_fcall_framed(vm, fi, send + 1, &oa.ops[send + 1]),
+        };
+    }
+    // SAFETY: the original path is still at its first opcode.
+    unsafe { jit_exec_op_slow(vm, fi, ip) }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSET_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
     use crate::jit::abi;
     let op = ops.get(ip)?;
@@ -85,6 +124,19 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
     }
     let handler = match op.code {
         Opcode::PathBegin
+            if let Some(send) = super::Vm::dimension_send_end(ops, ip)
+                && ops
+                    .get(send + 1)
+                    .is_some_and(|op| op.code == Opcode::DoFcall) =>
+        {
+            let helper = if send == ip + 2 {
+                send_offset::<2> as *const ()
+            } else {
+                send_offset::<3> as *const ()
+            };
+            return Some((helper as usize, send + 2));
+        }
+        Opcode::PathBegin
             if matches!(
                 (op.ext, op.op1),
                 (path_base::THIS, Operand::Unused) | (path_base::VAR, Operand::Cv(_))
@@ -98,7 +150,14 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
                     Opcode::AssignDim | Opcode::AssignDimOp | Opcode::UnsetDim
                 ) =>
         {
-            return Some((abi::jit_property_dimension as *const () as usize, ip + 3));
+            let helper = if dim.code != Opcode::AssignDimOp
+                && matches!(dim.op2, Operand::Cv(_) | Operand::Tmp(_))
+            {
+                super::dim_write::property_dimension as *const ()
+            } else {
+                abi::jit_property_dimension as *const ()
+            };
+            return Some((helper as usize, ip + 3));
         }
         Opcode::FeResetR => {
             // A nonempty native cursor can commit its first fetch in the
@@ -353,4 +412,40 @@ impl ScalarOps<'_> {
         }
         Some(ip + 1)
     }
+}
+
+#[test]
+fn pending_offset_sends_preserve_temporary_keys_and_reference_arguments() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = crate::Vm::new();
+    vm.capture_output();
+    let before = OFFSET_SENDS.get();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        class Packet {
+            public $values = [4, 5];
+            function run($fn, $i) {
+                static $calls = 0; ++$calls;
+                $a = [1, 2];
+                return $fn($a[$i + 1]) . $fn($this->values[$i + 0]);
+            }
+        }
+        function byValue($a) { return $a; }
+        function byRef(&$a) { return ++$a; }
+        $p = new Packet;
+        for ($i=0; $i<160; ++$i) $v = $p->run('byValue', 0);
+        echo $v, $p->run('byRef', 0), $p->values[0];
+        set_error_handler(function () { echo 'missing'; });
+        echo $p->run('byValue', 1);
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"24355missing5");
+    assert!(
+        OFFSET_SENDS.get() - before > 160,
+        "{}",
+        OFFSET_SENDS.get() - before
+    );
 }

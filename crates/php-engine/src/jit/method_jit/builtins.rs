@@ -310,7 +310,7 @@ fn pair_bridge(builtin: FastBuiltin) -> Option<PairBridge> {
 }
 
 #[inline]
-fn pair_allowed(vm: &Vm<'_>) -> bool {
+fn builtin_allowed(vm: &Vm<'_>) -> bool {
     vm.sandbox.is_none() && !(vm.timer.armed() && vm.timer.expired())
 }
 
@@ -323,7 +323,7 @@ extern "C" fn match_pair(
     let (Zval::Str(pattern), Zval::Str(subject)) = (pattern, subject) else {
         return 0;
     };
-    if !pair_allowed(vm) {
+    if !builtin_allowed(vm) {
         return 0;
     }
     let Some(value) = crate::builtins::pcre::fast_preg_match_2(vm, pattern, subject.as_bytes())
@@ -343,7 +343,7 @@ extern "C" fn split_pair(
     let (Zval::Str(separator), Zval::Str(subject)) = (separator, subject) else {
         return 0;
     };
-    if separator.is_empty() || !pair_allowed(vm) {
+    if separator.is_empty() || !builtin_allowed(vm) {
         return 0;
     }
     let value = crate::builtins::string::explode_value(separator, subject, i64::MAX);
@@ -363,7 +363,7 @@ extern "C" fn join_pair(
     let (Zval::Str(separator), Zval::Arr(array)) = (glue, pieces) else {
         return 0;
     };
-    if !pair_allowed(vm) {
+    if !builtin_allowed(vm) {
         return 0;
     }
     let Some(joined) = crate::builtins::string::implode_strings(separator, array) else {
@@ -375,6 +375,74 @@ extern "C" fn join_pair(
     }
     out.write(Zval::Str(joined));
     1
+}
+
+/// The three-string form has no conversion, array walk or count output.
+extern "C" fn replace_strings(
+    vm: &Vm<'_>,
+    search: &Zval,
+    replacement: &Zval,
+    subject: &Zval,
+    out: &mut MaybeUninit<Zval>,
+) -> usize {
+    let (Zval::Str(search), Zval::Str(replacement), Zval::Str(subject)) =
+        (search, replacement, subject)
+    else {
+        return 0;
+    };
+    if !builtin_allowed(vm) {
+        return 0;
+    }
+    let Some(value) = crate::builtins::string::fast_str_replace(search, replacement, subject)
+    else {
+        return 0;
+    };
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
+    out.write(value);
+    1
+}
+
+/// Both the opcode and a resolved call return an exact boolean. Keep the
+/// branch label available for reentry and leave backedge polling intact.
+pub(super) fn key_branch(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    ip: usize,
+    labels: &[Label],
+    in_slot: bool,
+) -> bool {
+    let Some([call, branch, _, ..]) = ops.get(ip..) else {
+        return false;
+    };
+    let target = branch.jmp as usize;
+    let Operand::Tmp(dst) = call.result else {
+        return false;
+    };
+    if branch.op1 != call.result
+        || !branch.result.is_unused()
+        || !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+        || !(ip + 2..labels.len()).contains(&target)
+    {
+        return false;
+    }
+    if in_slot {
+        a.slot_addr(MJ_SCR3, MJ_SLOTS, dst);
+        a.ldrb(MJ_SCR2, MJ_SCR3, abi.bool_byte_offset);
+    } else {
+        a.ldrb(MJ_SCR2, SP, OFF_SCRATCH_ZVAL + abi.bool_byte_offset);
+    }
+    super::emit_store_undef(a, abi, MJ_SLOTS, dst);
+    let (yes, no) = if branch.code == Opcode::JmpNz {
+        (target, ip + 2)
+    } else {
+        (ip + 2, target)
+    };
+    a.cbnz_w(MJ_SCR2, labels[yes]);
+    a.b(labels[no]);
+    true
 }
 
 /// Top-level and nested calls share the same borrowed argument layout.
@@ -392,6 +460,44 @@ pub(super) fn emit_fast_builtin(
         .iter()
         .enumerate()
         .find_map(|(index, arg)| Some((index, arg.offset()?)));
+    if projected.is_none() {
+        match (builtin, args) {
+            (FastBuiltin::ArrayKeyExists | FastBuiltin::KeyExists, [key, array]) => {
+                emit_scalar_inputs(a, vm, &[], abort);
+                emit_varg_ptr(a, *array, ARG0);
+                emit_varg_ptr(a, *key, ARG1);
+                a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, abi::jit_array_key_exists as *const () as usize);
+                a.cbz(RET0, abort);
+                return;
+            }
+            (FastBuiltin::Substr, [text, start, length @ ..]) if length.len() <= 1 => {
+                emit_scalar_inputs(a, vm, &[], abort);
+                emit_varg_ptr(a, *text, ARG0);
+                emit_varg_ptr(a, *start, ARG1);
+                if let Some(&len) = length.first() {
+                    emit_varg_ptr(a, len, ARG2);
+                } else {
+                    a.mov_imm64(ARG2, 0);
+                }
+                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, abi::jit_substr as *const () as usize);
+                a.cbz(RET0, abort);
+                return;
+            }
+            (FastBuiltin::StrReplace, [search, replacement, subject]) => {
+                emit_varg_ptr(a, *search, ARG1);
+                emit_varg_ptr(a, *replacement, ARG2);
+                emit_varg_ptr(a, *subject, ARG3);
+                a.mov(ARG0, MJ_VM);
+                a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, replace_strings as *const () as usize);
+                a.cbz(RET0, abort);
+                return;
+            }
+            _ => {}
+        }
+    }
     if projected.is_none()
         && let [first, second] = args
         && let Some(bridge) = pair_bridge(builtin)
@@ -494,7 +600,11 @@ mod tests {
         a.mov(MJ_SLOTS, ARG1);
         a.mov(MJ_THIS, ARG2);
         let exit = a.label();
-        let done = if pair_bridge(builtin).is_some() {
+        let done = if pair_bridge(builtin).is_some()
+            || matches!(
+                builtin,
+                FastBuiltin::ArrayKeyExists | FastBuiltin::KeyExists
+            ) {
             let miss = a.label();
             let done = a.label();
             emit_fast_builtin(&mut a, vm, &[], builtin, &args, miss);
@@ -525,6 +635,69 @@ mod tests {
         // SAFETY: This wrapper takes a VM, two readable slots and an undef
         // output slot. Tests keep that VM and its code lease alive throughout.
         unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn key_queries_leave_unsupported_arguments_and_output_untouched() {
+        use crate::array::ZArray;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let query = native_probe(&vm, FastBuiltin::ArrayKeyExists);
+        let alias = native_probe(&vm, FastBuiltin::KeyExists);
+        let arr = Zval::arr(ZArray::from_list(vec![Zval::Null]));
+        let mut out = Zval::Undef;
+        let input = [Zval::str("0"), arr.clone()];
+        assert_eq!(query(&vm, &input, &mut out), 1);
+        assert!(matches!(out, Zval::Bool(true)));
+        let mut out = Zval::Undef;
+        assert_eq!(alias(&vm, &[Zval::Long(1), arr.clone()], &mut out), 1);
+        assert!(matches!(out, Zval::Bool(false)));
+        let mut out = Zval::Undef;
+        assert_eq!(query(&vm, &[Zval::Null, arr], &mut out), 0);
+        assert_eq!(query(&vm, &[Zval::Long(0), Zval::Null], &mut out), 0);
+        vm.sandbox = Some(Default::default());
+        assert_eq!(query(&vm, &input, &mut out), 0);
+        assert!(out.is_undef());
+    }
+
+    #[test]
+    fn positional_queries_branch_and_nested_strings_replay_conversions() {
+        for framed in [false, true] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.capture_output();
+            let source = r#"
+                namespace Sample;
+                function lookup($a, $k) {
+                    /* frame */
+                    if (array_key_exists($k, $a)) return 'y';
+                    return 'n';
+                }
+                function changed($from, $to, $s, $offset) {
+                    /* frame */
+                    return str_replace($from, $to, substr($s, $offset, 3));
+                }
+                function fixed($a) {
+                    /* frame */
+                    if (!\array_key_exists('x', $a)) return 3;
+                    return 4;
+                }
+                for ($i=0; $i<160; ++$i) {
+                    $v = lookup([null], '0') . lookup([], 1);
+                    $t = changed('a', 'X', 'zabc', 1);
+                    $f = fixed(['x'=>null]) + fixed([]);
+                }
+                echo $v, $t, $f, changed('a', 'x', 'abca', '1');
+                echo changed(['a','c'], ['1','2'], 'abc', 0);
+                try { lookup(null, 0); } catch (\TypeError $e) { echo 'array'; }
+            "#
+            .replace(
+                "/* frame */",
+                if framed { "static $n=0; ++$n;" } else { "" },
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(vm.take_output(), b"ynXbc7bcx1b2array");
+        }
     }
 
     #[test]

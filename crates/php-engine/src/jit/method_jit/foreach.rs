@@ -16,9 +16,9 @@ use std::mem::{MaybeUninit, offset_of};
 /// Framed code has no materialization packet. Borrow those words for a
 /// view of the top VM iterator. Its position lives in the iterator vector
 /// or an exclusively owned SPL payload. Both retain the COW snapshot.
-const VIEW: u32 = super::OFF_PARENT_MAT_PKT;
+pub(super) const VIEW: u32 = super::OFF_PARENT_MAT_PKT;
 #[repr(C)]
-struct FramedCursor {
+pub(super) struct FramedCursor {
     position: *mut usize,
     data: *const u8,
     length: usize,
@@ -81,6 +81,21 @@ impl FramedCursor {
         SEEDS.set(SEEDS.get() + 1);
     }
 
+    /// An exhausted view never advances, even on a loop backedge. Keep
+    /// its zero position in the view itself, independent of frame growth.
+    #[inline(always)]
+    fn exhausted(view: &mut MaybeUninit<Self>, iter: u32) {
+        let cursor = view.write(Self {
+            position: std::ptr::null_mut(),
+            data: std::ptr::null(),
+            length: 0,
+            iter,
+        });
+        cursor.position = &mut cursor.length;
+        #[cfg(test)]
+        SEEDS.set(SEEDS.get() + 1);
+    }
+
     /// The fused reset or a VM fetch may already have consumed the current
     /// bucket. Normalize once to the next unread position. With no holes,
     /// leaving first set makes a VM retry read exactly that bucket or EOF.
@@ -118,8 +133,68 @@ impl FramedCursor {
 pub(super) struct ResetFetch {
     pub(super) first: Option<FirstFetch>,
     pub(super) iter: u32,
+    pub(super) singleton: Option<Singleton>,
     #[cfg(test)]
     pub(super) pair: bool,
+}
+
+/// FirstFetch has already validated that these destinations and the
+/// iterator are distinct. The key assignment still runs after FETCH.
+pub(super) struct Singleton {
+    dst: u32,
+    key: Option<u32>,
+}
+
+impl Singleton {
+    pub(super) fn new(fetch: &Op) -> Option<Self> {
+        FirstFetch::new(fetch)?;
+        let (Operand::Cv(dst) | Operand::Tmp(dst)) = fetch.op2 else {
+            return None;
+        };
+        let key = match fetch.result {
+            Operand::Tmp(k) => Some(k),
+            _ => None,
+        };
+        Some(Self { dst, key })
+    }
+
+    #[inline]
+    pub(super) fn ready(&self, frame: &crate::vm::Frame, iter: u32) -> bool {
+        use crate::vm::execute::slot_is_safe_overwrite;
+        frame.slots[iter as usize].is_undef()
+            && slot_is_safe_overwrite(&frame.slots[self.dst as usize])
+            && self
+                .key
+                .is_none_or(|k| slot_is_safe_overwrite(&frame.slots[k as usize]))
+            && !frame.iters().iter().any(|(id, _)| *id == iter)
+    }
+
+    /// No iterator means EOF to the VM on redispatch. Keep the snapshot
+    /// in the loop TMP for COW and refcounts until either tier runs FREE.
+    #[inline]
+    pub(super) fn install(
+        &self,
+        frame: &mut crate::vm::Frame,
+        iter: u32,
+        snapshot: Zval,
+        fetched: Zval,
+        view: &mut MaybeUninit<FramedCursor>,
+    ) {
+        let slots = &mut frame.slots;
+        slots[iter as usize] = snapshot;
+        crate::jit::abi::overwrite_scalar_slot(&mut slots[self.dst as usize], fetched);
+        if let Some(k) = self.key {
+            crate::jit::abi::overwrite_scalar_slot(&mut slots[k as usize], Zval::Long(0));
+            #[cfg(test)]
+            crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
+        }
+        FramedCursor::exhausted(view, iter);
+        #[cfg(test)]
+        {
+            SINGLETONS.set(SINGLETONS.get() + 1);
+            crate::jit::TEST_FIRST_FETCHES.set(crate::jit::TEST_FIRST_FETCHES.get() + 1);
+        }
+    }
 }
 
 unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
@@ -132,12 +207,41 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
 ) -> usize {
     // Inspect the source before RESET can move the owner or FETCH can
     // overwrite the source CV. No PHP can run here. Only successful array
-    // resets retain this exact snapshot in the newly pushed iterator.
+    // resets retain this exact snapshot through FREE.
     // SAFETY: the generated caller supplies a live, initialized source slot.
     let Zval::Arr(array) = (unsafe { &*src }) else {
         return 2;
     };
     let slice = array.jit_fe_read_slice_ptr();
+    // SAFETY: the caller passes the active frame, as for framed RESET.
+    let state = unsafe { &*vm };
+    if let Some((data, 1, false)) = slice
+        && let Some(singleton) = &plan.singleton
+        // SAFETY: this is the only packed slot in a live snapshot. Its
+        // storage stays pinned through the move to the iterator TMP.
+        && let Some(value) = unsafe { &*data.cast::<crate::array_storage::ArraySlot<Zval>>() }.live_value()
+        // Unwinding enumerates VM iterators to release collectable values.
+        // Retain that path for references and possible destructors.
+        && (crate::vm::execute::slot_is_safe_overwrite(value)
+            || matches!(value, Zval::Arr(row) if row.has_only_scalars()))
+        && !state.jit_has_pending_events()
+        && !state.timer.armed()
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && singleton.ready(&state.frames[fi], plan.iter)
+    {
+        let fetched = crate::kernel::vec::clone_slot(value);
+        // SAFETY: the source and bucket borrows ended above. A temporary
+        // transfers its handle, while the CV keeps its own copy.
+        let snapshot = if temporary != 0 {
+            std::mem::take(unsafe { &mut *src })
+        } else {
+            Zval::Arr(array.clone())
+        };
+        // SAFETY: all source accesses have finished before slot writes.
+        let state = unsafe { &mut *vm };
+        singleton.install(&mut state.frames[fi], plan.iter, snapshot, fetched, view);
+        return 3;
+    }
     // SAFETY: the source borrow ended above. The frame and source slot
     // match the ordinary reset's calling convention.
     let status = unsafe {
@@ -161,19 +265,7 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
         }
         let Some(slice) = slice else { return status };
         if status == 3 && slice.1 == 1 {
-            // A consumed singleton can only take the EOF edge. Point at
-            // the view's own zero length to avoid walking the frame for
-            // a position that FETCH will never advance. The VM already
-            // holds the committed position for any side exit.
-            let exhausted = view.write(FramedCursor {
-                position: std::ptr::null_mut(),
-                data: std::ptr::null(),
-                length: 0,
-                iter: plan.iter,
-            });
-            exhausted.position = &mut exhausted.length;
-            #[cfg(test)]
-            SEEDS.set(SEEDS.get() + 1);
+            FramedCursor::exhausted(view, plan.iter);
         } else {
             // SAFETY: successful RESET just pushed this array iterator.
             let vm = unsafe { &mut *vm };
@@ -189,6 +281,20 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
     status
 }
 
+/// A by-value array cursor normally stores an integer in the loop TMP.
+/// An exhausted singleton owns the array or an elided literal's string.
+pub(super) extern "C" fn free_cached(vm: &mut Vm<'_>, fi: usize, iter: u32) -> usize {
+    let frame = &mut vm.frames[fi];
+    if matches!(frame.slots[iter as usize], Zval::Arr(_) | Zval::Str(_))
+        && !frame.iters().iter().any(|(id, _)| *id == iter)
+    {
+        frame.slots[iter as usize] = Zval::Undef;
+        return 1;
+    }
+    // SAFETY: this is the active frame and its validated iterator slot.
+    unsafe { crate::jit::abi::jit_fe_free_framed(vm, fi, iter) }
+}
+
 /// FREE is already a bridge. Restore the parent after the pop and
 /// any destructor work, without allocating a second native cursor.
 unsafe extern "C" fn free_and_seed(
@@ -198,7 +304,7 @@ unsafe extern "C" fn free_and_seed(
     view: &mut MaybeUninit<FramedCursor>,
 ) -> usize {
     // SAFETY: the caller passes a live frame as for ordinary framed FREE.
-    let status = unsafe { crate::jit::abi::jit_fe_free_framed(vm, fi, iter) };
+    let status = free_cached(unsafe { &mut *vm }, fi, iter);
     if status != 0 {
         // SAFETY: FREE has returned and the activation still owns this frame.
         FramedCursor::seed_top(view, unsafe { &mut *vm }, fi);
@@ -220,6 +326,16 @@ pub(super) fn emit_cached_reset(a: &mut Assembler, plan: *const ResetFetch, matc
         reset_and_seed::<false> as *const ()
     };
     a.call_abs(CALL_TMP, helper as usize);
+}
+
+pub(super) fn emit_singleton_eof(a: &mut Assembler, abi: &ZvalAbi, iter: u32, end: Label) {
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, iter, MJ_SCR3);
+    a.branch_tag(
+        MJ_SCR0,
+        ((1 << abi.str_tag_limit) - 1) | (1 << abi.tag_arr),
+        MJ_SCR3,
+        super::InMask(end),
+    );
 }
 
 /// A push can move the iterator vector and a pop can release the snapshot.
@@ -423,6 +539,7 @@ fn unwrap_reference(value: Zval) -> Zval {
 
 #[cfg(test)]
 thread_local! {
+    static SINGLETONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALUE_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PAIR_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -508,6 +625,9 @@ pub(super) fn emit_framed_fetch(
         // fresh, successful array fetch can publish the view again.
         invalidate_cursor(a);
         a.bind(seed);
+        // Nested resets and redispatch may have discarded the exhausted
+        // view. Its snapshot remains in the iterator TMP until FREE.
+        emit_singleton_eof(a, abi, iter, end);
     }
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, iter as u64);
@@ -847,6 +967,137 @@ mod tests {
     use crate::jit::arch::{MJ_SAVE_BYTES, align_frame_size};
     use crate::jit::memory::emit_code;
     use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn packed_singleton_reset_retains_only_the_loop_slot_until_free() {
+        use crate::array::ZArray;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = crate::vm::Frame::new(vm.find_function(b"strlen").unwrap(), None);
+        frame.slots.resize_undef(4);
+        vm.frames.push(frame);
+        for temporary in [false, true] {
+            for keyed in [false, true] {
+                let key = keyed.then_some(2);
+                let fetch = Op::new(
+                    Opcode::FeFetchR,
+                    Operand::Tmp(0),
+                    Operand::Cv(1),
+                    key.map_or(Operand::Unused, Operand::Tmp),
+                    1,
+                );
+                let plan = ResetFetch {
+                    first: FirstFetch::new(&fetch),
+                    iter: 0,
+                    singleton: Some(Singleton { dst: 1, key }),
+                    pair: keyed,
+                };
+                let owner = ArrayHandle::new(ZArray::from_list(vec![Zval::str("item")]));
+                vm.frames[0].slots[3] = Zval::Arr(owner.clone());
+                vm.frames[0].slots[2] = Zval::Null;
+                let src = std::ptr::from_mut(&mut vm.frames[0].slots[3]);
+                let mut view = MaybeUninit::uninit();
+                // SAFETY: live frame, distinct source and validated FETCH slots.
+                let status = unsafe {
+                    reset_and_seed::<true>(
+                        &mut vm,
+                        0,
+                        src,
+                        usize::from(temporary),
+                        &plan,
+                        &mut view,
+                    )
+                };
+                assert_eq!(status, 3);
+                assert!(vm.frames[0].cold.is_none());
+                assert_eq!(vm.frames[0].slots[3].is_undef(), temporary);
+                assert_eq!(
+                    ArrayHandle::strong_count(&owner),
+                    if temporary { 2 } else { 3 }
+                );
+                assert!(matches!(&vm.frames[0].slots[1], Zval::Str(v) if v.as_bytes() == b"item"));
+                assert_eq!(matches!(vm.frames[0].slots[2], Zval::Long(0)), keyed);
+                // SAFETY: the committed singleton publishes its exhausted view.
+                let cursor = unsafe { view.assume_init_ref() };
+                assert_eq!(cursor.length, 0);
+                assert!(std::ptr::eq(cursor.position, &cursor.length));
+                assert_eq!(free_cached(&mut vm, 0, 0), 1);
+                assert!(vm.frames[0].slots[0].is_undef());
+                assert_eq!(
+                    ArrayHandle::strong_count(&owner),
+                    if temporary { 1 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_list_fetch_commits_the_temporary_and_stops_at_eof() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let before = SINGLETONS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function rows($rows) {
+                static $n = 0; ++$n;
+                $out = '';
+                foreach ($rows as $k => [$v]) $out .= $k . $v;
+                foreach ($rows as [$v]) $out .= $v;
+                return $out;
+            }
+            for ($i=0; $i<160; ++$i) $out = rows([[7]]);
+            echo $out, '|', rows([[8], [9]]), '|', rows([]);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"077|081989|");
+        assert!(SINGLETONS.get() - before > 160);
+    }
+
+    #[test]
+    fn singleton_loops_preserve_aliases_cow_and_exception_cleanup() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let before = SINGLETONS.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function visitOne($rows, $s, &$ref, $bind) {
+                static $n = 0; ++$n;
+                if ($bind) $v =& $ref;
+                $out = '';
+                foreach ($rows as $k => $v) {
+                    $rows[] = 9;
+                    $out .= $k . $v;
+                }
+                foreach ([$s] as $w) $out .= $w;
+                foreach ([$s . '!'] as $i => $w) $out .= $i . $w;
+                return $out;
+            }
+            function caught($s) {
+                static $n = 0; ++$n;
+                try { foreach ([$s] as $v) { throw new Exception($v); } }
+                catch (Exception $e) { return $e->getMessage(); }
+            }
+            for ($i=0; $i<120; ++$i) {
+                $a = visitOne(['a'], 'b', $ref, false);
+                $b = caught('ok');
+            }
+            echo $a, $b, '|', visitOne([4=>'x'], 'z', $ref, true), $ref;
+            $v = 5;
+            echo '|', visitOne([&$v], 's', $ref, false);
+            echo '|', visitOne([], 'e', $ref, false);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"0ab0b!ok|4xz0z!x|05s0s!|e0e!");
+        assert!(SINGLETONS.get() - before > 100);
+    }
 
     #[test]
     fn private_spl_hash_fetches_fifty_object_pairs_with_one_bridge() {
@@ -1199,7 +1450,7 @@ mod tests {
                     foreach ($inner as $i => $w) {
                         foreach ($one as $j => $x) {
                             foreach ($one as $l => $y) {
-                                foreach (['literal'] as $m => $z) {
+                                foreach (['literal', 'next'] as $m => $z) {
                                     $out .= $k . $v . $i . $w . $j . $l . $m;
                                     break;
                                 }
@@ -1216,6 +1467,8 @@ mod tests {
             // Compile before the frame has ever needed five iterators.
             for ($i = 0; $i < 80; ++$i) nested([], [], [], []);
             $rows = ['a' => 'A', 'b' => 'B'];
+            // Force iterator vector growth, then mix ordinary and exhausted views.
+            echo strlen(nested($rows, ['x','y','z'], ['!', '?'], [])), '|';
             for ($i = 0; $i < 120; ++$i)
                 $out = nested($rows, ['x','y','z'], ['!'], []);
             echo $out;
@@ -1223,9 +1476,9 @@ mod tests {
             ),
             0
         );
-        assert_eq!(vm.take_output(), b"aA0x000aA1y000bB0x000bB1y000");
-        // Five live cursors exceed the iterator vector's initial capacity.
-        // Every backedge, including exhaustion, should find a fresh view.
+        assert_eq!(vm.take_output(), b"112|aA0x000aA1y000bB0x000bB1y000");
+        // Nested FREE can expose either a live cursor or an exhausted
+        // singleton. Neither should require a fetch bridge.
         assert!(SEEDS.get() - seeds > 1000);
         assert_eq!(PAIR_BRIDGES.get(), pairs);
     }

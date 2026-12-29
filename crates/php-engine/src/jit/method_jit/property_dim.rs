@@ -144,10 +144,11 @@ extern "C" fn read_reinsert(container: &mut Zval, key: &Zval, dst: &mut Zval) ->
     if !crate::vm::execute::slot_is_safe_overwrite(dst) {
         return 0;
     }
-    if let (Zval::Arr(owner), Zval::Str(name)) = (&mut *container, key)
-        && let Some(array) = ArrayHandle::get_mut(owner)
+    if let Zval::Str(name) = key
         && numeric_key(name).is_none()
-        && let Some(value) = array.try_reinsert_zstr(name)
+        && let Some(value) = super::dim_write::with_array_container_mut(container, |owner| {
+            ArrayHandle::get_mut(owner)?.try_reinsert_zstr(name)
+        })
     {
         overwrite_scalar_slot(dst, value);
         return REINSERTED;
@@ -259,7 +260,13 @@ pub(super) fn emit(
         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
         a.cmp_u32(MJ_SCR0, scope, MJ_SCR1);
         a.b_cond(Cond::Ne, fallback);
-        emit_guard_obj_slot_writable(a, abi, MJ_THIS, slot, fallback);
+        // The property read already rejected blocked object flags. Only
+        // overflow slots need to test another bit in the object header.
+        if slot < 8 {
+            super::properties::emit_guard_inline_flags(a, abi, MJ_THIS, slot, fallback);
+        } else {
+            emit_guard_obj_slot_writable(a, abi, MJ_THIS, slot, fallback);
+        }
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
         emit_operand_ptr(a, dim.op2, ARG1);
         a.slot_addr(ARG2, MJ_SLOTS, local);
@@ -269,9 +276,9 @@ pub(super) fn emit(
         if tmp != dst {
             emit_store_undef(a, abi, MJ_SLOTS, tmp);
         }
-        a.cmp_imm(RET0, SAVED as u16);
-        a.b_cond(Cond::Eq, labels[ip + 3]);
-        a.b(done);
+        a.cmp_imm(RET0, REINSERTED as u16);
+        a.b_cond(Cond::Eq, done);
+        a.b(labels[ip + 3]);
     } else {
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
         emit_operand_ptr(a, dim.op2, ARG1);
@@ -744,6 +751,26 @@ mod tests {
             unreachable!()
         };
         assert_eq!(array.find_str_pos(b"one"), Some(2));
+    }
+
+    #[test]
+    fn reinsert_preserves_a_reference_and_rejects_busy_storage() {
+        let _request = crate::RequestGuard::begin();
+        let table = ZArray::from_unique_str_keys(
+            8,
+            [("a".into(), Zval::str("first")), ("z".into(), Zval::Null)],
+        );
+        let cell = ZRef::new(Zval::arr(table));
+        let mut container = Zval::Ref(cell.clone());
+        let key = Zval::str("a");
+        let mut dst = Zval::Null;
+        let busy = cell.0.val.borrow_mut();
+        assert_eq!(read_reinsert(&mut container, &key, &mut dst), 0);
+        drop(busy);
+        assert!(matches!(dst, Zval::Null));
+        assert_eq!(read_reinsert(&mut container, &key, &mut dst), REINSERTED);
+        assert!(matches!(&dst, Zval::Str(s) if s.as_bytes() == b"first"));
+        assert!(matches!(&*cell.borrow(), Zval::Arr(a) if a.find_str_pos(b"a") == Some(2)));
     }
 
     #[test]

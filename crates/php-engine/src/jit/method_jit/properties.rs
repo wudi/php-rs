@@ -592,11 +592,22 @@ pub(super) fn emit_guard_obj_slot_writable(
     a.tst_w(MJ_SCR0, MJ_SCR1);
     a.b_cond(Cond::Ne, slow);
     if prop_slot < 8 {
-        a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_slot_flags_off);
-        a.mov_imm64(MJ_SCR1, 0xFu64 << (prop_slot * 4));
-        a.tst_w(MJ_SCR0, MJ_SCR1);
-        a.b_cond(Cond::Ne, slow);
+        emit_guard_inline_flags(a, abi, obj_reg, prop_slot, slow);
     }
+}
+
+pub(super) fn emit_guard_inline_flags(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    obj_reg: Reg,
+    prop_slot: usize,
+    slow: Label,
+) {
+    debug_assert!(prop_slot < 8);
+    a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_slot_flags_off);
+    a.mov_imm64(MJ_SCR1, 0xFu64 << (prop_slot * 4));
+    a.tst_w(MJ_SCR0, MJ_SCR1);
+    a.b_cond(Cond::Ne, slow);
 }
 
 pub(super) fn emit_clone_defined_prop_to_slot(

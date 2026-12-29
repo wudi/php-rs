@@ -86,6 +86,8 @@ impl Iteration<'_, '_> {
                 })
             {
                 super::foreach::emit_nested_free(a);
+            } else if self.cache_cursor {
+                a.call_abs(CALL_TMP, super::foreach::free_cached as *const () as usize);
             } else {
                 a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
             }
@@ -167,6 +169,9 @@ impl Iteration<'_, '_> {
             });
             emit_framed_fetch(a, iter, dst, pair, op_labels[op.jmp as usize], slow, cache);
             return None;
+        }
+        if self.cache_cursor {
+            super::foreach::emit_singleton_eof(a, abi, iter, op_labels[op.jmp as usize]);
         }
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
@@ -299,15 +304,18 @@ impl Iteration<'_, '_> {
             let matching_free =
                 ops[end].code == Opcode::FeFree && ops[end].op1 == op.result && end + 1 < ops.len();
             let fused = first.is_some();
-            if self.cache_cursor
-                && (!fused
-                    || (matches!(ops[ip + 1].op2, Operand::Cv(_))
-                        && (ops[ip + 1].result.is_unused()
-                            || fe_key_assignment(ops, ip + 1).is_some())))
-            {
+            if self.cache_cursor {
+                // Exception handlers locate abandoned loops through the
+                // cold iterator vector. Keep a real cursor inside a try.
+                let singleton = if fused && self.oa.try_catch.is_empty() {
+                    super::foreach::Singleton::new(&ops[ip + 1])
+                } else {
+                    None
+                };
                 let plan = pinned_tables.pin(super::foreach::ResetFetch {
                     first,
                     iter,
+                    singleton,
                     #[cfg(test)]
                     pair: fused && !ops[ip + 1].result.is_unused(),
                 });

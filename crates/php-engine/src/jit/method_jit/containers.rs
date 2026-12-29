@@ -307,6 +307,11 @@ impl Reads<'_, '_> {
                     } else {
                         emit_consume_two_tmps(a, abi, container, key, lbl_stub_drop);
                     }
+                    if op.code == Opcode::ArrayKeyExists
+                        && super::builtins::key_branch(a, abi, ops, ip, op_labels, direct)
+                    {
+                        return Some(ip + 1);
+                    }
                     if !direct {
                         a.load_scratch(MJ_SCR0, MJ_SCR1);
                         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);

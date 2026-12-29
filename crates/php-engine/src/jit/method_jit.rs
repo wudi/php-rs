@@ -941,6 +941,9 @@ fn emit_method_code(
         ) {
             frameless::emit_probe(&mut a, &calls, ip, &mut pinned_tables);
         }
+        if cache_cursor && ops[ip].code == Opcode::InitArray {
+            array_literal::emit_literal_loop(&mut a, &scalar_ops, ip, &mut pinned_tables);
+        }
         if let Some(next) = calls.emit(
             &mut a,
             ip,

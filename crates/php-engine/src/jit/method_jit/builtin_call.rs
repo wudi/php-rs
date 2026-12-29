@@ -240,7 +240,12 @@ pub(super) fn emit_virtual_builtin_call(
         a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
-    } else if let Operand::Tmp(dst) = do_op.result {
+    } else if let Operand::Tmp(dst) = do_op.result
+        && !(matches!(
+            vcall.dispatch,
+            BuiltinDispatch::Fast(FastBuiltin::ArrayKeyExists | FastBuiltin::KeyExists)
+        ) && super::builtins::key_branch(a, abi, ops, vcall.do_ip, labels, false))
+    {
         publish_output(a, abi, dst, assign, labels, slow_sites, lbl_stub_drop);
     }
 
