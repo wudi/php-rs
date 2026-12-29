@@ -835,7 +835,14 @@ fn emit_method_code(
     let has_native_calls = !virtual_user_calls.is_empty()
         || virtual_builtins
             .values()
-            .any(|v| v.nested_user_call.is_some());
+            .any(|v| v.nested_user_call.is_some())
+        || (mode.is_frameless()
+            && oa.ops.iter().any(|op| {
+                op.code == Opcode::InitStaticMethodCall
+                    && matches!(op.op1, Operand::Const(_))
+                    && op.jmp != 0
+                    && op.ext & crate::opcode::PARENT_HOOK == 0
+            }));
 
     // Child calls own separate frames. The boxed cold state stays in place
     // across frame-stack growth and fiber switches. RESET/FREE, handler
