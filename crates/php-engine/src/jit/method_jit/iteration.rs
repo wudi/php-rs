@@ -2,7 +2,8 @@
 //! A framed cursor remains in the VM across all calls and side exits.
 
 use super::foreach::{
-    Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator, fe_key_assignment,
+    Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator, emit_framed_fetch,
+    fe_key_assignment,
 };
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, ClassId, Cond, FE_ITER_STRIDE,
@@ -115,14 +116,21 @@ impl Iteration<'_, '_> {
             return None;
         }
         let assignment = fe_key_assignment(ops, ip);
-        let pair = assignment.filter(|&(key, cv)| {
-            matches!(op.op2, Operand::Cv(_))
-                && key != iter
-                && key != dst
-                && key != cv
-                && cv != iter
-                && cv != dst
-        });
+        let pair = assignment
+            .filter(|&(key, cv)| {
+                matches!(op.op2, Operand::Cv(_))
+                    && key != iter
+                    && key != dst
+                    && key != cv
+                    && cv != iter
+                    && cv != dst
+            })
+            .map(|(tmp, cv)| Pair {
+                tmp,
+                cv,
+                assign: op_labels[ip + 1],
+                next: op_labels[ip + 2],
+            });
 
         if let Some(fe_off) = offset {
             let dtor_exit = make_dtor_exit(a, slow_sites, ip + 1);
@@ -133,12 +141,7 @@ impl Iteration<'_, '_> {
                 dst,
                 matches!(op.op2, Operand::Tmp(_)),
                 op.result,
-                pair.map(|(tmp, cv)| Pair {
-                    tmp,
-                    cv,
-                    assign: op_labels[ip + 1],
-                    next: op_labels[ip + 2],
-                }),
+                pair,
                 op_labels[op.jmp as usize],
                 slow,
                 dtor_exit,
@@ -154,16 +157,14 @@ impl Iteration<'_, '_> {
             .filter(|leaf| leaf.max_slots <= 128 && ops[next].code == Opcode::InitMethodCall);
         let check_leaf = leaf.is_some();
         let mut checked_leaf = None;
-        if let Some((tmp, cv)) = pair
-            && leaf.is_some_and(|l| l.receiver == super::UserCallReceiver::Cv(dst))
-        {
-            Pair {
-                tmp,
-                cv,
-                assign: op_labels[ip + 1],
-                next: op_labels[next],
-            }
-            .emit_receiver_fetch(a, iter, dst, op_labels[op.jmp as usize], slow);
+        // Keep the context precheck for unrelated leaf calls. Ordinary CV
+        // loops can pass the already addressed slots, including keyless ones.
+        let direct_pair =
+            pair.is_some() && leaf.is_none_or(|l| l.receiver == super::UserCallReceiver::Cv(dst));
+        let direct_value =
+            !check_leaf && op.result.is_unused() && matches!(op.op2, Operand::Cv(_)) && dst != iter;
+        if direct_pair || direct_value {
+            emit_framed_fetch(a, iter, dst, pair, op_labels[op.jmp as usize], slow);
             return None;
         }
         a.mov(ARG0, MJ_VM);
@@ -182,14 +183,11 @@ impl Iteration<'_, '_> {
         } else {
             a.mov_imm64(ARG2, iter as u64);
             a.mov_imm64(ARG3, dst as u64);
-            let helper = if let Some((key, cv)) = pair {
-                a.mov_imm64(ARG4, key as u64);
-                a.mov_imm64(ARG5, cv as u64);
-                if check_leaf {
-                    abi::jit_fe_fetch_pair::<true> as *const ()
-                } else {
-                    abi::jit_fe_fetch_pair::<false> as *const ()
-                }
+            let helper = if let Some(pair) = &pair {
+                debug_assert!(check_leaf);
+                a.mov_imm64(ARG4, pair.tmp as u64);
+                a.mov_imm64(ARG5, pair.cv as u64);
+                abi::jit_fe_fetch_pair::<true> as *const ()
             } else {
                 let key = match op.result {
                     Operand::Tmp(k) => k,

@@ -203,8 +203,8 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Arr(left);
         }
         let mut out = merge_destination(&left, count as usize);
-        merge_input(&mut out, &left);
-        merge_input(&mut out, &right);
+        merge_counted(&mut out, &left, left_len);
+        merge_counted(&mut out, &right, right_len);
         return Zval::arr(out);
     }
     // Check the total before copying (array.c:4346). Plain positional
@@ -281,9 +281,19 @@ pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
 /// already implements array.c:4165's rule for lone and shared references.
 #[inline]
 fn merge_input(out: &mut ZArray, input: &ZArray) {
+    merge_counted(out, input, input.len());
+}
+
+/// The size check already counted both inputs in the two-array case.
+/// A singleton with a hole at bucket zero falls through to the full scan.
+#[inline]
+fn merge_counted(out: &mut ZArray, input: &ZArray, count: usize) {
+    if count == 0 {
+        return;
+    }
     // Both callers reserve the combined size. Handle a singleton under
     // one source borrow, including a string key that replaces an entry.
-    if input.used() == 1
+    if count == 1
         && input.query_entry_at(0, |key, value| match key {
             Key::Int(_) => out.push_reserved(|| crate::kernel::vec::clone_separated_slot(value)),
             Key::Str(name) => {
@@ -1943,35 +1953,62 @@ fn array_walk_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn in_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let needle = arg(args, 0);
-    let a = arr(args, 1);
-    let strict = has_arg(args, 2) && truthy(&arg(args, 2));
-    for v in a.values() {
-        if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
-        } else {
-            vm.is_equal(&v.deref(), &needle)
-        } {
-            return Zval::Bool(true);
-        }
-    }
-    Zval::Bool(false)
+    search_array(vm, args, crate::func::FastBuiltin::InArray)
 }
 
 fn array_search(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let needle = arg(args, 0);
-    let a = arr(args, 1);
-    let strict = has_arg(args, 2) && truthy(&arg(args, 2));
-    for (k, v) in a.iter() {
-        if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
-        } else {
-            vm.is_equal(&v.deref(), &needle)
-        } {
-            return key_zval(&k);
+    search_array(vm, args, crate::func::FastBuiltin::ArraySearch)
+}
+
+#[inline]
+fn search_array(vm: &mut Vm, args: &CallArgs, builtin: crate::func::FastBuiltin) -> Zval {
+    let [needle, haystack, mode] = args.deref_prefix();
+    let Zval::Arr(a) = &haystack else {
+        return Zval::Bool(false);
+    };
+    let strict = truthy(&mode);
+    let return_key = builtin == crate::func::FastBuiltin::ArraySearch;
+    if strict {
+        // Share the strict scalar and object identity scans with direct calls.
+        if let Some(found) = vm.eval_fast_fused_builtin(builtin, &[&needle, &haystack, &mode]) {
+            return found;
         }
+    } else if crate::vm::execute::slot_is_safe_overwrite(&needle) && a.has_only_scalars() {
+        // Scalar comparisons cannot reenter PHP. Scan under one borrow,
+        // without promoting each bucket to an escaping read.
+        return a
+            .try_for_each_entry(|key, value| {
+                if vm.is_equal(value, &needle) {
+                    Err(if return_key {
+                        key.to_zval()
+                    } else {
+                        Zval::Bool(true)
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+            .err()
+            .unwrap_or(Zval::Bool(false));
     }
-    Zval::Bool(false)
+    // Complex comparisons can run user code or recursively visit the table.
+    let mut matches = |value: &Zval| {
+        if strict {
+            crate::vm::ops::is_identical(vm, value, &needle)
+        } else {
+            vm.is_equal(&value.deref(), &needle)
+        }
+    };
+    if return_key {
+        for (key, value) in a.iter() {
+            if matches(&value) {
+                return key_zval(&key);
+            }
+        }
+        Zval::Bool(false)
+    } else {
+        Zval::Bool(a.values().any(|value| matches(&value)))
+    }
 }
 
 fn array_key_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {

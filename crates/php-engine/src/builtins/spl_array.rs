@@ -487,6 +487,26 @@ impl Cursor {
         first
     }
 
+    /// key() and valid() need no value owner. Probe a live bucket under
+    /// one borrow and scan only on a miss. A deletion may expose a later
+    /// key without advancing an already initialized cursor.
+    fn query_key<R>(&mut self, array: &ZArray, read: impl Fn(&Key) -> R) -> Option<R> {
+        let saved = self.position();
+        let start = saved.unwrap_or(0);
+        let mut at = start;
+        let result = array.query_entry_at(start, |key, _| read(key)).or_else(|| {
+            at = array.valid_pos(start);
+            if at == start {
+                return None;
+            }
+            array.query_entry_at(at, |key, _| read(key))
+        });
+        if saved.is_none() {
+            self.move_to(at);
+        }
+        result
+    }
+
     fn advance(&mut self, array: &ZArray) {
         if let Some(slot) = self.slot() {
             slot.set(array.next_live_bucket(slot.get()));
@@ -786,19 +806,33 @@ pub(crate) fn try_fetch_array(
     first: &mut bool,
     need_key: bool,
 ) -> Option<Option<(Zval, Zval)>> {
+    fetch_array_with(o, first, need_key, std::convert::identity)
+}
+
+/// Let a framed fetch consume the owned bucket directly. The consumer may
+/// retire either destination, so neither the store nor the iterator payload
+/// may still be borrowed when it runs.
+#[inline(always)]
+pub(crate) fn fetch_array_with<R>(
+    o: &ZObj,
+    first: &mut bool,
+    need_key: bool,
+    consume: impl FnOnce(Option<(Zval, Zval)>) -> R,
+) -> Option<R> {
     // The general path releases a temporary object owner. Preserve that
     // release when it could add a new GC root.
     if o.gc_idx.get() == 0 {
         return None;
     }
-    // Fetch only updates the position cell. Keep the native payload
-    // borrowed directly so the bucket result can go straight to foreach.
     let extra = o.extra.borrow();
     let d = array_data(&extra)?;
-    let Some(a) = d.direct_array() else {
-        return fetch_registered(o, d, first, need_key);
+    let entry = if let Some(a) = d.direct_array() {
+        fetch_bucket(a, d.cursor.slot()?, first, need_key)
+    } else {
+        fetch_registered(o, d, first, need_key)?
     };
-    Some(fetch_bucket(a, d.cursor.slot()?, first, need_key))
+    drop(extra);
+    Some(consume(entry))
 }
 
 #[inline(always)]
@@ -2183,10 +2217,10 @@ fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn method_bucket(vm: &mut Vm, need_key: bool) -> Option<(Zval, Zval)> {
+fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(entry) = array_method(vm, |cursor, array| {
         let pos = cursor.position();
-        let (at, entry) = array.cursor_entry(pos.unwrap_or(0), false, need_key);
+        let (at, entry) = array.cursor_entry(pos.unwrap_or(0), false, false);
         // The first observation initializes the cursor. A later read
         // through a deleted bucket must leave its saved position intact.
         if pos.is_none() {
@@ -2194,18 +2228,20 @@ fn method_bucket(vm: &mut Vm, need_key: bool) -> Option<(Zval, Zval)> {
         }
         entry
     }) {
-        return entry;
+        return entry.map_or(Zval::Null, |(_, v)| v.unref());
     }
-    let o = this_spl(vm)?;
-    current_bucket(vm, &o, need_key)
-}
-
-fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    method_bucket(vm, false).map_or(Zval::Null, |(_, v)| v.unref())
+    this_spl(vm)
+        .and_then(|o| current_bucket(vm, &o, false))
+        .map_or(Zval::Null, |(_, v)| v.unref())
 }
 
 fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    method_bucket(vm, true).map_or(Zval::Null, |(key, _)| key)
+    if let Some(key) = array_method(vm, |cursor, array| cursor.query_key(array, Key::to_zval)) {
+        return key.unwrap_or(Zval::Null);
+    }
+    this_spl(vm)
+        .and_then(|o| current_bucket(vm, &o, true))
+        .map_or(Zval::Null, |(key, _)| key)
 }
 
 fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -2221,11 +2257,7 @@ fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(valid) = array_method(vm, |cursor, array| {
-        let pos = match cursor.position() {
-            Some(pos) => array.valid_pos(pos),
-            None => cursor.rewind(array),
-        };
-        pos < array.used()
+        cursor.query_key(array, |_| ()).is_some()
     }) {
         return Zval::Bool(valid);
     }

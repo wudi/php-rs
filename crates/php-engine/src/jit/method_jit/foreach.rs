@@ -48,8 +48,8 @@ enum Step {
     Assign = 3,
 }
 
-/// The emitter supplies three distinct frame slots. Only the cold iterator
-/// state is accessed through the VM. No slot or cursor borrow spans PHP code.
+/// The emitter supplies three distinct frame slots. A retry must leave the
+/// key temporary and both destinations untouched.
 extern "C" fn next_pair(
     vm: &mut Vm<'_>,
     iter: u32,
@@ -57,10 +57,35 @@ extern "C" fn next_pair(
     cv: &mut Zval,
     tmp: &mut Zval,
 ) -> Step {
+    if !tmp.is_undef() {
+        return Step::Retry;
+    }
+    let step = next_entry(vm, iter, dst, Some((cv, tmp)));
+    #[cfg(test)]
+    if matches!(step, Step::Fetched) {
+        crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
+    }
+    step
+}
+
+extern "C" fn next_value(vm: &mut Vm<'_>, iter: u32, dst: &mut Zval) -> Step {
+    next_entry(vm, iter, dst, None)
+}
+
+/// Only the cold iterator state is accessed through the VM. Neither bridge
+/// can call PHP with live slot pointers. Resolve the cursor on each step
+/// because the loop body can replace the store or seek a shared iterator.
+#[inline(always)]
+fn next_entry(
+    vm: &mut Vm<'_>,
+    iter: u32,
+    dst: &mut Zval,
+    keys: Option<(&mut Zval, &mut Zval)>,
+) -> Step {
     use crate::vm::execute::can_release_slot;
     use crate::vm::iter::FeIter;
 
-    if !tmp.is_undef() || !can_release_slot(dst) {
+    if !can_release_slot(dst) {
         return Step::Retry;
     }
     let Some(frame) = vm.frames.last_mut() else {
@@ -72,45 +97,46 @@ extern "C" fn next_pair(
     if *id != iter {
         return Step::Retry;
     }
-    // Consume the SPL result in place. Its shared cursor must see edits
-    // and explicit seeks made by the preceding loop body.
     match cursor {
         FeIter::SplArr {
             obj,
             first,
             by_ref: false,
             ..
-        } => match crate::builtins::spl_array::try_fetch_array(obj, first, true) {
-            Some(Some((key, value))) => install_pair::<true>(dst, cv, tmp, key, value),
-            Some(None) => Step::End,
-            None => Step::Retry,
-        },
+        } => crate::builtins::spl_array::fetch_array_with(
+            obj,
+            first,
+            keys.is_some(),
+            // Specialize the slot writes for keyed and value-only fetches.
+            #[inline(always)]
+            |entry| match entry {
+                Some((key, value)) => install_entry::<true>(dst, keys, key, value),
+                None => Step::End,
+            },
+        )
+        .unwrap_or(Step::Retry),
         FeIter::Arr { arr, pos } => {
-            let Some((next, key, value)) = arr.next_valid_entry(*pos, true) else {
+            let Some((next, key, value)) = arr.next_valid_entry(*pos, keys.is_some()) else {
                 return Step::End;
             };
             *pos = next;
-            install_pair::<false>(dst, cv, tmp, key, value)
+            install_entry::<false>(dst, keys, key, value)
         }
         _ => Step::Retry,
     }
 }
 
 #[inline(always)]
-fn install_pair<const SPL: bool>(
+fn install_entry<const SPL: bool>(
     dst: &mut Zval,
-    cv: &mut Zval,
-    tmp: &mut Zval,
+    keys: Option<(&mut Zval, &mut Zval)>,
     key: Zval,
     value: Zval,
 ) -> Step {
     use crate::jit::abi::{overwrite_scalar_slot, release_guarded_slot};
     use crate::vm::execute::slot_is_safe_overwrite;
 
-    #[cfg(test)]
-    OBJECT_PAIRS.set(OBJECT_PAIRS.get() + 1);
-
-    // Both owners were acquired before retiring either slot. Ordinary
+    // All owners were acquired before retiring either slot. Ordinary
     // arrays already dereference the bucket in next_valid_entry.
     match (dst, value) {
         (Zval::Obj(old), Zval::Obj(new)) => std::mem::replace(old, new).drop_borrow(),
@@ -123,6 +149,13 @@ fn install_pair<const SPL: bool>(
             release_guarded_slot(std::mem::replace(old, new));
         }
     }
+    let Some((cv, tmp)) = keys else {
+        #[cfg(test)]
+        DIRECT_VALUES.set(DIRECT_VALUES.get() + 1);
+        return Step::Fetched;
+    };
+    #[cfg(test)]
+    DIRECT_PAIRS.set(DIRECT_PAIRS.get() + 1);
     match (cv, key) {
         (Zval::Str(old), Zval::Str(new)) => *old = new,
         (old, new) if slot_is_safe_overwrite(old) => overwrite_scalar_slot(old, new),
@@ -142,32 +175,38 @@ fn unwrap_reference(value: Zval) -> Zval {
 
 #[cfg(test)]
 thread_local! {
-    static OBJECT_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Pair {
-    /// The next call checks the live request state on both the direct edge
-    /// and the edge through an ordinary key assignment.
-    pub(super) fn emit_receiver_fetch(
-        self,
-        a: &mut Assembler,
-        iter: u32,
-        dst: u32,
-        end: Label,
-        slow: Label,
-    ) {
-        a.mov(ARG0, MJ_VM);
-        a.mov_imm64(ARG1, iter as u64);
-        debug_assert!(dst != self.cv && dst != self.tmp && self.cv != self.tmp);
-        a.slot_addr(ARG2, MJ_SLOTS, dst);
-        a.slot_addr(ARG3, MJ_SLOTS, self.cv);
-        a.slot_addr(ARG4, MJ_SLOTS, self.tmp);
+/// A direct fetch enters the ordinary body label with all guards intact.
+/// A key alias resumes at ASSIGN with the already fetched key in its TMP.
+pub(super) fn emit_framed_fetch(
+    a: &mut Assembler,
+    iter: u32,
+    dst: u32,
+    pair: Option<Pair>,
+    end: Label,
+    slow: Label,
+) {
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, iter as u64);
+    a.slot_addr(ARG2, MJ_SLOTS, dst);
+    if let Some(pair) = pair {
+        debug_assert!(dst != pair.cv && dst != pair.tmp && pair.cv != pair.tmp);
+        a.slot_addr(ARG3, MJ_SLOTS, pair.cv);
+        a.slot_addr(ARG4, MJ_SLOTS, pair.tmp);
         a.call_abs(CALL_TMP, next_pair as *const () as usize);
-        a.cbz(RET0, self.next);
+        a.cbz(RET0, pair.next);
         a.cmp_imm(RET0, Step::Retry as u16);
         a.b_cond(Cond::Lo, end);
         a.b_cond(Cond::Eq, slow);
-        a.b(self.assign);
+        a.b(pair.assign);
+    } else {
+        a.call_abs(CALL_TMP, next_value as *const () as usize);
+        a.cmp_imm(RET0, Step::End as u16);
+        a.b_cond(Cond::Eq, end);
+        a.b_cond(Cond::Hi, slow);
     }
 }
 
@@ -462,11 +501,47 @@ mod tests {
     }
 
     #[test]
+    fn framed_values_follow_live_seeks_and_dereference_buckets() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let before = DIRECT_VALUES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function valuesOf($rows, $seek = false) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $value) {
+                    $out .= $value;
+                    if ($seek && $value === 'a') $rows->seek(1);
+                }
+                return $out;
+            }
+            $v = 'a';
+            $rows = ['one' => &$v, 'gone' => 'x', 5 => 'b', 7 => 'c'];
+            unset($rows['gone']);
+            $it = new ArrayIterator($rows);
+            for ($i=0; $i<160; ++$i) $s = valuesOf($it);
+            echo $s, valuesOf($rows), valuesOf($it, true);
+            $v = 'z';
+            $view = (new ArrayObject($rows))->getIterator();
+            echo valuesOf($view), (int)$view->valid();
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"abcabcaczbc0");
+        assert!(DIRECT_VALUES.get() - before > 200);
+    }
+
+    #[test]
     fn framed_object_pairs_commit_once_before_key_aliases_and_leaf_misses() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         vm.capture_output();
-        let before = OBJECT_PAIRS.get();
+        let before = DIRECT_PAIRS.get();
         assert_eq!(
             vm.run_direct(
                 r#"
@@ -502,7 +577,7 @@ mod tests {
             0
         );
         assert_eq!(vm.take_output(), b"ka3a9bka3a9b9ka9C9");
-        assert!(OBJECT_PAIRS.get() - before > 200);
+        assert!(DIRECT_PAIRS.get() - before > 200);
     }
 
     #[test]
