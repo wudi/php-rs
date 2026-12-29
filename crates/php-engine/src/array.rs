@@ -1162,15 +1162,19 @@ impl ArrayBody {
         // PHP bucket allocation.
         let mut index = HashIndex::with_capacity(capacity);
         let mut flags = 0;
-        index.fill_unique(entries.into_iter().map(|(key, value)| {
-            flags |= Self::value_flags(&value);
-            let hash = key.array_hash();
-            buckets.push_with(|| Bucket {
-                key: ArraySlot::new(Key::Str(key)),
-                val: ArraySlot::new(value),
-            });
-            hash
-        }));
+        index.fill_unique(
+            &mut buckets,
+            entries.into_iter().map(|(key, value)| {
+                flags |= Self::value_flags(&value);
+                (
+                    key.array_hash(),
+                    Bucket {
+                        key: ArraySlot::new(Key::Str(key)),
+                        val: ArraySlot::new(value),
+                    },
+                )
+            }),
+        );
         let count = buckets.len();
         Self::initialized(ArrayData::Hash(buckets, index), count, shift, flags)
     }
@@ -1802,6 +1806,7 @@ impl ArrayBody {
         self.resize_full_hash(used)
     }
 
+    #[cold]
     #[inline(never)]
     fn resize_full_hash(&mut self, used: usize) -> bool {
         let live = self.n_live as usize;
@@ -1900,6 +1905,7 @@ impl ArrayBody {
         })
     }
 
+    #[inline]
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
         self.note_val(&val);
         self.maybe_compact();
@@ -1984,43 +1990,55 @@ impl ArrayBody {
         key < capacity as u64 || (key >> 1 < capacity as u64 && live > capacity / 2)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_packed_for_insert(&mut self, pos: usize) {
+        self.grow_bucket_capacity(pos.saturating_add(1));
+    }
+
     /// The caller has checked that the key is absent under this same borrow.
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
+        let ArrayData::Packed(slots) = &self.data else {
+            if let Key::Int(i) = k {
+                self.bump_next_free(i);
+            }
+            return self.hash_insert_new(k, value);
+        };
+
+        let allocated = slots.capacity();
         if let Key::Int(i) = k {
-            if let ArrayData::Packed(slots) = &self.data
-                && i >= 0
-            {
-                if i >= slots.len() as i64
-                    && Self::fits_packed(i as u64, self.bucket_capacity(), self.len())
-                {
+            let capacity = self.bucket_capacity();
+            let used = slots.len();
+            if i >= used as i64 {
+                if Self::fits_packed(i as u64, capacity, self.len()) {
                     self.note_val(&value);
-                    self.grow_bucket_capacity((i as usize).saturating_add(1));
+                    let pos = i as usize;
+                    if pos >= capacity || pos >= allocated {
+                        self.grow_packed_for_insert(pos);
+                    }
                     let ArrayData::Packed(slots) = &mut self.data else {
                         unreachable!();
                     };
-                    while (slots.len() as i64) < i {
+                    while slots.len() < pos {
                         slots.push(ArraySlot::hole());
                     }
                     slots.push(ArraySlot::new(value));
                     self.n_live += 1;
-                    // add_to_packed sets both counters to h + 1, even if
-                    // an empty COW copy inherited a larger append index.
-                    self.next_free = slots.len() as i64;
+                    // add_to_packed resets even an inherited append index.
+                    self.next_free = i + 1;
                     self.next_free_present = true;
-                    return i as usize;
+                    return pos;
                 }
-                // Conversion compacts holes, but a full packed allocation
-                // still doubles its logical capacity before conversion.
-                if i >= slots.len() as i64 && slots.len() == self.bucket_capacity() {
-                    self.set_bucket_capacity(slots.len() + 1);
+                // A full packed allocation doubles before conversion,
+                // even when conversion will compact holes.
+                if used == capacity {
+                    self.set_bucket_capacity(used + 1);
                 }
             }
             self.bump_next_free(i);
         }
-        if let ArrayData::Packed(slots) = &self.data
-            && slots.capacity() == 0
-        {
+        if allocated == 0 {
             // Start a mixed table directly. The first bucket push would
             // reserve four entries. Size the probe buffer for that batch,
             // independently of PHP's logical capacity and cursor history.
@@ -2743,6 +2761,110 @@ mod removal_tests {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn unique_string_builder_owns_only_completed_entries_on_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..17)
+            .map(|i| ZStr::from_slice(format!("property-{i}").as_bytes()))
+            .collect();
+        let value = ZRef::new(Zval::Long(42));
+        for stop in 0..keys.len() {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                ArrayBody::from_unique_str_keys(
+                    keys.len(),
+                    keys.iter().enumerate().filter_map(|(i, key)| {
+                        assert_ne!(i, stop);
+                        (i % 3 != 1).then(|| (key.clone(), Zval::Ref(value.clone())))
+                    }),
+                )
+            }));
+            assert!(result.is_err());
+            assert!(keys.iter().all(|key| key.rc_count() == 1));
+            assert_eq!(value.refcount(), 1);
+        }
+        let body = ArrayBody::from_unique_str_keys(
+            keys.len(),
+            keys.iter()
+                .map(|key| (key.clone(), Zval::Ref(value.clone()))),
+        );
+        assert!(body.has_flag(ArrayBody::MAY_HAVE_DIRECT_REFS));
+        assert_eq!(value.refcount(), keys.len() + 1);
+        for (pos, key) in keys.iter().enumerate() {
+            assert_eq!(body.find_zstr_pos(key), Some(pos));
+        }
+        drop(body);
+        assert_eq!(value.refcount(), 1);
+    }
+
+    #[test]
+    fn missing_insert_preserves_packed_gaps_and_hash_append_history() {
+        let _request = crate::RequestGuard::begin();
+        let mut body = ArrayBody::with_capacity(8);
+        for i in [0, 1, 3, 4, 5, 7, 9] {
+            assert_eq!(body.insert_missing(Key::Int(i), Zval::Long(i)), i as usize);
+            assert_eq!(body.next_index(), i + 1);
+            assert!(body.data.is_packed());
+        }
+        assert_eq!(
+            (body.len(), body.used(), body.bucket_capacity()),
+            (7, 10, 16)
+        );
+        assert_eq!(body.find_int_pos(2), None);
+        // An insertion into an interior gap appends after conversion.
+        assert_eq!(body.insert_missing(Key::Int(2), Zval::Null), 7);
+        assert!(!body.data.is_packed());
+        assert_eq!(body.find_int_pos(9), Some(6));
+        assert_eq!(body.next_index(), 10);
+        let name = ZStr::from_slice(b"field");
+        assert_eq!(
+            body.insert_missing(Key::Str(name.clone()), Zval::Str(name.clone())),
+            8
+        );
+        assert!(body.has_flag(ArrayBody::MAY_HAVE_OWNED_VAL));
+        for i in 10..42 {
+            assert_eq!(
+                body.insert_missing(Key::Int(i), Zval::Long(i)),
+                i as usize - 1
+            );
+        }
+        assert_eq!(body.find_zstr_pos(&name), Some(8));
+        assert_eq!(body.next_index(), 42);
+        assert_eq!(body.find_int_pos(41), Some(40));
+        drop(body);
+        assert_eq!(name.rc_count(), 1);
+    }
+
+    #[test]
+    fn missing_insert_reuses_probe_holes_and_compacts_only_full_tables() {
+        let _request = crate::RequestGuard::begin();
+        let mut body = ArrayBody::new();
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("collision-{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 15 == 15)
+            .take(9)
+            .collect();
+        for (pos, key) in keys[..6].iter().enumerate() {
+            assert_eq!(body.insert_missing(Key::Str(key.clone()), Zval::Null), pos);
+        }
+        body.remove(&Key::Str(keys[2].clone()));
+        for (pos, key) in [(6, &keys[6]), (7, &keys[7]), (7, &keys[8])] {
+            assert_eq!(body.insert_missing(Key::Str(key.clone()), Zval::Null), pos);
+        }
+        assert_eq!((body.len(), body.used(), body.bucket_capacity()), (8, 8, 8));
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                body.find_zstr_pos(key),
+                (i != 2).then_some(i - usize::from(i > 2))
+            );
+        }
+        assert_eq!(body.insert_missing(Key::Int(-5), Zval::Long(1)), 8);
+        assert_eq!(body.next_index(), -4);
+        body.insert_missing(Key::Int(i64::MAX), Zval::Long(2));
+        assert_eq!(body.next_index(), i64::MAX);
+    }
 
     #[test]
     fn small_literal_growth_keeps_logical_offsets_and_cow_probes() {

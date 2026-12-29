@@ -229,26 +229,40 @@ impl CountedString<'_> {
         header.rc.set(header.rc.get().wrapping_add(1));
     }
 
-    /// SAFETY: the caller must own and retire one handle without running
-    /// its drop glue again. The last release invalidates the header.
+    /// SAFETY: retire exactly one owned count. On the last count the
+    /// caller must free the allocation without running handle drop again.
     #[inline(always)]
-    pub(super) unsafe fn release(self) {
-        // Allow the slab return to fold into the last-owner branch. Keep
-        // buffer destruction and large allocation accounting out of line.
-        #[inline]
-        unsafe fn free_last(ptr: NonNull<PhpStringHeader>) {
-            // SAFETY: the last non-static owner still holds the allocation.
-            let bin = unsafe { ptr.as_ref().bin };
-            if (bin as usize) < NUM_BINS {
-                // SAFETY: the bin alone identifies the physical slot. Slab
-                // strings have no individual request charge or size prefix.
-                unsafe { super::heap::free_slab(ptr.cast(), bin) };
-            } else {
-                // SAFETY: permanent strings never enter release.
-                unsafe { free_non_slab(ptr, bin) };
-            }
+    unsafe fn release_shared(&self) -> bool {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.string_drops);
+        let rc = &self.0.header().rc;
+        let count = rc.get();
+        if count > 1 {
+            rc.set(count - 1);
+            true
+        } else {
+            debug_assert_eq!(count, 1);
+            false
+        }
+    }
+
+    /// SAFETY: the detached bucket owns one count and will not be dropped.
+    #[inline(always)]
+    pub(super) unsafe fn release_key(self) {
+        // Keep the slab and buffer finalizers out of the shared key loop.
+        #[inline(never)]
+        unsafe fn release_last_key(key: CountedString<'_>) {
+            unsafe { key.free_last() };
         }
 
+        if !unsafe { self.release_shared() } {
+            unsafe { release_last_key(self) };
+        }
+    }
+
+    /// SAFETY: this is the last counted handle. No weak observers exist.
+    #[inline(always)]
+    unsafe fn free_last(self) {
         // Keep the slab free-list update independent of the Box destructor
         // and large allocation accounting, including their unwind paths.
         #[inline(never)]
@@ -267,16 +281,15 @@ impl CountedString<'_> {
             }
         }
 
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.string_drops);
-        let header = self.0.header();
-        let remaining = header.rc.get() - 1;
-        if remaining == 0 {
-            // Strings have no weak observers. The free list immediately
-            // overwrites the count on the last slab release.
-            unsafe { free_last(self.0.ptr) };
+        let ptr = self.0.ptr;
+        let bin = self.0.header().bin;
+        if (bin as usize) < NUM_BINS {
+            // SAFETY: the bin identifies the physical slot. Slab strings
+            // have no individual request charge or size prefix.
+            unsafe { super::heap::free_slab(ptr.cast(), bin) };
         } else {
-            header.rc.set(remaining);
+            // SAFETY: permanent strings never enter release.
+            unsafe { free_non_slab(ptr, bin) };
         }
     }
 }
@@ -298,9 +311,11 @@ impl Clone for StringHandle {
 impl Drop for StringHandle {
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some(counted) = self.counted() {
-            // SAFETY: this is the sole release of the retiring handle.
-            unsafe { counted.release() };
+        // SAFETY: this is the sole release of the retiring handle.
+        if let Some(counted) = self.counted()
+            && !unsafe { counted.release_shared() }
+        {
+            unsafe { counted.free_last() };
         }
     }
 }
@@ -397,10 +412,29 @@ impl StringHandle {
         min_cap: usize,
         source: impl FnOnce() -> Option<&'a crate::mem::HeapAccounting>,
     ) -> Self {
-        let len = left
-            .len()
-            .checked_add(right.len())
-            .expect("string length overflow");
+        // Each slice is at most isize::MAX bytes, so their sum fits usize.
+        let len = left.len() + right.len();
+        let ptr = Self::alloc_inline(len, min_cap, source);
+        // SAFETY: the new payload covers both spans and cannot alias either.
+        unsafe {
+            let data = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            copy_span(left, data);
+            copy_span(right, data.add(left.len()));
+        }
+        Self {
+            flags: StringViewFlags::Plain,
+            ptr,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Initialize the header only. Fill the payload before exposing a handle.
+    #[inline(always)]
+    fn alloc_inline<'a>(
+        len: usize,
+        min_cap: usize,
+        source: impl FnOnce() -> Option<&'a crate::mem::HeapAccounting>,
+    ) -> NonNull<PhpStringHeader> {
         let need_cap = min_cap.max(len);
         // Bound the lookup in the allocator's eight-byte units before
         // adding the header, even for a near-usize::MAX capacity.
@@ -432,15 +466,8 @@ impl StringHandle {
                     checked_utf8: Cell::new(false),
                 },
             );
-            let data = header_ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            copy_span(left, data);
-            copy_span(right, data.add(left.len()));
         }
-        Self {
-            flags: StringViewFlags::Plain,
-            ptr: header_ptr,
-            _not_send: PhantomData,
-        }
+        header_ptr
     }
 
     #[inline]
@@ -507,10 +534,21 @@ impl StringHandle {
         if a.is_empty() | b.is_empty() {
             return if a.is_empty() { right } else { left }.clone();
         }
-        let flags = left.concat_flags(right);
-        let mut result = Self::alloc_with_spans(a, b, 0, || left.concat_source(Some(right)));
-        result.flags = flags;
-        result
+        // Both lengths are bounded by isize::MAX. Keep the handle path
+        // to two copies without dispatching each span by size.
+        let ptr = Self::alloc_inline(a.len() + b.len(), 0, || left.concat_source(Some(right)));
+        // SAFETY: both sources stay live, even for self-concat. The fresh
+        // allocation covers their sum and is disjoint from both inputs.
+        unsafe {
+            let data = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
+            ptr::copy_nonoverlapping(b.as_ptr(), data.add(a.len()), b.len());
+        }
+        Self {
+            flags: left.concat_flags(right),
+            ptr,
+            _not_send: PhantomData,
+        }
     }
 
     /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
@@ -1004,6 +1042,41 @@ mod tests {
                 assert_eq!(joined.metadata(), a);
             }
         }
+    }
+
+    #[test]
+    fn concat_handles_copies_binary_spans_across_slab_boundaries() {
+        let max = MAX_SMALL_SIZE - HEADER_SIZE;
+        for total in [2, 7, 8, 9, 16, 17, 32, 33, 64, 65, max - 1, max, max + 1] {
+            for split in [1, total / 2, total - 1] {
+                let bytes: Vec<_> = (0..total).map(|i| i.wrapping_mul(193) as u8).collect();
+                let left = StringHandle::from_slice(&bytes[..split]);
+                let right = StringHandle::new(bytes[split..].to_vec());
+                left.set_cached_hash(11);
+                right.set_cached_hash(22);
+                let joined = StringHandle::concat_handles(&left, &right);
+                assert_eq!(joined.as_bytes(), bytes);
+                assert_eq!(joined.byte_len(), total);
+                assert_eq!(joined.header().bin == LARGE_BIN, total > max);
+                assert_eq!(joined.cached_hash(), 0);
+                assert!(!joined.checked_utf8());
+                assert_eq!((left.cached_hash(), right.cached_hash()), (11, 22));
+                assert_eq!(
+                    (left.rc_count(), right.rc_count(), joined.rc_count()),
+                    (1, 1, 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concat_handles_two_empty_views_keep_the_right_owner() {
+        let left = StringHandle::static_empty(true);
+        let right = StringHandle::with_capacity(32);
+        let joined = StringHandle::concat_handles(&left, &right);
+        assert!(StringHandle::ptr_eq(&joined, &right));
+        assert_eq!(joined.metadata(), right.metadata());
+        assert_eq!(right.rc_count(), 2);
     }
 
     #[test]

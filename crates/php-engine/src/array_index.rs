@@ -212,6 +212,7 @@ impl HashIndex {
 
     // Compaction invalidates the saved probe, and a full index needs
     // a fresh one after rehashing. Keep both off the vacant-slot path.
+    #[cold]
     #[inline(never)]
     fn insert_after_resize(&mut self, hash: u64, value: u32) {
         self.insert_unique(hash, value);
@@ -224,14 +225,8 @@ impl HashIndex {
 
     #[inline]
     pub(super) fn insert_unique(&mut self, hash: u64, value: u32) {
-        let cap = self.slots.len();
         if self.needs_rehash() {
-            let new_cap = if (self.live as usize + 1) * 2 <= cap {
-                cap
-            } else {
-                cap * 2
-            };
-            self.rehash(new_cap);
+            self.rehash_for_insert();
         }
         let slice = self.slots.as_mut_slice();
         let mask = slice.len() - 1;
@@ -253,16 +248,24 @@ impl HashIndex {
     /// A preallocated table has no tombstones. Publish the two occupancy
     /// counts together after the last bucket, including for filtered input.
     #[inline]
-    pub(super) fn fill_unique(&mut self, hashes: impl Iterator<Item = u64>) {
-        assert_eq!(self.used, 0);
+    pub(super) fn fill_unique(
+        &mut self,
+        buckets: &mut crate::owned_vec::OwnedVec<super::Bucket>,
+        entries: impl Iterator<Item = (u64, super::Bucket)>,
+    ) {
+        debug_assert_eq!(self.used, 0);
+        debug_assert!(buckets.is_empty());
         let slots = self.slots.as_mut_slice();
-        let limit = slots.len() / 4 * 3;
-        let count = hashes.fold(0, |count, hash| {
-            assert!(count < limit, "too many entries for preallocated index");
-            Self::place_entry(slots, pack(hash, count as u32));
-            count + 1
+        // One bound covers both the physical bucket reservation and the
+        // probe load limit. A filtered iterator can produce fewer entries.
+        let limit = buckets.capacity().min(slots.len() / 4 * 3);
+        entries.for_each(|(hash, bucket)| {
+            let pos = buckets.len();
+            assert!(pos < limit, "too many entries for preallocated table");
+            buckets.push(bucket);
+            Self::place_entry(slots, pack(hash, pos as u32));
         });
-        self.live = count as u32;
+        self.live = buckets.len() as u32;
         self.used = self.live;
     }
 
@@ -378,7 +381,13 @@ impl HashIndex {
 
     #[cold]
     #[inline(never)]
-    fn rehash(&mut self, new_cap: usize) {
+    fn rehash_for_insert(&mut self) {
+        let cap = self.slots.len();
+        let new_cap = if (self.live as usize + 1) * 2 <= cap {
+            cap
+        } else {
+            cap * 2
+        };
         let cap_u32 = u32::try_from(new_cap).expect("array hash index capacity overflow");
         let mut new_slots = KernelU64Buf::filled_from(cap_u32, EMPTY_ENTRY, Some(&self.slots));
         let dst = new_slots.as_mut_slice();

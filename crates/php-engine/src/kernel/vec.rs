@@ -724,34 +724,34 @@ impl KernelVec<crate::array::Bucket> {
     /// Only inline string keys own storage in an unpromoted scalar table.
     #[inline]
     pub(crate) fn clear_keys_only_no_val_drop(&mut self) {
+        struct RemainingBuckets<'a>(slice::IterMut<'a, crate::array::Bucket>);
+
+        impl Drop for RemainingBuckets<'_> {
+            fn drop(&mut self) {
+                let suffix = std::mem::take(&mut self.0).into_slice();
+                // SAFETY: only the unvisited suffix still owns its buckets.
+                unsafe { ptr::drop_in_place(suffix) };
+            }
+        }
+
         let len = std::mem::take(&mut self.len);
-        // SAFETY: the detached prefix is initialized and the allocation
-        // stays live until all of its key owners have been released.
-        let buckets = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), len) };
-        debug_assert!(
-            buckets
-                .iter()
-                .all(|b| b.val.is_hole() || inert_slot(&b.val))
-        );
-        let release_key = |bucket: &crate::array::Bucket| {
+        // SAFETY: the vector retains the allocation but no longer owns
+        // any elements. Advance past each key before its final release.
+        let buckets = unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), len) };
+        let mut remaining = RemainingBuckets(buckets.iter_mut());
+        while let Some(bucket) = remaining.0.as_slice().first() {
+            // Validate before advancing so an invariant failure also
+            // releases the offending bucket.
+            debug_assert!(bucket.val.is_hole() || inert_slot(&bucket.val));
+            debug_assert!(bucket.key.is_inline_key());
+            let bucket = remaining.0.next().unwrap();
             if let Some(key) = bucket.key.counted_string_key() {
-                // SAFETY: the detached bucket owns this count and will
-                // never run drop glue. Other keys retain their own counts.
-                unsafe { key.release() };
+                // SAFETY: this count belongs to the retired bucket alone.
+                // Repeated keys must observe the preceding decrements.
+                unsafe { key.release_key() };
             }
-        };
-        // Advance one slice cursor. Short tables enter the tail directly,
-        // and full groups need no separate end pointer for the remainder.
-        let mut rest = buckets;
-        while let Some((group, tail)) = rest.split_first_chunk::<4>() {
-            for bucket in group {
-                release_key(bucket);
-            }
-            rest = tail;
         }
-        for bucket in rest {
-            release_key(bucket);
-        }
+        std::mem::forget(remaining);
     }
 
     /// Scalar values need no retain. Copy their representation in bulk and
@@ -982,30 +982,9 @@ fn drop_prefix_owner<T>(owner: T, tail: &mut [Zval]) {
     std::mem::forget(remaining);
 }
 
-/// Return the range requiring guarded cleanup. Neither the cleared prefix
-/// nor the untouched suffix can own a value when this returns.
 #[inline(always)]
-fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
-    // The short, bounded walk avoids slicing per slot and returns before
-    // the backwards scan for entirely inert frames.
-    let slots = if slots.len() <= 4 {
-        let mut cleared = 0;
-        for slot in slots.iter_mut() {
-            if !inert_slot(slot) {
-                break;
-            }
-            // SAFETY: scalars and permanent strings own no count.
-            unsafe { ptr::write(slot, Zval::Undef) };
-            cleared += 1;
-        }
-        if cleared == slots.len() {
-            return &mut [];
-        }
-        &mut slots[cleared..]
-    } else {
-        slots
-    };
-    let mut live = match slots {
+fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
+    match slots {
         [prefix @ .., Zval::Undef] => {
             let mut tail = skip_undef_groups(prefix);
             while let [rest @ .., Zval::Undef] = tail {
@@ -1014,7 +993,17 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
             tail
         }
         _ => slots,
-    };
+    }
+}
+
+/// Return the range requiring guarded cleanup. Neither the cleared prefix
+/// nor the untouched suffix can own a value when this returns.
+#[inline(always)]
+fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
+    // Short frames need only the forward pass unless we reach a guarded
+    // owner. Long frames can skip whole groups of unused temporaries.
+    let short = slots.len() <= 4;
+    let mut live = if short { slots } else { trim_undef_tail(slots) };
     while let Some(slot) = live.first_mut() {
         // Permanent string tags adjoin the scalar range. Neither needs
         // a payload load, even when interleaved with counted strings.
@@ -1060,21 +1049,21 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         unsafe { ptr::write(slot, Zval::Undef) };
         live = &mut live[1..];
     }
-    live
+    if short && !live.is_empty() {
+        trim_undef_tail(live)
+    } else {
+        live
+    }
 }
 
-/// Start at the first owner and guard the entire remaining suffix. Aliases
-/// may become final owners as earlier slots are destroyed. Share the
-/// guarded loop with frame release, keeping its reservation until the
-/// last owner has been cleared even if a destructor unwinds.
+/// The first slot requires general destruction. Guard its suffix only
+/// across that release, then recheck aliases with the same inline count
+/// tests used at frame entry. The reservation outlives every suffix guard.
 #[inline(never)]
-fn reset_stack_owners(slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
-    if let [last] = slots {
-        // No live suffix remains to guard. Keep the reservation through
-        // normal drop glue, including a possible object root notification.
-        drop(std::mem::take(last));
-    } else {
-        reset_slot_owners::<true>(slots, |_, _| {});
+fn reset_stack_owners(mut slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
+    while let Some((first, tail)) = slots.split_first_mut() {
+        drop_prefix_owner(std::mem::take(first), tail);
+        slots = reset_stack_prefix(tail);
     }
 }
 
@@ -1566,6 +1555,77 @@ impl Drop for KernelU64Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_scalar_keys_releases_unique_storage_and_each_shared_count() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let shared = ZStr::from_slice(b"shared");
+        let permanent = ZStr::one_byte(0xff);
+        let permanent_count = permanent.rc_count();
+        let mut buckets = KernelVec::with_capacity(8);
+        let base = crate::mem::usage_now();
+        let last_two = ZStr::from_slice(b"two owners");
+        for key in [
+            Key::Str(shared.clone()),
+            Key::Str(last_two.clone()),
+            Key::Str(ZStr::new(vec![1; 300])),
+            Key::Int(-1),
+            Key::Str(permanent.clone()),
+            Key::Str(last_two),
+            Key::Str(ZStr::from_slice(&vec![
+                0;
+                crate::kernel::heap::MAX_SMALL_SIZE
+            ])),
+            Key::Str(ZStr::interned(shared.rc())),
+        ] {
+            buckets.push(Bucket {
+                key: ArraySlot::new(key),
+                val: ArraySlot::new(Zval::Str(ZStr::interned_empty())),
+            });
+        }
+        assert_eq!(shared.rc_count(), 3);
+        buckets.clear_keys_only_no_val_drop();
+        assert!(buckets.is_empty());
+        assert_eq!(shared.rc_count(), 1);
+        assert_eq!(permanent.rc_count(), permanent_count);
+        assert_eq!(crate::mem::usage_now(), base);
+        buckets.push(Bucket::hole());
+        buckets.clear_keys_only_no_val_drop();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn key_clear_unwind_retires_the_unvisited_suffix_once() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::zval::ZStr;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let shared = ZStr::from_slice(b"held");
+        for stop in 0..9 {
+            let mut buckets = KernelVec::with_capacity(9);
+            for _ in 0..9 {
+                buckets.push(Bucket {
+                    key: ArraySlot::new(Key::Str(shared.clone())),
+                    val: ArraySlot::new(Zval::Null),
+                });
+            }
+            // Fail the inline invariant after the preceding releases. The
+            // promoted version must remain accessible through its reader.
+            let read = buckets[stop].key.read();
+            let result = catch_unwind(AssertUnwindSafe(|| buckets.clear_keys_only_no_val_drop()));
+            assert!(result.is_err());
+            assert!(buckets.is_empty());
+            assert_eq!(shared.rc_count(), 2);
+            drop(read);
+            assert_eq!(shared.rc_count(), 1);
+        }
+    }
 
     #[test]
     fn scalar_bucket_groups_retain_each_count_even_for_shared_key_buffers() {
@@ -2235,6 +2295,64 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         assert_eq!(text.rc_count(), 3);
         reset_stack_values(owners);
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn tiny_frames_retire_buffered_objects_with_shared_strings_and_arrays() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::class::{class_by_id, reserve_class_id};
+        use crate::object::{Extra, ZObj};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        let array = ArrayHandle::new(ZArray::new());
+        let object = ZObj::new_empty(class_by_id(reserve_class_id(&"test".into())), Extra::None);
+        drop(object.clone());
+        let root = object.gc_idx.get();
+        assert_ne!(root, 0);
+        for shift in 0..4 {
+            let mut slots = KernelVec::frame_slots_on_stack(4);
+            let base = slots.as_ptr();
+            slots[shift] = Zval::Obj(object.clone());
+            slots[(shift + 1) % 4] = Zval::Str(text.clone());
+            slots[(shift + 2) % 4] = Zval::Arr(array.clone());
+            slots[(shift + 3) % 4] = Zval::Long(1);
+            assert!(object.is_buffered_and_shared());
+            drop(slots);
+            assert_eq!(object.gc_idx.get(), root);
+            assert_eq!(object.refcount(), 1);
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(ArrayHandle::strong_count(&array), 1);
+            let reused = KernelVec::frame_slots_on_stack(4);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
+    }
+
+    #[test]
+    fn guarded_stack_cleanup_rechecks_aliases_after_complex_owners() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::{ZRef, ZStr};
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"held");
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let weak = ArrayHandle::downgrade(&array);
+        let mut slots = [
+            Zval::Ref(ZRef::new(Zval::Arr(array.clone()))),
+            Zval::Long(4),
+            Zval::Str(text.clone()),
+            Zval::Arr(array.clone()),
+            Zval::Str(ZStr::one_byte(b'x')),
+            Zval::Ref(ZRef::new(Zval::Str(text.clone()))),
+            Zval::Arr(array),
+            Zval::Undef,
+        ];
+        reset_stack_values(&mut slots);
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(text.rc_count(), 1);
