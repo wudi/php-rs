@@ -2363,7 +2363,7 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
     );
     let caller = vm.find_function(b"strlen").unwrap();
     let fi = vm.frames.len();
-    vm.frames.reserve(2);
+    vm.frames.reserve_exact(2);
     vm.frames.push(crate::vm::Frame::new(caller, None));
     for (argc, name) in ["zero", "one", "two", "three"].into_iter().enumerate() {
         let func = vm.find_function(name.as_bytes()).unwrap();
