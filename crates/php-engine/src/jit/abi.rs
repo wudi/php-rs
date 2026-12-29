@@ -1620,13 +1620,14 @@ fn cached_pending_call(
         }
         Opcode::InitStaticMethodCall => {
             let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
-            let ce = crate::class::class_by_id(id);
-            (
-                ce.methods.get_index(index)?.1.clone(),
-                Some(ce),
-                None,
-                false,
-            )
+            let ce = frame
+                .scope
+                .as_ref()
+                .filter(|scope| scope.id == id)
+                .cloned()
+                .unwrap_or_else(|| crate::class::class_by_id(id));
+            let func = ce.methods.get_index(index)?.1.clone();
+            (func, Some(ce), None, false)
         }
         Opcode::InitMethodCall => {
             let receiver = match op.op1 {
@@ -2064,10 +2065,6 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
     {
         return PendingDispatch::User;
     }
-    let scope = call.func.scope.map(
-        #[inline(always)]
-        |sid| vm.resolve_scope_ce(fi, sid, call.called_scope.as_ref()),
-    );
     let unused = op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
     let can_omit = native
         && if call.is_ctor {
@@ -2090,7 +2087,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         };
         Some(entry)
     };
-    enter_reserved_method(vm, fi, op, scope, entry, unused)
+    enter_reserved_method(vm, fi, op, entry, unused)
 }
 
 /// Only a reserved user frame needs space for the detached Call and
@@ -2100,13 +2097,18 @@ fn enter_reserved_method(
     vm: &mut Vm<'_>,
     fi: usize,
     op: &Op,
-    scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
     entry: Option<super::method_jit::MethodEntryFn>,
     unused: bool,
 ) -> PendingDispatch {
     use crate::vm::fflags;
     let mut call = vm.frames[fi].calls.pop().unwrap();
     let oa = call.func.op_array().unwrap();
+    // The detached call owns the called class through native execution.
+    // Retain a second handle only if we actually install a lexical scope.
+    let scope = call.func.scope.map(|sid| match &call.called_scope {
+        Some(ce) if ce.id == sid => std::borrow::Cow::Borrowed(ce),
+        called => std::borrow::Cow::Owned(vm.resolve_scope_ce(fi, sid, called.as_ref())),
+    });
     let entry = if let Some(entry) = entry {
         entry
     } else {
@@ -2132,7 +2134,7 @@ fn enter_reserved_method(
                 vm,
                 &call.func,
                 oa,
-                scope.as_ref(),
+                scope.as_deref(),
                 &mut call.this,
                 call.implicit_this,
                 call.is_ctor,
@@ -2172,6 +2174,7 @@ fn enter_reserved_method(
         };
         entry
     };
+    let scope = scope.map(std::borrow::Cow::into_owned);
     let count = call.args.len() as u32;
     let start = call.func.prepared_entry(count, &call.args);
     call.args.resize_undef(oa.num_slots as usize);
@@ -2559,17 +2562,15 @@ pub(super) extern "C" fn jit_send_closure(
         return finish_closure_declaration(vm, fi, site, closure);
     }
     let send = ip + 1 + site.captures.len();
-    let state: &mut crate::vm::VmState = vm;
-    let frame = &mut state.frames[fi];
+    let frame = &mut vm.frames[fi];
     let pending = frame.calls.last_mut().unwrap();
-    // Keep the caller and its pending call borrowed across both plain
-    // sends. Only growth needs a separate event boundary and a fresh borrow.
+    // The reserved case can send both owners through the same borrow.
+    // Growth needs an event boundary and a fresh lookup of the call.
     let (pending, slots) = if pending.args.len() < pending.args.capacity() {
         pending.args.push(Zval::Obj(closure));
         (pending, &frame.slots)
     } else {
-        pending.push_positional(&mut state.slot_pool, Zval::Obj(closure));
-        if vm.jit_has_pending_events() {
+        if grow_closure_send(vm, fi, closure) {
             return finish_committed_op(vm, fi, send);
         }
         let frame = &mut vm.frames[fi];
@@ -2613,6 +2614,14 @@ pub(super) extern "C" fn jit_send_closure(
         next_ip: send + 1,
         status: 0,
     }
+}
+
+#[cold]
+fn grow_closure_send(vm: &mut Vm<'_>, fi: usize, closure: ZObj) -> bool {
+    let state: &mut crate::vm::VmState = vm;
+    let pending = state.frames[fi].calls.last_mut().unwrap();
+    pending.push_positional(&mut state.slot_pool, Zval::Obj(closure));
+    vm.jit_has_pending_events()
 }
 
 /// Before SEND the interpreter expects an empty, unreserved Call. Give
@@ -3515,15 +3524,9 @@ unsafe fn call_fixed(
     // the resume point while the caller is still borrowed.
     caller.ip = site.resume;
     let oa = &site.oa;
-    let jit = oa.jit();
-    // Only cold callees need hotness samples. A paused compiled entry
-    // is republished by observe_framed_return after enough successful runs.
-    if jit.frameless_entry.get() == 0
-        && matches!(*jit.frameless_state.borrow(), super::FramelessState::Cold)
-    {
-        let _ =
-            jit.get_or_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
-    }
+    // Published and paused entries both skip the compilation state borrow.
+    oa.jit()
+        .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
     let argc = args.len();
@@ -3636,18 +3639,11 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
         Some((*borrowed).clone())
     };
-    let scope = match func.scope {
-        Some(sid) => {
-            if let Some(ref o) = this
-                && o.ce.id == sid
-            {
-                Some(o.ce.clone())
-            } else {
-                Some(crate::class::class_by_id(sid))
-            }
-        }
-        None => None,
-    };
+    // Inherited methods can usually resolve their declaring class from
+    // the receiver's parent chain without consulting the class arena.
+    let scope = func
+        .scope
+        .map(|sid| vm.resolve_scope_ce(fi, sid, this.as_ref().map(ZObj::ce)));
     // Allow hot callees invoked through `jit_call_user_framed_direct` to
     // graduate to the frameless ABI so subsequent calls bypass this helper.
     oa.jit()
@@ -3702,7 +3698,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     }
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
-    let scope_id = scope.as_ref().map(|s| s.id);
+    let scope_id = func.scope;
     vm.frames.push_with(
         #[inline(always)]
         move || {
@@ -3758,12 +3754,12 @@ impl DirectFrame<'_> {
             slots,
             self.scope,
         );
-        frame.called_scope = self
-            .this
-            .as_ref()
-            .map(ZObj::ce)
-            .or(frame.scope.as_ref())
-            .cloned();
+        // Both fields own their class through reentry. Only calls without
+        // a receiver can derive the called class from the lexical scope.
+        frame.called_scope = match &self.this {
+            Some(receiver) => Some(receiver.ce().clone()),
+            None => frame.scope.clone(),
+        };
         frame.ip = self.entry;
         frame.num_args = self.argc;
         frame.this = self.this;
@@ -3795,7 +3791,9 @@ unsafe fn run_direct_frame(
         // Both empty sentinels can be replaced without a drop. Keep a
         // single native entry sequence and carry only the original tag.
         let restore_null = matches!(vm.nested_ret, Zval::Null);
-        std::mem::forget(std::mem::take(&mut vm.nested_ret));
+        if restore_null {
+            std::mem::forget(std::mem::take(&mut vm.nested_ret));
+        }
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         let outcome = jit.run_compiled_method(
             vm,
@@ -3854,10 +3852,10 @@ fn direct_frame_result(
             }
             // Only reentrant execution can leave an interpreter result
             // here. Restore the caller first, then retire any live owner.
-            if vm.nested_ret.is_undef() && saved_nested.is_undef() {
-                std::mem::forget(saved_nested);
+            if vm.nested_ret.is_undef() {
+                std::mem::forget(std::mem::replace(&mut vm.nested_ret, saved_nested));
             } else {
-                drop(std::mem::replace(&mut vm.nested_ret, saved_nested));
+                restore_nested_result(vm, saved_nested);
             }
             return value;
         }
@@ -3869,6 +3867,11 @@ fn direct_frame_result(
     }
     // A return through the VM delivers its value in nested_ret instead.
     std::mem::replace(&mut vm.nested_ret, saved_nested)
+}
+
+#[cold]
+fn restore_nested_result(vm: &mut Vm<'_>, saved: Zval) {
+    drop(std::mem::replace(&mut vm.nested_ret, saved));
 }
 
 #[inline(never)]
@@ -3886,13 +3889,15 @@ fn resume_direct_frame(vm: &mut Vm<'_>, child_fi: usize, ip: Option<usize>) {
 /// initialized on paths that only read it after METHOD_EXIT_RETURN.
 #[inline(always)]
 unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval) -> usize {
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-        || vm.frames.len() != fi + 1
-    {
+    // These are all local fields. Combine the stop flags before branching
+    // so every successful return has a single publication point.
+    let stopped = vm.exception.is_some()
+        | vm.exiting
+        | vm.bailout
+        | vm.abandoning
+        | vm.delayed_oom.is_some()
+        | (vm.frames.len() != fi + 1);
+    if stopped {
         return discard_direct_result(value);
     }
     unsafe { out.write(value) };
@@ -5818,7 +5823,17 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 return 1;
             };
             *pos = next;
-            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            // A fresh foreach destination has no owner to retire. Keep
+            // the CV dereference and the value-before-key assignment.
+            if INITIAL && value_dst.is_undef() {
+                let value = if dst_is_tmp { value } else { value.unref() };
+                std::mem::forget(std::mem::replace(value_dst, value));
+                if let Some(dst) = key_dst {
+                    overwrite_scalar_slot(dst, key);
+                }
+            } else {
+                commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            }
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -5826,8 +5841,8 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
             first,
             ..
         } => {
-            if INITIAL && !*first {
-                return 2;
+            if INITIAL {
+                return fetch_initial_spl(obj, first, value_dst, key_dst, dst_is_tmp);
             }
             // Consume both option layers together. A successful step moves
             // both owners into the frame without leaving an empty pair to drop.
@@ -5835,16 +5850,11 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
                 Some(Some((key, value))) => {
                     commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
                 }
-                Some(None) => {
-                    if INITIAL {
-                        *first = true;
-                    }
-                    return 1;
-                }
+                Some(None) => return 1,
                 None => {
                     // Reentrant iteration resolves the destinations again
                     // after callbacks and cannot fuse a key assignment.
-                    if INITIAL || BIND_KEY || dst_is_tmp {
+                    if BIND_KEY || dst_is_tmp {
                         return 2;
                     }
                     let obj = obj.clone();
@@ -5856,6 +5866,32 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
         _ => return 2,
     }
     0
+}
+
+/// The fused first fetch cannot enter PHP. On exhaustion leave the SPL
+/// cursor at its first step for the ordinary FETCH to observe.
+#[inline(never)]
+fn fetch_initial_spl(
+    obj: &ZObj,
+    first: &mut bool,
+    value_dst: &mut Zval,
+    key_dst: Option<&mut Zval>,
+    dst_is_tmp: bool,
+) -> usize {
+    if !*first {
+        return 2;
+    }
+    match crate::builtins::spl_array::try_fetch_array(obj, first, key_dst.is_some()) {
+        Some(Some((key, value))) => {
+            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            0
+        }
+        Some(None) => {
+            *first = true;
+            1
+        }
+        None => 2,
+    }
 }
 
 /// Consume each cursor's success payload in its own arm. Moving the two
@@ -5908,7 +5944,7 @@ pub(super) fn release_guarded_slot(old: Zval) {
     }
 }
 
-#[inline(never)]
+#[cold]
 fn fetch_spl_slow(
     vm: &mut Vm<'_>,
     fi: usize,
@@ -6163,10 +6199,8 @@ fn initialized_props(
     plan: &InitPropsPlan,
     args: &[&Zval],
 ) -> Option<crate::object::ObjectProps> {
-    use crate::class::DefaultKind;
     use crate::kernel::vec::clone_default_slot;
     use crate::object::ObjectProps;
-    use crate::owned_vec::OwnedVec;
 
     let count = class.slots.len();
     debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
@@ -6197,21 +6231,53 @@ fn initialized_props(
         });
     }
 
-    // A full declaration-order write is already the final property table.
-    // Validate before allocating, then copy directly into the exact extent.
-    if args.len() == count && plan.slots[..count] == [0, 1, 2, 3, 4, 5, 6, 7][..count] {
-        if !args
-            .iter()
-            .zip(plan.kinds)
-            .all(|(arg, kind)| initializer_accepts(arg, kind))
-        {
-            return None;
+    // Preserve constant extents through validation and allocation for
+    // short tables. Only the live prefix of the plan describes writes.
+    if args.len() == count {
+        match count {
+            3 if plan.slots[..3] == [0, 1, 2] => return ordered_props(plan, &args[..3]),
+            4 if plan.slots[..4] == [0, 1, 2, 3] => return ordered_props(plan, &args[..4]),
+            5..=8 if plan.slots[..count] == [0, 1, 2, 3, 4, 5, 6, 7][..count] => {
+                return ordered_props(plan, args);
+            }
+            _ => {}
         }
-        return Some(ObjectProps::Heap(OwnedVec::from_exact_iter(
-            args.iter().copied().map(clone_default_slot),
-        )));
     }
+    mapped_props(class, plan, args)
+}
 
+/// Validate every assignment before allocating. The default copy helper
+/// handles scalars and strings inline without marking reference sources.
+#[inline(always)]
+fn ordered_props(plan: &InitPropsPlan, args: &[&Zval]) -> Option<crate::object::ObjectProps> {
+    if !args
+        .iter()
+        .enumerate()
+        .all(|(i, arg)| initializer_accepts(arg, plan.kinds[i]))
+    {
+        return None;
+    }
+    Some(crate::object::ObjectProps::Heap(
+        crate::owned_vec::OwnedVec::from_exact_iter(
+            args.iter()
+                .copied()
+                .map(crate::kernel::vec::clone_default_slot),
+        ),
+    ))
+}
+
+#[inline(never)]
+fn mapped_props(
+    class: &crate::class::ClassEntry,
+    plan: &InitPropsPlan,
+    args: &[&Zval],
+) -> Option<crate::object::ObjectProps> {
+    use crate::class::DefaultKind;
+    use crate::kernel::vec::clone_default_slot;
+    use crate::object::ObjectProps;
+    use crate::owned_vec::OwnedVec;
+
+    let count = class.slots.len();
     // Check even overwritten arguments, but retain only the last writer.
     // A byte per slot covers the entire plan without packing indices.
     const DEFAULT: u8 = u8::MAX;

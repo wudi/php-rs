@@ -275,37 +275,25 @@ impl Vm<'_> {
             return None;
         }
         debug_assert!(body.statics.iter().all(|slot| slot.bound));
-        let defined = |v: &Zval| !matches!(v, Zval::Undef | Zval::Indirect(_) | Zval::Ref(_));
         let single = match *captures {
             [] => None,
             [(src, 0)] => {
                 let value = &slots[src];
-                if !defined(value) {
+                if matches!(value, Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)) {
                     return None;
                 }
                 Some(value.clone())
             }
-            _ => {
-                for (i, &(src, dst)) in captures.iter().enumerate() {
-                    if dst != i || !defined(&slots[src]) {
-                        return None;
-                    }
-                }
-                None
-            }
+            _ => return self.create_multi_capture_for_send(fi, f, captures),
         };
-        Some(self.declared_closure(fi, f, |vm, func| {
-            if let Some(value) = single {
-                let mut values = ValueBuffer::with_capacity(1);
-                values.push(value);
-                return Statics::new(values);
+        Some(self.declared_closure(fi, f, |_, func| match single {
+            Some(value) => {
+                let values = crate::args::ArgumentValues::from_exact_iter(std::iter::once(value));
+                Statics::new(ValueBuffer::from_values(values))
             }
-            if captures.is_empty() {
-                // Only the unwritable empty table is shared. Each declaration
-                // still creates an independent closure object.
-                return func.statics.clone();
-            }
-            Self::capture_values(&vm.frames[fi].slots, captures)
+            // Only the unwritable empty table is shared. Each declaration
+            // still creates an independent closure object.
+            None => func.statics.clone(),
         }))
     }
 
@@ -314,11 +302,25 @@ impl Vm<'_> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline(never)]
-    fn capture_values(slots: &[Zval], captures: &[(usize, usize)]) -> Statics {
-        let values = crate::args::ArgumentValues::from_exact_iter(
-            captures.iter().map(|&(src, _)| slots[src].clone()),
-        );
-        Statics::new(ValueBuffer::from_values(values))
+    fn create_multi_capture_for_send(
+        &mut self,
+        fi: usize,
+        f: &FuncRef,
+        captures: &[(usize, usize)],
+    ) -> Option<ZObj> {
+        let slots = &self.frames[fi].slots;
+        for (i, &(src, dst)) in captures.iter().enumerate() {
+            if dst != i || matches!(slots[src], Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)) {
+                return None;
+            }
+        }
+        Some(self.declared_closure(fi, f, |vm, _| {
+            let slots = &vm.frames[fi].slots;
+            let values = crate::args::ArgumentValues::from_exact_iter(
+                captures.iter().map(|&(src, _)| slots[src].clone()),
+            );
+            Statics::new(ValueBuffer::from_values(values))
+        }))
     }
 
     #[inline(always)]
@@ -337,8 +339,9 @@ impl Vm<'_> {
         let scope = fr.scope.clone();
         let called_scope = fr
             .called_scope
-            .clone()
-            .or_else(|| this.as_ref().map(|t| t.ce().clone()));
+            .as_ref()
+            .or_else(|| this.as_ref().map(ZObj::ce))
+            .cloned();
         let func = self.scoped_closure_func(f, scope.as_ref().map(|s| s.id));
         let statics = init(self, &func);
         self.allocate_closure(ClosureData {
