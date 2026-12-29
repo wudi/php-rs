@@ -353,6 +353,14 @@ pub(super) fn return_interrupted(vm: &Vm<'_>) -> bool {
     vm.exception.is_some() | vm.exiting | vm.bailout | vm.abandoning | vm.delayed_oom.is_some()
 }
 
+/// A fused step crosses an opcode boundary without polling the VM.
+/// The asynchronous delivery check includes the pending signal bit.
+#[inline(always)]
+pub(super) fn can_fuse_opcodes(vm: &Vm<'_>) -> bool {
+    !(return_interrupted(vm) | (vm.safepoint.get() != 0) | vm.timer.armed())
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+}
+
 /// Cleanup remaining non-scalar `Zval`s in `slots[0..count]` back to `Zval::Undef`
 /// on frameless return and drain any queued PHP destructors.
 /// Returns `0` on clean exit, `1` if a destructor raised an exception/bailout.

@@ -343,18 +343,29 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     // Borrow the bucket only for the copy. Creating a retained read
     // version would promote the slot even though no borrow escapes.
     let found = match c {
-        Zval::Arr(arr) => match unsafe { &*key } {
-            Zval::Bool(b) => arr.query_int(i64::from(*b), Zval::deref),
-            // Null offsets need the VM's deprecation and error handler.
-            key => match arr.read_dimension(key) {
-                Some(found) => found,
-                None => return 0,
-            },
-        },
+        Zval::Arr(arr) => {
+            // Boolean offsets are accepted here. Null still needs the VM's
+            // deprecation and error handler.
+            let index;
+            let key = match unsafe { &*key } {
+                Zval::Bool(b) => {
+                    index = Zval::Long(i64::from(*b));
+                    &index
+                }
+                key => key,
+            };
+            let Some(found) = arr.read_dimension(key) else {
+                return 0;
+            };
+            found
+        }
         Zval::Null | Zval::Undef => None,
         _ => return 0,
     };
-    let value = found.filter(|v| !v.is_null()).unwrap_or_else(|| fb.clone());
+    let value = match found {
+        None | Some(Zval::Undef | Zval::Null) => crate::kernel::vec::clone_slot(fb),
+        Some(value) => value,
+    };
     unsafe { *out = value };
     1
 }
@@ -374,24 +385,20 @@ fn copy_dimension<const ISSET: bool>(
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> DimensionCopy {
-    let mut copy = |value: &Zval| {
-        if ISSET && value.is_null() {
-            return DimensionCopy::Missing;
+    // The single-borrow reader joins both lookup paths before copying
+    // the live bucket, including one dereference for a reference value.
+    match array.read_dimension(key) {
+        Some(Some(value)) => {
+            if ISSET && value.is_null() {
+                return DimensionCopy::Missing;
+            }
+            out.write(value);
+            DimensionCopy::Hit
         }
-        out.write(value.clone());
-        DimensionCopy::Hit
-    };
-    let project = |value: &Zval| match value {
-        Zval::Ref(reference) => copy(&reference.borrow()),
-        value => copy(value),
-    };
-    match key {
-        Zval::Str(name) => array.query_string_offset(name, project),
-        Zval::Long(index) => array.query_int(*index, project),
-        Zval::Ref(_) => return DimensionCopy::ReferenceKey,
-        _ => return DimensionCopy::Unsupported,
+        Some(None) => DimensionCopy::Missing,
+        None if key.is_ref() => DimensionCopy::ReferenceKey,
+        None => DimensionCopy::Unsupported,
     }
-    .unwrap_or(DimensionCopy::Missing)
 }
 
 /// Read a dimension without observable side effects. List reads require an array.
@@ -1090,4 +1097,51 @@ fn dimension_offsets_keep_exact_strings_distinct_from_decimal_keys() {
     assert!(matches!(unsafe { out.assume_init_ref() }, Zval::Long(-1)));
     assert_eq!(jit_fetch_dim_r(&container, &missing, &mut out, 1), 1);
     assert!(matches!(unsafe { out.assume_init() }, Zval::Null));
+}
+
+#[test]
+fn coalescing_dimensions_preserves_owners_and_only_defaults_on_absence() {
+    use crate::zval::ZRef;
+
+    let _request = crate::RequestGuard::begin();
+    let field = ZStr::from_slice(b"field");
+    let fallback = Zval::new_arr();
+    let array = Zval::arr(ZArray::from_list(vec![
+        Zval::Ref(ZRef::new(Zval::Null)),
+        Zval::Str(field.clone()),
+        Zval::Bool(false),
+    ]));
+    let mut out = Zval::Undef;
+    for key in [Zval::Bool(true), Zval::Long(1), Zval::str("1")] {
+        // SAFETY: all inputs are live and the initialized output is distinct.
+        assert_eq!(
+            unsafe { jit_coalesce_dim(&array, &key, &fallback, &mut out) },
+            1
+        );
+        assert!(matches!(&out, Zval::Str(s) if ZStr::ptr_eq(s, &field)));
+        assert_eq!(field.rc_count(), 3);
+    }
+    for key in [Zval::Bool(false), Zval::Long(3)] {
+        // SAFETY: as above, including replacement of an owning output.
+        assert_eq!(
+            unsafe { jit_coalesce_dim(&array, &key, &fallback, &mut out) },
+            1
+        );
+        assert!(
+            matches!((&out, &fallback), (Zval::Arr(a), Zval::Arr(b)) if ArrayHandle::ptr_eq(a, b))
+        );
+        assert_eq!(field.rc_count(), 2);
+    }
+    // SAFETY: all arguments remain live and the output is writable.
+    unsafe {
+        assert_eq!(
+            jit_coalesce_dim(&array, &Zval::Long(2), &fallback, &mut out),
+            1
+        );
+        assert_eq!(
+            jit_coalesce_dim(&array, &Zval::Null, &fallback, &mut out),
+            0
+        );
+    }
+    assert!(matches!(out, Zval::Bool(false)));
 }

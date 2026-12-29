@@ -1823,17 +1823,24 @@ impl Vm<'_> {
         frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        // A leaf has no payload. Keep the pool and pending-call cleanup
-        // off its return path, even when the pool is full.
-        if frame.calls.capacity() != 0 {
+        // A leaf has no payload. Only an allocated buffer needs a second
+        // capacity check after recycling, since the pool can be full.
+        let retained_calls = if frame.calls.capacity() != 0 {
             frame.calls.recycle_into(&mut state.frame_pool.calls);
-        }
-        // Internal frames normally have no slot allocation at all. Neither
-        // they nor stack reservations need to visit the heap buffer pool.
+            frame.calls.capacity() != 0
+        } else {
+            false
+        };
         if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
         {
-            let frame = state.frames.pop().unwrap();
-            frame.retire_plain(used);
+            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
+                // Keep the full drop glue in place for frames with payloads.
+                // truncate detaches the frame before releasing its owners.
+                frame.slots.clamp_frame_len(used);
+                state.frames.truncate(fi);
+            } else {
+                state.frames.pop().unwrap().retire_plain(used);
+            }
             return;
         }
         self.recycle_frame_storage(fi, used);
@@ -7194,6 +7201,32 @@ mod adjacent_call_tests {
         vm.pop_or_recycle_frame_used(0, 0);
         assert_eq!(text.rc_count(), 1);
         assert!(vm.frames.is_empty());
+    }
+
+    #[test]
+    fn empty_argument_views_and_closures_retain_owners_until_retirement() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let class = vm.find_class(b"stdClass").unwrap();
+        let object = ZObj::from_defaults(&class);
+        let text = ZStr::from_slice(b"hidden");
+        for with_closure in [false, true] {
+            let mut frame = Frame::new(vm.dummy_func(), None);
+            if with_closure {
+                frame.closure = Some(object.clone());
+                frame.this = Some(object.clone());
+                assert_eq!(object.refcount(), 3);
+            } else {
+                frame.args = Arguments::from([Zval::Str(text.clone())]).slice(1..);
+                assert!(frame.args.is_empty());
+                assert_eq!(text.rc_count(), 2);
+            }
+            vm.frames.push(frame);
+            vm.pop_or_recycle_frame_used(0, 0);
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(object.refcount(), 1);
+            assert!(vm.frames.is_empty());
+        }
     }
 
     #[test]

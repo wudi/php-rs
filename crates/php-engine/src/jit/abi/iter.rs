@@ -1,6 +1,9 @@
 //! Framed and inline foreach cursors, fetch plans and iterator retirement.
 
-use super::{SlowOpResult, leaf_context_available, overwrite_scalar_slot, release_guarded_slot};
+use super::{
+    SlowOpResult, can_fuse_opcodes, leaf_context_available, overwrite_scalar_slot,
+    release_guarded_slot,
+};
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::array_storage::ArraySlot;
 use crate::object::ZObj;
@@ -128,9 +131,7 @@ pub(in crate::jit) extern "C" fn jit_reset_iterator(
     });
     if status == 0
         && next_ip == ip + 1
-        && !vm.jit_has_pending_events()
-        && !vm.timer.armed()
-        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && can_fuse_opcodes(vm)
         && vm.const_expr_loc.is_none()
         && !vm.main_finished
         && let Some(oa) = &vm.frames[fi].oa
@@ -176,7 +177,7 @@ impl FirstFetch {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch(&self, vm: &mut Vm<'_>, fi: usize) -> bool {
         let hit =
             fetch_framed::<true, false>(vm, fi, self.iter, self.dst, self.key, self.temporary) == 0;
@@ -253,11 +254,7 @@ pub(in crate::jit) extern "C" fn jit_fe_fetch_list(
 ) -> usize {
     let f = &plan.fetch;
     let result = fetch_framed::<false, false>(vm, fi, f.iter, f.dst, f.key, true);
-    if result != 0
-        || vm.jit_has_pending_events()
-        || vm.timer.armed()
-        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-    {
+    if result != 0 || !can_fuse_opcodes(vm) {
         return result;
     }
     let slots = &mut vm.frames[fi].slots;
@@ -345,7 +342,7 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     // Keep the validated destinations through a callback-free step. The
     // reentrant SPL path resolves them again after running user code.
     let keyed = BIND_KEY || key_slot != u32::MAX;
-    let (value_dst, mut key_dst) = if keyed {
+    let (value_dst, key_dst) = if keyed {
         let Ok([value, key]) = frame
             .slots
             .get_disjoint_mut([dst as usize, key_slot as usize])
@@ -373,33 +370,24 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     }
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
-            // Most resets point at a live bucket. Project it straight into
-            // the guarded destinations without constructing a key/value
-            // pair for an unkeyed loop. A hole still needs the normal scan.
-            if INITIAL
-                && arr
-                    .query_entry_at(*pos, |key, value| {
-                        // Array iteration reads through a reference. A CV
-                        // assignment also strips a nested reference.
-                        let value = match value {
-                            Zval::Ref(r) if !dst_is_tmp => r.borrow().deref(),
-                            value => value.deref(),
-                        };
-                        release_guarded_slot(std::mem::replace(value_dst, value));
-                        if let Some(dst) = key_dst.as_deref_mut() {
-                            overwrite_scalar_slot(dst, key.to_zval());
-                        }
-                    })
-                    .is_some()
-            {
-                *pos += 1;
-                return 0;
-            }
+            // Use the same single borrow for the first and later steps.
+            // Skip holes in place and copy a key only for keyed loops.
             let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
             *pos = next;
-            commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            // A CV strips a second reference layer. The intermediate
+            // handle is only a read pin, never a new possible GC root.
+            if INITIAL
+                && !dst_is_tmp
+                && let Zval::Ref(inner) = value
+            {
+                let value = inner.get();
+                inner.drop_borrow();
+                commit_fetch(value_dst, key_dst, key, value, true);
+            } else {
+                commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+            }
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -563,9 +551,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FRE
     });
     write_iterator_slot(&mut vm.frames[fi].slots[iter_tmp as usize], Zval::Long(0));
     if let Some(first) = first
-        && !vm.jit_has_pending_events()
-        && !vm.timer.armed()
-        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && can_fuse_opcodes(vm)
         && first.fetch(vm, fi)
     {
         return 3;
@@ -806,6 +792,68 @@ mod tests {
             assert!(vm.frames[0].slots[0].is_undef());
             assert!(vm.frames[0].iters().is_empty());
         }
+    }
+
+    #[test]
+    fn reset_defers_the_first_fetch_on_a_local_event() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.dummy_func(), None);
+        frame.slots.resize_undef(2);
+        vm.frames.push(frame);
+        let first = FirstFetch {
+            iter: 0,
+            dst: 1,
+            key: u32::MAX,
+            temporary: false,
+        };
+        let mut src = Zval::arr(ZArray::from_list(vec![Zval::Long(17)]));
+        vm.exiting = true;
+        // SAFETY: a live array and distinct, initialized frame slots.
+        let status =
+            unsafe { jit_fe_reset_r_framed::<false>(&mut vm, 0, &mut src, 0, 0, Some(&first)) };
+        assert_eq!(status, 0);
+        assert!(vm.frames[0].slots[1].is_undef());
+        assert!(matches!(
+            vm.frames[0].iters(),
+            [(0, FeIter::Arr { pos: 0, .. })]
+        ));
+        vm.exiting = false;
+        assert!(first.fetch(&mut vm, 0));
+        assert!(matches!(vm.frames[0].slots[1], Zval::Long(17)));
+    }
+
+    #[test]
+    fn first_fetch_distinguishes_cv_and_temporary_reference_depth() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.dummy_func(), None);
+        frame.slots.resize_undef(3);
+        let inner = ZRef::new(Zval::Long(9));
+        let outer = ZRef::new(Zval::Ref(inner.clone()));
+        let rows = ZArray::from_list(vec![Zval::Ref(outer.clone()), Zval::Ref(outer)]);
+        frame.cold_mut().iters.push((
+            0,
+            FeIter::Arr {
+                arr: ArrayHandle::new(rows),
+                pos: 0,
+            },
+        ));
+        vm.frames.push(frame);
+        let mut first = FirstFetch {
+            iter: 0,
+            dst: 1,
+            key: 2,
+            temporary: false,
+        };
+        assert!(first.fetch(&mut vm, 0));
+        assert!(matches!(vm.frames[0].slots[1], Zval::Long(9)));
+        assert!(matches!(vm.frames[0].slots[2], Zval::Long(0)));
+        assert_eq!(inner.0.gc_idx.get(), 0);
+        first.temporary = true;
+        assert!(first.fetch(&mut vm, 0));
+        assert!(matches!(vm.frames[0].slots[1], Zval::Ref(_)));
+        assert!(matches!(vm.frames[0].slots[2], Zval::Long(1)));
     }
 
     #[test]

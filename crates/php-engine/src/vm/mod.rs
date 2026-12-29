@@ -280,7 +280,7 @@ impl Frame {
         frame
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn with_slots_and_scope(
         func: FuncRef,
         oa: Option<OpArrayRef>,
@@ -378,21 +378,22 @@ impl Frame {
         }
     }
 
-    /// Clamp the detached descriptor without writing the retired frame back
-    /// to the VM stack. A full pool can leave an owning call buffer behind.
+    /// Only a detached stack or empty frame with no auxiliary owners.
+    /// The caller routes allocated argument views, closures and retained
+    /// call buffers through ordinary in-place destruction.
     #[inline(always)]
     fn retire_plain(mut self, used: usize) {
-        debug_assert!(self.cold.is_none());
+        debug_assert!(self.cold.is_none() && self.closure.is_none());
+        debug_assert!(!self.args.has_storage() && self.calls.capacity() == 0);
         debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
         self.slots.clamp_frame_len(used);
-        if self.calls.capacity() != 0 {
-            return drop(self);
-        }
-        // A zero-capacity buffer owns neither calls nor an allocation.
-        // Remove it from both normal and unwind cleanup before dropping
-        // the leading owners. Rust drops this, scopes, args and closure in
-        // declaration order, including if a slot destructor unwinds.
+        // These fields own nothing. Remove their normal and unwind cleanup
+        // before dropping the leading owners. Rust still drops any receiver
+        // and both class handles in declaration order, even on unwind.
         std::mem::forget(self.calls);
+        std::mem::forget(self.args);
+        std::mem::forget(self.closure);
+        std::mem::forget(self.cold);
         drop(self.func);
         drop(self.oa);
         drop(self.slots);
@@ -2038,6 +2039,17 @@ impl Vm<'_> {
             .calls
             .push_pooled_with(&mut state.frame_pool.calls, init);
         true
+    }
+
+    /// Framed entry checks the handler and stack limits independently of
+    /// the signal policy selected by the direct or fused call site.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn jit_frame_context_available(&self) -> bool {
+        self.direct_call_context() && (self.stack_limit == 0 || stack_position() > self.stack_limit)
     }
 
     /// The prefix guard also checks pending interrupts. Use the combined

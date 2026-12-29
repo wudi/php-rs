@@ -175,22 +175,24 @@ pub(crate) unsafe extern "C" fn jit_scalar_cmp(
 
 /// Normalize offsets once for both span bridges. A type miss must leave
 /// the original arguments available for diagnostics.
-#[inline]
+#[inline(always)]
 fn span_slice<'a>(
     subj: &'a Zval,
     offset: Option<&Zval>,
     length: Option<&Zval>,
 ) -> Option<&'a [u8]> {
     let Zval::Str(text) = subj else { return None };
-    if offset.is_none() && length.is_none() {
-        return Some(text.as_bytes());
-    }
     let off = match offset {
         None => 0,
         Some(Zval::Long(off)) => *off,
         _ => return None,
     };
     let bytes = text.as_bytes();
+    // An omitted length and an in-range offset need only a suffix.
+    // The unsigned comparison also excludes negative offsets.
+    if length.is_none() && (off as u64) <= bytes.len() as u64 {
+        return Some(&bytes[off as usize..]);
+    }
     let len = bytes.len() as i64;
     let start = if off < 0 {
         (len + off).max(0)
@@ -231,7 +233,7 @@ fn repeated_span(bytes: &[u8], byte: u8) -> usize {
     chunks.len() * 8 + tail.iter().take_while(|&&b| b == byte).count()
 }
 
-#[inline]
+#[inline(always)]
 fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
     let bit = |b: u8| (mask[usize::from(b >> 6)] >> (b & 63)) & 1;
     // Short spans commonly stop on the very first byte.
@@ -254,10 +256,18 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
     if diff != 0 {
         return 1 + diff.trailing_zeros() as usize;
     }
+    4 + mask_span_tail(rest, mask, accept)
+}
+
+// Keep mask classification and the long scan off the short-span path.
+#[inline(never)]
+fn mask_span_tail(rest: &[u8], mask: &[u64; 4], accept: bool) -> usize {
+    let bit = |b: u8| (mask[usize::from(b >> 6)] >> (b & 63)) & 1;
+    let expected = if accept { 0b1111 } else { 0 };
     if rest.len() >= 8 {
         let count = mask.iter().map(|word| word.count_ones()).sum::<u32>();
         if count == 0 || count == 256 {
-            return bytes.len();
+            return rest.len();
         }
         if count == 1 || (!accept && count <= 3) {
             let mut small = [0; 3];
@@ -270,7 +280,7 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
                     bits &= bits - 1;
                 }
             }
-            return 4 + if accept {
+            return if accept {
                 repeated_span(rest, small[0])
             } else {
                 stop_span(rest, &small[..n])
@@ -284,10 +294,10 @@ fn mask_span(bytes: &[u8], mask: &[u64; 4], accept: bool) -> usize {
         let bits = bit(a) | (bit(b) << 1) | (bit(c) << 2) | (bit(d) << 3);
         let diff = bits ^ expected;
         if diff != 0 {
-            return 4 + i * 4 + diff.trailing_zeros() as usize;
+            return i * 4 + diff.trailing_zeros() as usize;
         }
     }
-    4 + groups.len() * 4
+    groups.len() * 4
         + tail
             .iter()
             .take_while(|&&b| bit(b) == u64::from(accept))
@@ -1327,6 +1337,29 @@ fn split_builtin(vm: &Vm<'_>, args: &[&Zval], out: &mut std::mem::MaybeUninit<Zv
     1
 }
 
+/// Two in-bounds loads cover short strings. Overlap is harmless because
+/// the singleton guard only needs to know whether any byte matches.
+#[inline(always)]
+fn contains_delimiter(bytes: &[u8], delimiter: u8) -> bool {
+    let contains = |word: u64| {
+        let x = word ^ u64::from_ne_bytes([delimiter; 8]);
+        x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+    };
+    match bytes.len() {
+        0..4 => bytes.contains(&delimiter),
+        4..=8 => {
+            let head = u32::from_ne_bytes(*bytes.first_chunk().unwrap());
+            let tail = u32::from_ne_bytes(*bytes.last_chunk().unwrap());
+            contains(u64::from(head) | (u64::from(tail) << 32))
+        }
+        9..=16 => {
+            contains(u64::from_ne_bytes(*bytes.first_chunk().unwrap()))
+                | contains(u64::from_ne_bytes(*bytes.last_chunk().unwrap()))
+        }
+        _ => memchr::memchr(delimiter, bytes).is_some(),
+    }
+}
+
 /// Scalar-replace a one-piece split consumed by a by-value loop. Keep
 /// the snapshot's extra string owner even across callbacks.
 /// A miss leaves every slot untouched.
@@ -1350,28 +1383,27 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
     // The emitter installs an exhausted cursor on success. Any delimiter
     // needs a real packed array so subsequent iterations remain observable.
     let bytes = s.as_bytes();
-    let split = match bytes.len() {
-        0..8 => bytes.contains(&delimiter),
-        8..=128 => memchr::memchr(delimiter, bytes).is_some(),
-        _ => return 0,
-    };
-    if split {
+    if bytes.len() > 128 || contains_delimiter(bytes, delimiter) {
         return 0;
     }
-    let aliases_value = std::ptr::eq(input, value);
-    let aliases_remaining = std::ptr::eq(input, remaining);
-    if (!aliases_value && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value }))
+    // An aliased destination already holds a string, so the same scalar
+    // guard covers both aliases and independent destinations.
+    // SAFETY: value and any non-null remainder are live emitter slots.
+    if !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value })
         || (!remaining.is_null()
-            && !aliases_remaining
             && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*remaining }))
         || !vm.can_inline_initializer()
     {
         return 0;
     }
-    let keep_value = aliases_value && !bytes.is_empty();
-    // When the split replaces its input, transfer that string directly to
-    // the snapshot. Empty fields still need the canonical interned string.
-    let piece = if aliases_remaining && !bytes.is_empty() {
+    let keep_value = std::ptr::eq(input, value) && !bytes.is_empty();
+    // A consumed temporary needs only the two string owners. In particular
+    // it never looks up the thread-local empty array.
+    let piece = if remaining.is_null() {
+        unsplit_piece(s)
+    } else if std::ptr::eq(input, remaining) && !bytes.is_empty() {
+        // SAFETY: input has had its last read. Transfer its owner to the
+        // snapshot before publishing the distinct value destination.
         let rest = Zval::Arr(ArrayHandle::empty_next_free_1());
         let Zval::Str(piece) = std::mem::replace(unsafe { &mut *remaining }, rest) else {
             unreachable!()
@@ -1379,14 +1411,14 @@ pub(crate) unsafe extern "C" fn jit_explode_singleton(
         piece
     } else {
         let piece = unsplit_piece(s);
-        if !remaining.is_null() {
-            overwrite_scalar_slot(
-                unsafe { &mut *remaining },
-                Zval::Arr(ArrayHandle::empty_next_free_1()),
-            );
-        }
+        // SAFETY: the non-null remainder passed the scalar guard above.
+        overwrite_scalar_slot(
+            unsafe { &mut *remaining },
+            Zval::Arr(ArrayHandle::empty_next_free_1()),
+        );
         piece
     };
+    // SAFETY: input is no longer borrowed and the outputs are distinct.
     unsafe {
         if !keep_value {
             overwrite_scalar_slot(&mut *value, Zval::Str(piece.clone()));
@@ -1609,6 +1641,22 @@ mod tests {
             );
             assert!(matches!(out, Zval::Long(n) if n == expected));
         }
+        for (start, expected) in [
+            (0, 0),
+            (1, 4),
+            (4, 1),
+            (6, 0),
+            (7, 0),
+            (-5, 4),
+            (i64::MIN, 0),
+        ] {
+            // SAFETY: the length is omitted and all other operands are live.
+            let status = unsafe {
+                jit_strspn_mask256(&text, &words, &Zval::Long(start), ptr::null(), 1, &mut out)
+            };
+            assert_eq!(status, 1);
+            assert!(matches!(out, Zval::Long(n) if n == expected));
+        }
         out = Zval::Long(99);
         assert_eq!(
             unsafe {
@@ -1666,6 +1714,42 @@ mod tests {
             assert_eq!(unsafe { jit_strpos(&hay, &hay, &offset, &mut out) }, 0);
             assert!(matches!(out, Zval::Long(91)));
         }
+    }
+
+    #[test]
+    fn singleton_scan_covers_overlapping_words_and_binary_delimiters() {
+        for delimiter in 0..=u8::MAX {
+            for len in 0..=17 {
+                let mut bytes = [delimiter.wrapping_add(1); 17];
+                assert!(!contains_delimiter(&bytes[..len], delimiter));
+                for i in 0..len {
+                    bytes[i] = delimiter;
+                    assert!(contains_delimiter(&bytes[..len], delimiter));
+                    bytes[i] = delimiter.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_temporary_keeps_independent_snapshot_and_value_owners() {
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let text = ZStr::from_slice(b"abcdefghijk");
+        let input = Zval::Str(text.clone());
+        let mut value = Zval::Str(ZStr::from_slice(b"old"));
+        let mut snapshot = Zval::Undef;
+        // SAFETY: the inputs and outputs are distinct, with a scalar snapshot.
+        let result = unsafe {
+            jit_explode_singleton(&vm, 0, &input, ptr::null_mut(), &mut value, &mut snapshot)
+        };
+        assert_eq!(result, 1);
+        assert_eq!(text.rc_count(), 4);
+        drop(input);
+        drop(value);
+        assert!(matches!(&snapshot, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+        drop(snapshot);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

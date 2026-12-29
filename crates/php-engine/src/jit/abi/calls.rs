@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use super::{
-    METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, SlowOpResult, ZvalAbi, finish_committed_op,
-    jit_note_obj_possible_root, resume_slow_op,
+    METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, SlowOpResult, ZvalAbi, can_fuse_opcodes,
+    finish_committed_op, jit_note_obj_possible_root, resume_slow_op,
 };
 use crate::class::ClassId;
 use crate::object::{ZObj, ZObject};
@@ -299,7 +299,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         || vm.frames.len() == vm.frames.capacity()
         || vm.depth >= 24
         // dispatch_framed_call already verified that fi is the top frame.
-        || !can_push_direct_frame(vm)
+        || !vm.jit_frame_context_available()
         || !pending_context_allowed(vm)
     {
         return PendingDispatch::User;
@@ -451,8 +451,8 @@ fn enter_reserved_method(
     PendingDispatch::Entered
 }
 
-/// The prepared path already checked pending events in can_push_direct_frame.
-/// A frame installed by the VM must check them after argument preparation.
+/// Check local events and asynchronous delivery together, whether the
+/// reservation is still pending or the VM just installed the child.
 #[inline]
 fn pending_context_allowed(vm: &Vm<'_>) -> bool {
     #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
@@ -460,15 +460,14 @@ fn pending_context_allowed(vm: &Vm<'_>) -> bool {
         return false;
     }
     vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
-        && !vm.timer.armed()
-        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && can_fuse_opcodes(vm)
         && vm.const_expr_loc.is_none()
 }
 
 /// Enter a child installed by the VM after general argument preparation.
 #[inline]
 fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
-    if vm.jit_has_pending_events() || !pending_context_allowed(vm) {
+    if !pending_context_allowed(vm) {
         return;
     }
     let frame = &vm.frames[fi];
@@ -755,9 +754,7 @@ pub(in crate::jit) extern "C" fn jit_send_closure(
             && site.tail.as_ref().is_none_or(|tail| {
                 tail.transform.is_none() && tail.source(&vm.frames[fi].slots, target, 1).is_some()
             })
-            && !vm.jit_has_pending_events()
-            && !vm.timer.armed()
-            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && can_fuse_opcodes(vm)
             && let Some(args) =
                 crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
         {
@@ -986,10 +983,7 @@ pub(in crate::jit) extern "C" fn jit_positional_run<const INIT: bool>(
         }
     }
     let mut pos = start;
-    if !vm.timer.armed()
-        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        && !vm.jit_has_pending_events()
-    {
+    if can_fuse_opcodes(vm) {
         let state: &mut crate::vm::VmState = vm;
         let frame = &mut state.frames[fi];
         let oa = frame.oa.as_ref().unwrap();
@@ -1195,9 +1189,7 @@ unsafe fn jit_call_user_framed_must_complete(
 
 #[inline(always)]
 fn can_push_direct_frame(vm: &Vm<'_>) -> bool {
-    vm.can_enter_direct_call()
-        && !(vm.exiting | vm.bailout | vm.abandoning)
-        && (vm.stack_limit == 0 || crate::vm::stack_position() > vm.stack_limit)
+    !vm.jit_has_pending_events() && vm.jit_frame_context_available()
 }
 
 #[derive(Clone, Copy)]
@@ -2040,10 +2032,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
     count: usize,
     references: u64,
 ) -> usize {
-    if vm.jit_has_pending_events()
-        || vm.timer.armed()
-        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-    {
+    if !can_fuse_opcodes(vm) {
         return 0;
     }
     let obj = if FRAMELESS {
