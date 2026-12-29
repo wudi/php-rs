@@ -1264,7 +1264,7 @@ impl ZArray {
         self.body.borrow().find_int_pos(key).is_some()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn contains_string_offset(&self, key: &ZStr) -> bool {
         let body = self.body.borrow();
         if body.n_live == 0 {

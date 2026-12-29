@@ -815,19 +815,45 @@ impl KernelVec<crate::array::Bucket> {
         out
     }
 
-    /// Owning buckets already require a pass over both slots. Copy each
-    /// bucket as we retain it, keeping the key owned until its value is
-    /// ready. On unwind extend_exact publishes only the completed prefix.
+    /// Copy the representation once. Until the retain pass publishes a
+    /// bucket, its bytes are outside the live prefix and own nothing.
     #[inline]
     pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
         let mut out = Self::new();
         out.reserve_exact_from(capacity.max(self.len), Some(self));
-        out.extend_exact(self.iter().map(|bucket| crate::array::Bucket {
-            key: crate::array_storage::ArraySlot::new(bucket.key.inline_key().clone()),
-            val: bucket.val.copy_inline(),
-        }));
+        // SAFETY: the fresh allocation covers all buckets. Each iteration
+        // validates both slots and acquires their owners before advancing len.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
+        for bucket in self.as_slice() {
+            retain_inline_bucket(bucket);
+            out.len += 1;
+        }
         out
     }
+}
+
+// Keep the key as an unwind guard until the value retain succeeds. In
+// particular, a checked strong-count increment can fail. Forgetting the
+// copies transfers their counts to the matching bucket bytes. copy_inline
+// also rejects promoted versions and preserves holes independently of Undef.
+#[inline(always)]
+fn retain_inline_bucket(bucket: &crate::array::Bucket) {
+    let key = bucket.key.inline_key().clone();
+    std::mem::forget(bucket.val.copy_inline());
+    std::mem::forget(key);
+}
+
+/// A separating removal copies two disjoint runs, leaving the removed
+/// bucket unowned. Transfer each retained pair as a single bucket.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[inline(always)]
+pub(crate) fn clone_inline_bucket(bucket: &crate::array::Bucket) -> crate::array::Bucket {
+    retain_inline_bucket(bucket);
+    // SAFETY: both inline owners have been retained for this copy.
+    unsafe { ptr::read(bucket) }
 }
 
 /// Copy a complete slot after obtaining the same owner as `Zval::clone`.
@@ -1013,7 +1039,17 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
     // Short frames need only the forward pass unless we reach a guarded
     // owner. Long frames can skip whole groups of unused temporaries.
     let short = slots.len() <= 4;
-    let mut live = if short { slots } else { trim_undef_tail(slots) };
+    let live = reset_stack_live(if short { slots } else { trim_undef_tail(slots) });
+    if short && !live.is_empty() {
+        trim_undef_tail(live)
+    } else {
+        live
+    }
+}
+
+// After the first guarded release the suffix has already been trimmed.
+#[inline(always)]
+fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
     while let Some(slot) = live.first_mut() {
         // Permanent string tags adjoin the scalar range. Neither needs
         // a payload load, even when interleaved with counted strings.
@@ -1060,7 +1096,7 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
                     live = &mut live[1..];
                     continue;
                 }
-                _ => return if short { trim_undef_tail(live) } else { live },
+                _ => return live,
             }
         }
         // SAFETY: the slot was scalar or its non-final release completed
@@ -1078,9 +1114,16 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
 fn reset_stack_owners(mut slots: &mut [Zval], _reservation: Option<StackFreeGuard>) {
     while let Some((first, tail)) = slots.split_first_mut() {
         let remaining = Remaining(tail.iter_mut());
-        drop(std::mem::take(first));
+        // The prefix handled all strings, scalars and non-final handles.
+        // Move only the active payload and clear its slot before callbacks.
+        match first {
+            Zval::Arr(array) => drop(take_slot_owner!(first, array)),
+            Zval::Obj(object) => drop(take_slot_owner!(first, object)),
+            Zval::Ref(reference) => drop(take_slot_owner!(first, reference)),
+            _ => drop_rare_slot(std::mem::take(first)),
+        }
         std::mem::forget(remaining);
-        slots = reset_stack_prefix(tail);
+        slots = reset_stack_live(tail);
     }
 }
 
@@ -1711,6 +1754,59 @@ mod tests {
             drop(buckets);
             assert!(keys.iter().all(|key| key.rc_count() == 1));
         }
+    }
+
+    #[test]
+    fn inline_hash_copy_retains_each_owner_and_preserves_holes() {
+        use crate::array::{ArrayHandle, Bucket, Key, ZArray};
+        use crate::array_storage::ArraySlot;
+        use crate::class::ClassEntry;
+        use crate::object::ZObj;
+        use crate::resource::{Resource, ResourceKind};
+        use crate::zval::ZStr;
+        use std::rc::Rc;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        let permanent = ZStr::one_byte(b'p');
+        let permanent_count = permanent.rc_count();
+        let array = ArrayHandle::new(ZArray::new());
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
+        let object = ZObj::from_defaults(&ce);
+        let resource = Rc::new(Resource::new(1, ResourceKind::Closed));
+        let mut buckets = KernelVec::new();
+        for (key, value) in [
+            (Key::Str(text.clone()), Zval::Str(text.clone())),
+            (Key::Str(permanent.clone()), Zval::Arr(array.clone())),
+            (Key::Int(-1), Zval::Obj(object.clone())),
+            (Key::Int(2), Zval::Resource(resource.clone())),
+            (Key::Int(3), Zval::Str(permanent.clone())),
+            (Key::Int(4), Zval::Long(7)),
+            (Key::Int(5), Zval::Undef),
+        ] {
+            buckets.push(Bucket {
+                key: ArraySlot::new(key),
+                val: ArraySlot::new(value),
+            });
+        }
+        buckets.push(Bucket::hole());
+        let check = |copies: usize| {
+            assert_eq!(text.rc_count(), 1 + 2 * copies);
+            assert_eq!(permanent.rc_count(), permanent_count);
+            assert_eq!(ArrayHandle::strong_count(&array), 1 + copies);
+            assert_eq!(object.refcount(), 1 + copies);
+            assert_eq!(Rc::strong_count(&resource), 1 + copies);
+        };
+        let copy = buckets.clone_hash_no_refs_memcpy(12);
+        check(2);
+        drop(buckets);
+        check(1);
+        assert_eq!(copy.len(), 8);
+        assert!(matches!(*copy[5].val, Zval::Long(7)));
+        assert!(!copy[6].val.is_hole() && copy[6].val.is_undef());
+        assert!(copy[7].val.is_hole());
+        drop(copy);
+        check(0);
     }
 
     #[test]
@@ -2497,6 +2593,42 @@ mod tests {
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn stack_frame_releases_consecutive_final_owners_and_rare_slots_before_reuse() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::class::ClassEntry;
+        use crate::object::ZObj;
+        use crate::resource::{Resource, ResourceKind};
+        use crate::zval::{ZRef, ZStr};
+        use std::rc::Rc;
+
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
+        let text = ZStr::from_slice(b"shared");
+        for len in [4, 5, 9, 32] {
+            let mut frame = KernelVec::frame_slots_on_stack(len);
+            let base = frame.as_ptr();
+            let object = ZObj::from_defaults(&ce);
+            let weak_object = object.downgrade();
+            let nested = ArrayHandle::new(ZArray::from_list(vec![Zval::Obj(object.clone())]));
+            let weak_array = ArrayHandle::downgrade(&nested);
+            let resource = Rc::new(Resource::new(1, ResourceKind::Closed));
+            let weak_resource = Rc::downgrade(&resource);
+            frame[0] = Zval::Arr(nested);
+            frame[1] = Zval::Obj(object);
+            frame[2] = Zval::Ref(ZRef::new(Zval::Str(text.clone())));
+            frame[3] = Zval::Resource(resource);
+            drop(frame);
+            assert_eq!(weak_array.strong_count(), 0);
+            assert!(weak_object.upgrade().is_none());
+            assert_eq!(text.rc_count(), 1);
+            assert!(weak_resource.upgrade().is_none());
+            let reused = KernelVec::frame_slots_on_stack(len);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
     }
 
     #[test]

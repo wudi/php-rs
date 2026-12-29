@@ -660,10 +660,12 @@ impl ArrayBody {
         let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
             buckets.clone_hash_scalars_removing(capacity, pos)
         } else if Self::can_copy_inline(flags) {
-            Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
-                key: ArraySlot::new(bucket.key.inline_key().clone()),
-                val: bucket.val.copy_inline(),
-            })
+            Self::copy_except(
+                buckets,
+                capacity,
+                pos,
+                crate::kernel::vec::clone_inline_bucket,
+            )
         } else {
             copied_flags = 0;
             Self::copy_except(buckets, capacity, pos, |bucket| {
@@ -962,7 +964,12 @@ impl DropIter {
     #[inline(always)]
     fn release(slot: ArraySlot<Zval>) -> Option<ArrayHandle> {
         let child = slot.release_except_array()?;
-        (ArrayHandle::strong_count(&child) == 1 && !child.body.is_leaf()).then_some(child)
+        // Release shared children before inspecting the body. Keep their
+        // decrement on the same path as the count check.
+        if ArrayHandle::strong_count(&child) > 1 {
+            return None;
+        }
+        (!child.body.is_leaf()).then_some(child)
     }
 
     #[inline]
@@ -1235,20 +1242,27 @@ impl ArrayBody {
                         let hash = mixed.get_or_insert_with(|| {
                             Self::filtered_hash(reserve, std::mem::take(&mut packed))
                         });
-                        Self::push_filtered(hash, &Key::Int(i as i64), value);
+                        Self::push_filtered_int(hash, i as i64, value);
                     }
                 }
                 Ok(())
             }),
             ArrayData::Hash(buckets, _) => buckets.iter().try_for_each(|bucket| {
                 if keep(&bucket.val)? {
-                    let key = &*bucket.key;
-                    if let Key::Int(i) = *key {
-                        max_int = Some(max_int.map_or(i, |old| old.max(i)));
-                    }
                     let hash =
                         mixed.get_or_insert_with(|| Self::filtered_hash(reserve, OwnedVec::new()));
-                    Self::push_filtered(hash, key, &bucket.val);
+                    match &*bucket.key {
+                        Key::Int(i) => {
+                            max_int = Some(max_int.map_or(*i, |old| old.max(*i)));
+                            Self::push_filtered_int(hash, *i, &bucket.val);
+                        }
+                        Key::Str(s) => Self::push_filtered(
+                            hash,
+                            s.array_hash(),
+                            || Key::Str(s.clone()),
+                            &bucket.val,
+                        ),
+                    }
                 }
                 Ok(())
             }),
@@ -1293,18 +1307,26 @@ impl ArrayBody {
         (buckets, index)
     }
 
-    #[inline]
+    #[inline(always)]
+    fn push_filtered_int(table: &mut (OwnedVec<Bucket>, HashIndex), i: i64, value: &Zval) {
+        Self::push_filtered(table, hash_int(i), || Key::Int(i), value);
+    }
+
+    // The caller already knows the key kind. Reserve the bucket before
+    // acquiring either owner, including when a filter grows past its hint.
+    #[inline(always)]
     fn push_filtered(
         (buckets, index): &mut (OwnedVec<Bucket>, HashIndex),
-        key: &Key,
+        hash: u64,
+        key: impl FnOnce() -> Key,
         value: &Zval,
     ) {
         let pos = buckets.len();
         buckets.push_with(|| Bucket {
-            key: ArraySlot::new(key.clone()),
+            key: ArraySlot::new(key()),
             val: ArraySlot::new(crate::kernel::vec::clone_slot(value)),
         });
-        index.insert_unique(hash_key(key), pos as u32);
+        index.insert_unique(hash, pos as u32);
     }
 
     /// A packed list `[v0, v1, ...]`.
@@ -2799,6 +2821,41 @@ mod removal_tests {
     }
 
     #[test]
+    fn separating_inline_unset_preserves_permanent_strings_and_resource_counts() {
+        use crate::resource::{Resource, ResourceKind};
+
+        let _request = crate::RequestGuard::begin();
+        let permanent = ZStr::one_byte(b'x');
+        let count = permanent.rc_count();
+        let text = ZStr::from_slice(b"counted");
+        let resource = Rc::new(Resource::new(1, ResourceKind::Closed));
+        let mut table = ZArray::from_entries(vec![
+            (Key::Str(permanent.clone()), Zval::Str(text.clone())),
+            (Key::Int(7), Zval::Null),
+            (Key::Str(text.clone()), Zval::Resource(resource.clone())),
+            (Key::Int(8), Zval::Long(1)),
+            (Key::from("last"), Zval::Str(permanent.clone())),
+        ]);
+        table.remove(&Key::Int(7));
+        let source = ArrayHandle::new(table);
+        for (pos, key) in [(0, &permanent), (2, &text), (4, &ZStr::from_slice(b"last"))] {
+            let mut copy = source.clone();
+            assert!(copy.try_remove_zstr_releasable(key, |_| true));
+            assert_eq!(copy.find_zstr_pos(key), None);
+            assert_eq!(source.find_zstr_pos(key), Some(pos));
+            assert_eq!(copy.find_pos(&Key::Int(8)), Some(3));
+            assert!(copy.body.borrow().val_slot(1).is_hole());
+            assert_eq!(text.rc_count(), 4 + usize::from(pos == 4));
+            assert_eq!(Rc::strong_count(&resource), 2 + usize::from(pos != 2));
+            assert_eq!(permanent.rc_count(), count);
+        }
+        drop(source);
+        assert_eq!(text.rc_count(), 1);
+        assert_eq!(Rc::strong_count(&resource), 1);
+        assert_eq!(permanent.rc_count(), count);
+    }
+
+    #[test]
     fn separating_unset_keeps_offsets_cursors_and_append_history() {
         let _request = crate::RequestGuard::begin();
         let keys: Vec<_> = (0..8)
@@ -3015,6 +3072,39 @@ mod entry_read_tests {
             out.push(Zval::Null);
             assert_eq!(out.find_pos(&Key::Int(next)), Some(keys.len()));
         }
+    }
+
+    #[test]
+    fn filter_prefix_preserves_promoted_string_keys_and_rolls_back_on_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"01");
+        let text = ZStr::from_slice(b"payload");
+        let src = ZArray::from_entries(vec![
+            (Key::Str(key.clone()), Zval::Str(text.clone())),
+            (Key::Int(1), Zval::Long(1)),
+            (Key::Str(ZStr::one_byte(b'x')), Zval::Null),
+        ]);
+        let read = src.read_entry_at(0).unwrap();
+        let mut out = ZArray::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            src.filter_prefix(&mut out, |v| {
+                assert!(!matches!(v, Zval::Null));
+                Some(true)
+            })
+        }));
+        assert!(result.is_err());
+        assert!(out.is_empty());
+        assert_eq!((key.rc_count(), text.rc_count()), (2, 2));
+        assert_eq!(src.filter_prefix(&mut out, |_| Some(true)), None);
+        assert_eq!(out.find_zstr_pos(&key), Some(0));
+        assert_eq!(out.find_pos(&Key::Int(1)), Some(1));
+        assert_eq!(out.find_str_pos(b"x"), Some(2));
+        assert_eq!(out.next_index(), 2);
+        assert_eq!((key.rc_count(), text.rc_count()), (3, 3));
+        drop((read, out));
+        assert_eq!((key.rc_count(), text.rc_count()), (2, 2));
     }
 
     #[test]
@@ -3438,6 +3528,51 @@ mod entry_read_tests {
             b"10000000000000000000",
         ] {
             assert_eq!(numeric_key(invalid), None);
+        }
+    }
+
+    #[test]
+    fn contains_string_offset_handles_packed_holes_and_mixed_numeric_keys() {
+        let _request = crate::RequestGuard::begin();
+        let mut table = ZArray::new();
+        let missing = ZStr::from_slice(b"missing");
+        assert!(!table.contains_string_offset(&missing));
+        assert_eq!(missing.cached_array_hash(), 0);
+        table.push(Zval::Null);
+        table.push(Zval::Long(1));
+        table.push(Zval::Bool(false));
+        table.remove(&Key::Int(1));
+        assert!(table.is_packed());
+        for mixed in [false, true] {
+            if mixed {
+                for key in ["01", "-1", "-0", "name", "", "9223372036854775808"] {
+                    table.set(Key::from(key), Zval::Null);
+                }
+                assert!(!table.is_packed());
+            }
+            for (name, expected) in [
+                ("0", true),
+                ("1", false),
+                ("2", true),
+                ("00", false),
+                ("01", mixed),
+                ("-1", mixed),
+                ("-0", mixed),
+                ("-2", false),
+                ("name", mixed),
+                ("", mixed),
+                ("9223372036854775808", mixed),
+                ("missing", false),
+            ] {
+                let key = ZStr::from_slice(name.as_bytes());
+                assert_eq!(table.contains_string_offset(&key), expected, "{name:?}");
+                let _ = key.array_hash();
+                assert_eq!(
+                    table.contains_string_offset(&key),
+                    expected,
+                    "cached {name:?}"
+                );
+            }
         }
     }
 
