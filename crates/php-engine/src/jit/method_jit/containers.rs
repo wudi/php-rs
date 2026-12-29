@@ -155,7 +155,7 @@ impl Reads<'_, '_> {
                     }
                     emit_operand_ptr(a, op.op1, ARG2);
                     a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
-                    a.call_abs(CALL_TMP, jit_assign_dim as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_assign_dim::<false> as *const () as usize);
                     a.cbz(RET0, slow);
                     if let Operand::Tmp(t) = op.op2 {
                         a.str(RET0, SP, OFF_SCRATCH_ZVAL);

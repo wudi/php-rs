@@ -298,10 +298,13 @@ impl Bindings<'_, '_> {
                 a.mov_imm64(ARG3, idx);
                 a.mov_imm64(ARG4, count as u64);
                 a.mov_imm64(ARG5, references);
-                let helper = if mode.is_frameless() {
-                    crate::jit::abi::jit_bind_captures::<true> as *const ()
-                } else {
-                    crate::jit::abi::jit_bind_captures::<false> as *const ()
+                let helper = match (mode.is_frameless(), count == 1) {
+                    (true, true) => crate::jit::abi::jit_bind_captures::<true, true> as *const (),
+                    (true, false) => crate::jit::abi::jit_bind_captures::<true, false> as *const (),
+                    (false, true) => crate::jit::abi::jit_bind_captures::<false, true> as *const (),
+                    (false, false) => {
+                        crate::jit::abi::jit_bind_captures::<false, false> as *const ()
+                    }
                 };
                 a.call_abs(CALL_TMP, helper as usize);
                 a.cbz(RET0, slow);

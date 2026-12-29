@@ -657,7 +657,13 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_dim_pic(
         return 0;
     };
     let container = &mut props[slot] as *mut Zval;
-    unsafe { jit_assign_dim(container, key_or_null, rhs_slot, move_rhs) }
+    unsafe {
+        if rhs_slot.is_null() {
+            jit_assign_dim::<true>(container, key_or_null, rhs_slot, move_rhs)
+        } else {
+            jit_assign_dim::<false>(container, key_or_null, rhs_slot, move_rhs)
+        }
+    }
 }
 
 /// Replacing a one-element list of scalars cannot trigger a PHP destructor,
@@ -731,33 +737,38 @@ fn write_referenced_array(
     0
 }
 
-/// Assign a dimension of an array or an array held by a reference.
+/// Assign or unset a dimension of an array or an array held by a reference.
 /// Return 0 before mutation on a miss, 1 on success or 2 for pending overflow.
-pub(crate) unsafe extern "C" fn jit_assign_dim(
+pub(crate) unsafe extern "C" fn jit_assign_dim<const UNSET: bool>(
     container: *mut Zval,
     key_or_null: *const Zval,
     rhs_slot: *mut Zval,
     move_rhs: usize,
 ) -> usize {
-    if std::ptr::eq(container, rhs_slot) || std::ptr::eq(container, key_or_null) {
+    if (!UNSET && std::ptr::eq(container, rhs_slot)) || std::ptr::eq(container, key_or_null) {
         return 0;
     }
     // SAFETY: the emitter keeps the key and RHS live until a successful
     // write. The checks above exclude overlap with the writable container.
-    // A null RHS denotes UNSET, whose key is always present.
-    let assign = |owner: &mut ArrayHandle| unsafe {
-        if rhs_slot.is_null() {
-            unset_array_dim(owner, &*key_or_null)
-        } else {
-            assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
-        }
-    };
     match unsafe { &mut *container } {
-        Zval::Arr(owner) => assign(owner),
-        other => write_referenced_array(other, assign),
+        Zval::Arr(owner) => unsafe {
+            if UNSET {
+                unset_array_dim(owner, &*key_or_null)
+            } else {
+                assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
+            }
+        },
+        other => write_referenced_array(other, |owner| unsafe {
+            if UNSET {
+                unset_array_dim(owner, &*key_or_null)
+            } else {
+                assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
+            }
+        }),
     }
 }
 
+#[inline(always)]
 unsafe fn assign_array_dim(
     owner: &mut ArrayHandle,
     key_or_null: *const Zval,
@@ -843,7 +854,7 @@ fn assign_shared_dim(
 
 #[cfg(test)]
 pub(crate) unsafe fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
-    unsafe { jit_assign_dim(container, key, std::ptr::null_mut(), 0) }
+    unsafe { jit_assign_dim::<true>(container, key, std::ptr::null_mut(), 0) }
 }
 
 #[inline(always)]
@@ -1338,7 +1349,7 @@ fn borrowed_writes_keep_rhs_and_unset_separates_only_on_a_releasable_hit() {
     ] {
         // SAFETY: the key, container and borrowed source are separate slots.
         assert_eq!(
-            unsafe { jit_assign_dim(&mut container, &key, &mut rhs, 0) },
+            unsafe { jit_assign_dim::<false>(&mut container, &key, &mut rhs, 0) },
             1
         );
         let Zval::Arr(array) = &container else {
@@ -1416,13 +1427,16 @@ fn referenced_array_dimensions_preserve_aliases_and_separate_shared_tables() {
         );
         assert!(matches!(out.assume_init_ref(), Zval::Null));
 
-        assert_eq!(jit_assign_dim(&mut container, &key, &mut rhs, 0), 1);
+        assert_eq!(
+            jit_assign_dim::<false>(&mut container, &key, &mut rhs, 0),
+            1
+        );
         assert_eq!(jit_guarded_dim::<true>(&alias, &key, &mut out), 1);
         assert!(matches!(out.assume_init_ref(), Zval::Long(11)));
         assert_eq!(jit_guarded_dim::<false>(&original, &key, &mut out), 2);
         let before_append = reference.get();
         assert_eq!(
-            jit_assign_dim(&mut container, std::ptr::null(), &mut rhs, 1),
+            jit_assign_dim::<false>(&mut container, std::ptr::null(), &mut rhs, 1),
             1
         );
         assert!(rhs.is_undef());
@@ -1466,9 +1480,12 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
                 0
             );
             assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 0);
-            assert_eq!(jit_assign_dim(&mut container, &key, &mut rhs, 1), 0);
             assert_eq!(
-                jit_assign_dim(&mut container, std::ptr::null(), &mut rhs, 1),
+                jit_assign_dim::<false>(&mut container, &key, &mut rhs, 1),
+                0
+            );
+            assert_eq!(
+                jit_assign_dim::<false>(&mut container, std::ptr::null(), &mut rhs, 1),
                 0
             );
             assert_eq!(jit_unset_dim(&mut container, &key), 0);
@@ -1477,9 +1494,9 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
         let mut container = Zval::Ref(plain.clone());
         let mut alias = container.clone();
         let ptr = &raw mut container;
-        assert_eq!(jit_assign_dim(ptr, std::ptr::null(), ptr, 0), 0);
-        assert_eq!(jit_assign_dim(ptr, &key, &mut alias, 1), 0);
-        assert_eq!(jit_assign_dim(ptr, &alias, &mut rhs, 1), 0);
+        assert_eq!(jit_assign_dim::<false>(ptr, std::ptr::null(), ptr, 0), 0);
+        assert_eq!(jit_assign_dim::<false>(ptr, &key, &mut alias, 1), 0);
+        assert_eq!(jit_assign_dim::<false>(ptr, &alias, &mut rhs, 1), 0);
         assert_eq!(jit_unset_dim(ptr, &alias), 0);
         assert!(matches!(alias, Zval::Ref(ref r) if ZRef::ptr_eq(r, &plain)));
         assert!(matches!(out.assume_init_ref(), Zval::Long(-1)));
@@ -1494,9 +1511,12 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
         assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
         assert_eq!(jit_guarded_dim::<true>(&typed_slot, &key, &mut out), 1);
         assert!(matches!(out.assume_init_ref(), Zval::Long(5)));
-        assert_eq!(jit_assign_dim(&mut typed_slot, &key, &mut rhs, 0), 1);
         assert_eq!(
-            jit_assign_dim(&mut typed_slot, std::ptr::null(), &mut rhs, 0),
+            jit_assign_dim::<false>(&mut typed_slot, &key, &mut rhs, 0),
+            1
+        );
+        assert_eq!(
+            jit_assign_dim::<false>(&mut typed_slot, std::ptr::null(), &mut rhs, 0),
             1
         );
         assert_eq!(jit_unset_dim(&mut typed_slot, &key), 1);

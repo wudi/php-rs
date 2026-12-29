@@ -183,6 +183,7 @@ fn cached_pending_call(
     )
 }
 
+#[inline(always)]
 pub(in crate::jit) fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     if !vm.try_push_resolved_call(fi, ip, |frame| cached_pending_call(frame, ip)) {
         return resume_slow_op(vm, fi, ip);
@@ -1207,14 +1208,17 @@ thread_local! {
 /// Return an entry address, zero for replay, or a completed exit sentinel.
 /// A non-null parent is the outermost frameless activation. Its iterator
 /// area is free and its VM slots remain reserved throughout the call.
-pub(in crate::jit) unsafe extern "C" fn jit_enter_frame(
+pub(in crate::jit) unsafe extern "C" fn jit_enter_frame<const FRAMELESS: bool>(
     vm: &mut Vm<'_>,
     fi: usize,
     target: &FramedCallTarget,
     native: *mut NativeFrame,
     parent: Option<&super::FramelessLink>,
 ) -> usize {
-    let fi = if let Some(link) = parent {
+    let fi = if FRAMELESS {
+        let Some(link) = parent else {
+            return 0;
+        };
         let meta = unsafe { &*link.meta };
         let info = unsafe { (*link.pkt).call_info };
         if meta.func.is_closure()
@@ -1230,6 +1234,103 @@ pub(in crate::jit) unsafe extern "C" fn jit_enter_frame(
     } else {
         fi
     };
+    let func = unsafe { &*target.func };
+    let oa = unsafe { &*target.oa };
+    let must_complete = target.argc_and_resume & FRAMED_CALL_MUST_COMPLETE != 0;
+    let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
+    let argc = target.argc();
+    let num_params = func.num_params();
+    if !FRAMELESS
+        && !native.is_null()
+        && !must_complete
+        && argc <= num_params
+        && vm.frames.len() == fi + 1
+        && fi < 63
+        && can_push_direct_frame(vm)
+        && vm.nested_ret.is_null()
+        && vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
+        && !vm.timer.armed()
+        && let Some(entry) = oa.jit().fast_method_entry(func.scope)
+    {
+        let argv = unsafe { target.arguments() };
+        if is_ctor
+            && argv.iter().any(|&p| {
+                matches!(
+                    unsafe { &*p },
+                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+                )
+            })
+        {
+            return 0;
+        }
+        let Ok(this) = (unsafe { target.receiver() }) else {
+            return 0;
+        };
+        let scope = func.scope;
+        let implicit_this = target.argc_and_resume & FRAMED_CALL_IMPLICIT_THIS != 0;
+        let caller_resume_ip = target.argc_and_resume as u32;
+        #[cfg(test)]
+        crate::jit::TEST_SHORT_CALLS.set(crate::jit::TEST_SHORT_CALLS.get() + 1);
+        let mut slots = direct_slots(vm, oa.num_slots as usize);
+        let moves = (target.argc_and_resume >> 40) as u8;
+        unsafe { install_sends(&mut slots, argv, moves) };
+        vm.frames[fi].ip = caller_resume_ip;
+        let start = func.positional_entry(argc as u32);
+        vm.frames.push_with(
+            #[inline(always)]
+            move || {
+                let mut frame = crate::vm::Frame::new_borrowed(func, slots, scope);
+                frame.called_scope = this.as_ref().map(|o| o.ce().id).or(scope);
+                frame.ip = start;
+                frame.num_args = argc as u32;
+                frame.this = this;
+                use crate::vm::fflags;
+                frame.flags |= fflags::NESTED
+                    | (u32::from(implicit_this) * fflags::BORROWED_THIS)
+                    | (u32::from(is_ctor) * fflags::CTOR);
+                frame.call_line = target.call_line;
+                frame
+            },
+        );
+        let child = fi + 1;
+        let frame = &mut vm.frames[child];
+        let result = crate::jit::method_jit::FramedReturn {
+            stack_backed: frame.slots.is_on_stack(),
+            ..Default::default()
+        };
+        let packet = NativeFrame {
+            index_ip: (start as usize) << 32 | child,
+            slots: frame.slots.as_mut_ptr(),
+            receiver: frame.this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr),
+            result,
+            restore_null: matches!(vm.nested_ret, Zval::Null),
+            owned_receiver: false,
+        };
+        if packet.restore_null {
+            vm.nested_ret = Zval::Undef;
+        }
+        unsafe { native.write(packet) };
+        return entry as usize;
+    }
+    unsafe {
+        enter_frame_general(
+            vm,
+            fi,
+            target,
+            native,
+            if FRAMELESS { parent } else { None },
+        )
+    }
+}
+
+#[inline(never)]
+unsafe fn enter_frame_general(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    target: &FramedCallTarget,
+    native: *mut NativeFrame,
+    parent: Option<&super::FramelessLink>,
+) -> usize {
     let func = unsafe { &*target.func };
     let oa = unsafe { &*target.oa };
     let implicit_this = target.argc_and_resume & FRAMED_CALL_IMPLICIT_THIS != 0;
@@ -1406,7 +1507,58 @@ pub(in crate::jit) unsafe extern "C" fn jit_enter_frame(
 
 /// Only a staged call reaches this boundary. A side exit resumes the
 /// already-installed child, never the caller's INIT or SEND instructions.
-pub(in crate::jit) unsafe extern "C" fn jit_leave_frame(
+pub(in crate::jit) unsafe extern "C" fn jit_leave_frame<const FRAMELESS: bool>(
+    vm: &mut Vm<'_>,
+    status: usize,
+    target: &FramedCallTarget,
+    native: &mut NativeFrame,
+    parent: Option<&mut super::FramelessLink>,
+) -> usize {
+    let child = native.index_ip as u32 as usize;
+    let fi = child - 1;
+    let oa = unsafe { &*target.oa };
+    #[cfg(test)]
+    {
+        let mut counts = NATIVE_FRAMES.get();
+        counts[usize::from(FRAMELESS)] += 1;
+        NATIVE_FRAMES.set(counts);
+    }
+    if !FRAMELESS && status == METHOD_EXIT_RETURN {
+        oa.jit()
+            .observe_framed_return(vm, child, native.index_ip >> 32);
+        let crate::jit::method_jit::FramedReturn {
+            value, untouched, ..
+        } = std::mem::take(&mut native.result);
+        let used = (oa.num_slots - untouched) as usize;
+        vm.retire_compiled_frame(child, used);
+        if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+            vm.run_dtors_safe();
+        }
+        let saved = if native.restore_null {
+            Zval::Null
+        } else {
+            Zval::Undef
+        };
+        if vm.nested_ret.is_undef() {
+            std::mem::forget(std::mem::replace(&mut vm.nested_ret, saved));
+        } else {
+            restore_nested_result(vm, saved);
+        }
+        return unsafe { finish_direct_call(vm, fi, target.out_ret, value) };
+    }
+    unsafe {
+        leave_frame_general(
+            vm,
+            status,
+            target,
+            native,
+            if FRAMELESS { parent } else { None },
+        )
+    }
+}
+
+#[inline(never)]
+unsafe fn leave_frame_general(
     vm: &mut Vm<'_>,
     status: usize,
     target: &FramedCallTarget,
@@ -1417,12 +1569,6 @@ pub(in crate::jit) unsafe extern "C" fn jit_leave_frame(
     let child = native.index_ip as u32 as usize;
     let fi = child - 1;
     let oa = unsafe { &*target.oa };
-    #[cfg(test)]
-    {
-        let mut counts = NATIVE_FRAMES.get();
-        counts[usize::from(parent.is_some())] += 1;
-        NATIVE_FRAMES.set(counts);
-    }
     let outcome = match status {
         METHOD_EXIT_RETURN => {
             oa.jit()
@@ -1481,7 +1627,7 @@ pub(crate) unsafe fn jit_call_user_framed_direct(
     fi: usize,
     target: *const FramedCallTarget,
 ) -> usize {
-    unsafe { jit_enter_frame(&mut *vm, fi, &*target, std::ptr::null_mut(), None) }
+    unsafe { jit_enter_frame::<false>(&mut *vm, fi, &*target, std::ptr::null_mut(), None) }
 }
 
 /// Keep the allocation for an owning extra argument off the ordinary
@@ -1839,7 +1985,10 @@ pub(in crate::jit) extern "C" fn jit_nested_entry(
 /// # Safety
 /// The emitter supplies a distinct range of scalar local slots, and the
 /// active closure is pinned by its caller for the duration of the call.
-pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>(
+pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<
+    const FRAMELESS: bool,
+    const SINGLE: bool,
+>(
     vm: &Vm<'_>,
     fi: usize,
     dst: *mut Zval,
@@ -1847,7 +1996,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
     count: usize,
     references: u64,
 ) -> usize {
-    if count > 1 && !can_fuse_opcodes(vm) {
+    if !SINGLE && count > 1 && !can_fuse_opcodes(vm) {
         return 0;
     }
     let obj = if FRAMELESS {
@@ -1861,16 +2010,19 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
         };
         obj
     };
-    if count == 1 {
+    if SINGLE {
         return bind_static(obj, start, unsafe { &mut *dst }, references != 0);
     }
-    let Ok(extra) = obj.extra.try_borrow() else {
+    // SAFETY: the caller pins the closure on this thread and all destinations
+    // are guarded scalar slots; no callback or mutation can intervene.
+    let Ok(extra) = (unsafe { obj.extra.try_borrow_unguarded() }) else {
         return 0;
     };
-    let crate::object::Extra::Closure(data) = &*extra else {
+    let crate::object::Extra::Closure(data) = extra else {
         return 0;
     };
-    let Ok(statics) = data.statics.try_borrow() else {
+    // SAFETY: same read-only interval as the closure payload above.
+    let Ok(statics) = (unsafe { data.statics.try_borrow_unguarded() }) else {
         return 0;
     };
     let Some(values) = statics.get(start..start + count) else {
@@ -2172,7 +2324,7 @@ fn static_captures_respect_writers_and_retain_the_original_owners() {
     vm.active_closure_obj = closure.as_ptr() as usize;
     // SAFETY: closure stays pinned and dst is a distinct scalar local.
     assert_eq!(
-        unsafe { jit_bind_captures::<true>(&vm, 0, &mut dst, 0, 1, 0) },
+        unsafe { jit_bind_captures::<true, true>(&vm, 0, &mut dst, 0, 1, 0) },
         1
     );
     vm.active_closure_obj = 0;
@@ -2188,7 +2340,7 @@ fn static_captures_respect_writers_and_retain_the_original_owners() {
     let mut dst = Zval::Undef;
     // SAFETY: fi owns the closure and dst is a separate, empty local.
     assert_eq!(
-        unsafe { jit_bind_captures::<false>(&vm, fi, &mut dst, 1, 1, 1) },
+        unsafe { jit_bind_captures::<false, true>(&vm, fi, &mut dst, 1, 1, 1) },
         1
     );
     assert!(matches!(&dst, Zval::Ref(r) if ZRef::ptr_eq(r, &alias)));

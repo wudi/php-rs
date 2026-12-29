@@ -609,11 +609,13 @@ impl Writes<'_, '_> {
                     key_ptr(a, ARG1);
                     if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG2);
+                        a.mov_imm64(ARG3, u64::from(move_rhs));
+                        jit_assign_dim::<false> as *const ()
                     } else {
                         a.mov_imm64(ARG2, 0);
+                        a.mov_imm64(ARG3, 0);
+                        jit_assign_dim::<true> as *const ()
                     }
-                    a.mov_imm64(ARG3, u64::from(move_rhs));
-                    jit_assign_dim as *const ()
                 }
             };
             a.call_abs(CALL_TMP, helper as usize);
@@ -855,9 +857,12 @@ mod tests {
             // rejection may consume the RHS or separate the array.
             let [container, key_slot, _] = &mut slots;
             unsafe {
-                assert_eq!(jit_assign_dim(container, key_slot, &mut alias, 1), 0);
                 assert_eq!(
-                    jit_assign_dim(container, std::ptr::null(), &mut alias, 1),
+                    jit_assign_dim::<false>(container, key_slot, &mut alias, 1),
+                    0
+                );
+                assert_eq!(
+                    jit_assign_dim::<false>(container, std::ptr::null(), &mut alias, 1),
                     0
                 );
             }
@@ -883,7 +888,7 @@ mod tests {
             let [container, key, rhs] = &mut slots;
             // SAFETY: the three operands are live, distinct slots.
             unsafe {
-                assert_eq!(jit_assign_dim(container, key, rhs, 1), 0);
+                assert_eq!(jit_assign_dim::<false>(container, key, rhs, 1), 0);
                 assert_eq!(crate::jit::abi::jit_unset_dim(container, key), 0);
             }
             assert!(matches!(rhs, Zval::Long(7)));

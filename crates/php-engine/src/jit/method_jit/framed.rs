@@ -39,7 +39,12 @@ pub(super) fn emit_native_stub(a: &mut Assembler, frameless: bool) {
         a.ldr(ARG1, SP, BASE + OFF_FI_OR_DEPTH);
     }
     packet(a);
-    a.call_abs(CALL_TMP, jit_enter_frame as *const () as usize);
+    let enter = if frameless {
+        jit_enter_frame::<true> as *const () as usize
+    } else {
+        jit_enter_frame::<false> as *const () as usize
+    };
+    a.call_abs(CALL_TMP, enter);
     // Zero and the two negative exit sentinels are already complete.
     let done = a.label();
     a.add_imm(MJ_SCR3, RET0, 2);
@@ -61,7 +66,12 @@ pub(super) fn emit_native_stub(a: &mut Assembler, frameless: bool) {
     a.mov(ARG1, RET0);
     a.mov(ARG0, MJ_VM);
     packet(a);
-    a.call_abs(CALL_TMP, jit_leave_frame as *const () as usize);
+    let leave = if frameless {
+        jit_leave_frame::<true> as *const () as usize
+    } else {
+        jit_leave_frame::<false> as *const () as usize
+    };
+    a.call_abs(CALL_TMP, leave);
     a.bind(done);
     a.leave_stub(MJ_SLOTS);
 }
@@ -654,7 +664,8 @@ mod native_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(vm.timer.expired());
-        let status = unsafe { jit_enter_frame(&mut vm, fi, &packet, scratch.as_mut_ptr(), None) };
+        let status =
+            unsafe { jit_enter_frame::<false>(&mut vm, fi, &packet, scratch.as_mut_ptr(), None) };
         vm.timer.set_timeout(0);
         assert_eq!(status, 0);
         assert_eq!(vm.frames.len(), fi + 1);
