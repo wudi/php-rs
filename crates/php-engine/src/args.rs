@@ -35,30 +35,26 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline(always)]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Inspect before moving. A guarded owner can stay in its slot,
-        // and a slot already consumed by the handler needs no reset.
-        match slot {
-            Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                std::mem::forget(std::mem::take(slot));
+        // Clear even inert slots: stack reservations are reused as Undef.
+        // Dispatch the moved payload once. A string handle knows whether
+        // its view is permanent or still needs a counted release.
+        match std::mem::take(slot) {
+            scalar @ (Zval::Undef
+            | Zval::Null
+            | Zval::Bool(_)
+            | Zval::Long(_)
+            | Zval::Double(_)) => {
+                std::mem::forget(scalar);
             }
-            Zval::Str(_) => drop(std::mem::take(slot)),
-            Zval::Arr(a) if ArrayHandle::strong_count(a) > 1 || a.has_only_scalars() => {
-                drop(std::mem::take(slot));
+            Zval::Str(s) => drop(s),
+            Zval::Arr(a) if ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() => drop(a),
+            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
+            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
+            owner => {
+                // Restore the first guarded owner before retiring the suffix.
+                std::mem::forget(std::mem::replace(slot, owner));
+                return &mut values[i..];
             }
-            Zval::Obj(o) if o.refcount() > 1 => {
-                let Zval::Obj(o) = std::mem::take(slot) else {
-                    unreachable!()
-                };
-                o.drop_borrow();
-            }
-            Zval::Ref(r) if r.refcount() > 1 => {
-                let Zval::Ref(r) = std::mem::take(slot) else {
-                    unreachable!()
-                };
-                r.drop_borrow();
-            }
-            _ => return &mut values[i..],
         }
     }
     &mut []
@@ -324,7 +320,7 @@ impl Arguments {
     /// A builtin handler may have replaced a value or exported a view.
     /// Check exclusivity once, then inspect the live backing without a
     /// RefCell borrow. Shared stores must keep their identity and contents.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn retire_builtin(mut self, pool: &mut Vec<Self>) {
         if self.storage.is_none() {
             return;

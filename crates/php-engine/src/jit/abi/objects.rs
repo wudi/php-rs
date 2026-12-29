@@ -821,20 +821,30 @@ fn mapped_object(
     let count = class.slots.len();
     debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
     let slots = &plan.slots[..args.len()];
+    // Even an argument overwritten by a later assignment must type-check.
+    if !args
+        .iter()
+        .zip(plan.kinds)
+        .all(|(arg, kind)| initializer_accepts(arg, kind))
+    {
+        return None;
+    }
+
+    let start = slots[0] as usize;
+    let end = start + args.len();
     let kind = if class.defaults_ready.get() {
         class.default_kind
     } else {
         DefaultKind::General
     };
-    const SHIFTED: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-    if count == args.len() + 1 && slots == &SHIFTED[..args.len()] {
-        if !args
-            .iter()
-            .zip(&plan.kinds)
-            .all(|(arg, &kind)| initializer_accepts(arg, kind))
-        {
-            return None;
-        }
+    // Compare the active 1..=8 byte slot prefix in one register without
+    // calling out to `memcmp` on short contiguous constructor layouts.
+    let actual = u64::from_le_bytes(plan.slots);
+    let expected = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7])
+        .wrapping_add((start as u64).wrapping_mul(0x0101_0101_0101_0101));
+    let mask = u64::MAX >> (64 - 8 * args.len());
+    let contiguous = end <= count && ((actual ^ expected) & mask) == 0;
+    if contiguous && start == 1 && end == count {
         // One inherited slot is enough to shift the entire parameter list.
         // Preserve the constant extent through the same ordered tail copier.
         let defaults;
@@ -871,14 +881,15 @@ fn mapped_object(
     };
     let mut props = [implicit; 16];
     let mut missing = (1u32 << count) - 1;
-    // Validate and scatter in one pass. Check even the arguments that
-    // are subsequently overwritten, before acquiring any owners.
-    for ((&slot, &arg), &expected) in slots.iter().zip(args).zip(&plan.kinds) {
-        if !initializer_accepts(arg, expected) {
-            return None;
+    if contiguous {
+        // Inherited defaults before or after a contiguous argument run.
+        props[start..end].copy_from_slice(args);
+        missing ^= ((1 << args.len()) - 1) << start;
+    } else {
+        for (&slot, &arg) in slots.iter().zip(args) {
+            props[slot as usize] = arg;
+            missing &= !(1 << slot);
         }
-        props[slot as usize] = arg;
-        missing &= !(1 << slot);
     }
     // A full permutation needs no defaults borrow. Visit only unassigned
     // slots, regardless of how many parameters the constructor takes.

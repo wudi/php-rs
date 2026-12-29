@@ -251,3 +251,32 @@ fn native_leaf_guard_reads_live_request_state() {
     vm.frames.reserve_exact(4);
     assert_eq!(run(), 1);
 }
+
+#[test]
+fn scalar_timer_guard_clears_stale_disarmed_flag_without_leaf_probe() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    if arch::timer_guard(&vm).is_none() {
+        return;
+    }
+    // CLI startup touches `vm.timer` via `DerefMut` while leaving it disarmed.
+    vm.timer.set_timeout(0);
+    let mut a = Assembler::new();
+    let fallback = a.label();
+    emit_scalar_inputs(&mut a, &vm, &[], fallback);
+    a.mov_imm64(RET0, 1);
+    a.ret();
+    a.bind(fallback);
+    a.mov_imm64(RET0, 0);
+    a.ret();
+    let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+    // SAFETY: the stub only reads live request state and returns one word.
+    let run: extern "C" fn() -> usize = unsafe { std::mem::transmute(entry) };
+    assert_eq!(run(), 1);
+    vm.timer.set_timeout(60);
+    assert_eq!(run(), 0);
+    vm.timer.set_timeout(0);
+    assert_eq!(run(), 0);
+    assert!(arch::timer_guard(&vm).is_some());
+    assert_eq!(run(), 1);
+}

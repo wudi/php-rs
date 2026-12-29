@@ -668,14 +668,6 @@ pub(crate) struct ObjectState {
     dtors: RefCell<Vec<FlexRc<ZObject, Zval>>>,
 }
 
-#[inline]
-fn scalar_property(value: &Zval) -> bool {
-    matches!(
-        value,
-        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-    )
-}
-
 impl ObjectState {
     pub(crate) const fn new(objects: ObjectSlots) -> Self {
         Self {
@@ -792,24 +784,11 @@ impl ObjectState {
     /// store. Recheck aliases after each preceding owner has been released.
     #[inline]
     fn release_property_prefix(&self, slots: &mut [Zval], depth: u8) -> usize {
-        // The common short scalar tail needs only tag loads. Consume pairs
-        // without entering the owner loop or touching the payload words.
-        let len = slots.len();
-        let mut rest = slots;
-        while let [a, b, ..] = &*rest
-            && scalar_property(a) & scalar_property(b)
-        {
-            rest = &mut rest[2..];
-        }
-        if rest.is_empty() {
-            return len;
-        }
-        let consumed = crate::kernel::vec::reset_property_prefix(rest);
-        let first = len - rest.len() + consumed;
-        if first == len {
+        let first = crate::kernel::vec::reset_property_prefix(slots);
+        if first == slots.len() {
             return first;
         }
-        first + self.release_child_prefix(&mut rest[consumed..], depth)
+        first + self.release_child_prefix(&mut slots[first..], depth)
     }
 
     fn release_child_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {

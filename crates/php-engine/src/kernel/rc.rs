@@ -401,27 +401,6 @@ impl ObjectSlots {
         Ref::map(self.0.borrow(), |v| &v[..])
     }
 
-    /// Keep the validated slot borrowed until publication. No pointer to
-    /// the allocation escapes while the header is being initialized.
-    #[inline(always)]
-    fn publication_slot(state: &ObjectState) -> (u32, Ref<'_, ObjectSlot>) {
-        let free = state.free_head();
-        let [head, older] = free.get();
-        if head != 0 {
-            let entries = state.objects().0.borrow();
-            free.set([older, 0]);
-            if let Ok(slot) = Ref::filter_map(entries, |slots| {
-                slots.get(head as usize).filter(|slot| slot.is_empty())
-            }) {
-                return (head, slot);
-            }
-        }
-        let handle = state.reserve_handle();
-        let slot = Ref::map(state.objects().0.borrow(), |slots| &slots[handle as usize]);
-        debug_assert!(slot.is_empty());
-        (handle, slot)
-    }
-
     pub(crate) fn warm(&self, capacity: usize) {
         let mut slots = self.0.borrow_mut();
         let extra = capacity.saturating_sub(slots.capacity());
@@ -669,25 +648,42 @@ impl ObjectTailSlot {
         build: impl FnOnce() -> ZObject,
         state: Option<&ObjectState>,
     ) -> KernelRc<ZObject> {
-        // Complete fallible header initialization before reserving a slot.
-        // Write the final handle with the header, without mutating a
-        // published owner. Only infallible stores follow the reservation.
-        let mut slot = None;
+        // Run all fallible header construction before publishing any pointer.
         // SAFETY: only this function installs the tail in the pinned header.
         let owner = unsafe {
             self.publish(|props, epoch| {
                 let mut header = build();
                 header.props = props;
                 header.tail_epoch = ObjectTailEpoch(epoch);
-                if let Some(state) = state {
-                    let (handle, entry) = ObjectSlots::publication_slot(state);
-                    header.handle = handle;
-                    slot = Some(entry);
-                }
                 header
             })
         };
-        if let Some(slot) = slot {
+        if let Some(state) = state {
+            let slots = state.objects();
+            let free_head = state.free_head();
+            // Try just the newest cached handle inline. The reservation
+            // path validates any remaining entries after a stale head.
+            let [head, older] = free_head.get();
+            if head != 0 {
+                let entries = slots.0.borrow();
+                free_head.set([older, 0]);
+                if let Some(slot) = entries.get(head as usize)
+                    && slot.is_empty()
+                {
+                    // SAFETY: the first owner has not escaped. Neither operation can
+                    // unwind. No header reference is used to derive the slot pointer.
+                    unsafe { (*owner.ptr.as_ptr()).header.handle = head };
+                    slot.0.set(Some(owner.ptr));
+                    return owner;
+                }
+            }
+            let handle = state.reserve_handle();
+            let entries = slots.0.borrow();
+            let slot = &entries[handle as usize];
+            debug_assert!(slot.is_empty());
+            // SAFETY: the first owner has not escaped. Neither operation can
+            // unwind. No header reference is used to derive the slot pointer.
+            unsafe { (*owner.ptr.as_ptr()).header.handle = handle };
             slot.0.set(Some(owner.ptr));
         }
         owner

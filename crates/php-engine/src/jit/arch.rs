@@ -116,6 +116,9 @@ pub(super) fn request_probe<'a>(_vm: &'a crate::vm::Vm<'_>) -> Option<RequestPro
 
 #[cfg(target_arch = "aarch64")]
 pub(super) fn timer_guard(vm: &crate::vm::Vm<'_>) -> Option<*const bool> {
+    if !vm.timer.armed() {
+        vm.timer.needs_check.set(false);
+    }
     Some(vm.timer.needs_check.as_ptr())
 }
 
