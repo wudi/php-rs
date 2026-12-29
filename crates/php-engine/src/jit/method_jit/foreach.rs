@@ -24,7 +24,7 @@ struct FramedCursor {
     length: usize,
     iter: u32,
 }
-const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::OFF_FL_LINK);
+const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::ir_loop::MISSED_HEADER);
 
 impl FramedCursor {
     #[inline]
@@ -47,11 +47,11 @@ impl FramedCursor {
     }
 }
 
-/// A fused reset already owns the snapshot. Publish its view before the
-/// first body execution so even a one-element loop can test exhaustion
-/// without a second bridge. SPL and failed resets never publish a view.
+/// A successful reset owns the snapshot even if the first fetch is
+/// separate or its destination needs a full value write. SPL and failed
+/// resets never publish a view.
 pub(super) struct ResetFetch {
-    pub(super) first: FirstFetch,
+    pub(super) first: Option<FirstFetch>,
     pub(super) iter: u32,
     #[cfg(test)]
     pub(super) pair: bool,
@@ -68,14 +68,21 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
     // SAFETY: the generated caller supplies the same frame and source slot
     // as the ordinary reset. Borrow the cursor only after the push and fetch.
     let status = unsafe {
-        jit_fe_reset_r_framed::<MATCHING_FREE>(vm, fi, src, temporary, plan.iter, Some(&plan.first))
+        jit_fe_reset_r_framed::<MATCHING_FREE>(
+            vm,
+            fi,
+            src,
+            temporary,
+            plan.iter,
+            plan.first.as_ref(),
+        )
     };
-    if status == 3 {
+    if matches!(status, 0 | 3) {
         #[cfg(test)]
-        if plan.pair {
+        if status == 3 && plan.pair {
             crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
         }
-        // SAFETY: a committed first fetch cannot run PHP or retire the frame.
+        // SAFETY: the array reset and optional first fetch cannot run PHP.
         let vm = unsafe { &mut *vm };
         if let Some((id, crate::vm::iter::FeIter::Arr { arr, pos })) = vm.frames[fi]
             .cold
@@ -119,7 +126,7 @@ impl Pair {
     /// The cursor has advanced and RET0/RET1 own the key. If retiring the
     /// value needs a call, keep the normal fetch path with its live key TMP.
     /// Once the value is installed, a key miss can only resume at ASSIGN.
-    fn emit(self, a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
+    fn emit(&self, a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
         let ordinary = a.label();
         // A shared, buffered receiver can be retired without a call. Keep
         // the key in registers on subsequent iterations over object arrays.
@@ -293,6 +300,12 @@ thread_local! {
     static PAIR_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Only a cached fetch can commit before a destructor-capable release.
+pub(super) struct CachedFetch {
+    pub(super) drop_slot: Label,
+    pub(super) dtor_exit: Label,
+}
+
 /// A direct fetch enters the ordinary body label with all guards intact.
 /// A key alias resumes at ASSIGN with the already fetched key in its TMP.
 pub(super) fn emit_framed_fetch(
@@ -302,12 +315,17 @@ pub(super) fn emit_framed_fetch(
     pair: Option<Pair>,
     end: Label,
     slow: Label,
-    cache: bool,
+    cache: Option<CachedFetch>,
 ) {
     let done = a.label();
-    if cache {
+    if let Some(CachedFetch {
+        drop_slot,
+        dtor_exit,
+    }) = cache
+    {
         let seed = a.label();
         let fallback = a.label();
+        let retry = a.label();
         let abi = ZvalAbi::get();
         a.ldr(MJ_SCR1, SP, VIEW);
         a.cbz(MJ_SCR1, seed);
@@ -317,36 +335,46 @@ pub(super) fn emit_framed_fetch(
         if let Some(pair) = &pair {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, pair.tmp, MJ_SCR3);
             a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
-            a.b_cond(Cond::Ne, fallback);
+            a.b_cond(Cond::Ne, retry);
         }
+        // A reference needs assignment through its cell. Keep the cursor
+        // uncommitted for the VM and preserve SCR1 across this check.
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.branch_tag(
+            MJ_SCR0,
+            plain_tag_mask(abi) | (1 << abi.tag_undef),
+            MJ_SCR4,
+            OutsideMask(retry),
+        );
         a.ldr(MJ_SCR1, MJ_SCR1, 0);
         a.ldr(MJ_SCR3, SP, VIEW + offset_of!(FramedCursor, data) as u32);
         a.ldr(MJ_SCR4, SP, VIEW + offset_of!(FramedCursor, length) as u32);
-        emit_snapshot_scan(
-            a,
-            abi,
-            pair.is_some(),
-            abi.zref_fast_layout,
-            false,
-            end,
-            fallback,
-        );
+        emit_snapshot_scan(a, abi, pair.is_some(), abi.zref_fast_layout, end, fallback);
 
-        // Until the old destination can retire quietly, the key and
-        // bucket are borrowed and the VM position is unchanged.
-        a.mov(ARG5, MJ_SCR1);
-        super::slots::emit_receiver_release(a, abi, dst, fallback);
         a.ldr(MJ_SCR4, SP, VIEW);
-        a.str(ARG5, MJ_SCR4, 0);
+        a.str(MJ_SCR1, MJ_SCR4, 0);
         if let Some(pair) = &pair {
-            emit_retain_plain(a, abi, 0xffff | (1 << abi.tag_long));
-            pair.install(a, abi, dst);
+            pair.emit(a, abi, dst);
+            // The value write can call the release stub. Keep the owned key
+            // live across it and let ASSIGN observe the new value exactly once.
+            a.stp_slot(RET0, RET1, MJ_SLOTS, pair.tmp, MJ_SCR3);
         } else {
+            let release = a.label();
+            super::slots::emit_receiver_release(a, abi, dst, release);
             a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR3);
             emit_retain_plain(a, abi, plain_tag_mask(abi));
             a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
             a.b(done);
+            a.bind(release);
         }
+        a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR3);
+        emit_retain_plain(a, abi, plain_tag_mask(abi));
+        emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, drop_slot, dtor_exit);
+        a.b(done);
+
+        a.bind(retry);
+        invalidate_cursor(a);
+        a.b(slow);
         a.bind(fallback);
         // A retry may hand the cursor back to the interpreter. Only a
         // fresh, successful array fetch can publish the view again.
@@ -357,7 +385,7 @@ pub(super) fn emit_framed_fetch(
     a.mov_imm64(ARG1, iter as u64);
     a.slot_addr(ARG2, MJ_SLOTS, dst);
     let view = if pair.is_some() { ARG5 } else { ARG3 };
-    if cache {
+    if cache.is_some() {
         a.add_imm(view, SP, VIEW as u16);
     } else {
         a.mov_imm64(view, 0);
@@ -436,9 +464,36 @@ fn emit_fe_scan(
     a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
 }
 
+/// A callback can promote a counted string key to ArraySlot::Read. Its
+/// discriminant is specific to Key. Probe it separately and only reuse the
+/// value-slot Rc offset when it resolves to the actual borrowed key.
+fn promoted_key_tag(abi: &ZvalAbi) -> Option<u8> {
+    use crate::{array::Key, array_storage::ArraySlot};
+    static TAG: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *TAG.get_or_init(|| {
+        if !abi.slot_key_matches_zval || !abi.slot_read_fast {
+            return None;
+        }
+        let mut slot = ArraySlot::new(Key::Int(0));
+        drop(slot.read());
+        let base = std::ptr::from_ref(&slot).cast::<u8>();
+        let key = std::ptr::from_ref(&*slot).cast::<u8>();
+        // SAFETY: the ABI checked a 16-byte slot with a leading tag. As
+        // in the value-slot probe, validate the owner word against Deref
+        // before ever following it in generated code.
+        let (tag, owner, int_tag) =
+            unsafe { (base.read(), base.add(8).cast::<usize>().read(), key.read()) };
+        (tag >= abi.str_tag_limit
+            && tag != abi.key_tag_int
+            && int_tag == abi.key_tag_int
+            && key.addr().checked_sub(owner) == Some(abi.slot_read_rc_delta as usize))
+        .then_some(tag)
+    })
+}
+
 /// Validate the key before committing the iterator. Inline retention keeps
 /// the next position in SCR1 and the bucket value address in SCR5 live.
-fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, retain: bool, fallback: Label) {
+fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
     if abi.bucket_key_minus_val > 0 {
         a.add_imm(MJ_SCR3, MJ_SCR3, abi.bucket_key_minus_val as u16);
     } else {
@@ -450,12 +505,27 @@ fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, retain: bool, fallback: 
     a.cmp_w_imm(MJ_SCR4, abi.key_tag_int as u16);
     a.b_cond(Cond::Eq, integer);
     a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, fallback);
-    // The inline string key has the same representation as Zval::Str.
-    a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
-    if retain {
-        emit_retain_plain(a, abi, 0xffff);
+    if let Some(tag) = promoted_key_tag(abi) {
+        let string = a.label();
+        a.b_cond(Cond::Lo, string);
+        a.cmp_w_imm(MJ_SCR4, tag.into());
+        a.b_cond(Cond::Ne, fallback);
+        a.ldr(MJ_SCR3, MJ_SCR3, 8);
+        if abi.slot_read_rc_delta != 0 {
+            a.add_imm(MJ_SCR3, MJ_SCR3, abi.slot_read_rc_delta as u16);
+        }
+        a.ldrb(MJ_SCR4, MJ_SCR3, 0);
+        a.cmp_w_imm(MJ_SCR4, abi.key_tag_int.into());
+        a.b_cond(Cond::Eq, integer);
+        a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit.into());
+        a.b_cond(Cond::Hs, fallback);
+        a.bind(string);
+    } else {
+        a.b_cond(Cond::Hs, fallback);
     }
+    // The borrowed Key::Str has the same representation as Zval::Str.
+    a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
+    emit_retain_plain(a, abi, 0xffff);
     a.b(ready);
     a.bind(integer);
     a.mov_imm64(RET0, abi.raw_long_tag_word);
@@ -463,14 +533,13 @@ fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, retain: bool, fallback: 
     a.bind(ready);
 }
 
-/// SCR3 and SCR4 are the slice pointer and tagged length. The framed
-/// path borrows the key until the destination release guard succeeds.
+/// SCR3 and SCR4 are the slice pointer and tagged length. On success a
+/// keyed scan owns the key in RET0/RET1 on both method paths.
 fn emit_snapshot_scan(
     a: &mut Assembler,
     abi: &ZvalAbi,
     keyed: bool,
     allow_ref: bool,
-    retain_key: bool,
     exhausted: Label,
     fallback: Label,
 ) {
@@ -491,7 +560,7 @@ fn emit_snapshot_scan(
         a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
         emit_fe_scan(a, abi, 5, keyed, allow_ref, exhausted, fallback);
         if keyed {
-            emit_fe_bucket_key(a, abi, retain_key, fallback);
+            emit_fe_bucket_key(a, abi, fallback);
         }
     } else {
         a.b(fallback);
@@ -540,7 +609,6 @@ pub(super) fn emit_fe_fetch_inline(
             abi,
             !key.is_unused(),
             !dst_is_tmp && abi.zref_fast_layout,
-            true,
             exhausted,
             fallback,
         );
@@ -921,6 +989,107 @@ mod tests {
     }
 
     #[test]
+    fn framed_hash_releases_private_rows_and_strings_without_fetch_bridges() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let seeds = SEEDS.get();
+        let pairs = PAIR_BRIDGES.get();
+        let values = VALUE_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function rows($data, $mutate) {
+                    static $calls = 0;
+                    ++$calls;
+                    if ($mutate) {
+                        $copy = $data;
+                        foreach ($copy as &$cell) { $cell[0]++; }
+                        unset($cell);
+                        echo $copy['key1'][0], '|';
+                    }
+                    $out = '';
+                    $row = ['private'];
+                    foreach ($data as $key => $row) {
+                        $out .= $key . $row[0];
+                        $row[] = $key;
+                        $key .= '-changed';
+                    }
+                    foreach ($data as $key => $row) {
+                        $row = $key . '-private';
+                        $out .= $row;
+                    }
+                    foreach ($data as $row) {
+                        $out .= $row[0];
+                        $row[] = 99;
+                    }
+                    return $out;
+                }
+                for ($i=0; $i<12; ++$i) rows([], false);
+                $data = [];
+                for ($i=1; $i<=3; ++$i) $data['key'.$i] = [$i];
+                // Keep the original keys across a callback, promoting their slots.
+                array_map(static fn($row) => $row[0], $data);
+                for ($i=0; $i<100; ++$i) $s = rows($data, false);
+                echo $s, '|', rows($data, true), '|', count($data['key1']);
+                "#,
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"key11key22key33key1-privatekey2-privatekey3-private123|2|key11key22key33key1-privatekey2-privatekey3-private123|1"
+        );
+        assert!(SEEDS.get() - seeds > 200);
+        assert_eq!(PAIR_BRIDGES.get(), pairs);
+        assert_eq!(VALUE_BRIDGES.get(), values);
+    }
+
+    #[test]
+    fn framed_value_destructor_precedes_aliased_key_assignment_and_can_throw() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class WatchKey {
+                    public $key;
+                    function __construct(&$key, public $fail) { $this->key =& $key; }
+                    function __destruct() {
+                        echo 'drop-', $this->key, '|';
+                        if ($this->fail) throw new Exception('stop');
+                    }
+                }
+                function visitRows($data, &$key, $watch, $fail) {
+                    static $calls = 0;
+                    ++$calls;
+                    try {
+                        foreach ($data as $key => $value) {
+                            if (!$watch) continue;
+                            echo $key, $value, '|';
+                            if ($key === 'first') $value = [new WatchKey($key, $fail)];
+                        }
+                    } catch (Exception $e) {
+                        echo $e->getMessage(), '-', $key, '|';
+                    }
+                }
+                $data = ['first' => 1, 'second' => 2];
+                for ($i=0; $i<100; ++$i) visitRows($data, $key, false, false);
+                visitRows($data, $key, true, false);
+                visitRows($data, $key, true, true);
+                echo $key;
+                "#,
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"first1|drop-first|second2|first1|drop-first|stop-first|first"
+        );
+    }
+
+    #[test]
     fn inline_fetch_retains_referenced_objects_and_keeps_the_bucket_key() {
         use crate::array::{Bucket, Key};
         use crate::array_storage::ArraySlot;
@@ -943,6 +1112,7 @@ mod tests {
             val: ArraySlot::new(Zval::Ref(reference.clone())),
         };
         let _read = bucket.val.read();
+        let _key_read = bucket.key.read();
         for keyed in [false, true] {
             let mut a = Assembler::new();
             let off = MJ_SAVE_BYTES;

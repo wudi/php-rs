@@ -19,6 +19,7 @@ pub(super) struct Entry<'a> {
     pub(super) mode: EmitMode,
     pub(super) has_native_calls: bool,
     pub(super) cache_cursor: bool,
+    pub(super) has_ir_loops: bool,
     pub(super) needs_header: bool,
     pub(super) needs_called_scope: bool,
 }
@@ -33,6 +34,7 @@ impl Entry<'_> {
             mode,
             has_native_calls,
             cache_cursor,
+            has_ir_loops,
             needs_header,
             needs_called_scope,
         } = self;
@@ -249,6 +251,10 @@ impl Entry<'_> {
         // Match the actual IP before bypassing the indirect dispatch table.
         // Holes, missing defaults and other resume points keep their own IP.
         if !mode.is_frameless() {
+            if has_ir_loops {
+                let zero = a.store_operand(MJ_SCR0, 0);
+                a.str(zero, SP, super::ir_loop::MISSED_HEADER);
+            }
             if cache_cursor {
                 super::foreach::invalidate_cursor(a);
             }

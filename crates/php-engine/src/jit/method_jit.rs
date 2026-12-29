@@ -38,6 +38,7 @@ mod framed;
 mod frameless;
 mod guarded_read;
 mod identity;
+mod ir_loop;
 mod iteration;
 mod leaf;
 mod nested_calls;
@@ -715,7 +716,7 @@ fn emit_method_code(
     #[cfg(feature = "jit-profile")] map: &mut super::profile::Map,
     vm: &Vm<'_>,
     func: &FuncRef,
-    oa: &OpArray,
+    oa_ref: &OpArrayRef,
     scope_id: Option<ClassId>,
     expected_this_ce: Option<ClassId>,
     can_inline_return: bool,
@@ -732,7 +733,9 @@ fn emit_method_code(
 )> {
     let abi = ZvalAbi::get();
     let mut cold_sites = Vec::new();
+    let oa: &OpArray = oa_ref;
     let jump_targets = collect_jump_targets(oa);
+    let ir_loops = ir_loop::entries(oa_ref, mode, &jump_targets);
     let mut pinned_tables = PinnedTables::default();
     // Analyze leaves first so both kinds of outer calls can reuse their PICs.
     let inlined_leaf_calls = analyze_inlined_leaf_calls(
@@ -835,12 +838,9 @@ fn emit_method_code(
         && abi.slot_inline_matches_zval
         && !oa.is_generator
         && oa.try_catch.iter().all(|tc| tc.finally_op == 0)
-        && oa.ops.iter().any(|op| op.code == Opcode::FeFetchR)
-        && !oa
-            .ops
-            .iter()
-            .any(|op| matches!(op.code, Opcode::FeResetRw | Opcode::FeFetchRw));
+        && oa.ops.iter().any(|op| op.code == Opcode::FeFetchR);
     prologue::Entry {
+        has_ir_loops: !ir_loops.is_empty(),
         cache_cursor,
         func,
         oa,
@@ -924,7 +924,15 @@ fn emit_method_code(
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
 
-        if cache_cursor && ops[ip].code == Opcode::Catch {
+        if let Some(&entry) = ir_loops.get(&ip) {
+            scalar_ops.emit_ir_loop(&mut a, ip, entry, cache_cursor);
+        }
+        if cache_cursor
+            && matches!(
+                ops[ip].code,
+                Opcode::Catch | Opcode::FeResetRw | Opcode::FeFetchRw
+            )
+        {
             foreach::invalidate_cursor(&mut a);
         }
         if matches!(

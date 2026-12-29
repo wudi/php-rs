@@ -2,8 +2,8 @@
 //! A framed cursor remains in the VM across all calls and side exits.
 
 use super::foreach::{
-    Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator, emit_framed_fetch,
-    fe_key_assignment,
+    CachedFetch, Pair, emit_fe_fetch_inline, emit_fe_key_assignment, emit_finish_iterator,
+    emit_framed_fetch, fe_key_assignment,
 };
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, ClassId, Cond, FE_ITER_STRIDE,
@@ -149,15 +149,11 @@ impl Iteration<'_, '_> {
             && matches!(op.op2, Operand::Cv(_))
             && dst != iter;
         if direct_pair || direct_value {
-            emit_framed_fetch(
-                a,
-                iter,
-                dst,
-                pair,
-                op_labels[op.jmp as usize],
-                slow,
-                self.cache_cursor,
-            );
+            let cache = self.cache_cursor.then(|| CachedFetch {
+                drop_slot: self.drop_slot,
+                dtor_exit: make_dtor_exit(a, slow_sites, ip + 1),
+            });
+            emit_framed_fetch(a, iter, dst, pair, op_labels[op.jmp as usize], slow, cache);
             return None;
         }
         a.mov(ARG0, MJ_VM);
@@ -277,16 +273,16 @@ impl Iteration<'_, '_> {
                 ops[end].code == Opcode::FeFree && ops[end].op1 == op.result && end + 1 < ops.len();
             let fused = first.is_some();
             if self.cache_cursor
-                && let Some(fetch) = ops.get(ip + 1)
-                && matches!(fetch.op2, Operand::Cv(_))
-                && (fetch.result.is_unused() || fe_key_assignment(ops, ip + 1).is_some())
-                && let Some(first) = first
+                && (!fused
+                    || (matches!(ops[ip + 1].op2, Operand::Cv(_))
+                        && (ops[ip + 1].result.is_unused()
+                            || fe_key_assignment(ops, ip + 1).is_some())))
             {
                 let plan = pinned_tables.pin(super::foreach::ResetFetch {
                     first,
                     iter,
                     #[cfg(test)]
-                    pair: !fetch.result.is_unused(),
+                    pair: fused && !ops[ip + 1].result.is_unused(),
                 });
                 super::foreach::emit_cached_reset(a, plan, matching_free);
             } else {
