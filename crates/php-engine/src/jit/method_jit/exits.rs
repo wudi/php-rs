@@ -7,7 +7,7 @@ use super::{
     OFF_PARENT_MAT_PKT, OFF_SCRATCH_ZVAL, Op, Operand, OutsideMask, RET0, RET1, SP, Zval, ZvalAbi,
     align_frame_size, emit_framed_handler, emit_guard_return_tag, emit_materialize_packet,
     emit_read_owned_value, emit_store_undef, framed_handler, is_inline_literal_copyable,
-    jit_exec_op_slow, load_fi_or_depth, load_out_ret, returns::ReturnExits, stubs,
+    load_fi_or_depth, load_out_ret, returns::ReturnExits, stubs,
 };
 use crate::jit::abi::{
     jit_frameless_materialize, jit_reset_frameless_slots, jit_resume_materialized_parent,
@@ -217,7 +217,11 @@ impl Epilogue {
             let (handler, next) = if let Some(handler) = framed_handler(ops, site.ip) {
                 handler
             } else if let SlowAction::Execute { expected_next } = site.action {
-                (jit_exec_op_slow as *const () as usize, expected_next)
+                (
+                    crate::jit::abi::jit_frame_op::<{ crate::jit::abi::SLOW_OP }> as *const ()
+                        as usize,
+                    expected_next,
+                )
             } else {
                 // Only interpreter re-entry reaches a fused interior. Share a
                 // generic bridge and dispatch its actual next IP through the table.
@@ -243,7 +247,10 @@ impl Epilogue {
             a.region("slow", None);
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(a, ARG1);
-            a.call_abs(CALL_TMP, jit_exec_op_slow as *const () as usize);
+            a.call_abs(
+                CALL_TMP,
+                crate::jit::abi::jit_frame_op::<{ crate::jit::abi::SLOW_OP }> as *const () as usize,
+            );
             a.cbz(RET1, lbl_dispatch_ip);
             a.cmp_imm(RET1, 2);
             a.b_cond(Cond::Eq, lbl_exit_frame_done);

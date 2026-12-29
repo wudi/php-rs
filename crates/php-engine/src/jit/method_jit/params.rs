@@ -6,8 +6,7 @@ use super::{
     SlowSite, Vm, Zval, ZvalAbi, bind_fused_interior, cached_lexical_default, capture_run,
     emit_check_and_drop_slot_safe, emit_guard_loaded_type, emit_guard_scalar_slot,
     emit_load_const_cloned, emit_store_undef, is_inline_literal_copyable, jit_bind_lexical,
-    jit_bind_static_closure, jit_bind_static_frameless, jit_declare_lambda_framed,
-    jit_func_num_args, jit_reference_matches, make_dtor_exit, make_slow, plain_tag_mask,
+    jit_declare_lambda_framed, make_dtor_exit, make_slow, plain_tag_mask,
     resolve_single_type_class_id,
 };
 use super::{EmitMode, PinnedTables, ScalarOps, load_fi_or_depth, load_lits};
@@ -220,7 +219,11 @@ impl Bindings<'_, '_> {
                         if param.by_ref {
                             a.slot_addr(ARG0, MJ_SLOTS, cv);
                             a.mov_imm64(ARG1, ty.mask as u64);
-                            a.call_abs(CALL_TMP, jit_reference_matches as *const () as usize);
+                            a.mov_imm64(ARG2, 0);
+                            a.call_abs(
+                                CALL_TMP,
+                                crate::jit::abi::jit_check_slot::<true> as *const () as usize,
+                            );
                             a.cbz(RET0, slow);
                         } else {
                             let cached_ce = oa
@@ -257,7 +260,12 @@ impl Bindings<'_, '_> {
                 } else {
                     a.mov(ARG0, MJ_VM);
                     load_fi_or_depth(a, ARG1);
-                    a.call_abs(CALL_TMP, jit_func_num_args as *const () as usize);
+                    a.mov_imm64(ARG2, 0);
+                    a.call_abs(
+                        CALL_TMP,
+                        crate::jit::abi::jit_frame_info::<{ crate::jit::abi::NUM_ARGS }>
+                            as *const () as usize,
+                    );
                 }
                 a.mov_imm64(RET1, abi.raw_long_tag_word);
                 a.stp_slot(RET1, RET0, MJ_SLOTS, dst, MJ_SCR3);
@@ -279,43 +287,26 @@ impl Bindings<'_, '_> {
                 emit_guard_scalar_slot(a, abi, MJ_SLOTS, cv, slow);
                 let idx = (op.ext & crate::compile::stmt::STATIC_IDX_MASK) as u64;
                 let bind_ref = u64::from(op.ext & crate::compile::stmt::STATIC_BIND_REF != 0);
-                if let Some((count, references)) =
-                    capture_run(oa, ip, cv, idx as usize, control.targets)
-                {
-                    for offset in 1..count {
-                        emit_guard_scalar_slot(a, abi, MJ_SLOTS, cv + offset as u32, slow);
-                    }
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(a, ARG1);
-                    a.slot_addr(ARG2, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG3, idx);
-                    a.mov_imm64(ARG4, count as u64);
-                    a.mov_imm64(ARG5, references);
-                    let helper = if mode.is_frameless() {
-                        crate::jit::abi::jit_bind_captures::<true> as *const ()
-                    } else {
-                        crate::jit::abi::jit_bind_captures::<false> as *const ()
-                    };
-                    a.call_abs(CALL_TMP, helper as usize);
-                    a.cbz(RET0, slow);
-                    bind_fused_interior(a, mode, slow_sites, control.labels, ip + 1..ip + count);
-                    return Some(ip + count);
+                let (count, references) =
+                    capture_run(oa, ip, cv, idx as usize, control.targets).unwrap_or((1, bind_ref));
+                for offset in 1..count {
+                    emit_guard_scalar_slot(a, abi, MJ_SLOTS, cv + offset as u32, slow);
                 }
-                if mode.is_frameless() {
-                    a.mov(ARG0, MJ_VM);
-                    a.mov_imm64(ARG1, idx);
-                    a.slot_addr(ARG2, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG3, bind_ref);
-                    a.call_abs(CALL_TMP, jit_bind_static_frameless as *const () as usize);
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(a, ARG1);
+                a.slot_addr(ARG2, MJ_SLOTS, cv);
+                a.mov_imm64(ARG3, idx);
+                a.mov_imm64(ARG4, count as u64);
+                a.mov_imm64(ARG5, references);
+                let helper = if mode.is_frameless() {
+                    crate::jit::abi::jit_bind_captures::<true> as *const ()
                 } else {
-                    a.mov(ARG0, MJ_VM);
-                    load_fi_or_depth(a, ARG1);
-                    a.mov_imm64(ARG2, idx);
-                    a.slot_addr(ARG3, MJ_SLOTS, cv);
-                    a.mov_imm64(ARG4, bind_ref);
-                    a.call_abs(CALL_TMP, jit_bind_static_closure as *const () as usize);
-                }
+                    crate::jit::abi::jit_bind_captures::<false> as *const ()
+                };
+                a.call_abs(CALL_TMP, helper as usize);
                 a.cbz(RET0, slow);
+                bind_fused_interior(a, mode, slow_sites, control.labels, ip + 1..ip + count);
+                return Some(ip + count);
             }
 
             _ => return None,

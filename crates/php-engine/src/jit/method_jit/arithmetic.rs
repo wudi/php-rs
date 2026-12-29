@@ -5,8 +5,7 @@ use super::{
     MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, Opcode, Operand, RET0, RET1, ScalarOps,
     SlowSite, Zval, ZvalAbi, array_literal::fresh_array_lhs, emit_guard_scalar_slot,
     emit_load_long_or_slow, emit_operand_ptr, emit_retain_plain, emit_store_undef, is_readable_op,
-    jit_append_string, jit_append_string_tmp, jit_binary_arith, jit_step_ref_long, make_dtor_exit,
-    make_slow,
+    jit_append_string, jit_append_string_tmp, jit_binary_arith, make_dtor_exit, make_slow,
 };
 
 impl ScalarOps<'_> {
@@ -125,9 +124,15 @@ impl ScalarOps<'_> {
                 let done = a.label();
                 a.b(done);
                 a.bind(check_ref);
-                a.slot_addr(ARG0, MJ_SLOTS, cv);
-                a.mov_imm64(ARG1, if is_inc { 1 } else { u64::MAX });
-                a.call_abs(CALL_TMP, jit_step_ref_long as *const () as usize);
+                a.mov(ARG0, MJ_VM);
+                a.slot_addr(ARG1, MJ_SLOTS, cv);
+                a.mov_imm64(ARG2, 0);
+                a.mov_imm64(ARG3, if is_inc { 1 } else { u64::MAX });
+                a.mov_imm64(ARG4, 0);
+                a.call_abs(
+                    CALL_TMP,
+                    crate::jit::abi::jit_update_ref::<true> as *const () as usize,
+                );
                 a.cbz(RET0, slow);
                 a.bind(done);
             }
@@ -170,7 +175,8 @@ impl ScalarOps<'_> {
                 match op.op2 {
                     Operand::Tmp(_) => append_temporary as *const (),
                     Operand::Const(i) if matches!(self.oa.literals[i as usize], Zval::Str(_)) => {
-                        jit_append_string as *const ()
+                        a.mov_imm64(super::ARG2, 0);
+                        crate::jit::abi::jit_concat_zvals::<true, false> as *const ()
                     }
                     _ => append_scalar as *const (),
                 }

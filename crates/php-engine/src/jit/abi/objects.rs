@@ -1,6 +1,6 @@
 //! Object allocation, property access and class guards.
 
-use super::{FramelessMeta, PackedView, SlowOpResult, ZvalAbi, with_array_mut};
+use super::{FramelessMeta, PackedView, ZvalAbi, with_array_mut};
 use crate::array::ArrayHandle;
 use crate::array_storage::ArraySlot;
 use crate::class::ClassId;
@@ -356,18 +356,6 @@ pub(crate) unsafe extern "C" fn jit_drop_raw_obj(raw: usize) {
     }
 }
 
-pub(in crate::jit) extern "C" fn jit_assign_property(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        vm.op_assign_obj(fi, cursor.op, ip);
-        true
-    });
-    SlowOpResult { next_ip, status }
-}
-
 /// Dynamic properties require the VM's table rebuild and reference separation.
 #[inline]
 fn plain_clone_allowed(o: &ZObject) -> bool {
@@ -383,37 +371,22 @@ fn plain_clone_allowed(o: &ZObject) -> bool {
         && o.dyn_props.try_borrow().is_ok_and(|props| props.is_none())
 }
 
-/// Fast `Clone` of a plain object directly from `*const ZObject` (`clone $this`).
-pub(crate) unsafe extern "C" fn jit_clone_this_obj(
-    this_ptr: *const ZObject,
+/// Both forms clone a plain receiver. The implicit form borrows the
+/// live handle behind MJ_THIS. A slot operand still requires a tag check.
+pub(crate) unsafe extern "C" fn jit_clone_plain_obj<const THIS: bool>(
+    src: *const Zval,
     out_slot: *mut Zval,
 ) -> usize {
-    let Some(o) = (unsafe { this_ptr.as_ref() }) else {
-        return 0;
-    };
-    if !plain_clone_allowed(o) {
-        return 0;
-    }
-    let Ok(props) = o.props.try_borrow() else {
-        return 0;
-    };
-    let slots = (0..props.len()).map(move |i| Vm::separate_clone_prop(&props[i]));
-    let n = ZObj::new_exact_iter(o.ce.clone(), slots, crate::object::Extra::None);
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 0;
-    }
-    unsafe { *out_slot = Zval::Obj(n) };
-    1
-}
-
-/// Fast plain object `clone` for `VirtualInterOp::CloneThisProp` (e.g., `clone $this->cursor`).
-/// Returns `1` on hit (`*out` written), `0` on miss.
-pub(crate) unsafe extern "C" fn jit_clone_plain_obj(
-    src_slot: *const Zval,
-    out_slot: *mut Zval,
-) -> usize {
-    let Zval::Obj(o) = (unsafe { &*src_slot }) else {
-        return 0;
+    let borrowed;
+    let o = if THIS {
+        let raw = src as usize - ZvalAbi::get().zobj_rc_delta as usize;
+        borrowed = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(raw) });
+        &*borrowed
+    } else {
+        let Zval::Obj(o) = (unsafe { &*src }) else {
+            return 0;
+        };
+        o
     };
     if !plain_clone_allowed(o) || o.props.try_borrow().is_err() {
         return 0;
@@ -567,45 +540,10 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_poly(
             return 2;
         }
         vm.run_dtors_safe();
-        if vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-        {
+        if super::slots::return_interrupted(vm) {
             return 2;
         }
     }
-    1
-}
-
-/// Fast `FetchStaticPropR` from a compile-time resolved `RefCell<Zval>` cell pointer.
-/// Returns `1` on hit (`*out` written), `0` on slow path.
-pub(crate) unsafe extern "C" fn jit_fetch_static_prop_r(
-    cell_ptr: *const std::cell::RefCell<Zval>,
-    out: *mut Zval,
-) -> usize {
-    let cell = unsafe { &*cell_ptr };
-    let Ok(val) = cell.try_borrow() else {
-        return 0;
-    };
-    if matches!(&*val, Zval::Undef | Zval::Ref(_)) {
-        return 0;
-    }
-    unsafe { out.write(val.clone()) };
-    1
-}
-
-/// Property compound assignment computes a separate result before the
-/// write. Preserve the VM's sharing of either operand for an empty string.
-pub(in crate::jit) extern "C" fn jit_concat_property(dst: &mut Zval, rhs: &Zval) -> usize {
-    let (Zval::Str(current), Zval::Str(suffix)) = (dst, rhs) else {
-        return 0;
-    };
-    if !crate::mem::has_string_result_headroom(current.len().saturating_add(suffix.len())) {
-        return 0;
-    }
-    *current = ZStr::concat_exact(current, suffix);
     1
 }
 
@@ -626,13 +564,6 @@ pub(in crate::jit) unsafe extern "C" fn jit_root_forwarded_ctor(obj: &ZObject) -
     }
     unsafe { jit_note_obj_possible_root(obj) };
     usize::from(obj.gc_idx.get() != 0)
-}
-
-/// Check `instanceof` for a `Zval::Obj` raw payload against a target `ClassId`.
-pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -> usize {
-    let obj_raw = obj_w1 as usize;
-    let obj = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(obj_raw) });
-    usize::from(obj.ce().instance_of_id(target_ce))
 }
 
 /// Each resolved type guard has its own table, so the target is implicit.
@@ -662,8 +593,11 @@ pub(in crate::jit) type SubtypeCache = [SubtypeSet; 8];
 pub(in crate::jit) extern "C" fn jit_subtype<const INTERFACE: bool>(
     obj: &ZObject,
     target: ClassId,
-    set: &SubtypeSet,
+    set: Option<&SubtypeSet>,
 ) -> usize {
+    let Some(set) = set else {
+        return usize::from(obj.ce.instance_of_id(target));
+    };
     let matches = if INTERFACE {
         obj.ce.interfaces.iter().any(|ce| ce.id == target)
     } else {
@@ -680,36 +614,28 @@ pub(in crate::jit) extern "C" fn jit_subtype<const INTERFACE: bool>(
 /// A literal user class may be declared or aliased after compilation.
 /// Mirror find_class_noload without autoloading or caching a negative result.
 /// The emitter excludes lazy builtin definitions and aliases.
-pub(in crate::jit) extern "C" fn jit_instanceof_literal<const TEMPORARY: bool>(
+pub(in crate::jit) unsafe extern "C" fn jit_instanceof<
+    const LITERAL: bool,
+    const TEMPORARY: bool,
+>(
     vm: &Vm<'_>,
     slot: &Zval,
-    name: &ZStr,
+    rhs_slot: *const Zval,
 ) -> usize {
     let Zval::Obj(obj) = slot else {
         return 2;
     };
-    // A temporary is released immediately after the comparison. Leave
-    // final releases and new GC roots to the full opcode handler.
-    if TEMPORARY && !obj.is_buffered_and_shared() {
-        return 2;
+    if LITERAL {
+        if TEMPORARY && !obj.is_buffered_and_shared() {
+            return 2;
+        }
+        let key = unsafe { &*rhs_slot.cast::<ZStr>() }.as_bytes();
+        return usize::from(
+            vm.classes.get(key).is_some_and(|target| {
+                !vm.linking.contains_key(key) && obj.ce().instance_of(target)
+            }),
+        );
     }
-    let key = name.as_bytes();
-    usize::from(
-        vm.classes
-            .get(key)
-            .is_some_and(|target| !vm.linking.contains_key(key) && obj.ce().instance_of(target)),
-    )
-}
-
-/// Dynamic `$obj instanceof $rhs` when `$rhs` is a runtime string class name or object.
-/// Returns `0` = false, `1` = true, `2` = slow path (undef/ref/relative/non-str-obj).
-pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
-    vm: *const Vm<'_>,
-    obj_w1: u64,
-    rhs_slot: *const Zval,
-) -> usize {
-    let obj_raw = obj_w1 as usize;
-    let obj = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(obj_raw) });
     match unsafe { &*rhs_slot } {
         Zval::Obj(rhs_obj) => usize::from(obj.ce().instance_of(rhs_obj.ce())),
         Zval::Str(name) => {
@@ -721,7 +647,6 @@ pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
             {
                 return 2;
             }
-            let vm = unsafe { &*vm };
             let mut stack_buf = [0u8; 128];
             let ce = if trimmed.len() <= stack_buf.len() {
                 for (dst, &src) in stack_buf[..trimmed.len()].iter_mut().zip(trimmed) {
@@ -912,13 +837,27 @@ fn mapped_object(
 /// # Safety
 /// The caller passes a live request class verified by `initializer_plan`,
 /// `arity` aligned shared argument pointers, and a separate scalar result slot.
-pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
+pub(crate) unsafe extern "C" fn jit_new_object<const INITIALIZE: bool>(
     vm: *const Vm<'_>,
     plan_ptr: *const InitPropsPlan,
     argv: *const &Zval,
     out: *mut Zval,
 ) -> usize {
     let vm = unsafe { &*vm };
+    if !INITIALIZE {
+        let ptr = plan_ptr.cast::<crate::class::ClassEntry>();
+        let ce = unsafe {
+            std::rc::Rc::increment_strong_count(ptr);
+            std::rc::Rc::from_raw(ptr)
+        };
+        let _infallible = crate::mem::infallible();
+        let obj = ZObj::from_defaults_owned(ce);
+        if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            return 0;
+        }
+        unsafe { *out = Zval::Obj(obj) };
+        return 1;
+    }
     if !vm.can_inline_initializer() {
         return 0;
     }
@@ -947,25 +886,6 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     ));
     unsafe { out.write(Zval::Obj(obj)) };
     1 + usize::from(flags != 0)
-}
-
-/// Fast `New` for plain no-constructor classes. Returns `1` on hit (`*out` written), `0` on OOM.
-pub(crate) unsafe extern "C" fn jit_new_plain_obj(
-    ce_ptr: *const crate::class::ClassEntry,
-    out: *mut Zval,
-) -> usize {
-    let ce = unsafe {
-        std::rc::Rc::increment_strong_count(ce_ptr);
-        std::rc::Rc::from_raw(ce_ptr)
-    };
-    let _infallible = crate::mem::infallible();
-    let obj = ZObj::from_defaults_owned(ce);
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        drop(obj);
-        return 0;
-    }
-    unsafe { *out = Zval::Obj(obj) };
-    1
 }
 
 /// Resolve both properties under the caller's scope before committing a
@@ -1042,24 +962,14 @@ pub(crate) extern "C" fn jit_assign_nested_obj_prop(
 
 /// Both operations return zero before mutation on a miss. Once the pointer
 /// or array has changed, resume after the call even on pending overflow.
-pub(crate) unsafe extern "C" fn jit_end_this_prop(
+pub(crate) unsafe extern "C" fn jit_array_tail<const POP: bool>(
     container: *mut Zval,
     out_slot: *mut Zval,
 ) -> usize {
     let Some(val) = with_array_mut(unsafe { &mut *container }, |owner| {
-        crate::builtins::array::pointer_element(ArrayHandle::make_mut(owner), b'e')
-    }) else {
-        return 0;
-    };
-    unsafe { *out_slot = val.unref() };
-    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
-}
-
-pub(crate) unsafe extern "C" fn jit_array_pop_this_prop(
-    container: *mut Zval,
-    out_slot: *mut Zval,
-) -> usize {
-    let Some(val) = with_array_mut(unsafe { &mut *container }, |owner| {
+        if !POP {
+            return crate::builtins::array::pointer_element(ArrayHandle::make_mut(owner), b'e');
+        }
         if owner.is_empty() {
             return Zval::Null;
         }
@@ -1094,23 +1004,6 @@ pub(in crate::jit) struct PropertyReadSite {
 
 pub(in crate::jit) const PROPERTY_READ_LINES: usize = 32;
 
-/// Only unresolved local receivers in frameless code need to sample
-/// successful reads. The old activation and its pinned site stay live when
-/// a replacement entry is published for subsequent calls.
-pub(in crate::jit) extern "C" fn jit_fetch_obj_r_cold(
-    vm: &mut Vm<'_>,
-    receiver: &Zval,
-    site: &PropertyReadSite,
-    out: &mut std::mem::MaybeUninit<Zval>,
-    meta: &FramelessMeta,
-) -> usize {
-    let hit = jit_fetch_obj_r_poly(vm, receiver, site, out, &meta.oa.property_cache);
-    if hit != 0 {
-        meta.oa.jit().note_frameless_property_hit(vm, meta);
-    }
-    hit
-}
-
 /// A temporary receiver has no interpreter property cache. It can share
 /// the lookup used for receivers outside a compiled class guard.
 pub(in crate::jit) extern "C" fn jit_fetch_obj_r_poly(
@@ -1119,6 +1012,7 @@ pub(in crate::jit) extern "C" fn jit_fetch_obj_r_poly(
     site: &PropertyReadSite,
     out: &mut std::mem::MaybeUninit<Zval>,
     cache: &crate::opcode::PropertyCache,
+    meta: Option<&FramelessMeta>,
 ) -> usize {
     let Zval::Obj(o) = receiver else { return 0 };
     let ce = &o.ce;
@@ -1169,17 +1063,31 @@ pub(in crate::jit) extern "C" fn jit_fetch_obj_r_poly(
         return 0;
     }
     out.write(crate::kernel::vec::clone_slot(v));
+    drop(props);
+    if let Some(meta) = meta {
+        meta.oa.jit().note_frameless_property_hit(vm, meta);
+    }
     1
 }
 
 /// Fast `AssignStaticProp` for resolved non-hooked static property cells.
 /// Returns `1` on hit, `0` on slow path.
-pub(crate) unsafe extern "C" fn jit_assign_static_prop(
+pub(crate) unsafe extern "C" fn jit_static_property<const WRITE: bool>(
     cell_ptr: *const std::cell::RefCell<Zval>,
     rhs_slot: *mut Zval,
     is_tmp: usize,
 ) -> usize {
     let cell = unsafe { &*cell_ptr };
+    if !WRITE {
+        let Ok(val) = cell.try_borrow() else {
+            return 0;
+        };
+        if matches!(&*val, Zval::Undef | Zval::Ref(_)) {
+            return 0;
+        }
+        unsafe { rhs_slot.write(val.clone()) };
+        return 1;
+    }
     let Ok(mut slot) = cell.try_borrow_mut() else {
         return 0;
     };
@@ -1375,7 +1283,7 @@ fn mapped_permutation_skips_defaults_and_publishes_only_after_validation() {
     // and the independent result remains a scalar until success.
     unsafe {
         assert_eq!(
-            jit_new_initialized_obj(&vm, &plan, args.as_ptr(), &mut out),
+            jit_new_object::<true>(&vm, &plan, args.as_ptr(), &mut out),
             0
         );
         assert!(matches!(out, Zval::Long(-1)));
@@ -1383,7 +1291,7 @@ fn mapped_permutation_skips_defaults_and_publishes_only_after_validation() {
         assert_eq!(text.rc_count(), 2);
         args[2] = &Zval::Double(1.5);
         assert_eq!(
-            jit_new_initialized_obj(&vm, &plan, args.as_ptr(), &mut out),
+            jit_new_object::<true>(&vm, &plan, args.as_ptr(), &mut out),
             1
         );
     }

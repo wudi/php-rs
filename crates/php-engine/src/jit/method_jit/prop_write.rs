@@ -9,7 +9,7 @@ use super::{
     emit_guard_obj_slot_writable, emit_guard_prop_write_type, emit_guard_scalar_slot,
     emit_load_long_or_slow, emit_op_slow, emit_operand_ptr, emit_overwrite_slot_and_drop,
     emit_quiet_release, emit_read_owned_value, emit_resolve_cv_obj_props, emit_store_undef,
-    is_readable_op, jit_assign_obj_poly, jit_assign_static_prop, make_dtor_exit, make_slow, mask,
+    is_readable_op, jit_assign_obj_poly, jit_static_property, make_dtor_exit, make_slow, mask,
     path_base, properties, property_write_type_guard, resolve_static_prop_write,
     resolve_this_prop_write,
 };
@@ -70,7 +70,7 @@ impl Writes<'_, '_> {
                     a.mov_imm64(ARG0, cell_ptr as u64);
                     emit_operand_ptr(a, rhs_op, ARG1);
                     a.mov_imm64(ARG2, u64::from(matches!(rhs_op, Operand::Tmp(_))));
-                    a.call_abs(CALL_TMP, jit_assign_static_prop as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_static_property::<true> as *const () as usize);
                     a.cbz(RET0, slow);
                     let next_ip = ip + 2;
                     if next_ip < ops.len() {
@@ -379,9 +379,10 @@ impl Writes<'_, '_> {
                 emit_guard_obj_slot_writable(a, abi, MJ_THIS, slot, slow);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
                 emit_operand_ptr(a, data.op1, ARG1);
+                a.mov_imm64(super::ARG2, 0);
                 a.call_abs(
                     CALL_TMP,
-                    crate::jit::abi::jit_concat_property as *const () as usize,
+                    crate::jit::abi::jit_concat_zvals::<true, true> as *const () as usize,
                 );
                 a.cbz(RET0, slow);
                 a.bind(op_labels[ip + 1]);

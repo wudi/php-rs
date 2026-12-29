@@ -12,9 +12,10 @@ use super::{
     emit_operand_ptr, emit_read_owned_value, emit_split_first, emit_store_bool_const,
     emit_truth_branch, is_inline_literal_copyable, plain_tag_mask, resolve_folded_class_const,
 };
+use crate::jit::abi::query;
 use crate::jit::abi::{
-    jit_cast_plain, jit_clone_plain_obj, jit_coalesce_dim, jit_concat_zvals, jit_fetch_dim_r,
-    jit_new_initialized_obj, jit_packed_argument,
+    jit_cast_plain, jit_clone_plain_obj, jit_coalesce_dim, jit_concat_zvals, jit_new_object,
+    jit_packed_argument,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,7 +342,7 @@ pub(super) fn emit_virtual_inter_ops(
                 a.slot_addr(super::ARG4, MJ_SLOTS, plan.result);
                 a.call_abs(
                     CALL_TMP,
-                    crate::jit::abi::jit_dimension_builtin as *const () as usize,
+                    crate::jit::abi::jit_builtin_with_offset::<true> as *const () as usize,
                 );
                 a.cbz(RET0, lbl_abort);
                 a.bind(done);
@@ -518,7 +519,7 @@ pub(super) fn emit_virtual_inter_ops(
                 a.b_cond(Cond::Ne, lbl_abort);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, *prop_slot as u32);
                 a.slot_addr(ARG1, MJ_SLOTS, *dst_tmp);
-                a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                a.call_abs(CALL_TMP, jit_clone_plain_obj::<false> as *const () as usize);
                 a.cbz(RET0, lbl_abort);
             }
             VirtualInterOp::Concat { op1, op2, dst_tmp } => {
@@ -527,7 +528,10 @@ pub(super) fn emit_virtual_inter_ops(
                 emit_operand_ptr(a, *op1, ARG0);
                 emit_operand_ptr(a, *op2, ARG1);
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
-                a.call_abs(CALL_TMP, jit_concat_zvals as *const () as usize);
+                a.call_abs(
+                    CALL_TMP,
+                    jit_concat_zvals::<false, false> as *const () as usize,
+                );
                 a.cbz(RET0, lbl_abort);
             }
             VirtualInterOp::InitProps {
@@ -547,7 +551,7 @@ pub(super) fn emit_virtual_inter_ops(
                 a.mov_imm64(ARG1, plan_ptr as u64);
                 a.add_imm(ARG2, SP, OFF_ARG_PTRS as u16);
                 a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
-                a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
+                a.call_abs(CALL_TMP, jit_new_object::<true> as *const () as usize);
                 a.cmp_imm(RET0, 1);
                 a.b_cond(Cond::Ne, lbl_abort);
             }
@@ -560,8 +564,7 @@ pub(super) fn emit_virtual_inter_ops(
                 emit_operand_ptr(a, *container, ARG0);
                 emit_operand_ptr(a, *key, ARG1);
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
-                a.mov_imm64(ARG3, u64::from(*is_is));
-                a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+                a.call_abs(CALL_TMP, query::read(*is_is, false) as usize);
                 a.cbz(RET0, lbl_abort);
             }
             VirtualInterOp::InitArray { key, val, dst_tmp } => {

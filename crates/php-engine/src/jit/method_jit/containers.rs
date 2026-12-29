@@ -9,10 +9,10 @@ use super::{
     SlowSite, ZvalAbi, array_dim, array_literal, bind_fused_interior, emit_consume_two_tmps,
     emit_drop_slot_already_guarded, emit_framed_result, emit_guard_safe_overwrite_or_str,
     emit_guard_scalar_slot, emit_operand_ptr, emit_store_undef, guarded_read, is_readable_op,
-    jit_array_key_exists, jit_fetch_dim_r, jit_isset_dim, load_fi_or_depth, make_dtor_exit,
-    make_slow, positional_run,
+    load_fi_or_depth, make_dtor_exit, make_slow, positional_run,
 };
-use crate::jit::abi::{jit_add_array_elem, jit_array_count, jit_concat_zvals, jit_rope_op};
+use crate::jit::abi::query;
+use crate::jit::abi::{jit_array_count, jit_assign_dim, jit_concat_zvals, jit_rope_op};
 
 impl Reads<'_, '_> {
     pub(super) fn container(
@@ -84,14 +84,14 @@ impl Reads<'_, '_> {
                 {
                     a.mov(ARG0, MJ_VM);
                     load_fi_or_depth(a, ARG1);
-                    a.mov_imm64(ARG2, ip as u64);
-                    a.mov_imm64(ARG3, end as u64);
-                    a.mov_imm64(ARG4, next as u64);
-                    a.mov_imm64(ARG5, std::ptr::from_ref(&ops[next - 1]) as u64);
+                    a.mov_imm64(ARG2, end as u64);
+                    a.mov_imm64(ARG3, next as u64);
+                    a.mov_imm64(ARG4, std::ptr::from_ref(&ops[next - 1]) as u64);
+                    a.mov_imm64(ARG5, ip as u64);
                     let helper = if keyed {
-                        crate::jit::abi::jit_send_array::<true> as *const ()
+                        crate::jit::abi::jit_positional_run::<false, true, true> as *const ()
                     } else {
-                        crate::jit::abi::jit_send_array::<false> as *const ()
+                        crate::jit::abi::jit_positional_run::<false, true, false> as *const ()
                     };
                     a.call_abs(CALL_TMP, helper as usize);
                     emit_framed_result(
@@ -155,7 +155,7 @@ impl Reads<'_, '_> {
                     }
                     emit_operand_ptr(a, op.op1, ARG2);
                     a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
-                    a.call_abs(CALL_TMP, jit_add_array_elem as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_assign_dim as *const () as usize);
                     a.cbz(RET0, slow);
                     if let Operand::Tmp(t) = op.op2 {
                         a.str(RET0, SP, OFF_SCRATCH_ZVAL);
@@ -285,17 +285,16 @@ impl Reads<'_, '_> {
                         a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
                     }
                     let helper = match op.code {
-                        Opcode::ArrayKeyExists => jit_array_key_exists as *const (),
+                        Opcode::ArrayKeyExists => {
+                            query::dimension::<{ query::EXISTS }> as *const ()
+                        }
                         Opcode::IssetIsEmptyDimObj if op.ext & 1 != 0 => {
-                            jit_isset_dim::<true> as *const ()
+                            query::dimension::<{ query::EMPTY }> as *const ()
                         }
-                        Opcode::IssetIsEmptyDimObj => jit_isset_dim::<false> as *const (),
-                        _ => {
-                            let flags = u64::from(op.code == Opcode::FetchDimIs)
-                                | (u64::from(is_list) << 1);
-                            a.mov_imm64(ARG3, flags);
-                            jit_fetch_dim_r as *const ()
+                        Opcode::IssetIsEmptyDimObj => {
+                            query::dimension::<{ query::ISSET }> as *const ()
                         }
+                        _ => query::read(op.code == Opcode::FetchDimIs, is_list),
                     };
                     a.call_abs(CALL_TMP, helper as usize);
                     a.cbz(RET0, slow);
@@ -368,7 +367,10 @@ impl Reads<'_, '_> {
                     emit_operand_ptr(a, op.op1, ARG0);
                     emit_operand_ptr(a, op.op2, ARG1);
                     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_concat_zvals as *const () as usize);
+                    a.call_abs(
+                        CALL_TMP,
+                        jit_concat_zvals::<false, false> as *const () as usize,
+                    );
                     a.cbz(RET0, slow);
                     emit_consume_two_tmps(a, abi, op.op1, op.op2, lbl_stub_drop);
                     a.load_scratch(MJ_SCR0, MJ_SCR1);

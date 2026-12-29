@@ -410,7 +410,8 @@ pub(super) fn emit_leaf_guard(
             a.call_abs(CALL_TMP, entry);
         } else {
             a.mov(ARG0, MJ_VM);
-            a.call_abs(CALL_TMP, abi::jit_leaf_context as *const () as usize);
+            a.mov_imm64(super::ARG1, 0);
+            a.call_abs(CALL_TMP, abi::jit_can_inline_leaf as *const () as usize);
         }
         a.cbz(RET0, miss);
         a.bind(ready);

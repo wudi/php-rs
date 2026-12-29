@@ -7,10 +7,11 @@ use super::{
     ARG0, ARG1, ARG2, ARG3, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3,
     MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_THIS_PROPS, OFF_CV_PROPS, RET0, Reg, SP, ZvalAbi,
     emit_guard_obj_slot_writable, emit_guard_scalar_slot, emit_operand_ptr, emit_store_bool_const,
-    emit_store_undef, jit_fetch_dim_r, jit_isset_dim,
+    emit_store_undef,
 };
 use crate::array::{ArrayHandle, numeric_key};
 use crate::class::ClassId;
+use crate::jit::abi::query;
 use crate::jit::abi::{jit_guarded_dim, overwrite_scalar_slot};
 use crate::opcode::{Op, OpArray, Opcode, Operand, path_base};
 use crate::zval::Zval;
@@ -201,9 +202,13 @@ pub(super) fn emit(
         return;
     }
     let helper = match dim.code {
-        Opcode::FetchDimR | Opcode::FetchDimIs => jit_fetch_dim_r as *const (),
-        Opcode::IssetIsEmptyDimObj if dim.ext & 1 == 0 => jit_isset_dim::<false> as *const (),
-        Opcode::IssetIsEmptyDimObj => jit_isset_dim::<true> as *const (),
+        Opcode::FetchDimR | Opcode::FetchDimIs => {
+            query::read(dim.code == Opcode::FetchDimIs, false)
+        }
+        Opcode::IssetIsEmptyDimObj if dim.ext & 1 == 0 => {
+            query::dimension::<{ query::ISSET }> as *const ()
+        }
+        Opcode::IssetIsEmptyDimObj => query::dimension::<{ query::EMPTY }> as *const (),
         _ => return,
     };
     let fallback = a.label();
@@ -233,7 +238,10 @@ pub(super) fn emit(
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
         emit_operand_ptr(a, dim.op2, ARG1);
         emit_operand_ptr(a, oa.ops[fetch].result, ARG2);
-        a.call_abs(CALL_TMP, jit_guarded_dim::<true> as *const () as usize);
+        a.call_abs(
+            CALL_TMP,
+            query::dimension::<{ query::NON_NULL }> as *const () as usize,
+        );
         a.cbz(RET0, fallback);
         let missing = a.label();
         a.cmp_imm(RET0, 1);
@@ -283,9 +291,6 @@ pub(super) fn emit(
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
         emit_operand_ptr(a, dim.op2, ARG1);
         a.slot_addr(ARG2, MJ_SLOTS, dst);
-        if dim.code != Opcode::IssetIsEmptyDimObj {
-            a.mov_imm64(ARG3, u64::from(dim.code == Opcode::FetchDimIs));
-        }
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, fallback);
         if tmp != dst {
@@ -548,9 +553,9 @@ impl PropertyProbe {
         let helper = if let Some(value) = self.value {
             a.slot_addr(ARG2, MJ_SLOTS, value);
             if self.isset {
-                jit_guarded_dim::<true> as *const ()
+                query::dimension::<{ query::NON_NULL }> as *const ()
             } else {
-                jit_guarded_dim::<false> as *const ()
+                query::dimension::<{ query::GUARDED }> as *const ()
             }
         } else if let Some(read) = &self.mapped {
             a.slot_addr(ARG2, base, read.slot);
@@ -633,7 +638,10 @@ pub(super) fn emit_coalesced_offset(
     a.slot_addr(ARG0, base, slot);
     emit_operand_ptr(a, dim.op2, ARG1);
     a.slot_addr(ARG2, MJ_SLOTS, dst);
-    a.call_abs(CALL_TMP, jit_guarded_dim::<true> as *const () as usize);
+    a.call_abs(
+        CALL_TMP,
+        query::dimension::<{ query::NON_NULL }> as *const () as usize,
+    );
     if base == MJ_SCR5 {
         a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
     }
@@ -699,8 +707,10 @@ pub(super) fn emit_property_offset(
         a.slot_addr(ARG0, base, slot);
         emit_operand_ptr(a, dim.op2, ARG1);
         a.slot_addr(ARG2, MJ_SLOTS, dst);
-        a.mov_imm64(ARG3, u64::from(dim.code == Opcode::FetchDimIs));
-        a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+        a.call_abs(
+            CALL_TMP,
+            query::read(dim.code == Opcode::FetchDimIs, false) as usize,
+        );
         a.cbnz(RET0, hit);
         a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
         a.b(fallback);

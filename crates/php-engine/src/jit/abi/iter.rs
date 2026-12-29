@@ -120,11 +120,7 @@ pub(crate) unsafe extern "C" fn jit_materialize_foreach_iter(
 
 /// A reset can run arbitrary PHP, including IteratorAggregate::getIterator.
 /// Finish that opcode before consuming the first item of a native cursor.
-pub(in crate::jit) extern "C" fn jit_reset_iterator(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
+pub(in crate::jit) fn jit_reset_iterator(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
         vm.op_fe_reset(fi, cursor.op);
         true
@@ -193,44 +189,36 @@ impl FirstFetch {
 /// Returns: `0` = fetched next item (continue at `ip + 1`), `1` = exhausted (jump to `op.jmp`),
 /// `2` = miss (run slow path), `3` = fetched, but keep the next leaf's
 /// ordinary guard. Check only after assignment and any SPL callback.
-pub(crate) extern "C" fn jit_fe_fetch_r<const CHECK_LEAF: bool>(
+pub(in crate::jit) extern "C" fn jit_fetch<const CHECK_LEAF: bool>(
     vm: &mut Vm<'_>,
     fi: usize,
-    iter_tmp: u32,
-    dst: u32,
-    key_tmp: u32, // `u32::MAX` if key unused
-    dst_is_tmp: usize,
+    plan: &Fetch,
 ) -> usize {
-    let result = fetch_framed::<false, false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0);
+    let result = match plan {
+        Fetch::Value(f) => fetch_framed::<false, false>(vm, fi, f.iter, f.dst, f.key, f.temporary),
+        Fetch::Pair(f, cv) => {
+            if !vm.frames[fi].slots[f.key as usize].is_undef() {
+                return 2;
+            }
+            let result = fetch_framed::<false, true>(vm, fi, f.iter, f.dst, *cv, false);
+            #[cfg(test)]
+            if result == 0 {
+                crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
+            }
+            result
+        }
+        Fetch::List(list) => return jit_fe_fetch_list(vm, fi, list),
+    };
     if CHECK_LEAF && result == 0 && !leaf_context_available(vm) {
         return 3;
     }
     result
 }
 
-/// FE_FETCH_R followed by a key assignment into a distinct CV. The
-/// temporary stays Undef throughout. Validate both destinations before
-/// advancing and exclude callback-backed cursors from this fused step.
-pub(in crate::jit) extern "C" fn jit_fe_fetch_pair<const CHECK_LEAF: bool>(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    iter: u32,
-    dst: u32,
-    key_tmp: u32,
-    key_cv: u32,
-) -> usize {
-    if !vm.frames[fi].slots[key_tmp as usize].is_undef() {
-        return 2;
-    }
-    let result = fetch_framed::<false, true>(vm, fi, iter, dst, key_cv, false);
-    #[cfg(test)]
-    if result == 0 {
-        crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
-    }
-    if CHECK_LEAF && result == 0 && !leaf_context_available(vm) {
-        return 3;
-    }
-    result
+pub(in crate::jit) enum Fetch {
+    Value(FirstFetch),
+    Pair(FirstFetch, u32),
+    List(FetchList),
 }
 
 /// Destructuring a fetched row into locals. Each column records the integer
@@ -247,11 +235,7 @@ impl FetchList {
 /// Commit FETCH exactly once. On a projection miss return 0 to continue at
 /// the first list read, with the original row and key still in their slots.
 /// Return 3 when the list assignments are complete. FREE still owns the row.
-pub(in crate::jit) extern "C" fn jit_fe_fetch_list(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    plan: &FetchList,
-) -> usize {
+fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &FetchList) -> usize {
     let f = &plan.fetch;
     let result = fetch_framed::<false, false>(vm, fi, f.iter, f.dst, f.key, true);
     if result != 0 || !can_fuse_opcodes(vm) {
@@ -509,12 +493,7 @@ fn fetch_spl_slow(
         crate::builtins::spl_array::it_next(vm, &obj);
     }
     let entry = crate::builtins::spl_array::it_current_vm(vm, &obj);
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-    {
+    if super::slots::return_interrupted(vm) {
         return 2;
     }
     let Some((key, value)) = entry else {
@@ -637,11 +616,7 @@ fn replace_iterator_owner(slot: &mut Zval, value: Zval) {
 
 /// Release the top array iterator or a shared, already rooted object.
 /// Final object releases can run PHP and need the ordinary opcode boundary.
-pub(crate) unsafe extern "C" fn jit_fe_free_framed(
-    vm: *mut Vm<'_>,
-    fi: usize,
-    iter_tmp: u32,
-) -> usize {
+pub(crate) unsafe fn jit_fe_free_framed(vm: *mut Vm<'_>, fi: usize, iter_tmp: u32) -> usize {
     use crate::vm::iter::FeIter;
 
     let vm = unsafe { &mut *vm };
@@ -764,7 +739,9 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
 /// the common slot cleanup already owns this job.
 pub(crate) unsafe extern "C" fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *mut Zval) {
     unsafe { jit_fe_free_inline(fe) };
-    let slot = unsafe { &mut *slot };
+    let Some(slot) = (unsafe { slot.as_mut() }) else {
+        return;
+    };
     // Split snapshots reach this bridge with a string in the iterator TMP.
     // Release just that owner without dispatching through general Zval drop.
     if crate::vm::execute::slot_is_safe_overwrite(slot) {
@@ -775,7 +752,7 @@ pub(crate) unsafe extern "C" fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *
 }
 
 /// Release an on-stack `JitFeIter` (no-op if already inactive).
-pub(crate) unsafe extern "C" fn jit_fe_free_inline(fe: *mut JitFeIter) {
+unsafe fn jit_fe_free_inline(fe: *mut JitFeIter) {
     let fe = unsafe { &mut *fe };
     let ptr = fe.arr_ptr;
     fe.pos = 0;
@@ -876,10 +853,14 @@ mod tests {
                 assert!(matches!(vm.frames[0].slots[1], Zval::Long(9)));
                 assert_eq!(inner.0.gc_idx.get(), 0);
             }
-            assert_eq!(jit_fe_fetch_r::<false>(&mut vm, 0, 0, 1, 2, 0), 0);
+            let next = Fetch::Value(FirstFetch {
+                temporary: false,
+                ..first
+            });
+            assert_eq!(jit_fetch::<false>(&mut vm, 0, &next), 0);
             assert!(matches!(vm.frames[0].slots[1], Zval::Long(42)));
             assert!(matches!(vm.frames[0].slots[2], Zval::Long(2)));
-            assert_eq!(jit_fe_fetch_r::<false>(&mut vm, 0, 0, 1, 2, 0), 1);
+            assert_eq!(jit_fetch::<false>(&mut vm, 0, &next), 1);
             // SAFETY: the matching cursor and frame are still live.
             assert_eq!(unsafe { jit_fe_free_framed(&mut vm, 0, 0) }, 1);
         }

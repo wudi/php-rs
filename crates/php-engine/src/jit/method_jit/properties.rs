@@ -572,10 +572,11 @@ pub(super) fn emit_clone_defined_prop_to_slot(
         let plain = a.label();
         a.b_cond(Cond::Ne, plain);
         a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
-        a.slot_addr(ARG1, MJ_SLOTS, dst);
+        a.mov_imm64(ARG1, mask::ARRAY as u64);
+        a.slot_addr(super::ARG2, MJ_SLOTS, dst);
         a.call_abs(
             CALL_TMP,
-            crate::jit::abi::jit_read_array_reference as *const () as usize,
+            crate::jit::abi::jit_check_slot::<true> as *const () as usize,
         );
         a.cbz(RET0, slow);
         a.b(done);

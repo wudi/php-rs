@@ -572,7 +572,7 @@ pub(crate) struct MethodExit {
     pub(crate) timeout_remaining: u64,
 }
 
-/// Result returned by `jit_exec_op_slow` in `(RET0, RET1)`.
+/// Result returned by framed opcode handlers in `(RET0, RET1)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlowOpResult {
@@ -590,16 +590,6 @@ pub(crate) struct RawZval {
     pub(crate) w1: u64,
 }
 
-/// Execute a single bytecode op (or fused call sequence) through the exact VM
-/// dispatcher on behalf of the General Method JIT.
-pub(crate) unsafe extern "C" fn jit_exec_op_slow(
-    vm: *mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
-    resume_slow_op(unsafe { &mut *vm }, fi, ip)
-}
-
 /// Keep dispatcher setup out of guarded bridges that rarely replay an op.
 #[cold]
 fn resume_slow_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
@@ -607,27 +597,67 @@ fn resume_slow_op(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     SlowOpResult { next_ip, status }
 }
 
-// Specialize dispatch at emission time, retaining the VM boundary for
-// callbacks, call-tail fusion, errors and pending events.
-macro_rules! framed_op {
-    ($bridge:ident, $handler:ident) => {
-        pub(super) extern "C" fn $bridge(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
-            let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-                vm.$handler(fi, cursor.op);
-                true
-            });
-            SlowOpResult { next_ip, status }
-        }
-    };
-}
+pub(in crate::jit) const SLOW_OP: u16 = u16::MAX - 1;
+pub(in crate::jit) const PENDING_INIT: u16 = u16::MAX;
 
-framed_op!(jit_fetch_iterator, op_fe_fetch);
-framed_op!(jit_begin_method, op_init_method_call);
-framed_op!(jit_begin_static, op_init_static_method_call);
-framed_op!(jit_begin_function, op_init_fcall);
-framed_op!(jit_receive, op_recv);
-framed_op!(jit_unpack, op_send_unpack);
-framed_op!(jit_concat_assign, op_assign_op);
+/// Specialize the known opcode at emission time. All these spans have
+/// the same cursor protocol, including replay before a failed INIT.
+pub(super) extern "C" fn jit_frame_op<const OP: u16>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> SlowOpResult {
+    use crate::opcode::Opcode;
+    match OP {
+        SLOW_OP => return resume_slow_op(vm, fi, ip),
+        x if x == Opcode::FeResetR as u16 => return jit_reset_iterator(vm, fi, ip),
+        x if x == Opcode::PathBegin as u16 => return jit_property_dimension(vm, fi, ip),
+        x if x == Opcode::SendVal as u16 => {
+            return if vm.try_jit_reserved_send(fi, ip) {
+                SlowOpResult {
+                    next_ip: ip + 1,
+                    status: 0,
+                }
+            } else {
+                resume_slow_op(vm, fi, ip)
+            };
+        }
+        PENDING_INIT => return jit_begin_pending(vm, fi, ip),
+        _ => {}
+    }
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        match OP {
+            x if x == Opcode::FeFetchR as u16 => vm.op_fe_fetch(fi, cursor.op),
+            x if x == Opcode::InitStaticMethodCall as u16 => {
+                if cursor.op.class_call_span() == 0 || !vm.try_jit_dispatch(fi, cursor) {
+                    vm.op_init_static_method_call(fi, cursor.op);
+                }
+            }
+            x if x == Opcode::InitMethodCall as u16 => {
+                if cursor.op.jmp != 0 {
+                    cursor.direct_fuse_tried = true;
+                    return vm.try_direct_fused_method_call(fi, cursor);
+                }
+                vm.op_init_method_call(fi, cursor.op);
+            }
+            x if x == Opcode::InitFcallByName as u16 => {
+                if cursor.op.jmp != 0 {
+                    cursor.direct_fuse_tried = true;
+                    return vm.try_direct_fused_fcall(fi, cursor);
+                }
+                vm.op_init_fcall(fi, cursor.op);
+            }
+            x if x == Opcode::New as u16 => vm.op_new(fi, cursor),
+            x if x == Opcode::RecvInit as u16 => vm.op_recv(fi, cursor.op),
+            x if x == Opcode::SendUnpack as u16 => vm.op_send_unpack(fi, cursor.op),
+            x if x == Opcode::AssignOp as u16 => vm.op_assign_op(fi, cursor.op),
+            x if x == Opcode::AssignObj as u16 => vm.op_assign_obj(fi, cursor.op, ip),
+            _ => unreachable!(),
+        }
+        true
+    });
+    SlowOpResult { next_ip, status }
+}
 
 /// Allocation can request a collection or an OOM check. The owner is
 /// already visible to the VM, so only run the instruction's event boundary.
@@ -715,7 +745,7 @@ pub(super) fn leaf_context_available(vm: &Vm<'_>) -> bool {
         && vm.can_omit_prefix_frame()
 }
 
-pub(super) extern "C" fn jit_leaf_context(vm: &Vm<'_>) -> usize {
+pub(super) fn jit_leaf_context(vm: &Vm<'_>) -> usize {
     let available = leaf_context_available(vm);
     #[cfg(target_arch = "aarch64")]
     if available {

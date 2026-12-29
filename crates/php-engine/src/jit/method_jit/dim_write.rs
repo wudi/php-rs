@@ -7,9 +7,8 @@ use super::{
     SP, SlowSite, Zval, ZvalAbi, bind_fused_interior, emit_drop_slot_already_guarded,
     emit_guard_obj_slot_writable, emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot,
     emit_load_long_or_slow, emit_operand_ptr, emit_read_owned_value, emit_store_undef,
-    is_readable_op, jit_assign_dim, jit_assign_obj_dim_pic, jit_note_overflow_at, jit_unset_dim,
-    jit_unset_obj_dim_pic, load_fi_or_depth, make_slow, path_base, prop_write::Writes,
-    resolve_this_prop_write,
+    is_readable_op, jit_assign_dim, jit_assign_obj_dim_pic, jit_note_overflow_at, load_fi_or_depth,
+    make_slow, path_base, prop_write::Writes, resolve_this_prop_write,
 };
 use crate::array::{ArrayHandle, Key};
 use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
@@ -599,23 +598,22 @@ impl Writes<'_, '_> {
                     key_ptr(a, ARG3);
                     if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG4);
-                        a.mov_imm64(ARG5, pic | (u64::from(move_rhs) << 63));
-                        jit_assign_obj_dim_pic as *const ()
                     } else {
-                        a.mov_imm64(ARG4, pic);
-                        jit_unset_obj_dim_pic as *const ()
+                        a.mov_imm64(ARG4, 0);
                     }
+                    a.mov_imm64(ARG5, pic | (u64::from(move_rhs) << 63));
+                    jit_assign_obj_dim_pic as *const ()
                 }
                 Container::This(_) | Container::Local(_) => {
                     container.emit_direct(a, slow);
                     key_ptr(a, ARG1);
                     if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG2);
-                        a.mov_imm64(ARG3, u64::from(move_rhs));
-                        jit_assign_dim as *const ()
                     } else {
-                        jit_unset_dim as *const ()
+                        a.mov_imm64(ARG2, 0);
                     }
+                    a.mov_imm64(ARG3, u64::from(move_rhs));
+                    jit_assign_dim as *const ()
                 }
             };
             a.call_abs(CALL_TMP, helper as usize);
@@ -886,7 +884,7 @@ mod tests {
             // SAFETY: the three operands are live, distinct slots.
             unsafe {
                 assert_eq!(jit_assign_dim(container, key, rhs, 1), 0);
-                assert_eq!(jit_unset_dim(container, key), 0);
+                assert_eq!(crate::jit::abi::jit_unset_dim(container, key), 0);
             }
             assert!(matches!(rhs, Zval::Long(7)));
             assert!(matches!(&*r.borrow(), Zval::Null));

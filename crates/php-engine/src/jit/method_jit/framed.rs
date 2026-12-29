@@ -3,9 +3,68 @@
 use super::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, EmitMode, Label,
     METHOD_NAME_LOWERCASE, MJ_SCR3, MJ_VM, Op, Opcode, Operand, RET0, RET1, ScalarOps, SlowSite,
-    bind_fused_interior, emit_operand_ptr, is_readable_op, jit_do_fcall_framed, jit_exec_op_slow,
-    jit_send_positional_framed, load_fi_or_depth, make_slow, path_base,
+    bind_fused_interior, emit_operand_ptr, is_readable_op, jit_do_fcall_framed, load_fi_or_depth,
+    path_base,
 };
+
+/// The stub borrows the outgoing argument area and saves its own return
+/// address. Both backends align the stack and reserve 32 bytes on entry.
+/// No Rust activation spans the indirect branch to the child.
+pub(super) fn emit_native_stub(a: &mut Assembler, frameless: bool) {
+    use super::{MJ_SLOTS, MJ_TIMEOUT, OFF_ARGV, OFF_FE_ITERS, OFF_FI_OR_DEPTH, OFF_FL_LINK, SP};
+    use crate::jit::abi::{NativeFrame, jit_enter_frame, jit_leave_frame};
+    use std::mem::offset_of;
+    const BASE: u32 = 32;
+    const FRAME: u32 = BASE + OFF_ARGV;
+    const TARGET: u32 = BASE + OFF_FE_ITERS;
+    const {
+        assert!(OFF_ARGV + size_of::<NativeFrame>() as u32 <= super::OFF_CV_OBJ);
+    }
+    let packet = |a: &mut Assembler| {
+        a.add_imm(ARG2, SP, TARGET as u16);
+        a.add_imm(ARG3, SP, FRAME as u16);
+        if frameless {
+            a.add_imm(ARG4, SP, (BASE + OFF_FL_LINK) as u16);
+        } else {
+            a.mov_imm64(ARG4, 0);
+        }
+    };
+    a.enter_stub(MJ_SLOTS);
+    a.mov(ARG0, MJ_VM);
+    if frameless {
+        a.mov_imm64(ARG1, 0);
+    } else if let Some(fi) = super::MJ_FI {
+        a.mov(ARG1, fi);
+    } else {
+        a.ldr(ARG1, SP, BASE + OFF_FI_OR_DEPTH);
+    }
+    packet(a);
+    a.call_abs(CALL_TMP, jit_enter_frame as *const () as usize);
+    // Zero and the two negative exit sentinels are already complete.
+    let done = a.label();
+    a.add_imm(MJ_SCR3, RET0, 2);
+    a.cmp_imm(MJ_SCR3, 2);
+    a.b_cond(Cond::Ls, done);
+    a.mov(CALL_TMP, RET0);
+    a.mov(ARG0, MJ_VM);
+    a.ldr(ARG1, SP, FRAME + offset_of!(NativeFrame, index_ip) as u32);
+    a.ldr(ARG2, SP, FRAME + offset_of!(NativeFrame, slots) as u32);
+    a.ldr(ARG3, SP, FRAME + offset_of!(NativeFrame, receiver) as u32);
+    a.mov(ARG4, MJ_TIMEOUT);
+    a.add_imm(
+        ARG5,
+        SP,
+        (FRAME + offset_of!(NativeFrame, result) as u32) as u16,
+    );
+    a.blr(CALL_TMP);
+    a.mov(MJ_TIMEOUT, RET1);
+    a.mov(ARG1, RET0);
+    a.mov(ARG0, MJ_VM);
+    packet(a);
+    a.call_abs(CALL_TMP, jit_leave_frame as *const () as usize);
+    a.bind(done);
+    a.leave_stub(MJ_SLOTS);
+}
 
 fn pending_init(op: &Op) -> bool {
     match op.code {
@@ -95,7 +154,7 @@ extern "C" fn send_offset<const SPAN: usize>(
         };
     }
     // SAFETY: the original path is still at its first opcode.
-    unsafe { jit_exec_op_slow(vm, fi, ip) }
+    crate::jit::abi::jit_frame_op::<{ crate::jit::abi::SLOW_OP }>(vm, fi, ip)
 }
 
 #[cfg(test)]
@@ -120,7 +179,10 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
             )
         })
     {
-        return Some((abi::jit_begin_pending as *const () as usize, ip + 1));
+        return Some((
+            abi::jit_frame_op::<{ abi::PENDING_INIT }> as *const () as usize,
+            ip + 1,
+        ));
     }
     let handler = match op.code {
         Opcode::PathBegin
@@ -155,7 +217,7 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
             {
                 super::dim_write::property_dimension as *const ()
             } else {
-                abi::jit_property_dimension as *const ()
+                abi::jit_frame_op::<{ Opcode::PathBegin as u16 }> as *const ()
             };
             return Some((helper as usize, ip + 3));
         }
@@ -169,7 +231,7 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
                     && abi::FirstFetch::new(fetch).is_some()
             });
             return Some((
-                abi::jit_reset_iterator as *const () as usize,
+                abi::jit_frame_op::<{ Opcode::FeResetR as u16 }> as *const () as usize,
                 ip + 1 + usize::from(first),
             ));
         }
@@ -179,44 +241,52 @@ pub(super) fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
                 .get(ip + 1)
                 .is_some_and(|next| next.code == Opcode::Echo) =>
         {
-            abi::jit_fetch_iterator as *const ()
+            abi::jit_frame_op::<{ Opcode::FeFetchR as u16 }> as *const ()
         }
-        Opcode::RecvInit | Opcode::RecvVariadic => abi::jit_receive as *const (),
-        Opcode::SendUnpack => abi::jit_unpack as *const (),
-        Opcode::AssignOp if op.ext == Opcode::Concat as u32 => abi::jit_concat_assign as *const (),
-        Opcode::InitMethodCall if op.jmp == 0 => abi::jit_begin_method as *const (),
+        Opcode::RecvInit | Opcode::RecvVariadic => {
+            abi::jit_frame_op::<{ Opcode::RecvInit as u16 }> as *const ()
+        }
+        Opcode::SendUnpack => abi::jit_frame_op::<{ Opcode::SendUnpack as u16 }> as *const (),
+        Opcode::AssignOp if op.ext == Opcode::Concat as u32 => {
+            abi::jit_frame_op::<{ Opcode::AssignOp as u16 }> as *const ()
+        }
+        Opcode::InitMethodCall if op.jmp == 0 => {
+            abi::jit_frame_op::<{ Opcode::InitMethodCall as u16 }> as *const ()
+        }
         Opcode::InitStaticMethodCall if op.class_call_span() == 0 => {
-            abi::jit_begin_static as *const ()
+            abi::jit_frame_op::<{ Opcode::InitStaticMethodCall as u16 }> as *const ()
         }
         Opcode::InitStaticMethodCall => {
             return Some((
-                abi::jit_adjacent_static as *const () as usize,
+                abi::jit_frame_op::<{ Opcode::InitStaticMethodCall as u16 }> as *const () as usize,
                 ip + op.class_call_span() as usize + 1,
             ));
         }
-        Opcode::AssignObj | Opcode::AssignObjOp => abi::jit_assign_property as *const (),
+        Opcode::AssignObj | Opcode::AssignObjOp => {
+            abi::jit_frame_op::<{ Opcode::AssignObj as u16 }> as *const ()
+        }
         Opcode::New => {
             // A direct constructor consumes its SENDs and DO_FCALL.
             return Some((
-                abi::jit_begin_new as *const () as usize,
+                abi::jit_frame_op::<{ Opcode::New as u16 }> as *const () as usize,
                 ip + op.class_call_span() as usize + 1,
             ));
         }
         Opcode::InitMethodCall if op.ext != 0 => {
             return Some((
-                abi::jit_adjacent_call::<true> as *const () as usize,
+                abi::jit_frame_op::<{ Opcode::InitMethodCall as u16 }> as *const () as usize,
                 ip + op.jmp as usize + 1,
             ));
         }
         Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
             return Some((
-                abi::jit_adjacent_call::<false> as *const () as usize,
+                abi::jit_frame_op::<{ Opcode::InitFcallByName as u16 }> as *const () as usize,
                 ip + op.jmp as usize + 1,
             ));
         }
         // Other flags can select a fused path argument in try_jit_dispatch.
         Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.ext == 0 => {
-            abi::jit_begin_function as *const ()
+            abi::jit_frame_op::<{ Opcode::InitFcallByName as u16 }> as *const ()
         }
         _ => return None,
     };
@@ -290,7 +360,7 @@ pub(super) fn emit_op_slow(
     match mode {
         EmitMode::Framed => emit_framed_handler(
             a,
-            jit_exec_op_slow as *const () as usize,
+            crate::jit::abi::jit_frame_op::<{ crate::jit::abi::SLOW_OP }> as *const () as usize,
             ip,
             expected_next,
             op_labels,
@@ -337,31 +407,38 @@ impl ScalarOps<'_> {
                         )
                     }) =>
             {
-                let slow = make_slow(a, slow_sites, ip, ip + 1);
-                a.mov(ARG0, MJ_VM);
-                load_fi_or_depth(a, ARG1);
-                a.mov_imm64(ARG2, ip as u64);
-                a.call_abs(
-                    CALL_TMP,
-                    crate::jit::abi::jit_reserved_send as *const () as usize,
+                emit_framed_handler(
+                    a,
+                    crate::jit::abi::jit_frame_op::<{ Opcode::SendVal as u16 }> as *const ()
+                        as usize,
+                    ip,
+                    ip + 1,
+                    self.labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
                 );
-                a.cbz(RET0, slow);
             }
 
             Opcode::DoFcall if !mode.is_frameless() => {
-                // The method's immutable op array outlives its generated code.
                 a.mov(ARG0, MJ_VM);
                 load_fi_or_depth(a, ARG1);
-                a.mov_imm64(ARG2, ip as u64);
-                a.mov_imm64(ARG3, std::ptr::from_ref(op) as u64);
-                a.call_abs(CALL_TMP, jit_do_fcall_framed as *const () as usize);
-                let lbl_cont = a.label();
-                a.cbz(RET0, lbl_cont);
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Eq, lbl_exit_frame_done);
-                a.mov_imm64(RET0, (ip + 1) as u64);
-                a.b(lbl_exit_interp);
-                a.bind(lbl_cont);
+                a.mov_imm64(ARG2, 0);
+                a.mov_imm64(ARG3, 0);
+                a.mov_imm64(ARG4, ip as u64);
+                a.mov_imm64(ARG5, std::ptr::from_ref(op) as u64);
+                a.call_abs(
+                    CALL_TMP,
+                    crate::jit::abi::jit_send_or_call::<false, true> as *const () as usize,
+                );
+                emit_framed_result(
+                    a,
+                    ip + 1,
+                    self.labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
+                );
             }
 
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
@@ -389,7 +466,7 @@ impl ScalarOps<'_> {
                     a.mov_imm64(ARG5, std::ptr::from_ref(call) as u64);
                     a.call_abs(
                         CALL_TMP,
-                        crate::jit::abi::jit_send_and_call_framed as *const () as usize,
+                        crate::jit::abi::jit_send_or_call::<true, true> as *const () as usize,
                     );
                     emit_framed_result(
                         a,
@@ -402,9 +479,20 @@ impl ScalarOps<'_> {
                     bind_fused_interior(a, mode, slow_sites, self.labels, ip + 1..ip + 2);
                     return Some(ip + 2);
                 } else {
-                    let slow = make_slow(a, slow_sites, ip, ip + 1);
-                    a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
-                    a.cbz(RET0, slow);
+                    a.mov_imm64(ARG4, ip as u64);
+                    a.mov_imm64(ARG5, 0);
+                    a.call_abs(
+                        CALL_TMP,
+                        crate::jit::abi::jit_send_or_call::<true, false> as *const () as usize,
+                    );
+                    emit_framed_result(
+                        a,
+                        ip + 1,
+                        self.labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                    );
                 }
             }
 
@@ -448,4 +536,156 @@ fn pending_offset_sends_preserve_temporary_keys_and_reference_arguments() {
         "{}",
         OFFSET_SENDS.get() - before
     );
+}
+
+#[cfg(test)]
+mod native_tests {
+    use crate::{jit::abi::NATIVE_FRAMES, vm::Vm};
+
+    #[test]
+    fn inherited_scope_trace_and_throwing_child_keep_parent_locals() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        NATIVE_FRAMES.set([0; 2]);
+        let status = vm.run_direct(
+            r#"
+            class Token { function __destruct() { echo "drop:"; } }
+            class Base {
+                function inspect($n) {
+                    static $v = 9;
+                    if ($n > 0) return $v;
+                    $local = new Token;
+                    $trace = debug_backtrace();
+                    echo static::class, ":", $trace[1]["function"], ":", $trace[1]["args"][1], ":";
+                    throw new Exception("caught");
+                }
+            }
+            class Derived extends Base {}
+            function viaFast($o, $n) {
+                try { return $o->inspect($n); }
+                catch (Exception $e) { return $e->getMessage(); }
+            }
+            function viaFrame($o, $n, &$calls) {
+                ++$calls;
+                try { return $o->inspect($n); }
+                catch (Exception $e) { return $e->getMessage(); }
+            }
+            $o = new Derived;
+            $calls = 0;
+            for ($i=0; $i<120; ++$i) $o->inspect(1);
+            for ($i=0; $i<180; ++$i) {
+                viaFast($o, 1);
+                viaFrame($o, 1, $calls);
+            }
+            echo viaFast($o, -2), ":", viaFrame($o, -3, $calls), ":", $calls;
+        "#,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&vm.take_output()),
+            "Derived:viaFast:-2:drop:caught:Derived:viaFrame:-3:drop:caught:181"
+        );
+        assert_eq!(status, 0);
+        let counts = NATIVE_FRAMES.get();
+        assert!(counts.iter().all(|&n| n > 100), "{counts:?}");
+    }
+
+    #[test]
+    fn recursive_direct_function_keeps_depth_across_vm_reentry() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        NATIVE_FRAMES.set([0; 2]);
+        let status = vm.run_direct(
+            r#"
+            function descend($n) {
+                static $v = 0;
+                if ($n == 0) return count(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS));
+                return descend($n - 1);
+            }
+            for ($i=0; $i<120; ++$i) descend(1);
+            echo descend(70), ":", descend(3);
+        "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(vm.take_output(), b"71:4");
+        assert!(NATIVE_FRAMES.get()[0] > 50);
+    }
+
+    #[test]
+    fn expired_timer_replays_before_moving_a_temporary() {
+        use crate::jit::abi::{FramedCallTarget, jit_enter_frame};
+        use crate::zval::Zval;
+        use std::mem::MaybeUninit;
+        use std::time::{Duration, Instant};
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                "function target($v) { static $n = 0; return $v; }
+            for ($i=0; $i<120; ++$i) target($i);"
+            ),
+            0
+        );
+        let func = vm.find_function(b"target").unwrap();
+        let oa = func.op_array().unwrap();
+        assert_ne!(oa.jit().method_entry.get(), 0);
+        let fi = vm.frames.len();
+        vm.frames
+            .push(crate::vm::Frame::new(func.clone(), Some(oa.clone())));
+        let mut tmp = Zval::str("still live");
+        let mut out = Zval::Long(-1);
+        let mut packet = FramedCallTarget {
+            func: &func,
+            oa,
+            this_obj: std::ptr::null(),
+            call_line: 1,
+            out_ret: &mut out,
+            argc_and_resume: (1 << 40) | (1 << 32) | 5,
+            argv: [MaybeUninit::uninit(); 8],
+        };
+        packet.argv[0].write(&raw mut tmp);
+        let mut scratch = MaybeUninit::uninit();
+        vm.timer.set_hard(0);
+        vm.timer.set_timeout(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !vm.timer.expired() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vm.timer.expired());
+        let status = unsafe { jit_enter_frame(&mut vm, fi, &packet, scratch.as_mut_ptr(), None) };
+        vm.timer.set_timeout(0);
+        assert_eq!(status, 0);
+        assert_eq!(vm.frames.len(), fi + 1);
+        assert_eq!(vm.frames[fi].ip, 0);
+        assert!(matches!(tmp, Zval::Str(s) if s.as_bytes() == b"still live"));
+        assert!(matches!(out, Zval::Long(-1)));
+    }
+
+    #[test]
+    fn timer_armed_by_child_resumes_once_and_preserves_result() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        NATIVE_FRAMES.set([0; 2]);
+        let status = vm.run_direct(
+            r#"
+            function arm($enable) {
+                static $seq = 0;
+                if ($enable) set_time_limit(60);
+                return ++$seq;
+            }
+            function outer($enable) { return arm($enable) + 1; }
+            for ($i=0; $i<120; ++$i) arm(false);
+            for ($i=0; $i<180; ++$i) outer(false);
+            echo outer(true), ":", outer(false), ":";
+            set_time_limit(0);
+            echo outer(false);
+        "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(vm.take_output(), b"302:303:304");
+        assert!(NATIVE_FRAMES.get()[1] > 100, "{:?}", NATIVE_FRAMES.get());
+    }
 }

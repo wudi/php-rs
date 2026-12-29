@@ -116,12 +116,6 @@ pub(crate) unsafe extern "C" fn jit_verify_closure(
     1
 }
 
-/// Move a temporary into reserved argument storage in the current frame.
-pub(crate) unsafe extern "C" fn jit_reserved_send(vm: *mut Vm<'_>, fi: usize, ip: usize) -> usize {
-    let vm = unsafe { &mut *vm };
-    usize::from(vm.try_jit_reserved_send(fi, ip))
-}
-
 /// Non-adjacent calls can start with an argument expression instead of
 /// a SEND. Resolve the target before moving a temporary receiver.
 #[inline(always)]
@@ -189,11 +183,7 @@ fn cached_pending_call(
     )
 }
 
-pub(in crate::jit) extern "C" fn jit_begin_pending(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
+pub(in crate::jit) fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     if !vm.try_push_resolved_call(fi, ip, |frame| cached_pending_call(frame, ip)) {
         return resume_slow_op(vm, fi, ip);
     }
@@ -204,50 +194,6 @@ pub(in crate::jit) extern "C" fn jit_begin_pending(
         next_ip: ip + 1,
         status: 0,
     }
-}
-
-pub(in crate::jit) extern "C" fn jit_adjacent_static(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        if !vm.try_jit_dispatch(fi, cursor) {
-            vm.op_init_static_method_call(fi, cursor.op);
-        }
-        true
-    });
-    SlowOpResult { next_ip, status }
-}
-
-pub(in crate::jit) extern "C" fn jit_begin_new(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        vm.op_new(fi, cursor);
-        true
-    });
-    SlowOpResult { next_ip, status }
-}
-
-pub(in crate::jit) extern "C" fn jit_adjacent_call<const METHOD: bool>(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        debug_assert_ne!(cursor.op.jmp, 0);
-        // A failed probe must not scan the same arguments again in dispatch.
-        cursor.direct_fuse_tried = true;
-        if METHOD {
-            vm.try_direct_fused_method_call(fi, cursor)
-        } else {
-            vm.try_direct_fused_fcall(fi, cursor)
-        }
-    });
-    SlowOpResult { next_ip, status }
 }
 
 enum PendingDispatch {
@@ -531,17 +477,11 @@ fn finish_pending_return(
     }
 }
 
-/// Direct `Opcode::DoFcall` for Framed Method JIT, bypassing `jit_exec_op_slow`
-/// (`oa.clone()` + `DispatchCursor` + `match op.code`).
+/// Execute a pending call without constructing a dispatch cursor.
 /// Returns `0` (continue JIT at `ip + 1`), `1` (exit to interpreter at `frame.ip`),
 /// or `2` (frame unwound / depth limit / child left on stack).
 #[inline]
-pub(in crate::jit) extern "C" fn jit_do_fcall_framed(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    ip: usize,
-    op: &Op,
-) -> usize {
+pub(in crate::jit) fn jit_do_fcall_framed(vm: &mut Vm<'_>, fi: usize, ip: usize, op: &Op) -> usize {
     dispatch_framed_call(vm, fi, ip, op, false)
 }
 
@@ -612,11 +552,11 @@ fn finish_pending_child(vm: &mut Vm<'_>, depth: usize, entered_user: bool) -> us
 }
 
 /// Direct positional argument send for Framed Method JIT (`SendVal` / `SendVar` / `SendVarEx`),
-/// bypassing `jit_exec_op_slow` (`oa.clone()` + `DispatchCursor` + `match op.code`).
+/// bypassing the dispatcher.
 /// `argno_and_flags`: bits 0..24 = `argno` (1-based), bit 24 = `is_tmp`, bit 25 = `is_send_var_ex_cv`.
 /// Returns `1` on hit, `0` on bailout to slow path.
 #[inline]
-pub(crate) unsafe extern "C" fn jit_send_positional_framed(
+pub(crate) unsafe fn jit_send_positional_framed(
     vm: &mut Vm<'_>,
     fi: usize,
     src: *mut Zval,
@@ -960,13 +900,21 @@ fn finish_closure_declaration(
 
 /// Transfer a positional prefix or tail without entering the dispatcher
 /// between sends. An incomplete run resumes at its first unconsumed operand.
-pub(in crate::jit) extern "C" fn jit_positional_run<const INIT: bool>(
+pub(in crate::jit) extern "C" fn jit_positional_run<
+    const INIT: bool,
+    const ARRAY: bool,
+    const KEYED: bool,
+>(
     vm: &mut Vm<'_>,
     fi: usize,
     ip: usize,
     next: usize,
     invoke: Option<&Op>,
+    array_start: usize,
 ) -> SlowOpResult {
+    if ARRAY && let Some(exit) = super::dim::prepare_array_send::<KEYED>(vm, fi, array_start, ip) {
+        return exit;
+    }
     let start = ip + usize::from(INIT);
     if INIT {
         let result = jit_begin_pending(vm, fi, ip);
@@ -1041,14 +989,20 @@ pub(in crate::jit) extern "C" fn jit_positional_run<const INIT: bool>(
 /// Complete the final positional SEND and its DO_FCALL in one bridge.
 /// A miss still owns the source. After a committed SEND, buffer growth
 /// can require an event check at the SEND before the call may run.
-pub(in crate::jit) unsafe extern "C" fn jit_send_and_call_framed(
+pub(in crate::jit) unsafe extern "C" fn jit_send_or_call<const SEND: bool, const CALL: bool>(
     vm: &mut Vm<'_>,
     fi: usize,
     src: *mut Zval,
     flags: usize,
     ip: usize,
-    call: &Op,
+    call: Option<&Op>,
 ) -> SlowOpResult {
+    if !SEND {
+        return SlowOpResult {
+            next_ip: ip + 1,
+            status: jit_do_fcall_framed(vm, fi, ip, call.unwrap()),
+        };
+    }
     // SAFETY: the emitter supplies the same live operand and flags as a
     // standalone send. Only temporary and by-reference CV sends can write.
     if unsafe { jit_send_positional_framed(vm, fi, src, flags) } == 0 {
@@ -1058,8 +1012,12 @@ pub(in crate::jit) unsafe extern "C" fn jit_send_and_call_framed(
         return finish_committed_op(vm, fi, ip);
     }
     SlowOpResult {
-        next_ip: ip + 2,
-        status: jit_do_fcall_framed(vm, fi, ip + 1, call),
+        next_ip: ip + 1 + usize::from(CALL),
+        status: if CALL {
+            jit_do_fcall_framed(vm, fi, ip + 1, call.unwrap())
+        } else {
+            0
+        },
     }
 }
 
@@ -1075,8 +1033,7 @@ pub(crate) const FRAMED_CALL_MOVE_THIS: usize = 1usize << 62;
 /// Flag in `FramedCallTarget::argc_and_resume` (bit 63): constructor call (`fflags::CTOR`).
 pub(crate) const FRAMED_CALL_IS_CTOR: usize = 1usize << 63;
 
-/// Direct call packet for a framed caller. The callee can publish a
-/// frameless entry between emission and dispatch.
+/// Outgoing framed call packet shared by both native caller modes.
 #[repr(C)]
 pub(crate) struct FramedCallTarget {
     pub(crate) func: *const crate::func::FuncRef,
@@ -1104,6 +1061,29 @@ impl FramedCallTarget {
         unsafe { std::slice::from_raw_parts(self.argv.as_ptr().cast(), self.argc()) }
     }
 
+    /// The emitter guards the receiver before entering this bridge. A
+    /// temporary transfers its handle, while a borrowed object needs a retain.
+    #[inline]
+    unsafe fn receiver(&self) -> Result<Option<ZObj>, ()> {
+        if self.this_obj.is_null() {
+            return Ok(None);
+        }
+        if self.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0 {
+            let slot = unsafe { &mut *(self.this_obj as *mut Zval) };
+            if !matches!(slot, Zval::Obj(_)) {
+                return Err(());
+            }
+            let Zval::Obj(obj) = std::mem::take(slot) else {
+                unreachable!()
+            };
+            return Ok(Some(obj));
+        }
+        let rc = self.this_obj as usize - ZvalAbi::get().zobj_rc_delta as usize;
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc) });
+        Ok(Some((*borrowed).clone()))
+    }
+
     /// Called once per positional send after the last replay guard.
     /// SAFETY: The emitter supplies a distinct writable caller slot for
     /// each marked temporary. Other operands may alias and are read only.
@@ -1125,34 +1105,16 @@ unsafe fn jit_call_user_framed_must_complete(
     target: &FramedCallTarget,
     func: &crate::func::FuncRef,
 ) -> usize {
-    let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
     let caller_resume_ip = target.argc_and_resume as u32;
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
     }
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-    {
+    if super::slots::return_interrupted(vm) {
         return METHOD_EXIT_FRAME_DONE;
     }
-    let this = if target.this_obj.is_null() {
-        None
-    } else if move_this {
-        let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
-        match std::mem::take(slot) {
-            Zval::Obj(o) => Some(o),
-            _ => return METHOD_EXIT_FRAME_DONE,
-        }
-    } else {
-        let abi = ZvalAbi::get();
-        let rc_ptr = (target.this_obj as usize) - (abi.zobj_rc_delta as usize);
-        let borrowed =
-            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
-        Some((*borrowed).clone())
+    let Ok(this) = (unsafe { target.receiver() }) else {
+        return METHOD_EXIT_FRAME_DONE;
     };
     let mut call = crate::vm::Call::new(func.clone());
     call.called_scope = this.as_ref().map(|o| o.ce().id).or(func.scope);
@@ -1178,65 +1140,9 @@ unsafe fn jit_call_user_framed_must_complete(
 
 #[inline(always)]
 fn can_push_direct_frame(vm: &Vm<'_>) -> bool {
-    !vm.jit_has_pending_events() && vm.jit_frame_context_available()
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::jit) enum ShortReceiver {
-    None,
-    This,
-    Local(u32),
-    Constructor(u32),
-    Temporary(u32),
-}
-
-/// The guarded target fixes lexical scope. The live receiver still supplies
-/// the called class, including for inherited methods.
-pub(in crate::jit) struct ShortCall {
-    pub(in crate::jit) func: crate::func::FuncRef,
-    pub(in crate::jit) oa: crate::opcode::OpArrayRef,
-    pub(in crate::jit) scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
-    pub(in crate::jit) entry: u32,
-    pub(in crate::jit) resume: u32,
-    pub(in crate::jit) line: u32,
-    pub(in crate::jit) receiver: ShortReceiver,
-    pub(in crate::jit) moves: u8,
-}
-
-/// Receive up to two positional sends in registers. The caller has checked
-/// the receiver and all values, and can still replay INIT on a guard miss.
-///
-/// # Safety
-/// The first N argument pointers are live. Each move denotes a distinct
-/// writable TMP. The result is a separate, write-only scratch slot.
-pub(in crate::jit) unsafe extern "C" fn jit_call_short<const N: usize>(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    site: &ShortCall,
-    out: *mut Zval,
-    first: *const Zval,
-    second: *const Zval,
-) -> usize {
-    unsafe { call_fixed(vm, fi, site, out, &[first, second][..N]) }
-}
-
-/// Wider signatures pass just the operand addresses. The guarded arm
-/// supplies all frame metadata, including scope and the prepared entry.
-///
-/// # Safety
-/// The caller supplies 3..=8 live pointers with the same ownership and
-/// destination guarantees as `jit_call_short`.
-pub(in crate::jit) unsafe extern "C" fn jit_call_wide(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    site: &ShortCall,
-    out: *mut Zval,
-    argv: *const *const Zval,
-    argc: usize,
-) -> usize {
-    debug_assert!((3..=8).contains(&argc));
-    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
-    unsafe { call_fixed(vm, fi, site, out, args) }
+    !vm.jit_has_pending_events()
+        && vm.jit_frame_context_available()
+        && !(vm.timer.armed() && vm.timer.expired())
 }
 
 /// A stack reservation is already entirely Undef. Expose its full length
@@ -1277,137 +1183,60 @@ unsafe fn install_sends(slots: &mut [Zval], args: &[*const Zval], mut moves: u8)
     }
 }
 
-#[inline(always)]
-unsafe fn call_fixed(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    site: &ShortCall,
-    out: *mut Zval,
-    args: &[*const Zval],
-) -> usize {
-    if vm.frames.len() != fi + 1 || !can_push_direct_frame(vm) {
-        return 0;
-    }
-    // Carry the receiver's frame flags with the owner across compilation
-    // and slot allocation. The frame installer need not decode the site again.
-    use crate::vm::fflags;
-    let caller = &mut vm.frames[fi];
-    let (this, flags) = match site.receiver {
-        ShortReceiver::None => (None, 0),
-        ShortReceiver::This => {
-            let Some(receiver) = caller.this.as_ref() else {
-                return 0;
-            };
-            (Some(receiver.clone()), fflags::BORROWED_THIS)
-        }
-        ShortReceiver::Local(i) | ShortReceiver::Constructor(i) => {
-            let Zval::Obj(receiver) = &caller.slots[i as usize] else {
-                return 0;
-            };
-            let flags = if matches!(site.receiver, ShortReceiver::Constructor(_)) {
-                // NEW can allocate after the value guards. Recheck before taking any owner.
-                if args.iter().any(|&arg| {
-                    matches!(
-                        unsafe { &*arg },
-                        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
-                    )
-                }) {
-                    return 0;
-                }
-                fflags::CTOR
-            } else {
-                0
-            };
-            (Some(receiver.clone()), flags)
-        }
-        ShortReceiver::Temporary(i) => {
-            // All guards have passed. Transfer this owner exactly once, even
-            // when the return value will reuse the receiver's slot.
-            let slot = &mut caller.slots[i as usize];
-            if !matches!(slot, Zval::Obj(_)) {
-                return 0;
-            }
-            let Zval::Obj(receiver) = std::mem::take(slot) else {
-                unreachable!()
-            };
-            (Some(receiver), 0)
-        }
-    };
-    // No guard can replay INIT once the receiver has transferred. Publish
-    // the resume point while the caller is still borrowed.
-    caller.ip = site.resume;
-    let oa = &site.oa;
-    // Published and paused entries both skip the compilation state borrow.
-    oa.jit().maybe_compile_frameless(
-        vm,
-        &site.func,
-        oa,
-        site.scope.as_ref().map(|ce| ce.id),
-        this.as_ref(),
-    );
-    #[cfg(test)]
-    crate::jit::TEST_SHORT_CALLS.set(crate::jit::TEST_SHORT_CALLS.get() + 1);
-    let argc = args.len();
-    let mut slots = direct_slots(vm, oa.num_slots as usize);
-    unsafe { install_sends(&mut slots, args, site.moves) };
-    let call = DirectCall {
-        this,
-        flags,
-        slots,
-        argc,
-        #[cfg(test)]
-        must_complete: false,
-    };
-    let target = DirectFrame {
-        func: &site.func,
-        oa,
-        scope: site.scope.as_ref().map(|ce| ce.id),
-        entry: site.entry,
-        line: site.line,
-        extra: false,
-    };
-    unsafe { call.run(vm, fi, target, out) }
+/// The request owns the real frame and all argument values. These fields
+/// live in caller scratch only until the synchronous native return.
+#[repr(C)]
+pub(in crate::jit) struct NativeFrame {
+    pub(in crate::jit) index_ip: usize,
+    pub(in crate::jit) slots: *mut Zval,
+    pub(in crate::jit) receiver: *const ZObject,
+    pub(in crate::jit) result: crate::jit::method_jit::FramedReturn,
+    restore_null: bool,
+    owned_receiver: bool,
 }
 
-/// Execute a user function/method directly from a Framed Method JIT caller
-/// without creating a `Call` or going through `op_init_*` / `op_send` / `op_do_fcall`.
-///
-/// Returns:
-/// - `0` = bailout before side effects (caller replays from `INIT`)
-/// - `METHOD_EXIT_RETURN` = normal return (`*target.out_ret` written)
-/// - `METHOD_EXIT_FRAME_DONE` = frame unwound / exception / exit / bailout
-pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
-    vm: *mut Vm<'_>,
+#[cfg(test)]
+thread_local! {
+    pub(in crate::jit) static NATIVE_FRAMES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Return an entry address, zero for replay, or a completed exit sentinel.
+/// A non-null parent is the outermost frameless activation. Its iterator
+/// area is free and its VM slots remain reserved throughout the call.
+pub(in crate::jit) unsafe extern "C" fn jit_enter_frame(
+    vm: &mut Vm<'_>,
     fi: usize,
-    target_ptr: *const FramedCallTarget,
+    target: &FramedCallTarget,
+    native: *mut NativeFrame,
+    parent: Option<&super::FramelessLink>,
 ) -> usize {
-    let vm = unsafe { &mut *vm };
-    let target = unsafe { &*target_ptr };
+    let fi = if let Some(link) = parent {
+        let meta = unsafe { &*link.meta };
+        let info = unsafe { (*link.pkt).call_info };
+        if meta.func.is_closure()
+            || !meta.pending_outer.is_empty()
+            || (info & !super::BORROWED_THIS) >> 48 != 0
+            || (info >> 32) as u16 as usize > meta.func.num_params()
+            || vm.active_closure_obj != 0
+            || !vm.can_omit_prefix_frame()
+        {
+            return 0;
+        }
+        vm.frames.len()
+    } else {
+        fi
+    };
     let func = unsafe { &*target.func };
     let oa = unsafe { &*target.oa };
     let implicit_this = target.argc_and_resume & FRAMED_CALL_IMPLICIT_THIS != 0;
     let must_complete = target.argc_and_resume & FRAMED_CALL_MUST_COMPLETE != 0;
-    let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
     let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
-    if vm.frames.len() != fi + 1 || !can_push_direct_frame(vm) {
-        if must_complete {
-            return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
-        }
-        return 0;
-    }
     let num_params = func.num_params();
-    if argc > num_params && (func.is_variadic() || argc > num_params + 1) {
-        if must_complete {
-            return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
-        }
-        return 0;
-    }
     let argv = unsafe { target.arguments() };
-    // Ordinary sends have just passed emit_guard_user_arg. Only a
-    // nested call can commit the outer call without those guards. Keep
-    // the scan after NEW as well, since it allocates between guard and call.
+    // Ordinary sends have already passed emit_guard_user_arg. Recheck
+    // committed expressions and NEW, which can allocate after that guard.
     let invalid = || {
         argv.iter().any(|&p| {
             matches!(
@@ -1416,36 +1245,48 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             )
         })
     };
-    if must_complete || is_ctor {
-        if invalid() {
-            if must_complete {
-                return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
-            }
-            return 0;
-        }
-    } else {
-        debug_assert!(!invalid());
-    }
-    let this = if target.this_obj.is_null() {
-        None
-    } else if move_this {
-        let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
-        let Zval::Obj(o) = std::mem::take(slot) else {
-            return 0;
+    // Bound native recursion before transferring any owners. Only a
+    // call with a committed argument expression cannot replay INIT.
+    if vm.frames.len() != fi + usize::from(parent.is_none())
+        || vm.frames.len() >= 64
+        || !can_push_direct_frame(vm)
+        || (argc > num_params && (func.is_variadic() || argc > num_params + 1))
+        || ((must_complete || is_ctor) && invalid())
+    {
+        return if must_complete {
+            unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) }
+        } else {
+            0
         };
-        Some(o)
+    }
+    debug_assert!(!invalid());
+    let entry = if !native.is_null()
+        && !must_complete
+        && vm.nested_ret.is_null()
+        && vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
+        && !vm.timer.armed()
+    {
+        oa.jit().fast_method_entry(func.scope)
     } else {
-        let abi = ZvalAbi::get();
-        let rc_ptr = (target.this_obj as usize) - (abi.zobj_rc_delta as usize);
-        let borrowed =
-            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
-        Some((*borrowed).clone())
+        None
+    };
+    // A cold frameless miss still owns every operand. Let the VM warm
+    // the target with the complete caller chain in place.
+    if parent.is_some() && entry.is_none() {
+        return 0;
+    }
+    let Ok(mut this) = (unsafe { target.receiver() }) else {
+        return 0;
     };
     let scope = func.scope;
-    // Allow hot callees invoked through `jit_call_user_framed_direct` to
-    // graduate to the frameless ABI so subsequent calls bypass this helper.
-    oa.jit()
-        .maybe_compile_frameless(vm, func, oa, scope, this.as_ref());
+    if entry.is_none() {
+        oa.jit()
+            .maybe_compile_frameless(vm, func, oa, scope, this.as_ref());
+    }
+    #[cfg(test)]
+    if !must_complete && argc <= num_params {
+        crate::jit::TEST_SHORT_CALLS.set(crate::jit::TEST_SHORT_CALLS.get() + 1);
+    }
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
@@ -1455,25 +1296,188 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     if extra {
         slots.swap(num_params, count);
     }
+    let mut owned_receiver = false;
+    if let Some(link) = parent {
+        let pkt = unsafe { &*link.pkt };
+        owned_receiver = vm
+            .jit_pending_receiver
+            .as_ref()
+            .is_some_and(|(p, _)| *p == pkt.slots as usize);
+        unsafe {
+            super::slots::push_materialized_frameless_frame(
+                vm,
+                &*link.meta,
+                caller_resume_ip as usize,
+                pkt,
+                0,
+            )
+        };
+    }
     vm.frames[fi].ip = caller_resume_ip;
-    let call = DirectCall {
-        this,
-        flags: (u32::from(implicit_this) * crate::vm::fflags::BORROWED_THIS)
-            | (u32::from(is_ctor) * crate::vm::fflags::CTOR),
-        slots,
-        argc,
-        #[cfg(test)]
-        must_complete,
+    // Compilation can publish a frameless entry between lookup and
+    // installation. A decline leaves this and slots ready for the frame.
+    if entry.is_none()
+        && !extra
+        && oa.jit().frameless_entry.get() != 0
+        && vm.frames.len() < vm.frames.capacity()
+        && !func.is_closure()
+        && (this.is_some() || scope.is_none() || func.is_static())
+        && (!is_ctor || this.as_ref().is_some_and(|o| o.ce().magic.dtor.is_none()))
+    {
+        use crate::jit::FramelessCallOutcome;
+        match oa.jit().try_call_reserved(
+            vm,
+            func,
+            oa,
+            scope,
+            &mut this,
+            implicit_this,
+            is_ctor,
+            &mut slots,
+            argc,
+        ) {
+            FramelessCallOutcome::Skipped(()) => {}
+            FramelessCallOutcome::Unwound => return METHOD_EXIT_FRAME_DONE,
+            FramelessCallOutcome::Returned(value) => {
+                #[cfg(test)]
+                {
+                    DIRECT_ENTRIES.set(DIRECT_ENTRIES.get() + 1);
+                    if must_complete {
+                        crate::jit::TEST_COMMITTED_ENTRIES
+                            .set(crate::jit::TEST_COMMITTED_ENTRIES.get() + 1);
+                    }
+                }
+                drop(slots);
+                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    vm.run_dtors_safe();
+                }
+                return unsafe { finish_direct_call(vm, fi, target.out_ret, value) };
+            }
+        }
+    }
+    let start = func.positional_entry(argc as u32);
+    vm.frames.push_with(
+        #[inline(always)]
+        move || {
+            let mut frame = crate::vm::Frame::with_slots_and_scope(func.clone(), slots, scope);
+            frame.called_scope = this.as_ref().map(|o| o.ce().id).or(scope);
+            frame.ip = start;
+            frame.num_args = argc as u32;
+            frame.this = this;
+            use crate::vm::fflags;
+            frame.flags = fflags::NESTED
+                | (u32::from(implicit_this) * fflags::BORROWED_THIS)
+                | (u32::from(is_ctor) * fflags::CTOR);
+            frame.call_line = target.call_line;
+            frame
+        },
+    );
+    let child = fi + 1;
+    if extra {
+        install_extra_argument(&mut vm.frames[child], count);
+    }
+    let Some(entry) = entry else {
+        let value = run_direct_fallback(vm, child, oa, start);
+        return unsafe { finish_direct_call(vm, fi, target.out_ret, value) };
     };
-    let frame = DirectFrame {
-        func,
-        oa,
-        scope,
-        entry: func.positional_entry(argc as u32),
-        line: target.call_line,
-        extra,
+    let frame = &mut vm.frames[child];
+    let result = crate::jit::method_jit::FramedReturn {
+        stack_backed: frame.slots.is_on_stack(),
+        ..Default::default()
     };
-    unsafe { call.run(vm, fi, frame, target.out_ret) }
+    let packet = NativeFrame {
+        index_ip: (start as usize) << 32 | child,
+        slots: frame.slots.as_mut_ptr(),
+        receiver: frame.this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr),
+        result,
+        restore_null: matches!(vm.nested_ret, Zval::Null),
+        owned_receiver,
+    };
+    if packet.restore_null {
+        vm.nested_ret = Zval::Undef;
+    }
+    unsafe { native.write(packet) };
+    entry as usize
+}
+
+/// Only a staged call reaches this boundary. A side exit resumes the
+/// already-installed child, never the caller's INIT or SEND instructions.
+pub(in crate::jit) unsafe extern "C" fn jit_leave_frame(
+    vm: &mut Vm<'_>,
+    status: usize,
+    target: &FramedCallTarget,
+    native: &mut NativeFrame,
+    parent: Option<&mut super::FramelessLink>,
+) -> usize {
+    use crate::jit::MethodRunOutcome;
+    let child = native.index_ip as u32 as usize;
+    let fi = child - 1;
+    let oa = unsafe { &*target.oa };
+    #[cfg(test)]
+    {
+        let mut counts = NATIVE_FRAMES.get();
+        counts[usize::from(parent.is_some())] += 1;
+        NATIVE_FRAMES.set(counts);
+    }
+    let outcome = match status {
+        METHOD_EXIT_RETURN => {
+            oa.jit()
+                .observe_framed_return(vm, child, native.index_ip >> 32);
+            MethodRunOutcome::Returned(std::mem::take(&mut native.result))
+        }
+        METHOD_EXIT_FRAME_DONE => MethodRunOutcome::FrameDone,
+        ip => MethodRunOutcome::ResumeAt(ip),
+    };
+    let saved = if native.restore_null {
+        Zval::Null
+    } else {
+        Zval::Undef
+    };
+    let value = direct_frame_result(vm, child, oa, saved, Some(outcome));
+    if let Some(link) = parent
+        && vm.frames.len() == child
+    {
+        // A handler, interrupt, or newly armed timer needs the complete
+        // caller at the original call site. Resume without replaying sends.
+        let meta = unsafe { &*link.meta };
+        if vm.jit_has_pending_events()
+            || !vm.can_omit_prefix_frame()
+            || vm.frames[fi].slots.len() != meta.num_slots as usize
+        {
+            link.materialized = 1;
+            return unsafe { finish_direct_call(vm, fi, target.out_ret, value) };
+        }
+        // Restore the private locals before publishing a possibly aliased
+        // result. The top-level reservation still owns the receiver.
+        let pkt = unsafe { &*link.pkt };
+        let frame = &mut vm.frames[fi];
+        let locals = unsafe { std::slice::from_raw_parts_mut(pkt.slots, frame.slots.len()) };
+        frame.slots.swap_with_slice(locals);
+        if let Some(receiver) = frame.this.take() {
+            if native.owned_receiver {
+                vm.jit_pending_receiver = Some((pkt.slots as usize, receiver));
+            } else {
+                receiver.drop_borrow();
+            }
+        }
+        vm.pop_or_recycle_frame_used(fi, 0);
+        if super::slots::return_interrupted(vm) {
+            return discard_direct_result(value);
+        }
+        unsafe { target.out_ret.write(value) };
+        return METHOD_EXIT_RETURN;
+    }
+    unsafe { finish_direct_call(vm, fi, target.out_ret, value) }
+}
+
+/// Rust packet clients complete synchronously without native scratch.
+#[allow(dead_code)]
+pub(crate) unsafe fn jit_call_user_framed_direct(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    target: *const FramedCallTarget,
+) -> usize {
+    unsafe { jit_enter_frame(&mut *vm, fi, &*target, std::ptr::null_mut(), None) }
 }
 
 /// Keep the allocation for an owning extra argument off the ordinary
@@ -1487,192 +1491,9 @@ fn install_extra_argument(frame: &mut crate::vm::Frame, count: usize) {
     }
 }
 
-/// The compiled site or call packet retains the function during native entry.
-struct DirectFrame<'a> {
-    func: &'a crate::func::FuncRef,
-    oa: &'a crate::opcode::OpArrayRef,
-    scope: Option<ClassId>,
-    entry: u32,
-    line: u32,
-    // Only packet calls can supply a surplus argument. Keep this fact
-    // independent of the owners returned by a declined frameless entry.
-    extra: bool,
-}
-
-/// The caller has published its resume IP and transferred all sends. A
-/// declined native entry must leave these owners ready for the frame.
-struct DirectCall {
-    this: Option<ZObj>,
-    flags: u32,
-    slots: crate::value_buffer::ValueBuffer,
-    argc: usize,
-    #[cfg(test)]
-    must_complete: bool,
-}
-
 #[cfg(test)]
 thread_local! {
     static DIRECT_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl DirectCall {
-    /// The output is the caller's write-only return scratch through reentry.
-    #[inline(always)]
-    unsafe fn run(
-        self,
-        vm: &mut Vm<'_>,
-        fi: usize,
-        target: DirectFrame<'_>,
-        out: *mut Zval,
-    ) -> usize {
-        use crate::vm::fflags;
-
-        let DirectFrame {
-            func,
-            oa,
-            scope,
-            entry,
-            line,
-            extra,
-        } = target;
-        let num_args = self.argc as u32;
-        // Materialization reconstructs the called scope from the receiver
-        // or declaration. Failed construction with a destructor needs NEW's
-        // live range and the ordinary frame cleanup.
-        // Pass `self` by value into the cold helper so the hot framed path
-        // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
-        let call = if oa.jit().frameless_entry.get() != 0 && !extra {
-            match unsafe { self.try_run_frameless_reserved(vm, fi, func, oa, scope, out) } {
-                Ok(status) => return status,
-                Err(call) => call,
-            }
-        } else {
-            self
-        };
-
-        vm.frames.push_with(
-            #[inline(always)]
-            move || {
-                let mut frame =
-                    crate::vm::Frame::with_slots_and_scope(func.clone(), call.slots, scope);
-                frame.called_scope = match &call.this {
-                    Some(receiver) => Some(receiver.ce().id),
-                    None => frame.scope,
-                };
-                frame.ip = entry;
-                frame.num_args = num_args;
-                frame.this = call.this;
-                frame.flags = fflags::NESTED | call.flags;
-                frame.call_line = line;
-                frame
-            },
-        );
-        if extra {
-            install_extra_argument(&mut vm.frames[fi + 1], oa.num_slots as usize);
-        }
-        unsafe { run_direct_frame(vm, fi, oa, entry, func.scope, out) }
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn try_run_frameless_reserved(
-        mut self,
-        vm: &mut Vm<'_>,
-        fi: usize,
-        func: &crate::func::FuncRef,
-        oa: &crate::opcode::OpArrayRef,
-        scope: Option<ClassId>,
-        out: *mut Zval,
-    ) -> Result<usize, Self> {
-        use crate::jit::FramelessCallOutcome;
-        use crate::vm::fflags;
-        let is_ctor = self.flags & fflags::CTOR != 0;
-        if vm.frames.len() >= vm.frames.capacity()
-            || func.is_closure()
-            || (self.this.is_none() && scope.is_some() && !func.is_static())
-            || (is_ctor
-                && !self
-                    .this
-                    .as_ref()
-                    .is_some_and(|o| o.ce().magic.dtor.is_none()))
-        {
-            return Err(self);
-        }
-        match oa.jit().try_call_reserved(
-            vm,
-            func,
-            oa,
-            scope,
-            &mut self.this,
-            self.flags & fflags::BORROWED_THIS != 0,
-            is_ctor,
-            &mut self.slots,
-            self.argc,
-        ) {
-            FramelessCallOutcome::Skipped(()) => Err(self),
-            FramelessCallOutcome::Unwound => Ok(METHOD_EXIT_FRAME_DONE),
-            FramelessCallOutcome::Returned(value) => {
-                #[cfg(test)]
-                {
-                    DIRECT_ENTRIES.set(DIRECT_ENTRIES.get() + 1);
-                    if self.must_complete {
-                        crate::jit::TEST_COMMITTED_ENTRIES
-                            .set(crate::jit::TEST_COMMITTED_ENTRIES.get() + 1);
-                    }
-                }
-                drop(self.slots);
-                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-                    vm.run_dtors_safe();
-                }
-                Ok(unsafe { finish_direct_call(vm, fi, out, value) })
-            }
-        }
-    }
-}
-
-/// Inline entry into the frame installer so the slot pointer and receiver
-/// are still available. Share the uncommon VM and compilation paths.
-#[inline(always)]
-unsafe fn run_direct_frame(
-    vm: &mut Vm<'_>,
-    fi: usize,
-    oa: &crate::opcode::OpArrayRef,
-    entry: u32,
-    scope_id: Option<ClassId>,
-    out: *mut Zval,
-) -> usize {
-    let child_fi = fi + 1;
-    let jit = oa.jit();
-    // Native returns use their own packet. Leave an empty interpreter
-    // result in place, even across nested compiled calls.
-    let value = if vm.nested_ret.is_null()
-        && vm.jit_materialization_depth < crate::jit::MAX_MATERIALIZATION_DEPTH
-        && let Some(fast_fn) = jit.fast_method_entry(scope_id)
-    {
-        // Both empty sentinels can be replaced without a drop. Keep a
-        // single native entry sequence and carry only the original tag.
-        let restore_null = matches!(vm.nested_ret, Zval::Null);
-        if restore_null {
-            std::mem::forget(std::mem::take(&mut vm.nested_ret));
-        }
-        let mut timeout_countdown = crate::timer::POLL_INTERVAL;
-        let outcome = jit.run_compiled_method(
-            vm,
-            child_fi,
-            fast_fn,
-            entry as usize,
-            &mut timeout_countdown,
-        );
-        let saved_nested = if restore_null {
-            Zval::Null
-        } else {
-            Zval::Undef
-        };
-        direct_frame_result(vm, child_fi, oa, saved_nested, outcome)
-    } else {
-        run_direct_fallback(vm, child_fi, oa, entry)
-    };
-    unsafe { finish_direct_call(vm, fi, out, value) }
 }
 
 /// Keep the compilation and refresh path's return packet off the native
@@ -1806,7 +1627,7 @@ pub(in crate::jit) struct MethodSite {
     pub(in crate::jit) scope: Option<ClassId>,
     pub(in crate::jit) nargs: usize,
     pub(in crate::jit) entries: [std::cell::Cell<MethodLink>; METHOD_LINKS],
-    // Only framed callers need these two stable table addresses. Keep the
+    // Sites with an outgoing frame packet cache both table addresses. Keep the
     // native lookup stride unchanged and invalidate both rows together.
     pub(in crate::jit) framed: Option<Box<FramedLinks>>,
 }
@@ -1958,20 +1779,26 @@ pub(in crate::jit) unsafe extern "C" fn jit_prepare_method_call(
     1
 }
 
-/// The called class is stable for this activation, including after an
-/// interpreter round trip. Reserve zero for frames without a called class.
-pub(crate) extern "C" fn jit_called_scope(vm: &Vm<'_>, fi: usize) -> usize {
-    vm.frames[fi].called_scope.map_or(0, |id| id as usize + 1)
-}
+pub(in crate::jit) const NUM_ARGS: u8 = 0;
+pub(in crate::jit) const CALLED_SCOPE: u8 = 1;
+pub(in crate::jit) const STATIC_RETURN: u8 = 2;
 
-/// The active frame carries the late-bound class, including forwarded static
-/// calls and rebound closures. Never cache this answer on the shared op array.
-pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot: usize) -> usize {
+/// Read frame metadata without rebuilding a dispatch cursor.
+pub(in crate::jit) extern "C" fn jit_frame_info<const FIELD: u8>(
+    vm: &Vm<'_>,
+    fi: usize,
+    slot: usize,
+) -> usize {
     let frame = &vm.frames[fi];
-    usize::from(matches!(
-        (&frame.slots[slot], frame.called_scope),
-        (Zval::Obj(object), Some(called)) if crate::vm::typecheck::matches_class_id(object.ce(), called)
-    ))
+    match FIELD {
+        NUM_ARGS => frame.num_args as usize,
+        CALLED_SCOPE => frame.called_scope.map_or(0, |id| id as usize + 1),
+        STATIC_RETURN => usize::from(matches!(
+            (&frame.slots[slot], frame.called_scope),
+            (Zval::Obj(object), Some(called)) if crate::vm::typecheck::matches_class_id(object.ce(), called)
+        )),
+        _ => unreachable!(),
+    }
 }
 
 /// A nested argument may have entered PHP and invalidated the outer
@@ -2016,7 +1843,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
     count: usize,
     references: u64,
 ) -> usize {
-    if !can_fuse_opcodes(vm) {
+    if count > 1 && !can_fuse_opcodes(vm) {
         return 0;
     }
     let obj = if FRAMELESS {
@@ -2030,6 +1857,9 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
         };
         obj
     };
+    if count == 1 {
+        return bind_static(obj, start, unsafe { &mut *dst }, references != 0);
+    }
     let Ok(extra) = obj.extra.try_borrow() else {
         return 0;
     };
@@ -2058,24 +1888,8 @@ pub(in crate::jit) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>
     1
 }
 
-/// Fast `BindStatic` for closure lexical captures (both by-value and by-reference).
-/// Returns `1` on hit (`*dst` written), `0` on miss.
-pub(crate) unsafe extern "C" fn jit_bind_static_closure(
-    vm: *const Vm<'_>,
-    fi: usize,
-    idx: usize,
-    dst: *mut Zval,
-    bind_ref: usize,
-) -> usize {
-    let vm = unsafe { &*vm };
-    let Some(c) = vm.frames[fi].closure.as_ref() else {
-        return 0;
-    };
-    bind_static(c, idx, unsafe { &mut *dst }, bind_ref != 0)
-}
-
 /// Fast `DeclareLambdaFunction` for Framed Method JIT: creates the closure
-/// directly into `*dst` without going through `jit_exec_op_slow`.
+/// directly into `*dst` without going through the dispatcher.
 /// Returns `1` on hit, `0` on miss (no mutation).
 pub(crate) unsafe extern "C" fn jit_declare_lambda_framed(
     vm: *mut Vm<'_>,
@@ -2141,22 +1955,6 @@ pub(crate) unsafe extern "C" fn jit_bind_lexical(
     }
     s[idx] = v;
     1
-}
-
-/// Fast `BindStatic` inside a frameless closure via `vm.active_closure_obj`.
-/// Returns `1` = hit (`*dst` written), `0` = miss.
-pub(crate) unsafe extern "C" fn jit_bind_static_frameless(
-    vm: *const Vm<'_>,
-    idx: usize,
-    dst: *mut Zval,
-    bind_ref: usize,
-) -> usize {
-    let vm = unsafe { &*vm };
-    let ptr = vm.active_closure_obj as *const ZObject;
-    let Some(obj) = (unsafe { ptr.as_ref() }) else {
-        return 0;
-    };
-    bind_static(obj, idx, unsafe { &mut *dst }, bind_ref != 0)
 }
 
 #[inline(always)]
@@ -2369,7 +2167,10 @@ fn static_captures_respect_writers_and_retain_the_original_owners() {
 
     vm.active_closure_obj = closure.as_ptr() as usize;
     // SAFETY: closure stays pinned and dst is a distinct scalar local.
-    assert_eq!(unsafe { jit_bind_static_frameless(&vm, 0, &mut dst, 0) }, 1);
+    assert_eq!(
+        unsafe { jit_bind_captures::<true>(&vm, 0, &mut dst, 0, 1, 0) },
+        1
+    );
     vm.active_closure_obj = 0;
     assert!(matches!(&dst, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
     assert_eq!(text.rc_count(), 3);
@@ -2383,7 +2184,7 @@ fn static_captures_respect_writers_and_retain_the_original_owners() {
     let mut dst = Zval::Undef;
     // SAFETY: fi owns the closure and dst is a separate, empty local.
     assert_eq!(
-        unsafe { jit_bind_static_closure(&vm, fi, 1, &mut dst, 1) },
+        unsafe { jit_bind_captures::<false>(&vm, fi, &mut dst, 1, 1, 1) },
         1
     );
     assert!(matches!(&dst, Zval::Ref(r) if ZRef::ptr_eq(r, &alias)));
@@ -2391,7 +2192,7 @@ fn static_captures_respect_writers_and_retain_the_original_owners() {
 }
 
 #[test]
-fn published_entries_reuse_short_wide_and_packet_reservations() {
+fn published_entries_reuse_positional_packet_reservations() {
     use std::mem::MaybeUninit;
     use std::ptr;
 
@@ -2415,48 +2216,15 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
         let oa = func.op_array().unwrap().clone();
         let entry = oa.jit().compile_frameless_now(&vm, &func, &oa, None, None);
         assert_ne!(entry, 0, "{name}");
-        let site = ShortCall {
-            entry: func.positional_entry(argc as u32),
-            func,
-            oa,
-            scope: None,
-            resume: 11,
-            line: 1,
-            receiver: ShortReceiver::None,
-            moves: 0,
-        };
         let args = [Zval::Long(1), Zval::Long(2), Zval::Long(3)];
         let argv = args.each_ref().map(ptr::from_ref);
         let expected = [6, 1, 3, 6][argc];
-        let mut out = MaybeUninit::uninit();
         let before = DIRECT_ENTRIES.get();
-        let status = unsafe {
-            match argc {
-                0 => jit_call_short::<0>(
-                    &mut vm,
-                    fi,
-                    &site,
-                    out.as_mut_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                ),
-                1 => {
-                    jit_call_short::<1>(&mut vm, fi, &site, out.as_mut_ptr(), argv[0], ptr::null())
-                }
-                2 => jit_call_short::<2>(&mut vm, fi, &site, out.as_mut_ptr(), argv[0], argv[1]),
-                _ => jit_call_wide(&mut vm, fi, &site, out.as_mut_ptr(), argv.as_ptr(), argc),
-            }
-        };
-        assert_eq!(status, METHOD_EXIT_RETURN);
-        assert!(matches!(unsafe { out.assume_init() }, Zval::Long(n) if n == expected));
-        assert_eq!(DIRECT_ENTRIES.get(), before + 1, "{name}");
-        assert_eq!(vm.frames[fi].ip, 11);
-
         for flags in [0, FRAMED_CALL_MUST_COMPLETE] {
             let mut out = MaybeUninit::uninit();
             let mut target = FramedCallTarget {
-                func: &site.func,
-                oa: &site.oa,
+                func: &func,
+                oa: &oa,
                 this_obj: ptr::null(),
                 call_line: 1,
                 out_ret: out.as_mut_ptr(),
@@ -2474,8 +2242,8 @@ fn published_entries_reuse_short_wide_and_packet_reservations() {
             assert_eq!(vm.frames.len(), fi + 1);
             assert_eq!(vm.frames[fi].ip, 17);
         }
-        assert_eq!(DIRECT_ENTRIES.get(), before + 3, "{name}");
-        assert_eq!(site.oa.jit().frameless_entry.get(), entry);
+        assert_eq!(DIRECT_ENTRIES.get(), before + 2, "{name}");
+        assert_eq!(oa.jit().frameless_entry.get(), entry);
     }
 }
 
@@ -2568,9 +2336,8 @@ fn packet_call_keeps_scalar_and_counted_extras_visible() {
 }
 
 #[test]
-fn short_call_preserves_lexical_and_called_scopes() {
+fn direct_call_preserves_lexical_and_called_scopes() {
     use std::mem::MaybeUninit;
-    use std::ptr;
 
     let mut vm = Vm::new();
     assert_eq!(
@@ -2587,31 +2354,24 @@ fn short_call_preserves_lexical_and_called_scopes() {
     let child = vm.find_class(b"CalledScope").unwrap();
     vm.init_class_defaults(&child);
     let func = base.find_method(b"read").unwrap().clone();
-    let site = ShortCall {
-        oa: func.op_array().unwrap().clone(),
-        entry: func.positional_entry(0),
-        func,
-        scope: Some(base.clone()),
-        resume: 9,
-        line: 1,
-        receiver: ShortReceiver::Local(0),
-        moves: 0,
-    };
     let mut frame = crate::vm::Frame::new(vm.find_function(b"strlen").unwrap(), None);
     frame.slots.push(Zval::Obj(ZObj::from_defaults(&child)));
     let fi = vm.frames.len();
     vm.frames.push(frame);
     let mut out = MaybeUninit::uninit();
-    let status = unsafe {
-        jit_call_short::<0>(
-            &mut vm,
-            fi,
-            &site,
-            out.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-        )
+    let Zval::Obj(receiver) = &vm.frames[fi].slots[0] else {
+        unreachable!()
     };
+    let target = FramedCallTarget {
+        func: &func,
+        oa: func.op_array().unwrap(),
+        this_obj: receiver.as_ptr(),
+        call_line: 1,
+        out_ret: out.as_mut_ptr(),
+        argc_and_resume: 9,
+        argv: [MaybeUninit::uninit(); 8],
+    };
+    let status = unsafe { jit_call_user_framed_direct(&mut vm, fi, &target) };
     assert_eq!(status, METHOD_EXIT_RETURN);
     assert!(
         matches!(unsafe { out.assume_init() }, Zval::Str(s) if s.as_bytes() == b"baseCalledScope")

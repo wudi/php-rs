@@ -341,7 +341,7 @@ struct CallEntry {
     ce_id: ClassId,
     entry_slot: usize,
     layout: usize,
-    short_call: usize,
+    framed: [usize; 2],
     #[cfg(test)]
     hits: usize,
 }
@@ -351,7 +351,7 @@ impl CallEntry {
         ce_id: EMPTY,
         layout: 0,
         entry_slot: 0,
-        short_call: 0,
+        framed: [0; 2],
         #[cfg(test)]
         hits: 0,
     };
@@ -376,7 +376,7 @@ impl CallPic {
                 ce_id: arm.ce_id.unwrap(),
                 layout: ((arm.callee_num_params as usize) << 32) | arm.callee_num_slots as usize,
                 entry_slot: arm.entry_slot_ptr,
-                short_call: arm.short_call.map_or(0, |p| p as usize),
+                framed: [arm.func_ptr, arm.oa_ptr],
                 #[cfg(test)]
                 hits: 0,
             });
@@ -427,6 +427,10 @@ unsafe extern "C" fn fill_call_pic(
             ce_id: ce.id,
             layout: link.layout,
             entry_slot: link.entry_slot,
+            framed: site
+                .framed
+                .as_ref()
+                .map_or([0; 2], |links| links[ce.id as usize % links.len()].get()),
             ..CallEntry::EMPTY
         });
     }
@@ -468,16 +472,19 @@ pub(super) fn emit_call_pic(
     a.b(ready);
 
     a.bind(paused);
-    if let Some(framed) = framed
-        && call
-            .arms
-            .first()
-            .is_some_and(|arm| arm.short_call.is_some())
-    {
-        a.ldr(MJ_SCR3, MJ_SCR5, offset_of!(CallEntry, short_call) as u32);
-        a.cbz(MJ_SCR3, secondary);
-        a.str(MJ_SCR1, SP, OFF_FE_ITERS);
-        a.str(MJ_SCR3, SP, OFF_FE_ITERS + 8);
+    if let Some(framed) = framed {
+        // A hit needs only stable table addresses. The installer reads the
+        // live method entry after checking scope and the refresh counter.
+        a.ldp(
+            MJ_SCR1,
+            MJ_SCR2,
+            MJ_SCR5,
+            offset_of!(CallEntry, framed) as i32,
+        );
+        a.cbz(MJ_SCR1, secondary);
+        #[cfg(test)]
+        count_hit(a, offset_of!(CallEntry, hits));
+        a.stp(MJ_SCR1, MJ_SCR2, SP, OFF_FE_ITERS as i32);
         a.b(framed);
     } else {
         a.b(secondary);
@@ -640,6 +647,66 @@ mod tests {
             vm.take_output(),
             b"11:42:42:undef:18:type:readonly:7:write:read:11:8:5:42"
         );
+    }
+
+    #[test]
+    fn four_framed_entries_from_both_caller_modes() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        crate::jit::abi::NATIVE_FRAMES.set([0; 2]);
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class A { function calc($n) { static $v = 1; return $n + $v; } }
+            class B { function calc($n) { static $v = 2; return $n + $v; } }
+            class C { function calc($n) { static $v = 3; return $n + $v; } }
+            class D { function calc($n) { static $v = 4; return $n + $v; } }
+            function fast($o, $n) { if (!$o) return 0; return $o->calc($n); }
+            function framed(&$calls, $o, $n) { ++$calls; if (!$o) return 0; return $o->calc($n); }
+            $calls = 0;
+            $list = [new A, new B, new C, new D];
+            foreach ($list as $o) for ($i=0; $i<100; ++$i) $o->calc(1);
+            for ($i=0; $i<80; ++$i) {
+                fast(null, 0);
+                framed($calls, $list[$i % 2], 0);
+            }
+            $sum = 0;
+            for ($i=0; $i<300; ++$i) {
+                $o = $list[$i % 4];
+                $sum += fast($o, 10) + framed($calls, $o, 10);
+            }
+            echo $sum, ':', $calls;
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"7500:380");
+        let counts = crate::jit::abi::NATIVE_FRAMES.get();
+        assert!(counts.iter().all(|&n| n > 240), "{counts:?}");
+        let check = |tables: &PinnedTables| {
+            let pic = tables
+                .0
+                .iter()
+                .find_map(|t| t.downcast_ref::<CallPic>())
+                .unwrap();
+            check_rows(pic.rows.each_ref().map(|r| (r.get().ce_id, r.get().hits)));
+            assert!(pic.rows.iter().all(|row| !row.get().framed.contains(&0)));
+        };
+        let fast = vm.functions[b"fast".as_slice()].op_array().unwrap().jit();
+        let framed = vm.functions[b"framed".as_slice()].op_array().unwrap().jit();
+        assert_eq!(fast.frameless_recompiles.get(), 0);
+        assert_eq!(framed.method_recompiles.get(), 0);
+        let fast_state = fast.frameless_state.borrow();
+        let FramelessState::Compiled(f) = &*fast_state else {
+            panic!("missing frameless entry")
+        };
+        check(&f._pinned_tables);
+        let framed_state = framed.method_state.borrow();
+        let MethodState::Compiled(f) = &*framed_state else {
+            panic!("missing framed entry")
+        };
+        check(&f._pinned_tables);
     }
 
     #[test]

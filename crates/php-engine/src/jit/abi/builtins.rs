@@ -67,15 +67,6 @@ pub(crate) unsafe extern "C" fn jit_str_eq_raw(a0: u64, a1: u64, b0: u64, b1: u6
     }
 }
 
-/// Check whether a 1-byte `Zval::Str` is truthy (i.e. byte != b'0').
-pub(crate) unsafe extern "C" fn jit_str_len1_truthy(w0: u64, w1: u64) -> usize {
-    let v = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<[u64; 2], Zval>([w0, w1]) });
-    match &*v {
-        Zval::Str(s) => usize::from(s.as_bytes() != b"0"),
-        _ => 0,
-    }
-}
-
 /// Fast leaf global constant lookup for `Opcode::FetchConstant` (handles
 /// primary + namespace fallback without materializing a frame). Returns `1` on
 /// hit (`*out` written), `0` on miss/deprecated/lazy.
@@ -594,10 +585,6 @@ pub(crate) extern "C" fn jit_replace_miss<const LEAF: bool>(
     1
 }
 
-pub(crate) extern "C" fn jit_func_num_args(vm: &Vm<'_>, fi: usize) -> usize {
-    vm.frames[fi].num_args as usize
-}
-
 fn read_long(value: &Zval) -> Option<i64> {
     match value {
         Zval::Long(n) => Some(*n),
@@ -606,14 +593,6 @@ fn read_long(value: &Zval) -> Option<i64> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// Both operands are locals. Return 2 without consuming either on a miss.
-pub(crate) extern "C" fn jit_identical_longs(a: &Zval, b: &Zval) -> usize {
-    match (read_long(a), read_long(b)) {
-        (Some(x), Some(y)) => usize::from(x == y),
-        _ => 2,
     }
 }
 
@@ -714,7 +693,7 @@ pub(crate) unsafe extern "C" fn jit_binary_arith(
 /// The emitter guarantees distinct slots. Shared string storage is fine:
 /// append detaches it before writing. A miss must leave both operands live.
 #[inline]
-pub(crate) extern "C" fn jit_append_string(dst: &mut Zval, rhs: &Zval) -> usize {
+pub(crate) fn jit_append_string(dst: &mut Zval, rhs: &Zval) -> usize {
     let (Zval::Str(current), Zval::Str(suffix)) = (dst, rhs) else {
         return 0;
     };
@@ -742,11 +721,25 @@ pub(crate) fn jit_append_string_tmp(dst: &mut Zval, rhs: &mut Zval) -> usize {
 
 /// Fast string/scalar concatenation for `Concat` / `FastConcat`.
 /// Returns `1` on fast success (`*out` overwritten), `0` if operands need slow path.
-pub(crate) unsafe extern "C" fn jit_concat_zvals(
+pub(crate) unsafe extern "C" fn jit_concat_zvals<const UPDATE: bool, const PROPERTY: bool>(
     lhs: *const Zval,
     rhs: *const Zval,
     out: *mut Zval,
 ) -> usize {
+    if UPDATE {
+        let (dst, rhs) = unsafe { (&mut *lhs.cast_mut(), &*rhs) };
+        if !PROPERTY {
+            return jit_append_string(dst, rhs);
+        }
+        let (Zval::Str(current), Zval::Str(suffix)) = (dst, rhs) else {
+            return 0;
+        };
+        if !crate::mem::has_string_result_headroom(current.len().saturating_add(suffix.len())) {
+            return 0;
+        }
+        *current = ZStr::concat_exact(current, suffix);
+        return 1;
+    }
     let a = unsafe { &*lhs };
     let b = unsafe { &*rhs };
     let Some(res) = crate::vm::ops::plain_concat(a, b) else {
@@ -758,19 +751,6 @@ pub(crate) unsafe extern "C" fn jit_concat_zvals(
     }
     unsafe { out.write(Zval::Str(res)) };
     1
-}
-
-/// Check `TypeCheck` for a non-trivial slot (e.g., `RESOURCE` mask rejecting closed resources).
-pub(crate) unsafe extern "C" fn jit_type_check_slow(slot: *const Zval, mask_bits: u32) -> usize {
-    let val = unsafe { &*slot };
-    if matches!(val, Zval::Undef | Zval::Ref(_)) {
-        return 2; // deopt to slow path
-    }
-    let ok = match val {
-        Zval::Resource(r) if mask_bits == crate::types::mask::RESOURCE => !r.is_closed(),
-        _ => crate::vm::typecheck::plain_type_mask_pub(val) & mask_bits != 0,
-    };
-    usize::from(ok)
 }
 
 /// Nested-call promotion also considers handlers with a fused evaluator.
@@ -794,12 +774,7 @@ unsafe fn jit_call_builtin_must_complete(
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
     }
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-    {
+    if super::slots::return_interrupted(vm) {
         return 2;
     }
     let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
@@ -913,11 +888,7 @@ fn direct_builtin_handler(
 
 #[inline]
 unsafe fn finish_builtin_direct(vm: &Vm<'_>, r: Zval, out: *mut Zval) -> usize {
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
+    if super::slots::return_interrupted(vm)
         || vm.safepoint.get() & crate::safepoint::OVERFLOW != 0
         || crate::builtins::pcntl::interrupt_pending()
     {
@@ -966,7 +937,7 @@ fn direct_builtin_args(
 /// # Safety
 /// The emitter supplies a live VM, readable CV and key, and disjoint
 /// scratch space for the owned result. Only a hit initializes the output.
-pub(crate) unsafe extern "C" fn jit_dimension_builtin(
+unsafe fn jit_dimension_builtin(
     vm: *const Vm<'_>,
     builtin: usize,
     container: *const Zval,
@@ -996,7 +967,7 @@ pub(crate) unsafe extern "C" fn jit_dimension_builtin(
 /// # Safety
 /// As for jit_eval_fast_builtin, with a live key and the zero-based
 /// argument index in the high bits of layout.
-pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset(
+pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset<const UNARY: bool>(
     vm: &Vm<'_>,
     builtin: usize,
     layout: usize,
@@ -1004,6 +975,9 @@ pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset(
     out: &mut std::mem::MaybeUninit<Zval>,
     key: &Zval,
 ) -> usize {
+    if UNARY {
+        return unsafe { jit_dimension_builtin(vm, builtin, args.cast(), key, out.as_mut_ptr()) };
+    }
     let argc = layout & 0xff;
     let index = layout >> 8;
     debug_assert!(index < argc && argc <= MAX_INPUTS);

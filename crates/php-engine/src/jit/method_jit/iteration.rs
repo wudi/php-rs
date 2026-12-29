@@ -12,10 +12,7 @@ use super::{
     VirtualArg, VirtualBuiltinCall, Vm, Zval, ZvalAbi, emit_guard_scalar_slot,
     emit_load_operand_tag, emit_operand_ptr, load_fi_or_depth, make_dtor_exit, make_slow,
 };
-use crate::jit::abi::{
-    self, jit_explode_singleton, jit_fe_fetch_r, jit_fe_free_framed, jit_fe_reset_r_framed,
-    jit_fe_reset_r_inline,
-};
+use crate::jit::abi::{self, jit_explode_singleton, jit_fe_reset_r_framed, jit_fe_reset_r_inline};
 
 pub(super) struct Iteration<'a, 'vm> {
     pub(super) vm: &'a Vm<'vm>,
@@ -86,10 +83,8 @@ impl Iteration<'_, '_> {
                 })
             {
                 super::foreach::emit_nested_free(a);
-            } else if self.cache_cursor {
-                a.call_abs(CALL_TMP, super::foreach::free_cached as *const () as usize);
             } else {
-                a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
+                a.call_abs(CALL_TMP, super::foreach::free_cached as *const () as usize);
             }
             a.cbz(RET0, slow);
             return None;
@@ -181,31 +176,26 @@ impl Iteration<'_, '_> {
             && let Some(list) = PackedList::analyze(self.vm, self.oa, self.scope_id, abi, ip + 1)
             && let Some(plan) = list.fetch_plan(op, &self.jump_targets[ip + 1..list.end])
         {
-            let plan = pinned_tables.pin(plan);
+            let plan = pinned_tables.pin(abi::Fetch::List(plan));
             a.mov_imm64(ARG2, plan as u64);
-            a.call_abs(CALL_TMP, abi::jit_fe_fetch_list as *const () as usize);
+            a.call_abs(CALL_TMP, abi::jit_fetch::<false> as *const () as usize);
             a.cmp_imm(RET0, 3);
             a.b_cond(Cond::Eq, op_labels[list.end]);
         } else {
-            a.mov_imm64(ARG2, iter as u64);
-            a.mov_imm64(ARG3, dst as u64);
-            let helper = if let Some(pair) = &pair {
-                debug_assert!(check_leaf);
-                a.mov_imm64(ARG4, pair.tmp as u64);
-                a.mov_imm64(ARG5, pair.cv as u64);
-                abi::jit_fe_fetch_pair::<true> as *const ()
+            let Some(fetch) = abi::FirstFetch::new(op) else {
+                a.b(slow);
+                return None;
+            };
+            let plan = if let Some(pair) = &pair {
+                abi::Fetch::Pair(fetch, pair.cv)
             } else {
-                let key = match op.result {
-                    Operand::Tmp(k) => k,
-                    _ => u32::MAX,
-                };
-                a.mov_imm64(ARG4, key as u64);
-                a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                if check_leaf {
-                    jit_fe_fetch_r::<true> as *const ()
-                } else {
-                    jit_fe_fetch_r::<false> as *const ()
-                }
+                abi::Fetch::Value(fetch)
+            };
+            a.mov_imm64(ARG2, pinned_tables.pin(plan) as u64);
+            let helper = if check_leaf {
+                abi::jit_fetch::<true> as *const ()
+            } else {
+                abi::jit_fetch::<false> as *const ()
             };
             a.call_abs(CALL_TMP, helper as usize);
             if check_leaf {

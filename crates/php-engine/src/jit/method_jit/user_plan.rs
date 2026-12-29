@@ -5,9 +5,8 @@ use super::{
     BuiltinDispatch, BuiltinLeaf, ClassEntry, ClassId, EmitMode, FastBuiltin, FuncBody, HashMap,
     InlinedLeafCall, METHOD_NAME_LOWERCASE, MethodMiss, Op, OpArray, Opcode, Operand, PinnedTables,
     Rc, ResolvedUserCall, UserCallArm, UserCallReceiver, VirtualArg, VirtualBuiltinCall,
-    VirtualInterOp, VirtualUserCall, Vm, Zval, acc, array_predicate,
-    calls::temporary_send_mask,
-    cflags, declared_this_prop_slot,
+    VirtualInterOp, VirtualUserCall, Vm, Zval, acc, array_predicate, cflags,
+    declared_this_prop_slot,
     dispatch::{InstanceTargets, direct_instance, method_name},
     fetch_class, initializer_plan, is_frameless_eligible, is_inline_literal_copyable,
     is_readable_op, nested_builtin, packed_argument, path_base, positional_cast,
@@ -359,23 +358,6 @@ pub(super) fn analyze_virtual_user_calls(
             None
         };
         let mut builtin_leaf = None;
-        use abi::ShortReceiver;
-        let short_receiver = match receiver {
-            UserCallReceiver::None => Some(ShortReceiver::None),
-            UserCallReceiver::This => Some(ShortReceiver::This),
-            UserCallReceiver::NewObject { dst_tmp, .. } => {
-                Some(ShortReceiver::Constructor(dst_tmp))
-            }
-            UserCallReceiver::Cv(i) => Some(ShortReceiver::Local(i)),
-            UserCallReceiver::Tmp(i) => Some(ShortReceiver::Temporary(i)),
-            _ => None,
-        };
-        // Extra arguments need the general packet's separate storage.
-        // Select one ABI for the entire PIC before emitting any arms.
-        let fixed = !mode.is_frameless()
-            && arms
-                .iter()
-                .all(|(_, func, _)| args.len() <= func.num_params());
         for (ce_id, callee_func, callee_oa) in arms {
             let num_params = callee_func.num_params();
             if (op.code != Opcode::InitMethodCall || args.len() >= callee_func.required as usize)
@@ -411,20 +393,7 @@ pub(super) fn analyze_virtual_user_calls(
                         &args,
                     );
                 }
-                let mut short_call = None;
-                let (func_ptr, oa_ptr) = if fixed && let Some(receiver) = short_receiver {
-                    short_call = Some(pinned_tables.pin(abi::ShortCall {
-                        scope: callee_func.scope.map(crate::class::class_by_id),
-                        entry: callee_func.positional_entry(args.len() as u32),
-                        resume: (end + 1) as u32,
-                        line: ops[end].line,
-                        receiver,
-                        moves: temporary_send_mask(&args),
-                        func: callee_func.clone(),
-                        oa: callee_oa.clone(),
-                    }));
-                    (0, 0)
-                } else if !mode.is_frameless() {
+                let (func_ptr, oa_ptr) = if mode.has_frame_packet() {
                     (
                         pinned_tables.pin(callee_func.clone()) as usize,
                         pinned_tables.pin(callee_oa.clone()) as usize,
@@ -433,7 +402,6 @@ pub(super) fn analyze_virtual_user_calls(
                     (0, 0)
                 };
                 final_arms.push(UserCallArm {
-                    short_call,
                     ce_id,
                     entry_slot_ptr: callee_oa.jit().frameless_entry_ptr() as usize,
                     callee_num_slots: callee_oa.num_slots,

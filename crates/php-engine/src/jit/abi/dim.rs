@@ -1,6 +1,6 @@
 //! Array access, construction and object dimension caches.
 
-use super::{PROPERTY_READ_LINES, SlowOpResult, jit_array_count, jit_positional_run};
+use super::{PROPERTY_READ_LINES, SlowOpResult, jit_array_count};
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::array_storage::ArraySlot;
 use crate::class::ClassId;
@@ -232,7 +232,7 @@ pub(crate) unsafe extern "C" fn jit_hashmap_prefix_int_add(
 /// A local or implicit receiver and a literal property need no operand
 /// evaluation. Build the path once, then let the normal dimension handler
 /// resolve visibility, hooks, references and object offset callbacks.
-pub(in crate::jit) extern "C" fn jit_property_dimension(
+pub(in crate::jit) fn jit_property_dimension(
     vm: &mut Vm<'_>,
     fi: usize,
     ip: usize,
@@ -280,17 +280,22 @@ pub(in crate::jit) extern "C" fn jit_property_dimension(
     SlowOpResult { next_ip, status }
 }
 
-/// Return `1` if the `Zval::Arr` at `arr_ptr` is non-empty, `0` if empty.
-pub(crate) unsafe extern "C" fn jit_arr_is_nonempty(arr_ptr: usize) -> usize {
-    let borrowed =
-        std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ArrayHandle>(arr_ptr) });
-    usize::from(!borrowed.is_empty())
-}
-
 /// Compare flat arrays in insertion order. Even after a mismatch, check
 /// every bucket before native cleanup can release the last temporary owner.
 /// References, nested arrays and possible destructors need the VM.
-pub(in crate::jit) extern "C" fn jit_array_identity(left: &Zval, right: &Zval) -> usize {
+pub(in crate::jit) extern "C" fn jit_array_identity<const EMPTY: bool, const TEMP: bool>(
+    left: &Zval,
+    right: &Zval,
+) -> usize {
+    if EMPTY {
+        if TEMP && !matches!(left, Zval::Arr(a) if ArrayHandle::strong_count(a)>1) {
+            return 2;
+        }
+        return match jit_array_count(left) {
+            -1 => 2,
+            n => usize::from(n == 0),
+        };
+    }
     let (Zval::Arr(a), Zval::Arr(b)) = (left, right) else {
         return 2;
     };
@@ -312,18 +317,6 @@ pub(in crate::jit) extern "C" fn jit_array_identity(left: &Zval, right: &Zval) -
     }
     // An array is identical to itself even if a bucket contains NaN.
     usize::from(equal || ArrayHandle::ptr_eq(a, b))
-}
-
-/// A non-array or a final temporary needs the ordinary comparison path.
-pub(in crate::jit) extern "C" fn jit_empty_array_identity(value: &Zval, temporary: usize) -> usize {
-    if temporary != 0 && !matches!(value, Zval::Arr(array) if ArrayHandle::strong_count(array) > 1)
-    {
-        return 2;
-    }
-    match jit_array_count(value) {
-        -1 => 2,
-        len => usize::from(len == 0),
-    }
 }
 
 /// Fast leaf `$container[$key] ?? $fallback` for `VirtualInterOp::CoalesceThisPropDim`.
@@ -427,9 +420,68 @@ fn copy_dimension<const ISSET: bool, const ALLOW_BOOL: bool>(
         .unwrap_or(DimensionCopy::Missing)
 }
 
+/// The compiler chooses one three-register query. Keep the mode constant
+/// so reads never branch on predicate or projection flags at runtime.
+pub(in crate::jit) mod query {
+    use super::*;
+    pub const READ: u8 = 0;
+    pub const SILENT: u8 = 1;
+    pub const LIST: u8 = 2;
+    pub const ISSET: u8 = 3;
+    pub const EMPTY: u8 = 4;
+    pub const EXISTS: u8 = 5;
+    pub const GUARDED: u8 = 6;
+    pub const NON_NULL: u8 = 7;
+
+    pub extern "C" fn dimension<const MODE: u8>(
+        container: &Zval,
+        key: &Zval,
+        out: &mut std::mem::MaybeUninit<Zval>,
+    ) -> usize {
+        match MODE {
+            READ | SILENT | LIST => jit_fetch_dim_r(container, key, out, MODE as usize),
+            GUARDED => jit_guarded_dim::<false>(container, key, out),
+            NON_NULL => jit_guarded_dim::<true>(container, key, out),
+            ISSET | EMPTY | EXISTS => {
+                // Predicate queries never retain a bucket or overwrite
+                // the destination on a miss.
+                let value = if MODE == EXISTS {
+                    crate::vm::execute::array_key_exists_fast(container, key)
+                } else {
+                    let query = |array: &ZArray| {
+                        crate::vm::execute::query_plain_dimension_predicate(
+                            array,
+                            key,
+                            MODE == EMPTY,
+                        )
+                    };
+                    match container {
+                        Zval::Arr(array) => query(array),
+                        other => read_referenced_array(other, query),
+                    }
+                };
+                let Some(value) = value else { return 0 };
+                out.write(Zval::Bool(value));
+                1
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn read(silent: bool, list: bool) -> *const () {
+        if list {
+            dimension::<LIST> as *const ()
+        } else if silent {
+            dimension::<SILENT> as *const ()
+        } else {
+            dimension::<READ> as *const ()
+        }
+    }
+}
+
 /// Read a dimension without observable side effects. List reads require an array.
 /// A miss leaves the operands and output untouched for the interpreter.
-pub(crate) extern "C" fn jit_fetch_dim_r(
+pub(crate) fn jit_fetch_dim_r(
     container: &Zval,
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
@@ -501,31 +553,9 @@ fn read_referenced_array<T: Default>(container: &Zval, read: impl FnOnce(&ZArray
     T::default()
 }
 
-/// Like `jit_fetch_dim_r`, leave the output untouched on fallback. Test the
-/// borrowed value so empty() needs no temporary owner or extra destructor.
-pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
-    container: *const Zval,
-    key: *const Zval,
-    out: *mut Zval,
-) -> usize {
-    // SAFETY: the emitter keeps both operands live through the query.
-    let (container, key) = unsafe { (&*container, &*key) };
-    let query =
-        |array: &ZArray| crate::vm::execute::query_plain_dimension_predicate(array, key, EMPTY);
-    let result = match container {
-        Zval::Arr(array) => query(array),
-        other => read_referenced_array(other, query),
-    };
-    let Some(value) = result else {
-        return 0;
-    };
-    unsafe { out.write(Zval::Bool(value)) };
-    1
-}
-
 /// A guarded read returns 1 with an owned value, 2 for the missing
 /// branch, or 0 to retry the original test. Only a hit writes the output.
-pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
+pub(crate) fn jit_guarded_dim<const ISSET: bool>(
     container: &Zval,
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
@@ -536,22 +566,6 @@ pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
         });
     };
     copy_dimension::<ISSET, false>(array, key, out) as usize
-}
-
-/// Missing keys produce false and null-valued entries produce true.
-/// Only unsupported operands defer to the interpreter without writing a result.
-pub(crate) unsafe extern "C" fn jit_array_key_exists(
-    container: *const Zval,
-    key: *const Zval,
-    out: *mut Zval,
-) -> usize {
-    let array = unsafe { &*container };
-    let key = unsafe { &*key };
-    let Some(value) = crate::vm::execute::array_key_exists_fast(array, key) else {
-        return 0;
-    };
-    unsafe { out.write(Zval::Bool(value)) };
-    1
 }
 
 /// The compiled dimension site fixes the property name and lexical scope.
@@ -646,29 +660,6 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_dim_pic(
     unsafe { jit_assign_dim(container, key_or_null, rhs_slot, move_rhs) }
 }
 
-/// Fast `unset($obj->prop[$k])` with cached declared slots.
-/// Returns `1` = ok, `0` = miss (run slow path), `2` = mutated + overflow pending.
-pub(crate) unsafe extern "C" fn jit_unset_obj_dim_pic(
-    obj_slot: *const Zval,
-    name_ptr: *const ZStr,
-    scope_plus_1: usize,
-    key: *const Zval,
-    pic_ptr: *mut ObjDimPic,
-) -> usize {
-    let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
-        return 0;
-    };
-    let pic = unsafe { &mut *pic_ptr };
-    let Some(slot) = resolve_obj_dim_slot(o, name_ptr, scope_plus_1, pic) else {
-        return 0;
-    };
-    let Ok(mut props) = o.props.try_borrow_mut() else {
-        return 0;
-    };
-    let container = &mut props[slot] as *mut Zval;
-    unsafe { jit_unset_dim(container, key) }
-}
-
 /// Replacing a one-element list of scalars cannot trigger a PHP destructor,
 /// even if the bucket owns its last handle. Keep the check local to writes
 /// that retire the displaced value after releasing the table borrow.
@@ -684,18 +675,6 @@ fn scalar_singleton(array: &ZArray) -> bool {
     array.is_packed()
         && array.used() == 1
         && array.query_int(0, crate::vm::execute::slot_is_safe_overwrite) == Some(true)
-}
-
-/// A by-reference builtin can leave an ordinary array property wrapped.
-/// A value read copies the array handle, never the reference itself.
-pub(crate) extern "C" fn jit_read_array_reference(slot: &Zval, dst: &mut Zval) -> usize {
-    let Zval::Ref(r) = slot else { return 0 };
-    let Ok(value) = r.0.val.try_borrow() else {
-        return 0;
-    };
-    let Zval::Arr(array) = &*value else { return 0 };
-    *dst = Zval::Arr(array.clone());
-    1
 }
 
 // Locals and properties can remain wrapped after a by-reference send.
@@ -765,8 +744,13 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
     }
     // SAFETY: the emitter keeps the key and RHS live until a successful
     // write. The checks above exclude overlap with the writable container.
+    // A null RHS denotes UNSET, whose key is always present.
     let assign = |owner: &mut ArrayHandle| unsafe {
-        assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
+        if rhs_slot.is_null() {
+            unset_array_dim(owner, &*key_or_null)
+        } else {
+            assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
+        }
     };
     match unsafe { &mut *container } {
         Zval::Arr(owner) => assign(owner),
@@ -857,16 +841,9 @@ fn assign_shared_dim(
     })
 }
 
-pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
-    if std::ptr::eq(container, key) {
-        return 0;
-    }
-    // SAFETY: the live key is disjoint from the writable container.
-    let (container, key) = unsafe { (&mut *container, &*key) };
-    match container {
-        Zval::Arr(owner) => unset_array_dim(owner, key),
-        other => write_referenced_array(other, |owner| unset_array_dim(owner, key)),
-    }
+#[cfg(test)]
+pub(crate) unsafe fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
+    unsafe { jit_assign_dim(container, key, std::ptr::null_mut(), 0) }
 }
 
 #[inline(always)]
@@ -980,30 +957,28 @@ fn build_array_prefix<const KEYED: bool>(
 /// Build a literal and send its entire positional tail in one bridge.
 /// On a miss the first array opcode still owns every input. After a
 /// successful build, even a by-reference fallback resumes at SEND.
-pub(in crate::jit) extern "C" fn jit_send_array<const KEYED: bool>(
+pub(super) fn prepare_array_send<const KEYED: bool>(
     vm: &mut Vm<'_>,
     fi: usize,
     start: usize,
     send: usize,
-    next: usize,
-    call: &Op,
-) -> SlowOpResult {
+) -> Option<SlowOpResult> {
     let frame = &mut vm.frames[fi];
     let oa = frame.func.op_array().unwrap();
     match build_array_prefix::<KEYED>(&mut frame.slots, oa, start, send) {
         0 => {
             let (next_ip, status) = vm.exec_single_op_for_jit(fi, start, Vm::try_jit_dispatch);
-            SlowOpResult { next_ip, status }
+            Some(SlowOpResult { next_ip, status })
         }
         1 => {
             #[cfg(test)]
             crate::jit::TEST_ARRAY_SENDS.set(crate::jit::TEST_ARRAY_SENDS.get() + 1);
-            jit_positional_run::<false>(vm, fi, send, next, Some(call))
+            None
         }
-        _ => SlowOpResult {
+        _ => Some(SlowOpResult {
             next_ip: send,
             status: 1,
-        },
+        }),
     }
 }
 
@@ -1090,22 +1065,6 @@ pub(crate) unsafe extern "C" fn jit_init_array(
     ));
     unsafe { out.write(Zval::arr(body)) };
     1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
-}
-
-/// Fast `AddArrayElement` onto a freshly-built `Zval::Arr` temporary.
-/// Returns `1` = ok, `0` = slow path, `2` = mutated + overflow pending.
-pub(crate) unsafe extern "C" fn jit_add_array_elem(
-    arr_slot: *mut Zval,
-    key_or_null: *const Zval,
-    val_slot: *mut Zval,
-    move_val: usize,
-) -> usize {
-    let Zval::Arr(owner) = (unsafe { &mut *arr_slot }) else {
-        return 0;
-    };
-    // The literal owns its table. Use the same single-probe replacement
-    // and deferred operand transfer as a dimension assignment.
-    unsafe { assign_array_dim(owner, key_or_null, val_slot, move_val) }
 }
 
 #[test]
@@ -1431,21 +1390,24 @@ fn referenced_array_dimensions_preserve_aliases_and_separate_shared_tables() {
     // receives only scalars, so overwriting a previous hit releases no owner.
     unsafe {
         assert_eq!(
-            jit_isset_dim::<false>(&alias, &Zval::Long(0), out.as_mut_ptr()),
+            query::dimension::<{ query::ISSET }>(&alias, &Zval::Long(0), &mut out),
             1
         );
         assert!(matches!(out.assume_init_ref(), Zval::Bool(false)));
         assert_eq!(
-            jit_isset_dim::<true>(&alias, &Zval::Long(1), out.as_mut_ptr()),
+            query::dimension::<{ query::EMPTY }>(&alias, &Zval::Long(1), &mut out),
             1
         );
         assert!(matches!(out.assume_init_ref(), Zval::Bool(false)));
         assert_eq!(
-            jit_isset_dim::<false>(&alias, &Zval::Long(1), out.as_mut_ptr()),
+            query::dimension::<{ query::ISSET }>(&alias, &Zval::Long(1), &mut out),
             1
         );
         assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
-        assert_eq!(jit_isset_dim::<true>(&alias, &key, out.as_mut_ptr()), 1);
+        assert_eq!(
+            query::dimension::<{ query::EMPTY }>(&alias, &key, &mut out),
+            1
+        );
         assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
         assert_eq!(jit_guarded_dim::<true>(&alias, &Zval::Long(0), &mut out), 2);
         assert_eq!(
@@ -1500,7 +1462,7 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
         let busy = plain.borrow_mut();
         for mut container in [Zval::Ref(ZRef::new(Zval::Null)), Zval::Ref(plain.clone())] {
             assert_eq!(
-                jit_isset_dim::<false>(&container, &key, out.as_mut_ptr()),
+                query::dimension::<{ query::ISSET }>(&container, &key, &mut out),
                 0
             );
             assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 0);
@@ -1526,7 +1488,7 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
         // its type and sources while separating from shared snapshots.
         let mut typed_slot = Zval::Ref(typed.clone());
         assert_eq!(
-            jit_isset_dim::<false>(&typed_slot, &key, out.as_mut_ptr()),
+            query::dimension::<{ query::ISSET }>(&typed_slot, &key, &mut out),
             1
         );
         assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));

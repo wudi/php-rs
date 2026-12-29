@@ -128,15 +128,10 @@ use std::rc::Rc;
 use super::abi::{
     FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit,
     ObjDimPic, ZvalAbi, is_direct_jit_safe_builtin, jit_append_string, jit_append_string_tmp,
-    jit_array_key_exists, jit_array_pop_this_prop, jit_assign_dim, jit_assign_obj_dim_pic,
-    jit_assign_obj_poly, jit_assign_static_prop, jit_binary_arith, jit_bind_lexical,
-    jit_bind_static_closure, jit_bind_static_frameless, jit_case_dispatch, jit_cast_plain,
-    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_exec_op_slow,
-    jit_fetch_class_name, jit_fetch_dim_r, jit_func_num_args, jit_instanceof_ce,
-    jit_instanceof_dynamic, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
-    jit_note_obj_possible_root, jit_note_overflow_at, jit_reference_matches,
-    jit_send_positional_framed, jit_step_ref_long, jit_type_check_slow, jit_unset_dim,
-    jit_unset_obj_dim_pic,
+    jit_array_tail, jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_binary_arith,
+    jit_bind_lexical, jit_case_dispatch, jit_cast_plain, jit_declare_lambda_framed,
+    jit_do_fcall_framed, jit_fetch_class_name, jit_new_object, jit_note_obj_possible_root,
+    jit_note_overflow_at, jit_static_property,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -322,10 +317,20 @@ impl EmitMode {
         matches!(self, Self::Frameless { .. })
     }
 
-    /// A framed caller can use either entry. Check its cheaper signature
-    /// rules first and defer scanning the body until planning native sends.
+    fn has_frame_packet(self) -> bool {
+        matches!(
+            self,
+            Self::Framed
+                | Self::Frameless {
+                    num_fe_iters: 0,
+                    ..
+                }
+        )
+    }
+
+    /// Frames with live native cursors reserve the outgoing packet for iterators.
     fn accepts_target(self, func: &FuncRef, oa: &OpArray) -> bool {
-        (!self.is_frameless() && is_framed_direct_eligible(func, oa))
+        (self.has_frame_packet() && is_framed_direct_eligible(func, oa))
             || is_frameless_eligible(func, oa)
     }
 }
@@ -387,8 +392,6 @@ struct VirtualBuiltinCall {
 
 #[derive(Clone, Copy)]
 struct UserCallArm {
-    /// Every compiled arm at a site uses the same calling convention.
-    short_call: Option<*const super::abi::ShortCall>,
     ce_id: Option<ClassId>,
     entry_slot_ptr: usize,
     callee_num_slots: u32,
@@ -1156,9 +1159,7 @@ fn emit_method_code(
             {
                 let slow = make_slow(&mut a, &mut slow_sites, ip, op.jmp as usize);
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                a.mov_imm64(ARG0, Rc::as_ptr(&ce) as u64);
-                a.slot_addr(ARG1, MJ_SLOTS, dst);
-                a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+                calls::emit_new(&mut a, Rc::as_ptr(&ce) as usize, dst);
                 a.cbz(RET0, slow);
                 a.b(op_labels[op.jmp as usize]);
                 ip += 1;

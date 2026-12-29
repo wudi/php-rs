@@ -6,7 +6,7 @@ use super::{
     MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, OFF_SCRATCH_ZVAL, RET0, SP, SlowSite, ZvalAbi,
     emit_guard_return_tag, emit_operand_ptr, make_slow, raw_zval_words,
 };
-use crate::jit::abi::{jit_array_identity, jit_identical_longs, jit_str_eq_raw};
+use crate::jit::abi::{jit_array_identity, jit_str_eq_raw};
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::Zval;
 
@@ -404,7 +404,10 @@ pub(super) fn emit_strict_identity(
     a.b_cond(Cond::Ne, slow);
     emit_operand_ptr(a, op1, ARG0);
     emit_operand_ptr(a, op2, ARG1);
-    a.call_abs(CALL_TMP, jit_array_identity as *const () as usize);
+    a.call_abs(
+        CALL_TMP,
+        jit_array_identity::<false, false> as *const () as usize,
+    );
     a.cmp_imm(RET0, 2);
     a.b_cond(Cond::Eq, slow);
     a.cbnz(RET0, lbl_eq);
@@ -412,12 +415,28 @@ pub(super) fn emit_strict_identity(
 
     if let Some(label) = ref_pair {
         a.bind(label);
-        emit_operand_ptr(a, op1, ARG0);
-        emit_operand_ptr(a, op2, ARG1);
-        a.call_abs(CALL_TMP, jit_identical_longs as *const () as usize);
-        a.cmp_imm(RET0, 2);
-        a.b_cond(Cond::Eq, slow);
-        a.cbnz(RET0, lbl_eq);
+        if !abi.zref_fast_layout {
+            a.b(slow);
+            return;
+        }
+        // Each payload is a Long or a reference to one. A busy cell or
+        // any other tag falls back before either operand is consumed.
+        for (tag, payload) in [(MJ_SCR4, MJ_SCR1), (MJ_SCR5, MJ_SCR3)] {
+            let ready = a.label();
+            a.cmp_w_imm(tag, abi.tag_long.into());
+            a.b_cond(Cond::Eq, ready);
+            a.cmp_w_imm(tag, abi.tag_ref.into());
+            a.b_cond(Cond::Ne, slow);
+            a.ldr(MJ_SCR0, payload, abi.zref_rc_delta + abi.zref_borrow_off);
+            a.cbnz(MJ_SCR0, slow);
+            a.ldrb(tag, payload, abi.zref_rc_delta + abi.zref_val_off);
+            a.cmp_w_imm(tag, abi.tag_long.into());
+            a.b_cond(Cond::Ne, slow);
+            a.ldr(payload, payload, abi.zref_rc_delta + abi.zref_val_off + 8);
+            a.bind(ready);
+        }
+        a.cmp(MJ_SCR1, MJ_SCR3);
+        a.b_cond(Cond::Eq, lbl_eq);
         a.b(lbl_ne);
     }
 }

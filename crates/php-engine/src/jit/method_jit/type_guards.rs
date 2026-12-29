@@ -3,10 +3,10 @@
 use super::{
     ARG0, ARG1, ARG2, Assembler, CALL_TMP, ClassEntry, ClassId, Cond, EmitMode, Label, MJ_SCR0,
     MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_THIS, MJ_VM, Operand, PinnedTables,
-    RET0, Reg, TypeDecl, Vm, Zval, ZvalAbi, jit_instanceof_ce, load_fi_or_depth, mask,
+    RET0, Reg, TypeDecl, Vm, Zval, ZvalAbi, load_fi_or_depth, mask,
 };
 
-use crate::jit::abi::{jit_is_callable_obj, jit_static_return_matches};
+use crate::jit::abi::{jit_frame_info, jit_is_callable_obj};
 
 pub(super) fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {
     let mut bits = ty.mask;
@@ -57,9 +57,13 @@ pub(super) fn emit_subtype_check(
 ) {
     use crate::jit::abi::{SubtypeCache, SubtypeLine, SubtypeSet};
     let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) else {
-        a.mov(ARG0, payload);
+        a.add_imm(ARG0, payload, abi.zobj_rc_delta as u16);
         a.mov_imm64(ARG1, target as u64);
-        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+        a.mov_imm64(ARG2, 0);
+        a.call_abs(
+            CALL_TMP,
+            crate::jit::abi::jit_subtype::<false> as *const () as usize,
+        );
         return;
     };
     let cache = SubtypeCache::default();
@@ -177,7 +181,10 @@ pub(super) fn emit_guard_static_return(
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
         a.mov_imm64(ARG2, slot as u64);
-        a.call_abs(CALL_TMP, jit_static_return_matches as *const () as usize);
+        a.call_abs(
+            CALL_TMP,
+            jit_frame_info::<{ crate::jit::abi::STATIC_RETURN }> as *const () as usize,
+        );
         a.cbz(RET0, slow);
     }
     a.bind(ok);

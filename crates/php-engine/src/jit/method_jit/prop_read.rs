@@ -11,16 +11,15 @@ use super::{
     emit_store_bool_const, emit_store_undef, make_dtor_exit, make_slow, property_dim,
     resolve_this_prop_slot,
 };
-use crate::jit::abi::{
-    jit_clone_plain_obj, jit_clone_this_obj, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-};
+use crate::jit::abi::{jit_clone_plain_obj, jit_fetch_obj_r_poly, jit_static_property};
 
 /// Both callers have guarded the destination as an unowned scalar. A
 /// reference, borrow conflict or uninitialized cell leaves it untouched.
 pub(super) fn emit_static_read(a: &mut Assembler, cell: usize, dst: u32, slow: super::Label) {
     a.mov_imm64(ARG0, cell as u64);
     a.slot_addr(ARG1, MJ_SLOTS, dst);
-    a.call_abs(CALL_TMP, jit_fetch_static_prop_r as *const () as usize);
+    a.mov_imm64(super::ARG2, 0);
+    a.call_abs(CALL_TMP, jit_static_property::<false> as *const () as usize);
     a.cbz(RET0, slow);
 }
 
@@ -146,17 +145,17 @@ impl Reads<'_, '_> {
                         a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
                         a.mov_imm64(ARG2, site as u64);
                         a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                        let helper = if let EmitMode::Frameless { meta_ptr, .. } = mode
-                            && !temporary
-                            && cached.is_none()
-                        {
-                            a.mov_imm64(ARG4, meta_ptr as u64);
-                            crate::jit::abi::jit_fetch_obj_r_cold as *const ()
-                        } else {
-                            a.mov_imm64(ARG4, std::ptr::from_ref(&oa.property_cache) as u64);
-                            jit_fetch_obj_r_poly as *const ()
+                        a.mov_imm64(ARG4, std::ptr::from_ref(&oa.property_cache) as u64);
+                        let meta = match mode {
+                            EmitMode::Frameless { meta_ptr, .. }
+                                if !temporary && cached.is_none() =>
+                            {
+                                meta_ptr
+                            }
+                            _ => 0,
                         };
-                        a.call_abs(CALL_TMP, helper as usize);
+                        a.mov_imm64(super::ARG5, meta as u64);
+                        a.call_abs(CALL_TMP, jit_fetch_obj_r_poly as *const () as usize);
                         a.cbz(RET0, slow);
                         a.bind(loaded);
                         if temporary {
@@ -213,18 +212,18 @@ impl Reads<'_, '_> {
                     a.cbz(MJ_THIS, slow);
                     a.mov(ARG0, MJ_THIS);
                     a.slot_addr(ARG1, MJ_SLOTS, dst);
-                    a.call_abs(CALL_TMP, jit_clone_this_obj as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_clone_plain_obj::<true> as *const () as usize);
                     a.cbz(RET0, slow);
                 } else if let Operand::Cv(src) = op.op1 {
                     a.slot_addr(ARG0, MJ_SLOTS, src);
                     a.slot_addr(ARG1, MJ_SLOTS, dst);
-                    a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_clone_plain_obj::<false> as *const () as usize);
                     a.cbz(RET0, slow);
                 } else if let Operand::Tmp(src) = op.op1 {
                     if src == dst {
                         a.slot_addr(ARG0, MJ_SLOTS, src);
                         a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-                        a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                        a.call_abs(CALL_TMP, jit_clone_plain_obj::<false> as *const () as usize);
                         a.cbz(RET0, slow);
                         let dtor_exit = make_dtor_exit(a, slow_sites, ip + 1);
                         a.load_scratch(RET0, RET1);
@@ -239,7 +238,7 @@ impl Reads<'_, '_> {
                     } else {
                         a.slot_addr(ARG0, MJ_SLOTS, src);
                         a.slot_addr(ARG1, MJ_SLOTS, dst);
-                        a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                        a.call_abs(CALL_TMP, jit_clone_plain_obj::<false> as *const () as usize);
                         a.cbz(RET0, slow);
                         let dtor_exit = make_dtor_exit(a, slow_sites, ip + 1);
                         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, src, MJ_SCR3);

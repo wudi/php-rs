@@ -127,7 +127,8 @@ pub(super) fn leaf_context_stub(vm: &Vm<'_>) -> Option<usize> {
     a.bind(check);
     // Tail-call the authoritative check with the caller's link and SP.
     a.mov(ARG0, MJ_VM);
-    a.tail_call_abs(crate::jit::abi::jit_leaf_context as *const () as usize);
+    a.mov_imm64(super::ARG1, 0);
+    a.tail_call_abs(crate::jit::abi::jit_can_inline_leaf as *const () as usize);
     a.bind(ready);
     a.mov_imm64(RET0, 1);
     a.ret();

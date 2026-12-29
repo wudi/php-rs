@@ -9,9 +9,9 @@ use super::{
 use super::{InMask, OutsideMask, returns::FramelessCleanup, type_guards::TagBranch};
 use crate::class::ClassEntryData;
 use crate::jit::abi::{
-    FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_arr_is_nonempty,
-    jit_assign_ref_slot, jit_fe_free_inline, jit_prepare_method_call, jit_reset_frameless_slots,
-    jit_str_len1_truthy, jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, ZvalAbi, jit_array_count,
+    jit_drop_value, jit_fe_finish_inline, jit_prepare_method_call, jit_reset_frameless_slots,
+    jit_update_ref, jit_zval_clone_raw,
 };
 use crate::jit::arch::CALLER_SP_OFFSET;
 use crate::jit::arch::{
@@ -30,6 +30,7 @@ pub(in crate::jit) struct MethodStubs {
     pub(super) release: usize,
     pub(super) truth: [usize; 2],
     pub(super) method_lookup: usize,
+    pub(super) framed_call: usize,
     pub(super) ref_store: usize,
     frameless_return: Option<ReturnStubs>,
 }
@@ -83,21 +84,23 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
     // is still unused until this lookup has returned.
     let ready = a.label();
     let miss = a.label();
-    let paused = (!frameless).then(|| a.label());
+    let paused = a.label();
     emit_method_lookup(&mut a, ready, miss, paused);
     a.bind(ready);
     a.ret();
-    if let Some(paused) = paused {
-        a.bind(paused);
-        a.mov_imm64(MJ_SCR2, 2);
-        a.mov_imm64(MJ_SCR1, 0);
-        a.ret();
-    }
+    a.bind(paused);
+    a.mov_imm64(MJ_SCR2, 2);
+    a.mov_imm64(MJ_SCR1, 0);
+    a.ret();
     a.bind(miss);
     a.mov_imm64(MJ_SCR2, 0);
     a.mov_imm64(MJ_SCR1, 0);
     a.ret();
     let mut entries = vec![retain, release, borrowed, consumed, lookup];
+    let framed_call = a.label();
+    a.bind(framed_call);
+    super::framed::emit_native_stub(&mut a, frameless);
+
     if frameless {
         // Tail entry with the original method frame and saved registers intact.
         // The VM owns complex suffixes, including destructor exceptions.
@@ -131,6 +134,8 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         a.mov(RET1, MJ_TIMEOUT);
         a.emit_func_epilogue(align_frame_size(FRAME_RAW_END));
     }
+    let framed_index = entries.len();
+    entries.push(framed_call);
     // Without verified reference source offsets, call the bridge directly.
     let store_index = abi
         .reference_sources()
@@ -164,7 +169,8 @@ pub(super) fn method_stubs<'a>(vm: &'a Vm<'_>, frameless: bool) -> Option<&'a Me
         release: addr(1),
         truth: [addr(2), addr(3)],
         method_lookup: addr(4),
-        ref_store: store_index.map_or(jit_assign_ref_slot as *const () as usize, addr),
+        framed_call: addr(framed_index),
+        ref_store: store_index.map_or(jit_update_ref::<false> as *const () as usize, addr),
         frameless_return: frameless.then(|| ReturnStubs {
             long: addr(5),
             scalar_long: addr(6),
@@ -235,7 +241,8 @@ pub(super) fn release_iterators(a: &mut Assembler, num_fe_iters: usize) {
         a.ldr(MJ_SCR0, SP, fe_off);
         a.cbz(MJ_SCR0, lbl_fe_skip);
         a.add_imm(ARG0, SP, fe_off as u16);
-        a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
+        a.mov_imm64(ARG1, 0);
+        a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
         a.bind(lbl_fe_skip);
     }
 }
@@ -295,9 +302,9 @@ fn emit_refcount_stubs(
         let helper = if release {
             a.mov(ARG2, MJ_VM);
             if frameless {
-                jit_zval_drop_raw_frameless as *const ()
+                jit_drop_value::<true> as *const ()
             } else {
-                jit_zval_drop_raw_framed as *const ()
+                jit_drop_value::<false> as *const ()
             }
         } else {
             if ARG0 != RET0 {
@@ -620,7 +627,7 @@ fn emit_scalar_slot_cleanup(a: &mut Assembler, abi: &ZvalAbi) {
 /// SCR0 holds the live receiver class. No arguments have moved yet.
 /// On a native hit SCR1/2 carry the entry and layout. A paused framed
 /// target instead supplies the two pointers in the outgoing call packet.
-fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Option<Label>) {
+fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Label) {
     use crate::jit::abi::{METHOD_LINKS, MethodLink, MethodSite};
     use std::mem::offset_of;
     const {
@@ -645,9 +652,9 @@ fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Opti
         ROW + offset_of!(MethodLink, entry_slot) as u32,
     );
     a.cbz(MJ_SCR2, resolve);
-    let paused = framed.map(|_| a.label());
+    let paused = a.label();
     a.ldr(MJ_SCR2, MJ_SCR2, 0);
-    a.cbz(MJ_SCR2, paused.unwrap_or(resolve));
+    a.cbz(MJ_SCR2, paused);
     a.mov(MJ_SCR1, MJ_SCR2);
     a.ldr(
         MJ_SCR2,
@@ -655,24 +662,22 @@ fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Opti
         ROW + offset_of!(MethodLink, layout) as u32,
     );
     a.b(ready);
-    if let (Some(paused), Some(framed)) = (paused, framed) {
-        a.bind(paused);
-        // Only framed sites have this Box. Its allocation is stable for
-        // the whole lifetime of the pinned site. SCR1 still holds the row.
-        a.ldr(MJ_SCR2, ARG0, offset_of!(MethodSite, framed) as u32);
-        a.cbz(MJ_SCR2, resolve);
-        a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 4);
-        a.ldr(MJ_SCR0, MJ_SCR3, 0);
-        a.cbz(MJ_SCR0, resolve);
-        a.ldr(MJ_SCR1, MJ_SCR3, 8);
-        a.stp(
-            MJ_SCR0,
-            MJ_SCR1,
-            SP,
-            (CALLER_SP_OFFSET + OFF_FE_ITERS) as i32,
-        );
-        a.b(framed);
-    }
+    a.bind(paused);
+    // Only framed sites have this Box. Its allocation is stable for
+    // the whole lifetime of the pinned site. SCR1 still holds the row.
+    a.ldr(MJ_SCR2, ARG0, offset_of!(MethodSite, framed) as u32);
+    a.cbz(MJ_SCR2, resolve);
+    a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 4);
+    a.ldr(MJ_SCR0, MJ_SCR3, 0);
+    a.cbz(MJ_SCR0, resolve);
+    a.ldr(MJ_SCR1, MJ_SCR3, 8);
+    a.stp(
+        MJ_SCR0,
+        MJ_SCR1,
+        SP,
+        (CALLER_SP_OFFSET + OFF_FE_ITERS) as i32,
+    );
+    a.b(framed);
     a.bind(resolve);
     a.mov(ARG2, ARG0);
     a.mov(ARG0, MJ_VM);
@@ -683,21 +688,19 @@ fn emit_method_lookup(a: &mut Assembler, ready: Label, miss: Label, framed: Opti
         OFF_CALLEE_ENTRY,
     );
     a.cbz(RET0, miss);
-    if let Some(framed) = framed {
-        let native = a.label();
-        a.cmp_imm(RET0, 2);
-        a.b_cond(Cond::Ne, native);
-        a.ldr(MJ_SCR0, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET);
-        a.ldr(MJ_SCR1, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET + 8);
-        a.stp(
-            MJ_SCR0,
-            MJ_SCR1,
-            SP,
-            (CALLER_SP_OFFSET + OFF_FE_ITERS) as i32,
-        );
-        a.b(framed);
-        a.bind(native);
-    }
+    let native = a.label();
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Ne, native);
+    a.ldr(MJ_SCR0, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET);
+    a.ldr(MJ_SCR1, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET + 8);
+    a.stp(
+        MJ_SCR0,
+        MJ_SCR1,
+        SP,
+        (CALLER_SP_OFFSET + OFF_FE_ITERS) as i32,
+    );
+    a.b(framed);
+    a.bind(native);
     a.ldr(MJ_SCR1, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET);
     a.ldr(MJ_SCR2, SP, CALLER_SP_OFFSET + OFF_CALL_TARGET + 8);
 }
@@ -761,9 +764,16 @@ fn emit_non_bool_truth_branch(
     a.b(lbl_true);
 
     a.bind(lbl_str_len1);
-    a.mov(ARG0, MJ_SCR1);
-    a.mov(ARG1, MJ_SCR2);
-    a.call_abs(CALL_TMP, jit_str_len1_truthy as *const () as usize);
+    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+    a.ldrb(
+        MJ_SCR0,
+        MJ_SCR2,
+        std::mem::offset_of!(PhpStringHeader, bin) as u32,
+    );
+    a.cmp_w_imm(MJ_SCR0, BUFFER_BIN as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.ldrb(RET0, MJ_SCR2, HEADER_SIZE as u32);
+    a.sub_imm(RET0, RET0, b'0' as u16);
     if let Some(lbl_stub_drop) = drop_tmp {
         a.str(RET0, SP, SCRATCH);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
@@ -785,7 +795,8 @@ fn emit_non_bool_truth_branch(
         a.cmp_imm(MJ_SCR1, 1);
         a.b_cond(Cond::Eq, slow);
     }
-    a.call_abs(CALL_TMP, jit_arr_is_nonempty as *const () as usize);
+    a.slot_addr(ARG0, MJ_SLOTS, slot_idx);
+    a.call_abs(CALL_TMP, jit_array_count as *const () as usize);
     if let Some(lbl_stub_drop) = drop_tmp {
         a.str(RET0, SP, SCRATCH);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
@@ -838,7 +849,7 @@ fn emit_non_bool_truth_branch(
     a.b(lbl_true);
 }
 
-/// Same arguments and status as jit_assign_ref_slot. A scalar replacement
+/// Same arguments and status as jit_update_ref::<false>. A scalar replacement
 /// cannot allocate or queue a destructor. Keep the original arguments live
 /// until every guard passes so the bridge can handle all other writes.
 fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>, (borrow, len): (u32, u32)) {
@@ -873,7 +884,7 @@ fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>, (borrow,
     a.mov_imm64(RET0, 1);
     a.ret();
     a.bind(fallback);
-    a.tail_call_abs(jit_assign_ref_slot as *const () as usize);
+    a.tail_call_abs(jit_update_ref::<false> as *const () as usize);
 }
 
 #[cfg(test)]

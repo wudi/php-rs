@@ -10,8 +10,8 @@ use super::{
     emit_drop_slot_already_guarded, emit_fetch_this_to_slot, emit_framed_result,
     emit_guard_obj_slot_writable, emit_guard_scalar_slot, emit_inlined_leaf_call, emit_leaf_guard,
     emit_operand_ptr, emit_split_first, emit_split_loop, emit_store_bool_const, emit_store_undef,
-    emit_virtual_builtin_call, emit_virtual_user_call, jit_array_pop_this_prop, jit_end_this_prop,
-    jit_new_property_list, load_fi_or_depth, make_dtor_exit, make_slow, path_base, positional_run,
+    emit_virtual_builtin_call, emit_virtual_user_call, jit_array_tail, jit_new_property_list,
+    load_fi_or_depth, make_dtor_exit, make_slow, path_base, positional_run,
     property_list_initializer, resolve_this_prop_write,
 };
 use crate::jit::abi;
@@ -470,9 +470,9 @@ impl Calls<'_, '_> {
                 do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
             let slow = make_slow(a, slow_sites, ip, ip + 5);
             let helper = if is_array_pop {
-                jit_array_pop_this_prop as *const () as usize
+                jit_array_tail::<true> as *const () as usize
             } else {
-                jit_end_this_prop as *const () as usize
+                jit_array_tail::<false> as *const () as usize
             };
             a.cbz(MJ_THIS_PROPS, slow);
             emit_guard_obj_slot_writable(a, abi, MJ_THIS, prop_slot, slow);
@@ -631,10 +631,11 @@ impl Calls<'_, '_> {
                     0
                 },
             );
+            a.mov_imm64(super::ARG5, 0);
             let helper = if start == ip {
-                abi::jit_positional_run::<false> as *const ()
+                abi::jit_positional_run::<false, false, false> as *const ()
             } else {
-                abi::jit_positional_run::<true> as *const ()
+                abi::jit_positional_run::<true, false, false> as *const ()
             };
             a.call_abs(CALL_TMP, helper as usize);
             emit_framed_result(

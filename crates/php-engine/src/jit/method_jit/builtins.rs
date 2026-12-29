@@ -8,6 +8,7 @@ use super::{
     identity::emit_string_edge, request::emit_scalar_inputs,
 };
 use crate::jit::abi;
+use crate::jit::abi::query;
 use std::mem::MaybeUninit;
 
 pub(super) fn emit_builtin_inputs(a: &mut Assembler, args: &[VirtualArg]) {
@@ -467,7 +468,10 @@ pub(super) fn emit_fast_builtin(
                 emit_varg_ptr(a, *array, ARG0);
                 emit_varg_ptr(a, *key, ARG1);
                 a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, abi::jit_array_key_exists as *const () as usize);
+                a.call_abs(
+                    CALL_TMP,
+                    query::dimension::<{ query::EXISTS }> as *const () as usize,
+                );
                 a.cbz(RET0, abort);
                 return;
             }
@@ -538,7 +542,7 @@ pub(super) fn emit_fast_builtin(
     let (helper, layout) = if let Some((index, key)) = projected {
         emit_operand_ptr(a, key, ARG5);
         (
-            abi::jit_builtin_with_offset as *const (),
+            abi::jit_builtin_with_offset::<false> as *const (),
             args.len() | (index << 8),
         )
     } else {

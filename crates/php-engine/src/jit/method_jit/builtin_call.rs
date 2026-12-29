@@ -175,10 +175,14 @@ pub(super) fn emit_virtual_builtin_call(
         BuiltinDispatch::Dimension(builtin, container, key) => {
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, *builtin as u64);
-            emit_operand_ptr(a, *container, ARG2);
-            emit_operand_ptr(a, *key, ARG3);
+            a.mov_imm64(ARG2, 1);
+            emit_operand_ptr(a, *container, ARG3);
+            emit_operand_ptr(a, *key, super::ARG5);
             a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(CALL_TMP, abi::jit_dimension_builtin as *const () as usize);
+            a.call_abs(
+                CALL_TMP,
+                abi::jit_builtin_with_offset::<true> as *const () as usize,
+            );
             a.cbz(RET0, lbl_abort);
         }
         BuiltinDispatch::Direct(func_ref) => {

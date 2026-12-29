@@ -672,7 +672,6 @@ pub(super) fn promote_nested_user_calls(
                 0
             };
             final_arms.push(UserCallArm {
-                short_call: None,
                 ce_id,
                 entry_slot_ptr,
                 callee_num_slots: callee_oa.num_slots,

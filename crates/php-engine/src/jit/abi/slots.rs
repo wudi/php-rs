@@ -8,73 +8,31 @@ use crate::opcode::Operand;
 use crate::vm::Vm;
 use crate::zval::Zval;
 
-/// Drop an owned 16-byte `Zval` passed by raw words `(w0, w1)`.
-#[allow(dead_code)]
-pub(crate) unsafe extern "C" fn jit_zval_drop_raw(w0: u64, w1: u64) {
-    let val: Zval = unsafe { std::mem::transmute::<[u64; 2], Zval>([w0, w1]) };
-    drop(val);
-}
-
-/// Drop an owned 16-byte `Zval` on the Framed JIT path; runs deferred dtors if queued.
-/// Returns `1` if a destructor caused an exception/exit/bailout, `0` otherwise.
-pub(crate) unsafe extern "C" fn jit_zval_drop_raw_framed(
+/// Only framed callers can run PHP here. Frameless callers materialize
+/// after the committed store before draining a pending destructor.
+pub(crate) unsafe extern "C" fn jit_drop_value<const FRAMELESS: bool>(
     w0: u64,
     w1: u64,
-    vm: *mut Vm<'_>,
+    vm: &mut Vm<'_>,
 ) -> usize {
-    let val: Zval = unsafe { std::mem::transmute::<[u64; 2], Zval>([w0, w1]) };
-    drop(val);
-    let vm = unsafe { &mut *vm };
-    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-        vm.run_dtors_safe();
-        return usize::from(return_interrupted(vm));
-    }
-    0
-}
-
-/// Drop an owned 16-byte `Zval` on the Frameless JIT path.
-/// Returns `1` if a destructor was queued (`safepoint & DTORS != 0`, requiring
-/// post-store materialization so `__destruct` observes the frame), `0` otherwise.
-pub(crate) unsafe extern "C" fn jit_zval_drop_raw_frameless(
-    w0: u64,
-    w1: u64,
-    vm: *const Vm<'_>,
-) -> usize {
-    let val: Zval = unsafe { std::mem::transmute::<[u64; 2], Zval>([w0, w1]) };
-    drop(val);
-    let vm = unsafe { &*vm };
-    usize::from(vm.safepoint.get() & crate::safepoint::DTORS != 0)
-}
-
-/// A captured counter may be an untyped reference. Leave conversions,
-/// overflow and typed property constraints to the normal increment handler.
-pub(crate) unsafe extern "C" fn jit_step_ref_long(slot: *const Zval, delta: i64) -> usize {
-    let Zval::Ref(r) = (unsafe { &*slot }) else {
-        return 0;
-    };
-    if !r.0.sources.try_borrow().is_ok_and(|s| s.is_empty()) {
+    drop(unsafe { std::mem::transmute::<[u64; 2], Zval>([w0, w1]) });
+    if vm.safepoint.get() & crate::safepoint::DTORS == 0 {
         return 0;
     }
-    let Ok(mut cell) = r.0.val.try_borrow_mut() else {
-        return 0;
-    };
-    let Zval::Long(n) = &mut *cell else {
-        return 0;
-    };
-    let Some(next) = n.checked_add(delta) else {
-        return 0;
-    };
-    *n = next;
-    1
+    if FRAMELESS {
+        return 1;
+    }
+    vm.run_dtors_safe();
+    usize::from(return_interrupted(vm))
 }
 
 /// Fast `Assign` when the destination slot holds an untyped `Zval::Ref`.
 /// Returns: `0` = miss (run slow path), `1` = assigned cleanly, `2` = assigned + dtor/exc exit needed.
-pub(crate) unsafe extern "C" fn jit_assign_ref_slot(
+pub(crate) unsafe extern "C" fn jit_update_ref<const STEP: bool>(
     vm: *mut Vm<'_>,
     dst: *mut Zval,
     src: *mut Zval,
-    is_src_tmp: usize,
+    move_or_delta: usize,
     is_frameless: usize,
 ) -> usize {
     let dst_ref = unsafe { &*dst };
@@ -87,11 +45,21 @@ pub(crate) unsafe extern "C" fn jit_assign_ref_slot(
     let Ok(mut cell) = r.0.val.try_borrow_mut() else {
         return 0;
     };
+    if STEP {
+        let Zval::Long(n) = &mut *cell else {
+            return 0;
+        };
+        let Some(next) = n.checked_add(move_or_delta as i64) else {
+            return 0;
+        };
+        *n = next;
+        return 1;
+    }
     let src_slot = unsafe { &mut *src };
     if matches!(src_slot, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    let val = if is_src_tmp != 0 {
+    let val = if move_or_delta != 0 {
         std::mem::replace(src_slot, Zval::Undef)
     } else {
         src_slot.clone()
@@ -105,12 +73,7 @@ pub(crate) unsafe extern "C" fn jit_assign_ref_slot(
             return 2;
         }
         vm.run_dtors_safe();
-        if vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-        {
+        if return_interrupted(vm) {
             return 2;
         }
     }
@@ -127,17 +90,25 @@ pub(crate) unsafe extern "C" fn jit_zval_clone_raw(w0: u64, w1: u64) -> RawZval 
     RawZval { w0: c0, w1: c1 }
 }
 
-pub(crate) extern "C" fn jit_reference_matches(slot: &Zval, mask: u32) -> usize {
-    usize::from(crate::vm::calls::reference_matches_mask(slot, mask))
-}
-
-/// A by-value return of an aliased local copies its current value. Leave
-/// conversions, undefined values and class resolution to VERIFY_RETURN_TYPE.
-pub(in crate::jit) extern "C" fn jit_return_reference(
+/// RECV checks type sources on the reference. A by-value read instead
+/// checks the current value and copies the owner to the destination.
+pub(in crate::jit) extern "C" fn jit_check_slot<const REFERENCE: bool>(
     slot: &Zval,
     mask: u32,
-    out: &mut Zval,
+    out: Option<&mut Zval>,
 ) -> usize {
+    if !REFERENCE {
+        if matches!(slot, Zval::Undef | Zval::Ref(_)) {
+            return 2;
+        }
+        return usize::from(match slot {
+            Zval::Resource(r) if mask == crate::types::mask::RESOURCE => !r.is_closed(),
+            _ => crate::vm::typecheck::plain_type_mask_pub(slot) & mask != 0,
+        });
+    }
+    let Some(out) = out else {
+        return usize::from(crate::vm::calls::reference_matches_mask(slot, mask));
+    };
     let Zval::Ref(reference) = slot else { return 0 };
     let Ok(value) = reference.0.val.try_borrow() else {
         return 0;
@@ -464,7 +435,7 @@ pub(crate) struct FramelessLink {
 }
 
 /// Build and push one real `Frame` from an active frameless execution packet.
-unsafe fn push_materialized_frameless_frame(
+pub(super) unsafe fn push_materialized_frameless_frame(
     vm: &mut Vm<'_>,
     meta: &FramelessMeta,
     ip: usize,
@@ -707,13 +678,7 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
         return METHOD_EXIT_FRAME_DONE;
     }
     let parent_fi = vm.frames.len() - 1;
-    if child_status == METHOD_EXIT_RETURN
-        && vm.exception.is_none()
-        && !vm.exiting
-        && !vm.bailout
-        && !vm.abandoning
-        && vm.delayed_oom.is_none()
-    {
+    if child_status == METHOD_EXIT_RETURN && !return_interrupted(vm) {
         // The link records the exact call instruction, even for a nested
         // argument. Only a used temporary receives the child's result.
         let call = &meta.oa.ops[link.call_ip];
@@ -727,31 +692,7 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
     } else {
         drop(child_ret);
     }
-    let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
-    let saved_closure = std::mem::replace(&mut vm.active_closure_obj, 0);
-    crate::kernel::stack::set_active_closure(0);
-    vm.jit_materialization_depth += 1;
-    vm.execute(parent_fi);
-    vm.jit_materialization_depth -= 1;
-    vm.active_closure_obj = saved_closure;
-    crate::kernel::stack::set_active_closure(saved_closure);
-    let ret_val = std::mem::replace(&mut vm.nested_ret, saved_nested);
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-    {
-        drop(ret_val);
-        return METHOD_EXIT_FRAME_DONE;
-    }
-    // The child forced this activation to rebuild its frame too. Only
-    // count completed returns, just as for the innermost side exit.
-    meta.oa
-        .jit()
-        .note_frameless_materialize(vm, meta, link.call_ip);
-    unsafe { *parent_out_ret = ret_val };
-    METHOD_EXIT_RETURN
+    unsafe { resume_materialized(vm, parent_fi, meta, link.call_ip, parent_out_ret, false) }
 }
 
 /// Lazily materialize a real PHP `Frame` on `vm.frames` from a running frameless
@@ -774,13 +715,26 @@ pub(crate) unsafe extern "C" fn jit_frameless_materialize(
     unsafe { materialize_frameless_chain(vm) };
     let base =
         unsafe { push_materialized_frameless_frame(vm, meta, ip, pkt, vm.active_closure_obj) };
-    let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
+    unsafe { resume_materialized(vm, base, meta, ip, pkt.out_ret, true) }
+}
+
+/// Both materialization paths transfer ownership of the same slot range
+/// and must restore the enclosing closure and nested result on every exit.
+unsafe fn resume_materialized(
+    vm: &mut Vm<'_>,
+    base: usize,
+    meta: &FramelessMeta,
+    ip: usize,
+    out: *mut Zval,
+    drain: bool,
+) -> usize {
+    let saved_nested = std::mem::take(&mut vm.nested_ret);
     let saved_closure = std::mem::replace(&mut vm.active_closure_obj, 0);
     crate::kernel::stack::set_active_closure(0);
     vm.jit_materialization_depth += 1;
     // A committed release resumes after the operation. Run pending
     // destructors with the complete caller chain before its next instruction.
-    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+    if drain && vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
     }
     vm.execute(base);
@@ -788,16 +742,11 @@ pub(crate) unsafe extern "C" fn jit_frameless_materialize(
     vm.active_closure_obj = saved_closure;
     crate::kernel::stack::set_active_closure(saved_closure);
     let ret_val = std::mem::replace(&mut vm.nested_ret, saved_nested);
-    if vm.exception.is_some()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.delayed_oom.is_some()
-    {
+    if return_interrupted(vm) {
         drop(ret_val);
         return METHOD_EXIT_FRAME_DONE;
     }
     meta.oa.jit().note_frameless_materialize(vm, meta, ip);
-    unsafe { *pkt.out_ret = ret_val };
+    unsafe { *out = ret_val };
     METHOD_EXIT_RETURN
 }

@@ -13,13 +13,12 @@ use super::{
     Vm, Zval, ZvalAbi, array_predicate, emit_called_class, emit_drop_slot_already_guarded,
     emit_guard_plain_value, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
     emit_read_owned_value, emit_retain_plain, emit_store_undef, emit_subtype_check, emit_varg_ptr,
-    emit_virtual_inter_ops, guarded_read, is_inline_literal_copyable, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_note_obj_possible_root, load_fi_or_depth, make_dtor_exit, make_slow,
-    method_stubs, plain_tag_mask, stack_header,
+    emit_virtual_inter_ops, guarded_read, is_inline_literal_copyable, jit_new_object,
+    jit_note_obj_possible_root, make_dtor_exit, make_slow, method_stubs, plain_tag_mask,
+    stack_header,
 };
 use crate::jit::abi::{
-    self, ClosurePic, jit_call_user_framed_direct, jit_free_vm_stack_slots_slow,
-    jit_prepare_closure_call_pic,
+    self, ClosurePic, jit_free_vm_stack_slots_slow, jit_prepare_closure_call_pic,
 };
 use crate::jit::arch::{MJ_SEND_ENTRY, MJ_SEND_SLOTS, MJ_SEND_THIS};
 use crate::kernel::stack::{
@@ -193,6 +192,14 @@ pub(super) fn temporary_send_mask(args: &[VirtualArg]) -> u8 {
     mask
 }
 
+pub(super) fn emit_new(a: &mut Assembler, ce: usize, dst: u32) {
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, ce as u64);
+    a.mov_imm64(ARG2, 0);
+    a.slot_addr(ARG3, MJ_SLOTS, dst);
+    a.call_abs(CALL_TMP, jit_new_object::<false> as *const () as usize);
+}
+
 fn framed_output(a: &mut Assembler, reg: Reg, destination: Option<u32>) {
     if let Some(slot) = destination {
         a.slot_addr(reg, MJ_SLOTS, slot);
@@ -201,75 +208,15 @@ fn framed_output(a: &mut Assembler, reg: Reg, destination: Option<u32>) {
     }
 }
 
-/// Emit the framed fallback after all replay guards. Only the general
-/// packet can represent a committed call with temporaries to clean up.
+/// Fixed arms and linked receivers use the same outgoing packet. Frameless
+/// activations with live iterators never take this edge.
 fn emit_framed_call(
     a: &mut Assembler,
     ucall: &VirtualUserCall,
     line: u32,
     destination: Option<u32>,
+    stub: usize,
 ) -> u8 {
-    if let Some(site) = ucall.arms.first().and_then(|arm| arm.short_call) {
-        // A receiver outside the compiled arm can resolve to a different
-        // framed target. Only that path supplied a FuncRef in the packet.
-        let dynamic = ucall.megamorphic_method.as_ref().map(|_| {
-            let label = a.label();
-            a.ldr(MJ_SCR0, SP, OFF_FE_ITERS);
-            a.cbnz(MJ_SCR0, label);
-            label
-        });
-        a.mov(ARG0, MJ_VM);
-        load_fi_or_depth(a, ARG1);
-        if ucall.arms.len() == 1 {
-            a.mov_imm64(ARG2, site as u64);
-        } else {
-            a.ldr(ARG2, SP, OFF_FE_ITERS + 8);
-        }
-        framed_output(a, ARG3, destination);
-        let bridge = if ucall.args.len() <= 2 {
-            for (i, reg) in [ARG4, ARG5].into_iter().enumerate() {
-                if let Some(&arg) = ucall.args.get(i) {
-                    emit_varg_ptr(a, arg, reg);
-                } else {
-                    a.mov_imm64(reg, 0);
-                }
-            }
-            match ucall.args.len() {
-                0 => abi::jit_call_short::<0> as *const (),
-                1 => abi::jit_call_short::<1> as *const (),
-                2 => abi::jit_call_short::<2> as *const (),
-                _ => unreachable!(),
-            }
-        } else {
-            for (i, &arg) in ucall.args.iter().enumerate() {
-                emit_varg_ptr(a, arg, ARG4);
-                a.str(ARG4, SP, OFF_ARG_PTRS + i as u32 * 8);
-            }
-            a.add_imm(ARG4, SP, OFF_ARG_PTRS as u16);
-            a.mov_imm64(ARG5, ucall.args.len() as u64);
-            abi::jit_call_wide as *const ()
-        };
-        a.call_abs(CALL_TMP, bridge as usize);
-        if let Some(dynamic) = dynamic {
-            let done = a.label();
-            a.b(done);
-            a.bind(dynamic);
-            emit_framed_packet(a, ucall, line, destination);
-            a.bind(done);
-        }
-        return 0;
-    }
-    emit_framed_packet(a, ucall, line, destination)
-}
-
-fn emit_framed_packet(
-    a: &mut Assembler,
-    ucall: &VirtualUserCall,
-    line: u32,
-    destination: Option<u32>,
-) -> u8 {
-    // Framed callers have no inline iterators. The packet and its
-    // argument pointers fit entirely below the saved called scope.
     use abi::FramedCallTarget;
     const ARGV: u32 = std::mem::offset_of!(FramedCallTarget, argv) as u32;
     const {
@@ -309,10 +256,7 @@ fn emit_framed_packet(
         | ((ucall.do_ip + 1) as u64);
     a.mov_imm64(MJ_SCR0, packed);
     a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
-    a.mov(ARG0, MJ_VM);
-    load_fi_or_depth(a, ARG1);
-    a.add_imm(ARG2, SP, OFF_FE_ITERS as u16);
-    a.call_abs(CALL_TMP, jit_call_user_framed_direct as *const () as usize);
+    a.call_abs(CALL_TMP, stub);
     move_mask
 }
 
@@ -566,7 +510,15 @@ pub(super) fn emit_virtual_user_call(
     };
     // The framed helper derives the called scope from the declaration.
     // If an inherited entry is paused, bail out before evaluating arguments.
-    let allow_framed_direct = !mode.is_frameless()
+    let allow_framed_direct = mode.has_frame_packet()
+        && (!mode.is_frameless()
+            || (ucall.nested_user_call.is_none()
+                && override_slow_init.is_none()
+                && ucall.inter_ops.is_empty()
+                && !matches!(
+                    ucall.receiver,
+                    UserCallReceiver::NewObject { .. } | UserCallReceiver::Tmp(_)
+                )))
         && matches!(
             ucall.receiver,
             UserCallReceiver::None
@@ -593,7 +545,7 @@ pub(super) fn emit_virtual_user_call(
         && ucall.nested_user_call.is_none()
         && ucall.megamorphic_method.is_none()
         && ucall.arms.len() == 1
-        && ucall.arms[0].short_call.is_some();
+        && !may_have_extra;
 
     // Keep the target and slot count live from lookup through reservation.
     // Only inline copies can carry the target across the subsequent sends.
@@ -614,6 +566,13 @@ pub(super) fn emit_virtual_user_call(
         MJ_SCR1
     };
 
+    let live_receiver = register_call
+        && ucall.inter_ops.is_empty()
+        && matches!(
+            ucall.receiver,
+            UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_)
+        );
+
     // A paused entry can still enter its framed specialization. For a
     // polymorphic site carry the selected plan across argument evaluation.
     // A resolver miss instead fills both words with the general target.
@@ -621,33 +580,18 @@ pub(super) fn emit_virtual_user_call(
         a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
         a.ldr(entry, MJ_SCR1, 0);
         if let Some(framed) = lbl_framed_direct {
-            if let Some(site) = arm.short_call {
-                if ucall.arms.len() == 1 && ucall.megamorphic_method.is_none() {
-                    a.cbz(entry, framed);
-                } else {
-                    let native = a.label();
-                    a.cbnz(entry, native);
-                    if ucall.megamorphic_method.is_some() {
-                        a.str(entry, SP, OFF_FE_ITERS);
-                    }
-                    if ucall.arms.len() > 1 {
-                        a.mov_imm64(MJ_SCR0, site as u64);
-                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                    }
-                    a.b(framed);
-                    a.bind(native);
-                }
-            } else {
-                debug_assert_ne!(arm.func_ptr, 0);
-                let native = a.label();
-                a.cbnz(entry, native);
-                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                a.b(framed);
-                a.bind(native);
+            debug_assert_ne!(arm.func_ptr, 0);
+            let native = a.label();
+            a.cbnz(entry, native);
+            if live_receiver {
+                a.str(MJ_SEND_THIS, SP, OFF_CALLEE_THIS);
             }
+            a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+            a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+            a.b(framed);
+            a.bind(native);
         } else {
             a.cbz(entry, slow_init);
         }
@@ -657,20 +601,6 @@ pub(super) fn emit_virtual_user_call(
         a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
     };
 
-    // Plain sends cannot call out between a compiled arm and BLR. Keep
-    // the receiver in a send register. Only the lookup and general
-    // framed packet need a spill. A short bridge uses the caller's owner.
-    let live_receiver = register_call
-        && ucall.inter_ops.is_empty()
-        && matches!(
-            ucall.receiver,
-            UserCallReceiver::Cv(_) | UserCallReceiver::Tmp(_)
-        )
-        && (mode.is_frameless()
-            || ucall
-                .arms
-                .first()
-                .is_some_and(|arm| arm.short_call.is_some()));
     let select_arm = |a: &mut Assembler, arm: UserCallArm| {
         if !shared_sends {
             emit_arm_entry(a, arm);
@@ -774,9 +704,7 @@ pub(super) fn emit_virtual_user_call(
         // allocated object and the pending call instead of replaying NEW.
         let mut inner_miss = lbl_abort;
         if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
-            a.mov_imm64(ARG0, ce_ptr as u64);
-            a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
-            a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+            emit_new(a, ce_ptr, dst_tmp);
             a.cbz(RET0, lbl_abort);
             if mode.is_frameless() {
                 inner_miss = make_slow(a, slow_sites, ucall.init_ip + 1, ucall.do_ip + 1);
@@ -1038,7 +966,7 @@ pub(super) fn emit_virtual_user_call(
             a.mov_imm64(ARG1, plan_ptr as u64);
             a.add_imm(ARG2, SP, OFF_ARG_PTRS as u16);
             a.slot_addr(ARG3, MJ_SLOTS, dst_tmp);
-            a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
+            a.call_abs(CALL_TMP, jit_new_object::<true> as *const () as usize);
             if !ucall.produced_tmps.is_empty() {
                 let cleanup = a.label();
                 a.b(cleanup);
@@ -1176,9 +1104,7 @@ pub(super) fn emit_virtual_user_call(
         && ucall.nested_user_call.is_none()
     {
         // Allocate the new object BEFORE committing `hdr.sp` so OOM aborts cleanly!
-        a.mov_imm64(ARG0, ce_ptr as u64);
-        a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
-        a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+        emit_new(a, ce_ptr, dst_tmp);
         a.cbz(RET0, lbl_abort_post_closure);
         a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
         a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
@@ -1445,14 +1371,21 @@ pub(super) fn emit_virtual_user_call(
     {
         if let Some(lbl_fd) = lbl_framed_direct {
             a.bind(lbl_fd);
+            if mode.is_frameless() {
+                // An outer shadow chain requires full ordered materialization.
+                let hdr = stack_header(a, MJ_SCR0);
+                a.ldr(MJ_SCR1, hdr, VM_STACK_FRAMELESS_TOP_OFFSET);
+                a.cbnz(MJ_SCR1, lbl_abort);
+                a.str(MJ_SCR1, SP, OFF_FL_LINK);
+                a.mov_imm64(MJ_SCR1, ucall.do_ip as u64);
+                a.str(MJ_SCR1, SP, OFF_FL_LINK + 24);
+            }
             if ucall.nested_user_call.is_none() {
                 if !shared_sends {
                     prepare_sends(a, pinned_consts, pinned_tables);
                 }
                 if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
-                    a.mov_imm64(ARG0, ce_ptr as u64);
-                    a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
-                    a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+                    emit_new(a, ce_ptr, dst_tmp);
                     a.cbz(RET0, lbl_abort);
                     a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
                     a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
@@ -1468,7 +1401,7 @@ pub(super) fn emit_virtual_user_call(
                     .produced_tmps
                     .iter()
                     .all(|&t| ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))));
-            if !direct_return {
+            if !direct_return || mode.is_frameless() {
                 a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
             }
             // finish_direct_call only writes after the child has retired
@@ -1478,6 +1411,7 @@ pub(super) fn emit_virtual_user_call(
             let destination = match do_op.result {
                 Operand::Tmp(dst)
                     if direct_return
+                        && !mode.is_frameless()
                         && assign.is_none()
                         && !result_unused
                         && !ucall.args.contains(&VirtualArg::Op(do_op.result))
@@ -1487,7 +1421,19 @@ pub(super) fn emit_virtual_user_call(
                 }
                 _ => None,
             };
-            let move_mask = emit_framed_call(a, ucall, do_op.line, destination);
+            let stubs = method_stubs(vm, mode.is_frameless()).expect("published method stubs");
+            let move_mask = emit_framed_call(a, ucall, do_op.line, destination, stubs.framed_call);
+            if mode.is_frameless() {
+                let restored = a.label();
+                a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
+                a.cbz(MJ_SCR1, restored);
+                // The framed callee has already released its reservation.
+                let zero = a.store_operand(MJ_SCR1, 0);
+                a.str(zero, SP, OFF_ARGV);
+                a.str(zero, SP, OFF_CALLEE_SLOTS);
+                a.b(lbl_resume_parent);
+                a.bind(restored);
+            }
             if ucall.nested_user_call.is_none() {
                 if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
                     let lbl_fd_new_ok = a.label();

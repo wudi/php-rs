@@ -8,9 +8,8 @@ use super::{
     emit_guard_safe_overwrite_or_str, emit_guard_scalar_slot, emit_guard_static_return,
     emit_guard_typed_operand, emit_inline_return_operand, emit_load_operand_tag, emit_operand_ptr,
     emit_read_owned_value, emit_store_bool_const, emit_store_undef, emit_subtype_check,
-    fetch_class, is_readable_op, jit_instanceof_ce, jit_instanceof_dynamic, jit_type_check_slow,
-    load_out_ret, make_slow, mask, plain_tag_mask, resolve_single_type_class_id, returns,
-    typecheck_fast_tag_mask,
+    fetch_class, is_readable_op, load_out_ret, make_slow, mask, plain_tag_mask,
+    resolve_single_type_class_id, returns, typecheck_fast_tag_mask,
 };
 use crate::jit::abi;
 
@@ -173,7 +172,8 @@ impl ScalarOps<'_> {
                 a.bind(lbl_check_res);
                 emit_operand_ptr(a, op.op1, ARG0);
                 a.mov_imm64(ARG1, op.ext as u64);
-                a.call_abs(CALL_TMP, jit_type_check_slow as *const () as usize);
+                a.mov_imm64(ARG2, 0);
+                a.call_abs(CALL_TMP, abi::jit_check_slot::<false> as *const () as usize);
                 a.cmp_imm(RET0, 1);
                 a.b_cond(Cond::Eq, lbl_true);
                 a.cbz(RET0, lbl_false);
@@ -284,9 +284,9 @@ impl ScalarOps<'_> {
                     pinned_tables.pin(crate::zval::ZStr::from_slice(&key))
                 };
                 let check = if matches!(op.op1, Operand::Tmp(_)) {
-                    abi::jit_instanceof_literal::<true> as *const ()
+                    abi::jit_instanceof::<true, true> as *const ()
                 } else {
-                    abi::jit_instanceof_literal::<false> as *const ()
+                    abi::jit_instanceof::<true, false> as *const ()
                 };
                 a.mov(ARG0, MJ_VM);
                 a.slot_addr(ARG1, MJ_SLOTS, src);
@@ -296,10 +296,13 @@ impl ScalarOps<'_> {
                 a.b_cond(Cond::Eq, slow);
                 a.cbnz(RET0, lbl_true);
             } else if matches!(op.op2, Operand::Cv(_)) {
-                a.ldr_slot_payload(ARG1, MJ_SLOTS, src, MJ_SCR3);
+                a.slot_addr(ARG1, MJ_SLOTS, src);
                 a.mov(ARG0, MJ_VM);
                 emit_operand_ptr(a, op.op2, ARG2);
-                a.call_abs(CALL_TMP, jit_instanceof_dynamic as *const () as usize);
+                a.call_abs(
+                    CALL_TMP,
+                    abi::jit_instanceof::<false, false> as *const () as usize,
+                );
                 a.cmp_imm(RET0, 2);
                 a.b_cond(Cond::Eq, slow);
                 a.cbnz(RET0, lbl_true);
@@ -310,9 +313,13 @@ impl ScalarOps<'_> {
                 a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
                 a.cmp_w(MJ_SCR2, MJ_SCR3);
                 a.b_cond(Cond::Eq, lbl_true);
-                a.mov(ARG0, MJ_SCR1);
+                a.add_imm(ARG0, MJ_SCR1, abi.zobj_rc_delta as u16);
                 a.mov(ARG1, MJ_SCR3);
-                a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                a.mov_imm64(ARG2, 0);
+                a.call_abs(
+                    CALL_TMP,
+                    crate::jit::abi::jit_subtype::<false> as *const () as usize,
+                );
                 a.cbnz(RET0, lbl_true);
             } else {
                 a.b(slow);
@@ -407,7 +414,7 @@ impl ScalarOps<'_> {
                     emit_operand_ptr(a, op.op1, ARG0);
                     a.mov_imm64(ARG1, ret_ty.mask as u64);
                     load_out_ret(a, ARG2);
-                    a.call_abs(CALL_TMP, abi::jit_return_reference as *const () as usize);
+                    a.call_abs(CALL_TMP, abi::jit_check_slot::<true> as *const () as usize);
                     a.cbz(RET0, slow);
                     a.b(lbl_exit_return);
                 }

@@ -5,7 +5,8 @@ use super::{
     ARG0, ARG1, ARG2, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR3, MJ_SLOTS, MJ_TIMEOUT,
     RET0, ZvalAbi, emit_guard_scalar_slot, emit_operand_ptr, emit_store_undef,
 };
-use crate::jit::abi::jit_guarded_dim;
+use crate::jit::abi::query;
+
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
@@ -177,9 +178,9 @@ impl GuardedRead {
         emit_operand_ptr(a, self.key, ARG1);
         a.slot_addr(ARG2, MJ_SLOTS, self.value);
         let helper = if self.isset {
-            jit_guarded_dim::<true> as *const ()
+            query::dimension::<{ query::NON_NULL }> as *const ()
         } else {
-            jit_guarded_dim::<false> as *const ()
+            query::dimension::<{ query::GUARDED }> as *const ()
         };
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, fallback);

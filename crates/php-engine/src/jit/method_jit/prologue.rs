@@ -9,7 +9,7 @@ use super::{
     emit_materialize_packet, fetch_class, load_fi_or_depth, store_fi_or_depth, store_lits,
     store_out_ret, store_stack_header,
 };
-use crate::jit::abi::{jit_called_scope, jit_ensure_vm_stack_hdr};
+use crate::jit::abi::{jit_ensure_vm_stack_hdr, jit_frame_info};
 
 pub(super) struct Entry<'a> {
     pub(super) func: &'a FuncRef,
@@ -94,9 +94,26 @@ impl Entry<'_> {
                             && (op.ext & 0xff) == fetch_class::STATIC
                     })
                 {
+                    // An instance entry already carries the live called class.
+                    // Static entries still need the frame's forwarded scope.
+                    let ready = a.label();
+                    if !func.is_closure() {
+                        let lookup = a.label();
+                        a.cbz(MJ_THIS, lookup);
+                        a.ldr(RET0, MJ_THIS, abi.zobj_ce_off);
+                        a.ldr_w(RET0, RET0, abi.ce_rc_id_off);
+                        a.add_imm(RET0, RET0, 1);
+                        a.b(ready);
+                        a.bind(lookup);
+                    }
                     a.mov(ARG0, MJ_VM);
                     load_fi_or_depth(a, ARG1);
-                    a.call_abs(CALL_TMP, jit_called_scope as *const () as usize);
+                    a.mov_imm64(ARG2, 0);
+                    a.call_abs(
+                        CALL_TMP,
+                        jit_frame_info::<{ crate::jit::abi::CALLED_SCOPE }> as *const () as usize,
+                    );
+                    a.bind(ready);
                     a.str(RET0, SP, OFF_CALLED_SCOPE);
                 }
             }

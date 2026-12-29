@@ -56,11 +56,13 @@ impl ScalarOps<'_> {
                 && matches!(value, Operand::Cv(_) | Operand::Tmp(_))
             {
                 emit_operand_ptr(a, value, ARG0);
-                a.mov_imm64(ARG1, u64::from(matches!(value, Operand::Tmp(_))));
-                a.call_abs(
-                    CALL_TMP,
-                    crate::jit::abi::jit_empty_array_identity as *const () as usize,
-                );
+                a.mov(ARG1, ARG0);
+                let check = if matches!(value, Operand::Tmp(_)) {
+                    crate::jit::abi::jit_array_identity::<true, true> as *const ()
+                } else {
+                    crate::jit::abi::jit_array_identity::<true, false> as *const ()
+                };
+                a.call_abs(CALL_TMP, check as usize);
                 a.cmp_imm(RET0, 2);
                 a.b_cond(Cond::Eq, slow);
                 a.cbnz(RET0, lbl_eq);
