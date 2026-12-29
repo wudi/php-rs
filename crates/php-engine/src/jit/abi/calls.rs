@@ -1548,7 +1548,10 @@ impl DirectCall {
         // live range and the ordinary frame cleanup.
         // Pass `self` by value into the cold helper so the hot framed path
         // never takes `&mut self` and keeps `slots`/`this` out of stack spills.
-        let call = if oa.jit().frameless_entry.get() != 0 && !self.extra {
+        // A zero-slot or heap-backed frame cannot transfer a stack
+        // reservation. Avoid moving its owners into the helper and back.
+        let call = if oa.jit().frameless_entry.get() != 0 && !self.extra && self.slots.is_on_stack()
+        {
             match unsafe {
                 self.try_run_frameless_reserved(vm, fi, func, oa, scope.as_deref(), out)
             } {

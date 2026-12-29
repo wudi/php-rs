@@ -489,6 +489,21 @@ fn fetch_other_dimension(
     1
 }
 
+/// Keep reference classification and borrow guards off the plain array path.
+/// A failed borrow or a typed source leaves the opcode for the VM.
+#[cold]
+#[inline(never)]
+fn read_referenced_array<T: Default>(container: &Zval, read: impl FnOnce(&ZArray) -> T) -> T {
+    if let Zval::Ref(r) = container
+        && !r.has_sources()
+        && let Ok(inner) = r.0.val.try_borrow()
+        && let Zval::Arr(array) = &*inner
+    {
+        return read(array);
+    }
+    T::default()
+}
+
 /// Like `jit_fetch_dim_r`, leave the output untouched on fallback. Test the
 /// borrowed value so empty() needs no temporary owner or extra destructor.
 pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
@@ -496,11 +511,15 @@ pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
     key: *const Zval,
     out: *mut Zval,
 ) -> usize {
-    let Zval::Arr(array) = (unsafe { &*container }) else {
-        return 0;
+    // SAFETY: the emitter keeps both operands live through the query.
+    let (container, key) = unsafe { (&*container, &*key) };
+    let query =
+        |array: &ZArray| crate::vm::execute::query_plain_dimension_predicate(array, key, EMPTY);
+    let result = match container {
+        Zval::Arr(array) => query(array),
+        other => read_referenced_array(other, query),
     };
-    let key = unsafe { &*key };
-    let Some(value) = crate::vm::execute::query_plain_dimension_predicate(array, key, EMPTY) else {
+    let Some(value) = result else {
         return 0;
     };
     unsafe { out.write(Zval::Bool(value)) };
@@ -515,8 +534,17 @@ pub(crate) extern "C" fn jit_guarded_dim<const ISSET: bool>(
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
     let Zval::Arr(array) = container else {
-        return 0;
+        return read_referenced_array(container, |array| guarded_copy::<ISSET>(array, key, out));
     };
+    guarded_copy::<ISSET>(array, key, out)
+}
+
+#[inline(always)]
+fn guarded_copy<const ISSET: bool>(
+    array: &ZArray,
+    key: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> usize {
     match copy_dimension::<ISSET>(array, key, out) {
         DimensionCopy::Hit => 1,
         DimensionCopy::Missing => 2,
@@ -704,6 +732,23 @@ pub(super) fn with_array_mut<T>(
     Some(op(owner))
 }
 
+/// The key and RHS are distinct from the container but may share a CV.
+/// Neither writer dereferences a key or RHS that aliases this reference.
+#[inline(never)]
+fn write_referenced_array(
+    container: &Zval,
+    write: impl FnOnce(&mut ArrayHandle) -> usize,
+) -> usize {
+    if let Zval::Ref(r) = container
+        && !r.has_sources()
+        && let Ok(mut inner) = r.0.val.try_borrow_mut()
+        && let Zval::Arr(owner) = &mut *inner
+    {
+        return write(owner);
+    }
+    0
+}
+
 /// Assign a dimension of an array or an array held by a reference.
 /// Return 0 before mutation on a miss, 1 on success or 2 for pending overflow.
 pub(crate) unsafe extern "C" fn jit_assign_dim(
@@ -715,11 +760,15 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
     if std::ptr::eq(container, rhs_slot) || std::ptr::eq(container, key_or_null) {
         return 0;
     }
-    with_array_mut(unsafe { &mut *container }, |owner| {
-        // The emitter keeps the key and RHS live until a successful write.
-        unsafe { assign_array_dim(owner, key_or_null, rhs_slot, move_rhs) }
-    })
-    .unwrap_or(0)
+    // SAFETY: the emitter keeps the key and RHS live until a successful
+    // write. The checks above exclude overlap with the writable container.
+    let assign = |owner: &mut ArrayHandle| unsafe {
+        assign_array_dim(owner, key_or_null, rhs_slot, move_rhs)
+    };
+    match unsafe { &mut *container } {
+        Zval::Arr(owner) => assign(owner),
+        other => write_referenced_array(other, assign),
+    }
 }
 
 unsafe fn assign_array_dim(
@@ -802,10 +851,17 @@ pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const 
     if std::ptr::eq(container, key) {
         return 0;
     }
-    let Zval::Arr(owner) = (unsafe { &mut *container }) else {
-        return 0;
-    };
-    match unsafe { &*key } {
+    // SAFETY: the live key is disjoint from the writable container.
+    let (container, key) = unsafe { (&mut *container, &*key) };
+    match container {
+        Zval::Arr(owner) => unset_array_dim(owner, key),
+        other => write_referenced_array(other, |owner| unset_array_dim(owner, key)),
+    }
+}
+
+#[inline]
+fn unset_array_dim(owner: &mut ArrayHandle, key: &Zval) -> usize {
+    match key {
         Zval::Str(name) => {
             if let Some(index) = crate::array::numeric_key(name) {
                 return unset_integer(owner, index);
@@ -1175,4 +1231,122 @@ fn coalescing_dimensions_preserves_owners_and_only_defaults_on_absence() {
         );
     }
     assert!(matches!(out, Zval::Bool(false)));
+}
+
+#[test]
+fn referenced_array_dimensions_preserve_aliases_and_separate_shared_tables() {
+    use crate::zval::ZRef;
+    use std::mem::MaybeUninit;
+
+    let _request = crate::RequestGuard::begin();
+    let original = Zval::arr(ZArray::from_list(vec![Zval::Null, Zval::Long(7)]));
+    let reference = ZRef::new(original.clone());
+    let mut container = Zval::Ref(reference.clone());
+    let alias = container.clone();
+    let key = Zval::str("field");
+    let mut rhs = Zval::Long(11);
+    let mut out = MaybeUninit::new(Zval::Long(-1));
+    // SAFETY: all operands live in separate slots. The initialized scratch
+    // receives only scalars, so overwriting a previous hit releases no owner.
+    unsafe {
+        assert_eq!(
+            jit_isset_dim::<false>(&alias, &Zval::Long(0), out.as_mut_ptr()),
+            1
+        );
+        assert!(matches!(out.assume_init_ref(), Zval::Bool(false)));
+        assert_eq!(
+            jit_isset_dim::<true>(&alias, &Zval::Long(1), out.as_mut_ptr()),
+            1
+        );
+        assert!(matches!(out.assume_init_ref(), Zval::Bool(false)));
+        assert_eq!(
+            jit_isset_dim::<false>(&alias, &Zval::Long(1), out.as_mut_ptr()),
+            1
+        );
+        assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
+        assert_eq!(jit_isset_dim::<true>(&alias, &key, out.as_mut_ptr()), 1);
+        assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
+        assert_eq!(jit_guarded_dim::<true>(&alias, &Zval::Long(0), &mut out), 2);
+        assert_eq!(
+            jit_guarded_dim::<false>(&alias, &Zval::Long(0), &mut out),
+            1
+        );
+        assert!(matches!(out.assume_init_ref(), Zval::Null));
+
+        assert_eq!(jit_assign_dim(&mut container, &key, &mut rhs, 0), 1);
+        assert_eq!(jit_guarded_dim::<true>(&alias, &key, &mut out), 1);
+        assert!(matches!(out.assume_init_ref(), Zval::Long(11)));
+        assert_eq!(jit_guarded_dim::<false>(&original, &key, &mut out), 2);
+        let before_append = reference.get();
+        assert_eq!(
+            jit_assign_dim(&mut container, std::ptr::null(), &mut rhs, 1),
+            1
+        );
+        assert!(rhs.is_undef());
+        assert_eq!(jit_guarded_dim::<true>(&alias, &Zval::Long(2), &mut out), 1);
+        assert!(matches!(out.assume_init_ref(), Zval::Long(11)));
+        assert_eq!(
+            jit_guarded_dim::<true>(&before_append, &Zval::Long(2), &mut out),
+            2
+        );
+        let before_unset = reference.get();
+        assert_eq!(jit_unset_dim(&mut container, &key), 1);
+        assert_eq!(jit_guarded_dim::<true>(&alias, &key, &mut out), 2);
+        assert_eq!(jit_guarded_dim::<true>(&before_unset, &key, &mut out), 1);
+        assert_eq!(jit_unset_dim(&mut container, &Zval::Long(1)), 1);
+        assert_eq!(jit_guarded_dim::<true>(&alias, &Zval::Long(1), &mut out), 2);
+    }
+}
+
+#[test]
+fn referenced_dimension_misses_leave_slots_and_owners_intact() {
+    use crate::zval::ZRef;
+    use std::mem::MaybeUninit;
+
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    assert_eq!(vm.run_direct("class Source { public array $items; }"), 0);
+    let class = vm.find_class(b"Source").unwrap();
+    let typed = ZRef::new(Zval::arr(ZArray::from_list(vec![Zval::Long(5)])));
+    typed.bind_property_source(class.props.get(&ZStr::from("items")).unwrap());
+    let plain = ZRef::new(typed.get());
+    let key = Zval::Long(0);
+    let mut rhs = Zval::Long(12);
+    let mut out = MaybeUninit::new(Zval::Long(-1));
+    // SAFETY: all pointers address live slots. Same-slot inputs below use
+    // a single raw pointer and must be rejected before forming any borrow.
+    unsafe {
+        let busy = plain.borrow_mut();
+        for mut container in [
+            Zval::Ref(typed.clone()),
+            Zval::Ref(ZRef::new(Zval::Null)),
+            Zval::Ref(plain.clone()),
+        ] {
+            assert_eq!(
+                jit_isset_dim::<false>(&container, &key, out.as_mut_ptr()),
+                0
+            );
+            assert_eq!(jit_guarded_dim::<true>(&container, &key, &mut out), 0);
+            assert_eq!(jit_assign_dim(&mut container, &key, &mut rhs, 1), 0);
+            assert_eq!(
+                jit_assign_dim(&mut container, std::ptr::null(), &mut rhs, 1),
+                0
+            );
+            assert_eq!(jit_unset_dim(&mut container, &key), 0);
+        }
+        drop(busy);
+        let mut container = Zval::Ref(plain.clone());
+        let mut alias = container.clone();
+        let ptr = &raw mut container;
+        assert_eq!(jit_assign_dim(ptr, std::ptr::null(), ptr, 0), 0);
+        assert_eq!(jit_assign_dim(ptr, &key, &mut alias, 1), 0);
+        assert_eq!(jit_assign_dim(ptr, &alias, &mut rhs, 1), 0);
+        assert_eq!(jit_unset_dim(ptr, &alias), 0);
+        assert!(matches!(alias, Zval::Ref(ref r) if ZRef::ptr_eq(r, &plain)));
+        assert!(matches!(out.assume_init(), Zval::Long(-1)));
+    }
+    assert!(matches!(rhs, Zval::Long(12)));
+    assert!(
+        matches!((&*plain.borrow(), &*typed.borrow()), (Zval::Arr(a), Zval::Arr(b)) if ArrayHandle::ptr_eq(a, b) && a.len() == 1)
+    );
 }

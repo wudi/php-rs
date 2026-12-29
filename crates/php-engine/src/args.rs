@@ -113,16 +113,35 @@ impl Storage {
         let mut backing = std::mem::take(&mut self.backing);
         if self.slots.is_empty() && clear_builtin_values(&mut backing) {
             backing.clamp_frame_len(0);
-            drop(backing);
-        } else {
-            crate::vm::gc::suppress_roots(|| {
-                if self.slots.len() == backing.len() {
-                    backing.clamp_frame_len(0);
-                }
-                self.slots.clear();
-                drop(backing);
-            });
+            return;
         }
+        self.release_remaining(backing);
+    }
+
+    #[inline(never)]
+    fn release_remaining(&mut self, mut backing: ArgumentValues) {
+        let promoted = self.slots.len();
+        // A read may have promoted only the leading scalar arguments.
+        // Retiring those versions cannot enqueue roots. Their backing
+        // slots are already Undef, so only visit the untouched suffix.
+        if backing.len() <= 8
+            && self
+                .slots
+                .iter()
+                .all(|slot| slot.inspect(crate::vm::execute::slot_is_safe_overwrite))
+        {
+            self.slots.clear();
+            clear_builtin_values(&mut backing[promoted..]);
+            backing.clamp_frame_len(0);
+            return;
+        }
+        crate::vm::gc::suppress_roots(|| {
+            if promoted == backing.len() {
+                backing.clamp_frame_len(0);
+            }
+            self.slots.clear();
+            drop(backing);
+        });
     }
 
     /// Grow the stable prefix only through the requested location. Probing
@@ -544,12 +563,6 @@ impl Arguments {
             start,
             end,
         }
-    }
-
-    /// Even a zero-length view can own a reservation or a shared prefix.
-    #[inline(always)]
-    pub(crate) fn has_storage(&self) -> bool {
-        self.storage.is_some()
     }
 
     /// An opaque identity; never used to reconstruct a pointer or ownership.

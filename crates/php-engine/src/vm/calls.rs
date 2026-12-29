@@ -102,6 +102,11 @@ enum BuiltinDispatch {
     Frame(Option<usize>),
 }
 
+enum DirectConstructor<'a> {
+    Initialized,
+    Frame(&'a super::OpArrayRef),
+}
+
 /// A global builtin with positional arguments has no receiver, named
 /// arguments or closure to carry through parameter checking and reentry.
 struct PositionalBuiltin {
@@ -640,6 +645,16 @@ fn pass_func() -> FuncRef {
 }
 
 impl super::FramePool {
+    /// Borrow just the cold field so an iterator can update slots while
+    /// installing its cursor, even when the buffer needs to grow first.
+    #[inline]
+    pub(crate) fn cold_mut<'a>(
+        &mut self,
+        cold: &'a mut Option<Box<super::FrameCold>>,
+    ) -> &'a mut super::FrameCold {
+        cold.get_or_insert_with(|| self.cold.pop().unwrap_or_default())
+    }
+
     #[inline(never)]
     fn recycle_cold_frame(&mut self, mut cold: Box<super::FrameCold>) {
         if self.cold.len() < 32 && cold.prev.is_none() {
@@ -1781,12 +1796,8 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn frame_cold_mut(&mut self, fi: usize) -> &mut super::FrameCold {
-        if self.frames[fi].cold.is_none()
-            && let Some(cold) = self.frame_pool.cold.pop()
-        {
-            self.frames[fi].cold = Some(cold);
-        }
-        self.frames[fi].cold_mut()
+        let state: &mut super::VmState = self;
+        state.frame_pool.cold_mut(&mut state.frames[fi].cold)
     }
 
     #[inline(always)]
@@ -1811,7 +1822,6 @@ impl Vm<'_> {
     #[inline(never)]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
         let state: &mut super::VmState = self;
-        let top = state.frames.len() == fi + 1;
         let frame = &mut state.frames[fi];
         // Read both retirement flags before releasing the receiver. The
         // stack allocator must erase an extra scalar on reuse too.
@@ -1823,24 +1833,14 @@ impl Vm<'_> {
         frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        // A leaf has no payload. Only an allocated buffer needs a second
-        // capacity check after recycling, since the pool can be full.
-        let retained_calls = if frame.calls.capacity() != 0 {
-            frame.calls.recycle_into(&mut state.frame_pool.calls);
-            frame.calls.capacity() != 0
-        } else {
-            false
-        };
-        if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
-        {
-            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
-                // Keep the full drop glue in place for frames with payloads.
-                // truncate detaches the frame before releasing its owners.
-                frame.slots.clamp_frame_len(used);
-                state.frames.truncate(fi);
-            } else {
-                state.frames.pop().unwrap().retire_plain(used);
-            }
+        // recycle_into leaves a full pool's buffer on the frame. Truncate
+        // detaches the suffix before dropping its owners in place, including
+        // any retained calls, closures and argument views. The single-frame
+        // case needs neither a frame copy nor separate tests for those fields.
+        frame.calls.recycle_into(&mut state.frame_pool.calls);
+        if frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0) {
+            frame.slots.clamp_frame_len(used);
+            state.frames.truncate(fi);
             return;
         }
         self.recycle_frame_storage(fi, used);
@@ -2081,7 +2081,8 @@ impl Vm<'_> {
         fi: usize,
         cursor: &super::execute::DispatchCursor<'_>,
         ctor: &'a FuncRef,
-    ) -> Option<&'a super::OpArrayRef> {
+        receiver: &ZObj,
+    ) -> Option<DirectConstructor<'a>> {
         // Internal constructors always need their parameter parser.
         let FuncBody::User(oa) = &ctor.body else {
             return None;
@@ -2106,13 +2107,22 @@ impl Vm<'_> {
         {
             return None;
         }
-        let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
-        if (!sends.is_empty() && !plain_arguments(&self.frames[fi], ctor, sends))
-            || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
-        {
+        if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return None;
         }
-        Some(oa)
+        let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
+        // The initializer checks every parameter and operand before its
+        // first write. Only a real frame needs the separate SEND walk.
+        if sends.len() == ctor.params.len()
+            && oa.ops.len() <= 3 * sends.len() + 1
+            && self
+                .init_constructor_properties(fi, ctor, oa, receiver, ConstructorArgs::Sends(sends))
+                .is_some()
+        {
+            return Some(DirectConstructor::Initialized);
+        }
+        (sends.is_empty() || plain_arguments(&self.frames[fi], ctor, sends))
+            .then_some(DirectConstructor::Frame(oa))
     }
 
     // Keep autoload and operand diagnostics out of a cached NEW.
@@ -2210,7 +2220,7 @@ impl Vm<'_> {
                 {
                     return;
                 }
-                if let Some(oa) = self.direct_constructor(fi, cursor, ctor) {
+                if let Some(plan) = self.direct_constructor(fi, cursor, ctor, &o) {
                     let len = op.class_call_span();
                     let end = ip + len as usize;
                     let sends = &cursor.ops[ip + 1..end];
@@ -2219,23 +2229,9 @@ impl Vm<'_> {
                     cursor.op = call;
                     cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    // A trivial initializer has one RECV and at most one
-                    // ASSIGN_OBJ/OP_DATA pair per send, then RETURN. Avoid
-                    // building the property plan for larger bodies.
-                    if sends.len() == ctor.params.len()
-                        && oa.ops.len() <= 3 * sends.len() + 1
-                        && self
-                            .init_constructor_properties(
-                                fi,
-                                ctor,
-                                oa,
-                                &o,
-                                ConstructorArgs::Sends(sends),
-                            )
-                            .is_some()
-                    {
+                    let DirectConstructor::Frame(oa) = plan else {
                         return;
-                    }
+                    };
                     // Only a real frame needs its own function and code owners.
                     let oa = oa.clone();
                     let ctor = ctor.clone();
@@ -3294,17 +3290,15 @@ impl Vm<'_> {
         handler: BuiltinFn,
     ) {
         let n = call.args.len();
-        let dispatch = self.positional_dispatch(&call, handler);
-        if let BuiltinDispatch::Return(value) = dispatch {
-            return self.finish_direct_builtin(fi, op, call, value);
-        }
-        let deferred_defaults =
-            matches!(dispatch, BuiltinDispatch::Frame(Some(_))) && !call.fill_reserved_defaults();
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
         let idx = self.frames.len();
-        let frame = self.push_builtin_frame(fi, call, None, (op.line, unused), n);
-        let result = match dispatch {
+        let result = match self.positional_dispatch(&call, handler) {
+            BuiltinDispatch::Return(value) => {
+                return self.finish_direct_builtin(fi, op, call, value);
+            }
             BuiltinDispatch::Frame(checked) => {
+                let deferred_defaults = checked.is_some() && !call.fill_reserved_defaults();
+                let frame = self.push_builtin_frame(fi, call, None, (op.line, unused), n);
                 if deferred_defaults {
                     Self::fill_builtin_defaults(frame);
                 }
@@ -3320,7 +3314,7 @@ impl Vm<'_> {
                 };
                 handler(self, &mut args)
             }
-            callback => self.invoke_positional_callback(idx, n, callback),
+            callback => self.invoke_positional_callback(fi, op, call, callback),
         };
         self.finish_builtin_frame(fi, idx, (op.result, unused), false, None, result);
     }
@@ -3443,10 +3437,15 @@ impl Vm<'_> {
     #[inline(never)]
     fn invoke_positional_callback(
         &mut self,
-        idx: usize,
-        n: usize,
+        fi: usize,
+        op: &Op,
+        call: PositionalBuiltin,
         dispatch: BuiltinDispatch,
     ) -> Zval {
+        // Keep callback payloads off the ordinary handler's frame setup path.
+        let n = call.args.len();
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        let frame = self.push_builtin_frame(fi, call, None, (op.line, unused), n);
         let plan = match dispatch {
             BuiltinDispatch::Map(cb, input) => {
                 return crate::builtins::array::map_single(self, [Zval::Obj(cb), Zval::Arr(input)]);
@@ -3461,7 +3460,7 @@ impl Vm<'_> {
             BuiltinDispatch::Callback(plan) => plan,
             BuiltinDispatch::Return(_) | BuiltinDispatch::Frame(_) => unreachable!(),
         };
-        let args = &mut self.frames[idx].args;
+        let args = &mut frame.args;
         match plan {
             CallbackPlan::Map => {
                 let values = args.deref_prefix();
@@ -7249,6 +7248,66 @@ mod adjacent_call_tests {
         assert_eq!(vm.frames.len(), 3);
         vm.frames.push(Frame::new(func, None));
         assert_eq!(vm.frame().ip, 0);
+    }
+
+    #[test]
+    fn retiring_promoted_builtin_arguments_keeps_reads_and_clears_the_tail() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let text = ZStr::from_slice(b"read");
+        let alias = ZRef::new(Zval::Long(5));
+        for promoted in 1..=3 {
+            let mut values = ArgumentValues::try_stack_capacity(3).unwrap();
+            values.push(Zval::Str(text.clone()));
+            values.push(Zval::Long(7));
+            values.push(Zval::Ref(alias.clone()));
+            let args = Arguments::from(values);
+            let read = args.at(0);
+            let handle = args.slot_handle(promoted - 1).unwrap();
+            args.retire_builtin(&mut vm.args_pool);
+            assert!(handle.replace(Zval::Null).is_err());
+            assert!(matches!(&*read, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+            assert_eq!(alias.refcount(), 1);
+            assert_eq!(alias.0.gc_idx.get(), 0);
+            assert!(vm.args_pool.last().unwrap().is_empty());
+            assert!(
+                crate::value_buffer::ValueBuffer::undef(3)
+                    .iter()
+                    .all(Zval::is_undef)
+            );
+            drop(read);
+            assert_eq!(text.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn constructors_preserve_references_and_evaluate_unused_arguments() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                "class Holder {
+                public $value;
+                function __construct($v) { $this->value = $v; }
+            }
+            class Linked {
+                function __construct(&$v) { ++$v; }
+            }
+            class EmptyObject {}
+            function exercise($n) {
+                $a = new Holder($n);
+                $alias =& $n;
+                $b = new Holder($alias);
+                new Linked($n);
+                new EmptyObject(++$n);
+                echo $a->value, $b->value, $n;
+            }
+            exercise(1); exercise(2);"
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"113224");
     }
 
     #[test]

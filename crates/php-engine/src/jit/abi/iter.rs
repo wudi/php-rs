@@ -327,6 +327,52 @@ fn fetch_list_columns(slots: &mut [Zval], plan: &FetchList) -> usize {
     3
 }
 
+#[inline(always)]
+fn fetch_destinations(
+    slots: &mut [Zval],
+    dst: u32,
+    key_slot: u32,
+    keyed: bool,
+) -> Option<(&mut Zval, Option<&mut Zval>)> {
+    let (value_dst, key_dst) = if keyed {
+        let Ok([value, key]) = slots.get_disjoint_mut([dst as usize, key_slot as usize]) else {
+            return None;
+        };
+        if !crate::vm::execute::slot_is_safe_overwrite(key) {
+            return None;
+        }
+        (value, Some(key))
+    } else {
+        (&mut slots[dst as usize], None)
+    };
+    if !crate::vm::execute::can_release_slot(value_dst) {
+        return None;
+    }
+    Some((value_dst, key_dst))
+}
+
+/// A CV strips a second reference layer on the initial fetch. The
+/// intermediate handle is only a read pin, never a new possible GC root.
+#[inline(always)]
+fn commit_array_fetch<const INITIAL: bool>(
+    value_dst: &mut Zval,
+    key_dst: Option<&mut Zval>,
+    key: Zval,
+    value: Zval,
+    dst_is_tmp: bool,
+) {
+    if INITIAL
+        && !dst_is_tmp
+        && let Zval::Ref(inner) = value
+    {
+        let value = inner.get();
+        inner.drop_borrow();
+        commit_fetch(value_dst, key_dst, key, value, true);
+    } else {
+        commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
+    }
+}
+
 /// A fused first step must not run PHP or commit an exhausted SPL cursor.
 /// The ordinary FETCH entry remains available on every miss.
 #[inline(always)]
@@ -342,23 +388,10 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     // Keep the validated destinations through a callback-free step. The
     // reentrant SPL path resolves them again after running user code.
     let keyed = BIND_KEY || key_slot != u32::MAX;
-    let (value_dst, key_dst) = if keyed {
-        let Ok([value, key]) = frame
-            .slots
-            .get_disjoint_mut([dst as usize, key_slot as usize])
-        else {
-            return 2;
-        };
-        if !crate::vm::execute::slot_is_safe_overwrite(key) {
-            return 2;
-        }
-        (value, Some(key))
-    } else {
-        (&mut frame.slots[dst as usize], None)
-    };
-    if !crate::vm::execute::can_release_slot(value_dst) {
+    let Some((value_dst, key_dst)) = fetch_destinations(&mut frame.slots, dst, key_slot, keyed)
+    else {
         return 2;
-    }
+    };
     let Some(cold) = frame.cold.as_deref_mut() else {
         return 2;
     };
@@ -370,24 +403,11 @@ fn fetch_framed<const INITIAL: bool, const BIND_KEY: bool>(
     }
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
-            // Use the same single borrow for the first and later steps.
-            // Skip holes in place and copy a key only for keyed loops.
             let Some((next, key, value)) = arr.next_valid_entry(*pos, keyed) else {
                 return 1;
             };
             *pos = next;
-            // A CV strips a second reference layer. The intermediate
-            // handle is only a read pin, never a new possible GC root.
-            if INITIAL
-                && !dst_is_tmp
-                && let Zval::Ref(inner) = value
-            {
-                let value = inner.get();
-                inner.drop_borrow();
-                commit_fetch(value_dst, key_dst, key, value, true);
-            } else {
-                commit_fetch(value_dst, key_dst, key, value, dst_is_tmp);
-            }
+            commit_array_fetch::<INITIAL>(value_dst, key_dst, key, value, dst_is_tmp);
         }
         crate::vm::iter::FeIter::SplArr {
             obj,
@@ -542,21 +562,36 @@ pub(in crate::jit) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FRE
         arr.clone()
     };
     let vm = unsafe { &mut *vm };
-    // Reuse the iterator capacity retained when the previous frame returned.
-    vm.frame_cold_mut(fi).iters.push_with(|| {
-        (
-            iter_tmp,
-            crate::vm::iter::FeIter::Arr { arr: owned, pos: 0 },
-        )
+    let first = first.filter(|_| can_fuse_opcodes(vm));
+    let state: &mut crate::vm::VmState = vm;
+    let frame = &mut state.frames[fi];
+    let cold = state.frame_pool.cold_mut(&mut frame.cold);
+    let mut status = 0;
+    // push_with reserves capacity before the initializer. Growth and the
+    // old iterator slot can request a safepoint, so poll again after both.
+    cold.iters.push_with(|| {
+        write_iterator_slot(&mut frame.slots[iter_tmp as usize], Zval::Long(0));
+        let mut pos = 0;
+        if let Some(first) = first
+            && state.safepoint.get() == 0
+        {
+            // The emitter pairs FETCH only with this RESET's result.
+            debug_assert_eq!(first.iter, iter_tmp);
+            let keyed = first.key != u32::MAX;
+            if let Some((dst, key_dst)) =
+                fetch_destinations(&mut frame.slots, first.dst, first.key, keyed)
+                && let Some((next, key, value)) = owned.next_valid_entry(0, keyed)
+            {
+                commit_array_fetch::<true>(dst, key_dst, key, value, first.temporary);
+                pos = next;
+                status = 3;
+                #[cfg(test)]
+                crate::jit::TEST_FIRST_FETCHES.set(crate::jit::TEST_FIRST_FETCHES.get() + 1);
+            }
+        }
+        (iter_tmp, crate::vm::iter::FeIter::Arr { arr: owned, pos })
     });
-    write_iterator_slot(&mut vm.frames[fi].slots[iter_tmp as usize], Zval::Long(0));
-    if let Some(first) = first
-        && can_fuse_opcodes(vm)
-        && first.fetch(vm, fi)
-    {
-        return 3;
-    }
-    0
+    status
 }
 
 // A nested empty loop may still have a live cursor at this temporary.
@@ -767,7 +802,7 @@ mod tests {
         .unwrap();
         let mut empty = Zval::new_arr();
         assert_eq!(
-            unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, None) },
+            unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, Some(&first)) },
             4
         );
         for temporary in [0, 1] {
@@ -785,12 +820,91 @@ mod tests {
                 [(0, FeIter::Arr { pos: 1, .. })]
             ));
             assert_eq!(
-                unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, None) },
+                unsafe {
+                    jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut empty, 0, 0, Some(&first))
+                },
                 1
             );
             assert_eq!(unsafe { jit_fe_free_framed(&mut vm, 0, 0) }, 1);
             assert!(vm.frames[0].slots[0].is_undef());
             assert!(vm.frames[0].iters().is_empty());
+        }
+    }
+
+    #[test]
+    fn reset_fetch_skips_holes_and_preserves_reference_depth() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.dummy_func(), None);
+        frame.slots.resize_undef(3);
+        vm.frames.push(frame);
+        let inner = ZRef::new(Zval::Long(9));
+        let outer = ZRef::new(Zval::Ref(inner.clone()));
+        let mut rows = ZArray::from_list(vec![Zval::Null, Zval::Ref(outer), Zval::Long(42)]);
+        rows.remove(&Key::Int(0));
+        let mut src = Zval::arr(rows);
+        for temporary in [false, true] {
+            let first = FirstFetch {
+                iter: 0,
+                dst: 1,
+                key: 2,
+                temporary,
+            };
+            // SAFETY: src stays live and the three frame slots are distinct.
+            let status =
+                unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut src, 0, 0, Some(&first)) };
+            assert_eq!(status, 3);
+            assert!(matches!(
+                vm.frames[0].iters(),
+                [(0, FeIter::Arr { pos: 2, .. })]
+            ));
+            assert!(matches!(vm.frames[0].slots[2], Zval::Long(1)));
+            if temporary {
+                assert!(matches!(&vm.frames[0].slots[1], Zval::Ref(r) if ZRef::ptr_eq(r, &inner)));
+                vm.frames[0].slots[1] = Zval::Undef;
+            } else {
+                assert!(matches!(vm.frames[0].slots[1], Zval::Long(9)));
+                assert_eq!(inner.0.gc_idx.get(), 0);
+            }
+            assert_eq!(jit_fe_fetch_r::<false>(&mut vm, 0, 0, 1, 2, 0), 0);
+            assert!(matches!(vm.frames[0].slots[1], Zval::Long(42)));
+            assert!(matches!(vm.frames[0].slots[2], Zval::Long(2)));
+            assert_eq!(jit_fe_fetch_r::<false>(&mut vm, 0, 0, 1, 2, 0), 1);
+            // SAFETY: the matching cursor and frame are still live.
+            assert_eq!(unsafe { jit_fe_free_framed(&mut vm, 0, 0) }, 1);
+        }
+    }
+
+    #[test]
+    fn reset_leaves_cursor_at_zero_when_key_or_value_cannot_be_replaced() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let mut frame = Frame::new(vm.dummy_func(), None);
+        frame.slots.resize_undef(3);
+        vm.frames.push(frame);
+        let first = FirstFetch {
+            iter: 0,
+            dst: 1,
+            key: 2,
+            temporary: false,
+        };
+        for blocked in [1, 2] {
+            let mut src = Zval::arr(ZArray::from_list(vec![Zval::Long(7)]));
+            vm.frames[0].slots[blocked] = Zval::Ref(ZRef::new(Zval::Null));
+            // SAFETY: the temporary and all frame slots are distinct and live.
+            let status =
+                unsafe { jit_fe_reset_r_framed::<true>(&mut vm, 0, &mut src, 1, 0, Some(&first)) };
+            assert_eq!(status, 0);
+            assert!(src.is_undef());
+            assert!(matches!(
+                vm.frames[0].iters(),
+                [(0, FeIter::Arr { pos: 0, .. })]
+            ));
+            assert!(matches!(vm.frames[0].slots[blocked], Zval::Ref(_)));
+            assert!(vm.frames[0].slots[3 - blocked].is_undef());
+            vm.frames[0].slots[blocked] = Zval::Undef;
+            // SAFETY: the matching cursor and frame are still live.
+            assert_eq!(unsafe { jit_fe_free_framed(&mut vm, 0, 0) }, 1);
         }
     }
 
