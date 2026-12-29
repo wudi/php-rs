@@ -3955,16 +3955,12 @@ impl Vm<'_> {
             return self.std_array_cast(&inst);
         }
         let ce = o.ce();
-        // Fast path: plain object with no dynamic properties and no custom
-        // property order. Declared property mangled names are guaranteed
-        // unique and non-numeric, so build the Hash table in one pass.
-        if o.dyn_props.borrow().is_none()
-            && o.cold
-                .borrow()
-                .as_ref()
-                .is_none_or(|c| c.prop_order.is_none())
-        {
+        // Only a custom order needs to stage and sort the property list.
+        if !o.props_materialized() {
             let props = o.props.borrow();
+            if let Some(dynamic) = o.dyn_props.borrow().as_deref() {
+                return DeclaredCastKeys::with_dynamic(ce, &props, dynamic);
+            }
             return declared_properties_array(ce, &props);
         }
         let ce = ce.clone();
@@ -4364,15 +4360,20 @@ pub(crate) enum MethodLookup {
     Abstract(FuncRef),
 }
 
-/// Both cast paths have ruled out a custom property order and dynamic
-/// properties. Preserve the declared capacity even for uninitialized slots.
+/// Both callers have ruled out a custom order and dynamic properties.
+/// Preserve the declared capacity even for uninitialized slots.
+#[inline]
 pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArray {
-    ce.declared_cast_keys
-        .get_or_init(|| DeclaredCastKeys::new(&ce.slots))
-        .to_array(props)
+    DeclaredCastKeys::for_class(ce).to_array::<true>(props, 0)
 }
 
 impl DeclaredCastKeys {
+    #[inline]
+    fn for_class(ce: &ClassEntry) -> &Self {
+        ce.declared_cast_keys.get_or_init(|| Self::new(&ce.slots))
+    }
+
+    #[cold]
     fn new(slots: &[PropInfoRef]) -> Self {
         let key = |info: &PropInfoRef| {
             let name = mangle_prop_name(info);
@@ -4391,37 +4392,66 @@ impl DeclaredCastKeys {
         }
     }
 
+    // Slot flags cannot prove initialization. The separated copier handles
+    // strings, scalars and arrays inline. Retain object handles directly too.
+    #[inline(always)]
+    fn entry<const SEPARATE: bool>(key: &ZStr, value: &Zval) -> Option<(ZStr, Zval)> {
+        let value = match value {
+            Zval::Undef => return None,
+            Zval::Obj(o) => Zval::Obj(o.clone()),
+            v if SEPARATE => Vm::separate_clone_prop(v),
+            v => v.clone(),
+        };
+        Some((key.clone(), value))
+    }
+
+    // A dynamic property builds the properties hash, which preserves even
+    // sole references. Reserve space for the appended keys in the same table.
+    #[inline(never)]
+    fn with_dynamic(ce: &ClassEntry, props: &[Zval], dynamic: &ZArray) -> ZArray {
+        let mut out = if ce.slots.iter().all(|p| props[p.slot as usize].is_undef()) {
+            // Numeric dynamic keys can still form a packed array.
+            ZArray::with_capacity(dynamic.len())
+        } else {
+            Self::for_class(ce).to_array::<false>(props, dynamic.len())
+        };
+        for (key, value) in dynamic.iter() {
+            let key = match &*key {
+                Key::Str(s) => Key::from_zstr(s),
+                key => key.clone(),
+            };
+            out.set(key, value.clone());
+        }
+        out
+    }
+
     #[inline]
-    fn to_array(&self, props: &[Zval]) -> ZArray {
+    fn to_array<const SEPARATE: bool>(&self, props: &[Zval], extra: usize) -> ZArray {
         match self {
             Self::Dense(keys) => {
                 let values = &props[..keys.len()];
-                let entries = keys.iter().zip(values).filter_map(|(key, value)| {
-                    // Only references need separation. Keep ordinary owners,
-                    // including object handles, on the inline slot-copy path.
-                    let copied = match value {
-                        Zval::Undef => return None,
-                        Zval::Ref(_) => Vm::separate_clone_prop(value),
-                        _ => value.clone(),
-                    };
-                    Some((key.clone(), copied))
-                });
-                ZArray::from_unique_str_keys(keys.len(), entries)
+                let entries = keys
+                    .iter()
+                    .zip(values)
+                    .filter_map(|(key, value)| Self::entry::<SEPARATE>(key, value));
+                ZArray::from_unique_str_keys(keys.len() + extra, entries)
             }
-            Self::Indexed(keys) => Self::indexed_array(keys, props),
+            Self::Indexed(keys) => Self::indexed_array::<SEPARATE>(keys, props, extra),
         }
     }
 
     // Keep the second table builder and its per-slot bounds checks out of
     // the contiguous copy loop.
     #[inline(never)]
-    fn indexed_array(keys: &[(u32, ZStr)], props: &[Zval]) -> ZArray {
+    fn indexed_array<const SEPARATE: bool>(
+        keys: &[(u32, ZStr)],
+        props: &[Zval],
+        extra: usize,
+    ) -> ZArray {
         ZArray::from_unique_str_keys(
-            keys.len(),
-            keys.iter().filter_map(|(slot, key)| {
-                let value = &props[*slot as usize];
-                (!value.is_undef()).then(|| (key.clone(), Vm::separate_clone_prop(value)))
-            }),
+            keys.len() + extra,
+            keys.iter()
+                .filter_map(|(slot, key)| Self::entry::<SEPARATE>(key, &props[*slot as usize])),
         )
     }
 }
@@ -4487,6 +4517,66 @@ fn allows_dynamic(ce: &ClassEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_cast_retains_sole_references_and_packs_numeric_only_keys() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            #[AllowDynamicProperties]
+            class Holder { public int $value; }
+            $o = new Holder;
+            $o->{'0'} = 'a';
+            $o->{'1'} = 'b';
+            $a = (array) $o;
+            echo (int) array_is_list($a), '/', implode('', $a), '/';
+            $o->value = 7;
+            $alias =& $o->value;
+            unset($alias);
+            $b = (array) $o;
+            $b['value']++;
+            $b[] = 'c';
+            echo $o->value, '/', implode(',', array_keys($b)), '/', $b[2];
+            "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(vm.take_output(), b"1/ab/8/value,0,1,2/c");
+    }
+
+    #[test]
+    fn declared_cast_tracks_initialization_and_dynamic_property_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            #[AllowDynamicProperties]
+            class Row {
+                protected string $name;
+                public $missing = null, $items = [], $enabled = false;
+                function init() { $this->name = 'live'; }
+            }
+            $row = new Row;
+            echo count((array) $row), '/';
+            $row->init();
+            $a = (array) $row;
+            $a['items'][] = 1;
+            echo $a["\0*\0name"], '/', count($row->items), '/';
+            unset($row->enabled);
+            $row->extra = 3;
+            $row->{'2'} = 4;
+            $b = (array) $row;
+            echo str_replace("\0", "-", implode(',', array_keys($b))), '/', $b[2];
+            "#,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(
+            vm.take_output(),
+            b"3/live/0/-*-name,missing,items,extra,2/4"
+        );
+    }
 
     #[test]
     fn declared_cast_reuses_shadowed_keys_but_reads_current_slots_and_aliases() {
@@ -4588,11 +4678,14 @@ mod tests {
             Zval::Undef,
             Zval::Ref(shared.clone()),
         ];
-        let result = keys.to_array(&props);
+        let result = keys.to_array::<true>(&props, 0);
         assert_eq!(result.len(), 2);
         assert!(matches!(&*result.get_str(b"a").unwrap(), Zval::Long(1)));
         assert!(matches!(&*result.get_str(b"d").unwrap(), Zval::Ref(_)));
         assert_eq!(shared.refcount(), 3);
         assert!(result.get_str(b"b").is_none() && result.get_str(b"c").is_none());
+        let retained = keys.to_array::<false>(&props, 2);
+        assert!(matches!(&*retained.get_str(b"a").unwrap(), Zval::Ref(_)));
+        assert_eq!(shared.refcount(), 4);
     }
 }

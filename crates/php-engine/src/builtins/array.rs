@@ -442,7 +442,7 @@ pub(crate) fn replace_pair(first: &ArrayHandle, second: &ZArray) -> Zval {
 }
 
 #[inline]
-fn replace_two(first: &ArrayHandle, second: &ZArray, private: bool) -> Zval {
+pub(crate) fn replace_two(first: &ArrayHandle, second: &ZArray, private: bool) -> Zval {
     let len = second.len();
     let reuse = private && !first.is_immutable();
     // Even with an empty overlay, array_dup separates lone references
@@ -1028,24 +1028,11 @@ fn map_bound(vm: &mut Vm, a: ArrayHandle, callback: &FixedCallback<'_, 1>, n: us
 #[inline]
 fn take_list_argument<'a>(vm: &Vm, index: usize, a: &'a mut ArrayHandle) -> Option<&'a mut ZArray> {
     let args = &vm.frame().args;
-    if a.is_immutable() || !a.has_only_scalars() || !matches_list_argument(args, index, a) {
+    if a.is_immutable() || !a.has_only_scalars() {
         return None;
     }
-    drop(args.take(index));
+    drop(args.take_matching_array(index, a)?);
     ArrayHandle::get_mut(a)
-}
-
-/// Check the frame slot without acquiring another array owner.
-#[inline]
-fn matches_list_argument(args: &CallArgs, index: usize, a: &ArrayHandle) -> bool {
-    let mut remaining = index;
-    args.matching_prefix(index + 1, |arg| {
-        if remaining != 0 {
-            remaining -= 1;
-            return true;
-        }
-        matches!(arg, Zval::Arr(input) if ArrayHandle::ptr_eq(input, a))
-    }) == index + 1
 }
 
 #[inline]
@@ -1372,10 +1359,9 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
             return Zval::new_arr();
         }
         let mut out = ZArray::new();
-        let pos = vm.filter_value_prefix(&callback, &a, &mut out);
-        if pos == a.used() {
+        let Some(pos) = vm.filter_value_prefix(&callback, &a, &mut out) else {
             return Zval::arr(out);
-        }
+        };
         let invoker = callback.invoker();
         if !a.is_packed() {
             return filter_keyed(vm, &a, pos, out, |vm, _, value| invoker.invoke(vm, [value]));
@@ -1387,7 +1373,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
             && a.used() == len
-            && matches_list_argument(&vm.frame().args, 0, &a)
+            && vm.frame().args.matches_array(0, &a)
         {
             if len <= 2 {
                 let Some(rejected) = filter_short_list(vm, &a, &invoker, len) else {
@@ -1688,30 +1674,30 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
             FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.callback().resolved_call(),
             FilterCallback::Both(cb) => cb.callback().resolved_call(),
         };
-        let pos = if let Some(call) = resolved {
+        let resume = if let Some(call) = resolved {
             if mode != 1
                 && a.len() == a.used()
                 && let Some(builtin) = vm.unary_callback_builtin(call)
             {
                 let evaluate = vm.unary_scalar_prefix(builtin);
-                let Some(processed) = a.filter_prefix(&mut out, |value| {
+                a.filter_prefix(&mut out, |value| {
                     let result = evaluate(value)?;
                     filter_truth(&result)
-                }) else {
-                    return Zval::arr(out);
-                };
-                processed
+                })
             } else {
                 vm.filter_row_prefix(call, a, mode, &mut out)
             }
         } else if let FilterCallback::Value(cb) = &callback {
+            if a.is_empty() {
+                return Zval::arr(out);
+            }
             vm.filter_value_prefix(cb.callback(), a, &mut out)
         } else {
-            0
+            Some(0)
         };
-        if pos == a.used() {
+        let Some(pos) = resume else {
             return Zval::arr(out);
-        }
+        };
         return match &callback {
             FilterCallback::Value(cb) if a.is_packed() => filter_packed(vm, a, cb, pos, out),
             FilterCallback::Value(cb) => {
@@ -5371,6 +5357,62 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
         php_param!(&array: (array|object))
     ) -> mixed),
 ];
+
+#[test]
+fn borrowed_replace_separates_the_source_even_with_one_owner() {
+    let _request = crate::RequestGuard::begin();
+    let first = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1)]));
+    for overlay in [
+        ZArray::new(),
+        ZArray::from_list(vec![Zval::Long(2)]),
+        ZArray::from_list(vec![Zval::Long(3), Zval::Long(4)]),
+    ] {
+        let Zval::Arr(result) = replace_two(&first, &overlay, false) else {
+            panic!("expected replacement array");
+        };
+        assert!(!ArrayHandle::ptr_eq(&result, &first));
+        assert_eq!(result.len(), overlay.len().max(1));
+        assert!(matches!(&*first.get_int(0).unwrap(), Zval::Long(1)));
+        assert!(
+            matches!(&*result.get_int(0).unwrap(), Zval::Long(n) if *n == overlay.len() as i64 + 1)
+        );
+    }
+    let Zval::Arr(result) = replace_pair(&first, &ZArray::new()) else {
+        panic!("expected temporary array");
+    };
+    assert!(ArrayHandle::ptr_eq(&result, &first));
+}
+
+#[test]
+fn temporary_callbacks_preserve_snapshots_keys_and_exceptions() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let status = vm.run_direct(
+        r#"
+        $map = static fn($v) => $v . '!';
+        echo array_map($map, explode(',', 'a'))[0], '/';
+        $keep = static function ($v) { return (bool) strlen($v); };
+        $out = array_filter(explode(',', ',b'), $keep);
+        $out[] = 'c';
+        echo implode('', array_keys($out)), '/', implode('', $out), '/';
+        $seen = [];
+        $out = array_map(static function ($v) use (&$seen) {
+            $seen = debug_backtrace()[1]['args'][1];
+            return $v . '!';
+        }, explode(',', 'before'));
+        echo $seen[0], '/', $out[0], '/';
+        try {
+            array_filter(explode(',', 'a,b'), static function ($v) {
+                if ($v === 'b') throw new Exception($v);
+                return true;
+            });
+        } catch (Exception $e) { echo $e->getMessage(); }
+        "#,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(vm.take_output(), b"a!/12/bc/before/before!/b");
+}
 
 #[test]
 fn filter_fallback_releases_borrows_and_preserves_original_buckets() {

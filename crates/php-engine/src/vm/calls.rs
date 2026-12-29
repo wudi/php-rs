@@ -3242,9 +3242,9 @@ impl Vm<'_> {
             && std::ptr::fn_addr_eq(handler, crate::builtins::array::array_replace as BuiltinFn)
             && let (Zval::Arr(first), Zval::Arr(second)) = (read(first), read(second))
         {
-            // A local or literal still owns the first array. Mirror its SEND
-            // owner so replace_pair cannot reuse it as a unique temporary.
-            let result = crate::builtins::array::replace_pair(&first.clone(), second);
+            // A local or literal still owns the first array. No SEND owner
+            // is needed when the replacement always separates it.
+            let result = crate::builtins::array::replace_two(first, second, false);
             self.frames[fi].ip = end as u32 + 1;
             self.finish_prepared_builtin(fi, op, result);
             return true;
@@ -3732,7 +3732,11 @@ impl Vm<'_> {
             input.query_int(i, |value| {
                 let Zval::Str(text) = value else { return None };
                 let bound = super::calls_fast::unary_scalar_bound(builtin, text.len())?;
-                if !self.can_enter_direct_call() || !crate::mem::has_string_result_headroom(bound) {
+                // checked_string_transform validated the frame context.
+                // Only events and available memory can change between rows.
+                if !self.direct_call_events_clear()
+                    || !crate::mem::has_string_result_headroom(bound)
+                {
                     return None;
                 }
                 Some(Zval::Str(transform(text)))
@@ -5919,7 +5923,17 @@ impl Vm<'_> {
             return None;
         }
         // Use the same string owner as the materialized capture bucket.
-        self.eval_unary_scalar(builtin, &Zval::Str(ZStr::from_slice_fast(bytes)))
+        let value = Zval::Str(ZStr::from_slice_fast(bytes));
+        // live_string_transform checked frame omission. Allocating the
+        // capture can still exhaust headroom or leave an event pending.
+        let bound = super::calls_fast::unary_scalar_bound(builtin, bytes.len())?;
+        if !self.direct_call_events_clear()
+            || crate::mem::overflow_pending()
+            || !crate::mem::has_string_result_headroom(bound)
+        {
+            return None;
+        }
+        self.eval_fast_fused_builtin(builtin, &[&value])
     }
 
     /// The caller has ruled out magic dispatch and unbuffered receivers.
@@ -7091,6 +7105,29 @@ pub fn callable_name(v: &Zval) -> ZStr {
 mod adjacent_call_tests {
     use super::*;
     use crate::vm::execute::DispatchCursor;
+
+    #[test]
+    fn repeated_string_callbacks_handle_binary_inputs_and_resume_at_coercions() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            $map = static fn($s) => strtoupper($s);
+            $change = static fn($match) => strtoupper($match[0]);
+            foreach ([['x', 'y'], ['a', "b\0c", 'd'], ['z', 12]] as $input) {
+                echo implode('-', array_map($map, $input)), '/';
+                echo preg_replace_callback('/[a-z]+/', $change, 'a1bc', -1, $n), $n, '/';
+            }
+            echo preg_replace_callback('/[a-z]+/', $change, str_repeat('a', 65), 1, $n), $n;
+            "#,
+        );
+        assert_eq!(status, 0);
+        let mut expected = b"X-Y/A1BC2/A-B\0C-D/A1BC2/Z-12/A1BC2/".to_vec();
+        expected.extend_from_slice(&[b'A'; 65]);
+        expected.push(b'1');
+        assert_eq!(vm.take_output(), expected);
+    }
 
     #[test]
     fn retirement_reuses_the_shell_and_releases_every_php_owner() {

@@ -315,6 +315,12 @@ impl ValueTest<'_> {
         match self {
             Self::Compare(cmp) => cmp.accepts(value),
             Self::Member(array, expected) => {
+                if let Zval::Str(s) = value {
+                    return self.bytes(s);
+                }
+                if !slot_is_safe_overwrite(value) {
+                    return None;
+                }
                 let Zval::Bool(found) = super::strict_search(FastBuiltin::InArray, value, array)?
                 else {
                     return None;
@@ -423,15 +429,11 @@ impl<'a> ValuePredicate<'a> {
         })
     }
 
-    fn run(&self, vm: &Vm<'_>, input: &ZArray, out: &mut ZArray, typed: bool) -> usize {
+    fn run(&self, vm: &Vm<'_>, input: &ZArray, out: &mut ZArray, typed: bool) -> Option<usize> {
         let test = &self.test;
         match self.expr {
             ValueExpr::Argument => vm.run_filter_prefix(input, out, |value| {
-                if let Zval::Str(s) = value {
-                    if matches!(test, ValueTest::Member(..)) {
-                        return test.bytes(s);
-                    }
-                } else if typed || !slot_is_safe_overwrite(value) {
+                if typed && !matches!(value, Zval::Str(_)) {
                     return None;
                 }
                 test.scalar(value)
@@ -477,6 +479,14 @@ thread_local! {
 }
 
 impl Vm<'_> {
+    // A borrowed traversal cannot install an exception or delayed OOM.
+    // Allocations still update the safepoint word and signals can arrive
+    // asynchronously, so poll both before each elided callback.
+    #[inline(always)]
+    fn prefix_events_clear(&self) -> bool {
+        self.safepoint.get() == 0 && !crate::builtins::pcntl::interrupt_requested()
+    }
+
     /// A resolved unary builtin cannot change frames, arm a timer or run
     /// PHP during the borrowed traversal. Check frame eligibility once, but
     /// poll for interrupts and recheck allocation headroom for every value.
@@ -487,7 +497,7 @@ impl Vm<'_> {
         let ready = self.can_omit_direct_call();
         move |value| {
             if !ready
-                || !self.direct_call_events_clear()
+                || !self.prefix_events_clear()
                 || value.is_undef()
                 || !slot_is_safe_overwrite(value)
             {
@@ -569,21 +579,25 @@ impl Vm<'_> {
         callback: &FixedCallback<'_, 1>,
         input: &ZArray,
         out: &mut ZArray,
-    ) -> usize {
+    ) -> Option<usize> {
         let FixedCallback::Closure { func, closure, .. } = callback else {
-            return 0;
+            return Some(0);
         };
-        if input.is_empty() {
-            return 0;
-        }
         let Some((oa, body, output)) = self.filter_body(func, mask::STRING, false) else {
-            return 0;
+            return Some(0);
         };
-        let extra = closure.extra.borrow();
-        let crate::object::Extra::Closure(data) = &*extra else {
-            return 0;
+        // Literal comparisons do not need the closure's capture storage.
+        let (extra, statics);
+        let captures = if oa.statics.is_empty() {
+            &[][..]
+        } else {
+            extra = closure.extra.borrow();
+            let crate::object::Extra::Closure(data) = &*extra else {
+                return Some(0);
+            };
+            statics = data.statics.borrow();
+            &statics[..]
         };
-        let captures = data.statics.borrow();
         // Resolve cold sites in INIT order, including namespace fallback.
         // Publish those resolutions only if a callback actually ran.
         let mut cold = smallvec::SmallVec::<[(usize, FuncRef); 3]>::new();
@@ -618,12 +632,12 @@ impl Vm<'_> {
             cold.push((ip, f));
             Some(kind)
         };
-        let Some(plan) = ValuePredicate::parse(oa, body, output, &captures, builtin) else {
-            return 0;
+        let Some(plan) = ValuePredicate::parse(oa, body, output, captures, builtin) else {
+            return Some(0);
         };
         let typed = func.params[0].ty.is_some();
         let pos = plan.run(self, input, out, typed);
-        if pos != 0 {
+        if pos != Some(0) {
             for (ip, f) in cold {
                 oa.set_cached_function(ip, f);
             }
@@ -639,18 +653,18 @@ impl Vm<'_> {
         input: &ZArray,
         mode: i64,
         out: &mut ZArray,
-    ) -> usize {
+    ) -> Option<usize> {
         if mode == 2 || call.magic_name.is_some() {
-            return 0;
+            return Some(0);
         }
         let Some((oa, body, output)) = self.filter_body(&call.func, mask::ARRAY, mode == 1) else {
-            return 0;
+            return Some(0);
         };
         if !oa.statics.is_empty() {
-            return 0;
+            return Some(0);
         }
         let Some(plan) = RowPredicate::parse(oa, body, output, call.func.ret_type.is_some()) else {
-            return 0;
+            return Some(0);
         };
         // Each row probes its own table, but all probes share the literal hashes.
         plan.first.key.prepare();
@@ -739,48 +753,45 @@ impl Vm<'_> {
         out: &mut ZArray,
         name: &ZStr,
         test: impl Fn(&Zval) -> Option<bool>,
-    ) -> usize {
+    ) -> Option<usize> {
         self.run_filter_prefix(input, out, |value| {
             let Zval::Arr(row) = value else { return None };
             row.query_zstr(name, &test)?
         })
     }
 
-    /// Return the first unprocessed physical bucket, including holes.
+    /// Return the first unprocessed physical bucket, or None on completion.
+    /// The full traversal needs no further borrow to recover its end offset.
     fn run_filter_prefix(
         &self,
         input: &ZArray,
         out: &mut ZArray,
         test: impl Fn(&Zval) -> Option<bool>,
-    ) -> usize {
+    ) -> Option<usize> {
         // The pure prefix cannot change frames or enter a handler. Interrupts
         // and allocation failures can still arrive between any two rows.
-        if !self.direct_call_context() {
-            return 0;
+        if !self.direct_call_context() || self.delayed_oom.is_some() || self.exception.is_some() {
+            return Some(0);
         }
-        let Some(processed) = input.filter_prefix(out, |value| {
-            // The VM's safepoint word mirrors heap overflow, including
-            // allocations made while copying the preceding bucket.
-            if !self.direct_call_events_clear() {
+        let processed = input.filter_prefix(out, |value| {
+            if !self.prefix_events_clear() {
                 return None;
             }
             let keep = test(value)?;
             #[cfg(test)]
             FAST_VALUES.set(FAST_VALUES.get() + 1);
             Some(keep)
-        }) else {
-            return input.used();
-        };
+        })?;
         // next_valid_entry uses physical positions. Only a partial miss
         // in a table with holes needs to translate the live count.
-        if input.len() == input.used() {
-            return processed;
+        if processed == 0 || input.len() == input.used() {
+            return Some(processed);
         }
         let mut pos = 0;
         for _ in 0..processed {
             pos = input.valid_pos(pos) + 1;
         }
-        pos
+        Some(pos)
     }
 }
 
@@ -802,6 +813,47 @@ mod tests {
     }
 
     #[test]
+    fn prefix_rejects_handler_context_and_pending_exceptions_before_testing() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let input = ZArray::from_list(vec![Zval::Long(1)]);
+        let mut out = ZArray::new();
+        vm.error_handler_call = true;
+        assert_eq!(
+            vm.run_filter_prefix(&input, &mut out, |_| panic!()),
+            Some(0)
+        );
+        vm.error_handler_call = false;
+        vm.plain_error("pending");
+        assert!(vm.exception.is_some());
+        assert_eq!(
+            vm.run_filter_prefix(&input, &mut out, |_| panic!()),
+            Some(0)
+        );
+        assert!(vm.unary_scalar_prefix(FastBuiltin::Strlen)(&Zval::str("x")).is_none());
+        vm.exception = None;
+        assert_eq!(vm.run_filter_prefix(&input, &mut out, |_| Some(true)), None);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn scalar_filters_resume_before_object_membership_and_typed_coercions() {
+        check_filter(
+            r#"<?php
+            $v = new stdClass;
+            $set = [null];
+            $input = [null, 'a', $v, 'b'];
+            $out = array_filter($input, static fn($x) => !in_array($x, $set, true));
+            echo implode('', array_keys($out)), '/', (int) ($out[2] === $v), '/';
+            $out = array_filter(['x', 1, ''], static fn(string $s) => $s !== '');
+            echo implode('', array_keys($out)), '/', gettype($out[1]);
+            "#,
+            "123/1/01/integer",
+            3,
+        );
+    }
+
+    #[test]
     fn prefix_stops_at_heap_overflow_and_resumes_after_consumption() {
         let _request = crate::RequestGuard::begin();
         let vm = Vm::new();
@@ -814,7 +866,7 @@ mod tests {
             assert!(crate::mem::demand_add(usize::MAX));
             Some(true)
         });
-        assert_eq!((pos, out.len()), (1, 1));
+        assert_eq!((pos, out.len()), (Some(1), 1));
         assert!(crate::mem::overflow_pending());
         assert_ne!(vm.safepoint.get() & crate::safepoint::OVERFLOW, 0);
         assert!(unary(&text).is_none());
@@ -823,7 +875,7 @@ mod tests {
         assert!(matches!(unary(&text), Some(Zval::Long(3))));
         assert!(unary(&Zval::Long(3)).is_none());
         let mut out = ZArray::new();
-        assert_eq!(vm.run_filter_prefix(&input, &mut out, |_| Some(true)), 2);
+        assert_eq!(vm.run_filter_prefix(&input, &mut out, |_| Some(true)), None);
         assert_eq!(out.len(), 2);
     }
 

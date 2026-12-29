@@ -8,6 +8,7 @@ use std::ops::{Bound, RangeBounds};
 #[cfg(test)]
 use std::rc::Rc;
 
+use crate::array::ArrayHandle;
 use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{Ty, ZRef, ZStr, Zval};
@@ -34,30 +35,30 @@ pub(crate) fn literal_default(param: &crate::func::ParamInfo) -> Zval {
 #[inline(always)]
 fn clear_builtin_prefix(values: &mut [Zval]) -> &mut [Zval] {
     for (i, slot) in values.iter_mut().enumerate() {
-        // Clear even inert slots: stack reservations are reused as Undef.
-        // Dispatch the moved payload once. A string handle knows whether
-        // its view is permanent or still needs a counted release.
-        match std::mem::take(slot) {
-            scalar @ (Zval::Undef
-            | Zval::Null
-            | Zval::Bool(_)
-            | Zval::Long(_)
-            | Zval::Double(_)) => {
-                std::mem::forget(scalar);
+        // Inspect before moving. A guarded owner can stay in its slot,
+        // and a slot already consumed by the handler needs no reset.
+        match slot {
+            Zval::Undef => continue,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                std::mem::forget(std::mem::take(slot));
             }
-            Zval::Str(s) => drop(s),
-            Zval::Arr(a)
-                if crate::array::ArrayHandle::strong_count(&a) > 1 || a.has_only_scalars() =>
-            {
-                drop(a)
+            Zval::Str(_) => drop(std::mem::take(slot)),
+            Zval::Arr(a) if ArrayHandle::strong_count(a) > 1 || a.has_only_scalars() => {
+                drop(std::mem::take(slot));
             }
-            Zval::Obj(o) if o.refcount() > 1 => o.drop_borrow(),
-            Zval::Ref(r) if r.refcount() > 1 => r.drop_borrow(),
-            owner => {
-                // Restore the first guarded owner before retiring the suffix.
-                std::mem::forget(std::mem::replace(slot, owner));
-                return &mut values[i..];
+            Zval::Obj(o) if o.refcount() > 1 => {
+                let Zval::Obj(o) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                o.drop_borrow();
             }
+            Zval::Ref(r) if r.refcount() > 1 => {
+                let Zval::Ref(r) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                r.drop_borrow();
+            }
+            _ => return &mut values[i..],
         }
     }
     &mut []
@@ -323,7 +324,7 @@ impl Arguments {
     /// A builtin handler may have replaced a value or exported a view.
     /// Check exclusivity once, then inspect the live backing without a
     /// RefCell borrow. Shared stores must keep their identity and contents.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn retire_builtin(mut self, pool: &mut Vec<Self>) {
         if self.storage.is_none() {
             return;
@@ -331,8 +332,13 @@ impl Arguments {
         if pool.len() < 16 && self.clear_for_pool() {
             pool.push(self);
         } else {
-            crate::vm::gc::suppress_roots(|| drop(self));
+            self.retire_unpooled();
         }
+    }
+
+    #[inline(never)]
+    fn retire_unpooled(self) {
+        crate::vm::gc::suppress_roots(|| drop(self));
     }
 
     #[inline]
@@ -388,6 +394,30 @@ impl Arguments {
 
     pub fn is_defined(&self, index: usize) -> bool {
         self.inspect(index, |v| !v.is_undef()).unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[inline]
+    pub(crate) fn matches_array(&self, index: usize, array: &ArrayHandle) -> bool {
+        self.inspect(
+            index,
+            |v| matches!(v, Zval::Arr(a) if ArrayHandle::ptr_eq(a, array)),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Detach only the original array argument after a callback. A retained
+    /// read can still own the array, so the caller must check exclusivity.
+    #[inline]
+    pub(crate) fn take_matching_array(&self, index: usize, array: &ArrayHandle) -> Option<Zval> {
+        let index = self.absolute_index(index)?;
+        let mut storage = self.storage.as_ref()?.borrow_mut();
+        let same = |v: &Zval| matches!(v, Zval::Arr(a) if ArrayHandle::ptr_eq(a, array));
+        if let Some(slot) = storage.slots.get_mut(index) {
+            return slot.inspect(same).then(|| slot.take());
+        }
+        let value = storage.backing.get_mut(index)?;
+        same(value).then(|| std::mem::take(value))
     }
 
     /// Inspect a contiguous prefix under one borrow. The predicate must
@@ -907,6 +937,49 @@ impl<'a> IntoIterator for &'a mut Arguments {
 mod tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn retiring_plain_and_shared_builtin_arguments_preserves_views() {
+        let _request = crate::RequestGuard::begin();
+        let mut pool = Vec::new();
+        Arguments::new().retire_builtin(&mut pool);
+        assert!(pool.is_empty());
+        let text = ZStr::from_slice(b"owned");
+        let mut args = Arguments::from([Zval::Long(1), Zval::Str(text.clone()), Zval::Undef]);
+        let shared = args.share();
+        args.retire_builtin(&mut pool);
+        assert!(pool.is_empty());
+        assert!(matches!(shared.copy_value(0), Some(Zval::Long(1))));
+        assert_eq!(text.rc_count(), 2);
+        shared.retire_builtin(&mut pool);
+        assert_eq!(text.rc_count(), 1);
+        let mut reused = pool.pop().unwrap();
+        assert_eq!(reused.capacity(), 0);
+        reused.push(Zval::Bool(true));
+        reused.push(Zval::Null);
+        reused.retire_builtin(&mut pool);
+        assert!(pool[0].is_empty());
+    }
+
+    #[test]
+    fn matching_array_take_respects_promoted_reads_and_view_bounds() {
+        let _request = crate::RequestGuard::begin();
+        let a = ArrayHandle::new(crate::array::ZArray::new());
+        let b = ArrayHandle::new(crate::array::ZArray::new());
+        let args = Arguments::from([Zval::Null, Zval::Arr(a.clone()), Zval::Arr(b.clone())]);
+        let view = args.slice(1..2);
+        assert!(view.take_matching_array(1, &b).is_none());
+        assert!(view.take_matching_array(0, &b).is_none());
+        let read = args.at(1);
+        drop(view.take_matching_array(0, &a).unwrap());
+        assert!(!args.is_defined(1));
+        assert!(matches!(&*read, Zval::Arr(v) if ArrayHandle::ptr_eq(v, &a)));
+        assert_eq!(ArrayHandle::strong_count(&a), 2);
+        drop(read);
+        assert_eq!(ArrayHandle::strong_count(&a), 1);
+        drop(args.take_matching_array(2, &b).unwrap());
+        assert_eq!(ArrayHandle::strong_count(&b), 1);
+    }
 
     #[test]
     fn identity_tracks_execution_without_retaining_payloads() {

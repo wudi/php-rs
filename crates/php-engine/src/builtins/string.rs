@@ -736,7 +736,8 @@ fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// Shared by the ordinary handler and the positional call fast path.
 #[inline]
 pub(crate) fn substr_value(st: &ZStr, start: i64, length: Option<i64>) -> Zval {
-    let len = st.len() as i64;
+    let bytes = st.as_bytes();
+    let len = bytes.len() as i64;
     if start > len {
         return Zval::Str(ZStr::interned_empty());
     }
@@ -745,19 +746,18 @@ pub(crate) fn substr_value(st: &ZStr, start: i64, length: Option<i64>) -> Zval {
     } else {
         start
     };
-    // Clamp against the remaining bytes before converting to usize. Even
-    // the largest positive length needs no saturating end calculation.
-    let available = len - start;
-    let take = match length {
-        Some(n) if n >= 0 => n.min(available),
-        Some(n) => (available + n).max(0),
-        None => available,
+    let tail = &bytes[start as usize..];
+    // An omitted length already has the exact suffix. Clamp explicit
+    // lengths before narrowing to usize, including on 32-bit targets.
+    let part = match length {
+        Some(n) if n < 0 => &tail[..(tail.len() as i64 + n).max(0) as usize],
+        Some(n) if n < tail.len() as i64 => &tail[..n as usize],
+        _ => tail,
     };
-    if take == len {
+    if part.len() == bytes.len() {
         Zval::Str(st.clone())
     } else {
-        let tail = &st.as_bytes()[start as usize..];
-        Zval::Str(ZStr::from_slice_fast(&tail[..take as usize]))
+        Zval::Str(ZStr::from_slice_fast(part))
     }
 }
 
@@ -1148,33 +1148,46 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     let Some(candidate) = replacement_candidate(subject, search) else {
         return Some(Zval::Str(subject.clone()));
     };
-    let mut capacity = subject.len();
     let growth = replace.len().saturating_sub(search.len());
     let remaining = subject.len() - candidate;
-    // Both factors are bounded by LIMIT. Most short replacements need no division.
-    if growth != 0
-        && remaining as u64 * growth as u64 > (LIMIT - subject.len()) as u64
-        && remaining / search.len() > (LIMIT - subject.len()) / growth
+    // Both factors fit in 17 bits. Only divide when even the byte-wise
+    // upper bound could exceed the short-result limit.
+    let room = (LIMIT - subject.len()) as u64;
+    if remaining as u64 * growth as u64 > room
+        && (remaining / search.len()) as u64 * growth as u64 > room
     {
-        let hits = match search.as_bytes() {
-            [byte] => 1 + memchr::memchr_iter(*byte, &subject[candidate + 1..]).count(),
-            bytes => count_non_overlapping(&subject[candidate..], bytes),
-        };
-        if hits == 0 {
-            return Some(Zval::Str(subject.clone()));
-        }
-        let request = string_request(hits as u64, growth as u64, subject.len() as u64)?;
-        if crate::mem::demand_string(request) {
-            // guard_builtin_oom discards this result and reports the pending error.
-            return Some(Zval::Str(ZStr::interned_empty()));
-        }
-        capacity = subject.len().checked_add(hits.checked_mul(growth)?)?;
-        if capacity > isize::MAX as usize || capacity > u32::MAX as usize {
-            return None;
-        }
+        return replace_expanding(subject, search, replace, candidate, growth);
     }
-    let result = replace_bounded(subject, search, replace, candidate, capacity, &mut 0);
+    let result = replace_bounded(subject, search, replace, candidate, subject.len(), &mut 0);
     Some(Zval::Str(result.unwrap_or_else(|| subject.clone())))
+}
+
+// Keep the exact count and allocation diagnostics off the short path.
+#[inline(never)]
+fn replace_expanding(
+    subject: &ZStr,
+    search: &[u8],
+    replace: &[u8],
+    candidate: usize,
+    growth: usize,
+) -> Option<Zval> {
+    let hits = match search {
+        [byte] => 1 + memchr::memchr_iter(*byte, &subject[candidate + 1..]).count(),
+        bytes => count_non_overlapping(&subject[candidate..], bytes),
+    };
+    if hits == 0 {
+        return Some(Zval::Str(subject.clone()));
+    }
+    let request = string_request(hits as u64, growth as u64, subject.len() as u64)?;
+    if crate::mem::demand_string(request) {
+        // guard_builtin_oom discards this result and reports the pending error.
+        return Some(Zval::Str(ZStr::interned_empty()));
+    }
+    let capacity = subject.len().checked_add(hits.checked_mul(growth)?)?;
+    if capacity > isize::MAX as usize || capacity > u32::MAX as usize {
+        return None;
+    }
+    replace_bounded(subject, search, replace, candidate, capacity, &mut 0).map(Zval::Str)
 }
 
 #[inline]
@@ -2556,14 +2569,25 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// walked down, creating intermediate arrays. Returns false on a nesting
 /// overflow, which drops the whole variable.
 pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
+    register_input(root, name, Cow::Borrowed(val), depth)
+}
+
+/// Move a freshly decoded value straight into a flat bucket. Other input
+/// sources may still need the original value for a second registration.
+#[inline]
+fn register_input(root: &mut ZArray, name: &[u8], value: Cow<'_, Zval>, depth: usize) -> bool {
     // ignore leading spaces in the variable name
     let name = &name[name.iter().take_while(|&&c| c == b' ').count()..];
     if memchr::memchr3(b' ', b'.', b'[', name).is_none() {
         if !name.is_empty() {
-            root.set(Key::from_bytes(name), val.clone());
+            root.set(Key::from_bytes(name), value.into_owned());
         }
         return true;
     }
+    register_complex_input(root, name, &value, depth)
+}
+
+fn register_complex_input(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
     // spaces and dots in the base name become underscores
     let mut base = name.to_vec();
     for c in base.iter_mut() {
@@ -3067,23 +3091,29 @@ fn write_upload(_filename: &[u8], data: &[u8]) -> Option<Vec<u8>> {
 /// default filtering and separators no PHP diagnostic or callback is needed.
 /// Keep decoding and name normalization identical to treat_data.
 pub(crate) fn short_query(vm: &Vm, input: &[u8]) -> Option<ZArray> {
-    if input.len() > 256
-        || vm.ini.contains_key(b"arg_separator.input".as_slice())
-        || vm.ini.contains_key(b"max_input_vars".as_slice())
-        || vm.ini.contains_key(b"filter.default".as_slice())
-        || !crate::mem::has_reference_headroom()
-    {
+    if input.len() > 256 || !crate::mem::has_reference_headroom() {
         return None;
+    }
+    // Revisions are unique across VMs and change on every INI write.
+    // Cache only eligibility, never request-owned strings or arrays.
+    thread_local! {
+        static DEFAULT_QUERY_INI: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let revision = vm.ini.revision();
+    if DEFAULT_QUERY_INI.get() != revision {
+        if vm.ini.contains_key(b"arg_separator.input".as_slice())
+            || vm.ini.contains_key(b"max_input_vars".as_slice())
+            || vm.ini.contains_key(b"filter.default".as_slice())
+        {
+            return None;
+        }
+        DEFAULT_QUERY_INI.set(revision);
     }
     let mut result = ZArray::new();
     for pair in input.split(|&c| c == b'&').filter(|p| !p.is_empty()) {
         let (name, value) = input_pair(pair, false)?;
-        register_variable(
-            &mut result,
-            &name,
-            &Zval::Str(url_decode_string(value, true)),
-            0,
-        );
+        let decoded = Zval::Str(url_decode_string(value, true));
+        register_input(&mut result, &name, Cow::Owned(decoded), 0);
     }
     Some(result)
 }
@@ -6000,6 +6030,55 @@ mod hot_string_tests {
     use super::*;
 
     #[test]
+    fn short_query_rechecks_ini_and_preserves_decoding_and_overwrites() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let query = b"flat=first&&flat=a%00b&+a.b=x+y&7=n&list[]=left&list[]=right&odd[key=z";
+        for name in ["arg_separator.input", "max_input_vars", "filter.default"] {
+            let result = short_query(&vm, query).unwrap();
+            assert_eq!(result.len(), 5);
+            let check = |key, expected: &[u8]| {
+                assert_eq!(
+                    result.get_str(key).unwrap().as_zstr().unwrap().as_bytes(),
+                    expected
+                );
+            };
+            check(b"flat", b"a\0b");
+            check(b"a_b", b"x y");
+            check(b"odd_key", b"z");
+            assert_eq!(
+                result.get_int(7).unwrap().as_zstr().unwrap().as_bytes(),
+                b"n"
+            );
+            let list = result.get_str(b"list").unwrap();
+            assert_eq!(list.as_arr().unwrap().len(), 2);
+            assert!(short_query(&vm, b"").unwrap().is_empty());
+            vm.ini.insert(ZStr::from(name), ZStr::from("1"));
+            assert!(short_query(&vm, query).is_none());
+            vm.ini.remove(name.as_bytes());
+        }
+        assert!(short_query(&vm, &[b'a'; 257]).is_none());
+        assert!(short_query(&vm, &[b'a'; 256]).is_some());
+    }
+
+    #[test]
+    fn expanding_replacement_counts_only_confirmed_multibyte_hits() {
+        let _request = crate::RequestGuard::begin();
+        let replacement = ZStr::from_slice(&[b'x'; 32768]);
+        let needle = ZStr::from("ab");
+        let miss = ZStr::from("aaaaaa");
+        let result = fast_str_replace(&needle, &replacement, &miss).unwrap();
+        assert!(ZStr::ptr_eq(result.as_zstr().unwrap(), &miss));
+        let result = fast_str_replace(&needle, &replacement, &ZStr::from("axabab")).unwrap();
+        let bytes = result.as_zstr().unwrap().as_bytes();
+        assert_eq!(&bytes[..2], b"ax");
+        assert_eq!(&bytes[2..], &[b'x'; 65536]);
+        let long = ZStr::from_slice(&[b'y'; 65537]);
+        assert!(fast_str_replace(&needle, &long, &miss).is_none());
+        assert!(fast_str_replace(&needle, &replacement, &long).is_none());
+    }
+
+    #[test]
     fn position_queries_share_offset_and_byte_rules() {
         let _request = crate::RequestGuard::begin();
         for (name, needle, off, expected) in [
@@ -6113,6 +6192,9 @@ mod hot_string_tests {
         for (start, length, expected) in [
             (0, Some(i64::MAX), &input[..]),
             (i64::MIN, None, &input[..]),
+            (1, None, &input[1..]),
+            (-1, None, &input[4..]),
+            (5, None, &[]),
             (1, Some(i64::MAX), &input[1..]),
             (2, Some(1), &input[2..3]),
             (1, Some(-2), &input[1..3]),
