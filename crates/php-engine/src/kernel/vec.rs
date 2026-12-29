@@ -1066,6 +1066,59 @@ pub(crate) fn mask_low(len: usize) -> u128 {
     }
 }
 
+/// Retire a single slot that may own an allocation, using the fast inline
+/// release paths for strings, shared/scalar arrays, and buffered shared
+/// objects before falling back to general destruction.
+#[inline(always)]
+fn release_owner_slot<const STACK: bool>(slot: &mut Zval) {
+    if inert_slot(slot) {
+        if STACK {
+            // SAFETY: scalars and permanent strings have no destructor.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        }
+        return;
+    }
+    match slot {
+        Zval::Str(text) => {
+            let owner = std::mem::ManuallyDrop::new(take_slot_owner!(slot, text));
+            let counted = owner.counted().expect("permanent strings are inert");
+            // SAFETY: owner holds the slot's one count and skips Drop.
+            unsafe { counted.release_key() };
+        }
+        Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+            // SAFETY: another owner keeps the array alive.
+            unsafe { ptr::drop_in_place(array) };
+            // SAFETY: payload has been released; restore Undef without re-dropping.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        }
+        Zval::Arr(array) if array.has_only_scalars() => {
+            drop_scalar_array(take_slot_owner!(slot, array));
+        }
+        Zval::Obj(object) if object.is_buffered_and_shared() => {
+            // SAFETY: consumes only the slot's count; cannot run a destructor.
+            unsafe { ptr::read(object) }.drop_borrow();
+            // SAFETY: payload has been released; restore Undef without re-dropping.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        }
+        Zval::Obj(object) if object.refcount() > 1 => {
+            drop_shared_unbuffered_obj(take_slot_owner!(slot, object));
+        }
+        Zval::Ref(reference) if reference.0.gc_idx.get() != 0 && reference.refcount() > 1 => {
+            // SAFETY: the reference is already rooted and remains live.
+            unsafe { ptr::drop_in_place(reference) };
+            // SAFETY: payload has been released; restore Undef without re-dropping.
+            unsafe { ptr::write(slot, Zval::Undef) };
+        }
+        Zval::Ref(reference) if reference.refcount() > 1 => {
+            drop_shared_ref(take_slot_owner!(slot, reference));
+        }
+        Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
+        Zval::Obj(object) => drop(take_slot_owner!(slot, object)),
+        Zval::Ref(reference) => drop(take_slot_owner!(slot, reference)),
+        _ => drop_rare_slot(std::mem::take(slot)),
+    }
+}
+
 /// Retire only possible owners, in slot order. Stack reservations are handed
 /// out already initialized, so even a proven scalar needs an Undef store.
 /// Heap growth initializes each slot and can skip scalar runs entirely.
@@ -1083,21 +1136,23 @@ fn reset_masked<const STACK: bool>(slots: &mut [Zval], rc_mask: u128) {
         let slot = if STACK {
             for scalar in remaining.0.by_ref().take(gap) {
                 debug_assert!(scalar_slot(scalar));
-                std::mem::forget(std::mem::take(scalar));
+                // SAFETY: slot is proven scalar and holds no allocation.
+                unsafe { ptr::write(scalar, Zval::Undef) };
             }
             remaining.0.next()
         } else {
             debug_assert!(remaining.0.as_slice()[..gap].iter().all(scalar_slot));
             remaining.0.nth(gap)
         };
-        drop(std::mem::take(slot.unwrap()));
+        release_owner_slot::<STACK>(slot.unwrap());
         owners &= owners - 1;
         start = index + 1;
     }
     debug_assert!(remaining.0.as_slice().iter().all(scalar_slot));
     if STACK {
         for scalar in remaining.0.by_ref() {
-            std::mem::forget(std::mem::take(scalar));
+            // SAFETY: remaining suffix is proven scalar and holds no allocation.
+            unsafe { ptr::write(scalar, Zval::Undef) };
         }
     }
     std::mem::forget(remaining);
@@ -1114,7 +1169,7 @@ pub(crate) fn reset_stack_values_masked(slots: &mut [Zval], rc_mask: u128) {
 
 /// Consume the reservation, leaving the caller an empty buffer. As for
 /// clamp_frame_len, the suffix beyond used must already be retired.
-#[allow(dead_code, reason = "entry point for VM frame retirement")]
+#[inline(never)]
 pub(crate) fn release_stack_frame_masked(slots: &mut ValueBuffer, used: usize, rc_mask: u128) {
     slots.clamp_frame_len(used);
     let mut frame = std::mem::take(slots);

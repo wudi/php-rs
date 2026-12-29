@@ -219,14 +219,14 @@ impl MethodStubs {
         if slots == 0 {
             // Entry zero is the score label. It has no cleanup body.
             a.tail_call_abs(returns.short[0]);
-        } else if owners != mask_low(slots as usize) {
-            a.mov_imm64(ARG2, owners as u64);
-            a.mov_imm64(ARG3, (owners >> 64) as u64);
-            a.tail_call_abs(returns.masked);
         } else if let Some(&entry) = returns.short.get(slots as usize) {
             // Bias the base so the last N steps address slots 0 through N-1.
             a.sub_imm(MJ_THIS, MJ_SLOTS, (SHORT_SLOTS - slots as u16) * 16);
             a.tail_call_abs(entry);
+        } else if owners != mask_low(slots as usize) {
+            a.mov_imm64(ARG2, owners as u64);
+            a.mov_imm64(ARG3, (owners >> 64) as u64);
+            a.tail_call_abs(returns.masked);
         } else {
             a.mov_imm64(MJ_THIS_PROPS, slots as u64);
             a.tail_call_abs(returns.long);

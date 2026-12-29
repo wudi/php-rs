@@ -413,7 +413,7 @@ impl Frame {
         debug_assert!(self.cold.is_none() && self.closure.is_none());
         debug_assert!(!self.args.has_storage() && self.calls.capacity() == 0);
         debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
-        self.slots.clamp_frame_len(used);
+        let rc_mask = self.oa().map_or(u128::MAX, |oa| oa.rc_slot_mask);
         // These fields own nothing. Remove their normal and unwind cleanup
         // before dropping the leading owners. Rust still drops the receiver
         // after the slots, even on unwind.
@@ -422,6 +422,17 @@ impl Frame {
         std::mem::forget(self.closure);
         std::mem::forget(self.cold);
         drop(self.func);
+        let live = used.min(self.slots.len());
+        if live != 0 && live <= u128::BITS as usize {
+            let full = crate::kernel::vec::mask_low(live);
+            let owners = rc_mask & full;
+            if owners != full {
+                crate::kernel::vec::release_stack_frame_masked(&mut self.slots, live, owners);
+                std::mem::forget(self.slots);
+                return;
+            }
+        }
+        self.slots.clamp_frame_len(used);
         drop(self.slots);
     }
 
