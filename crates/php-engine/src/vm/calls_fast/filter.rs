@@ -1,10 +1,11 @@
-//! Borrow the fields of a row while evaluating a side-effect-free filter.
+//! Borrow scalar values and row fields while evaluating a side-effect-free filter.
 //! A miss releases all borrows before invoking the original callback.
 
 use super::{Call, Op, OpArray, Opcode, Operand, Vm, ZArray, ZStr, Zval, acc};
+use super::{FastBuiltin, FuncRef, split};
 use crate::types::mask;
-use crate::vm::execute::{scalar_case_matches, slot_is_safe_overwrite};
-use crate::vm::ops::pure_truthy;
+use crate::vm::calls::FixedCallback;
+use crate::vm::execute::slot_is_safe_overwrite;
 
 // Normalize literal offsets once per invocation. Each row still resolves
 // its own live key, including mixed layouts and duplicate property names.
@@ -26,36 +27,100 @@ impl<'a> FieldKey<'a> {
 
 enum Comparison<'a> {
     Truthy,
-    Identical(&'a Zval, bool),
-    Ordered {
-        literal: &'a Zval,
+    IdenticalInt(i64, bool),
+    IdenticalStr(&'a ZStr, bool),
+    IdenticalBool(bool, bool),
+    IdenticalFloat(f64, bool),
+    IdenticalNull(bool),
+    OrderedInt {
+        bound: i64,
+        reversed: bool,
+        inclusive: bool,
+    },
+    OrderedFloat {
+        bound: f64,
         reversed: bool,
         inclusive: bool,
     },
 }
 
-impl Comparison<'_> {
+impl<'a> Comparison<'a> {
+    fn parse(oa: &'a OpArray, cmp: &Op, value: Operand) -> Option<Self> {
+        if !matches!(cmp.result, Operand::Tmp(_)) {
+            return None;
+        }
+        let (literal, reversed) = match (cmp.op1, cmp.op2) {
+            (v, Operand::Const(i)) if v == value => (i, false),
+            (Operand::Const(i), v) if v == value => (i, true),
+            _ => return None,
+        };
+        let literal = &oa.literals[literal as usize];
+        let expected = cmp.code == Opcode::IsIdentical;
+        let inclusive = cmp.code == Opcode::IsSmallerOrEqual;
+        Some(match cmp.code {
+            Opcode::IsIdentical | Opcode::IsNotIdentical => match literal {
+                Zval::Str(s) => Self::IdenticalStr(s, expected),
+                Zval::Long(n) => Self::IdenticalInt(*n, expected),
+                Zval::Bool(b) => Self::IdenticalBool(*b, expected),
+                Zval::Double(d) => Self::IdenticalFloat(*d, expected),
+                Zval::Null => Self::IdenticalNull(expected),
+                _ => return None,
+            },
+            Opcode::IsSmaller | Opcode::IsSmallerOrEqual => match literal {
+                Zval::Long(n) => Self::OrderedInt {
+                    bound: *n,
+                    reversed,
+                    inclusive,
+                },
+                Zval::Double(d) => Self::OrderedFloat {
+                    bound: *d,
+                    reversed,
+                    inclusive,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
     #[inline]
     fn accepts(&self, v: &Zval) -> Option<bool> {
-        match *self {
-            Self::Truthy if slot_is_safe_overwrite(v) && !v.is_undef() => pure_truthy(v),
-            Self::Truthy => None,
-            Self::Identical(literal, expected) => {
-                scalar_case_matches(v, literal, true).map(|eq| eq == expected)
+        if !slot_is_safe_overwrite(v) || v.is_undef() {
+            return None;
+        }
+        Some(match *self {
+            Self::Truthy => match v {
+                Zval::Null => false,
+                Zval::Bool(b) => *b,
+                Zval::Long(n) => *n != 0,
+                Zval::Double(d) if !d.is_nan() => *d != 0.0,
+                Zval::Str(s) => !s.is_empty() && s.as_bytes() != b"0",
+                _ => return None,
+            },
+            Self::IdenticalStr(s, expected) => matches!(v, Zval::Str(x) if x == s) == expected,
+            Self::IdenticalInt(n, expected) => matches!(v, Zval::Long(x) if *x == n) == expected,
+            Self::IdenticalBool(b, expected) => matches!(v, Zval::Bool(x) if *x == b) == expected,
+            Self::IdenticalFloat(d, expected) => {
+                matches!(v, Zval::Double(x) if *x == d) == expected
             }
-            Self::Ordered {
-                literal,
+            Self::IdenticalNull(expected) => matches!(v, Zval::Null) == expected,
+            Self::OrderedInt {
+                bound,
                 reversed,
                 inclusive,
             } => {
-                let (a, b) = if reversed { (literal, v) } else { (v, literal) };
-                match (a, b) {
-                    (Zval::Long(x), Zval::Long(y)) => Some(x < y || (inclusive && x == y)),
-                    (Zval::Double(x), Zval::Double(y)) => Some(x < y || (inclusive && x == y)),
-                    _ => None,
-                }
+                let Zval::Long(x) = v else { return None };
+                (if reversed { bound < *x } else { *x < bound }) || (inclusive && *x == bound)
             }
-        }
+            Self::OrderedFloat {
+                bound,
+                reversed,
+                inclusive,
+            } => {
+                let Zval::Double(x) = v else { return None };
+                (if reversed { bound < *x } else { *x < bound }) || (inclusive && *x == bound)
+            }
+        })
     }
 }
 
@@ -88,32 +153,7 @@ impl<'a> FieldTest<'a> {
                 read.result,
             ));
         };
-        if !matches!(
-            cmp.code,
-            Opcode::IsSmaller
-                | Opcode::IsSmallerOrEqual
-                | Opcode::IsIdentical
-                | Opcode::IsNotIdentical
-        ) || !matches!(cmp.result, Operand::Tmp(_))
-        {
-            return None;
-        }
-        let (literal, reversed) = match (cmp.op1, cmp.op2) {
-            (v, Operand::Const(i)) if v == read.result => (i, false),
-            (Operand::Const(i), v) if v == read.result => (i, true),
-            _ => return None,
-        };
-        let literal = &oa.literals[literal as usize];
-        let comparison = match cmp.code {
-            Opcode::IsIdentical | Opcode::IsNotIdentical => {
-                Comparison::Identical(literal, cmp.code == Opcode::IsIdentical)
-            }
-            _ => Comparison::Ordered {
-                literal,
-                reversed,
-                inclusive: cmp.code == Opcode::IsSmallerOrEqual,
-            },
-        };
+        let comparison = Comparison::parse(oa, cmp, read.result)?;
         Some((Self { key, comparison }, cmp.result))
     }
 
@@ -141,27 +181,7 @@ struct RowPredicate<'a> {
 }
 
 impl<'a> RowPredicate<'a> {
-    fn parse(oa: &'a OpArray, returns_bool: bool) -> Option<Self> {
-        let [recv, body @ .., ret] = &oa.ops[..] else {
-            return None;
-        };
-        if recv.code != Opcode::Recv || recv.result != Operand::Cv(0) || ret.code != Opcode::Return
-        {
-            return None;
-        }
-        // A comparison or a short-circuit expression always produces bool.
-        // A bare field could require coercion, so keep its verifier in the VM.
-        let (body, output) = if returns_bool {
-            let [expr @ .., verify] = body else {
-                return None;
-            };
-            if verify.code != Opcode::VerifyReturnType || verify.result != ret.op1 {
-                return None;
-            }
-            (expr, verify.op1)
-        } else {
-            (body, ret.op1)
-        };
+    fn parse(oa: &'a OpArray, body: &[Op], output: Operand, returns_bool: bool) -> Option<Self> {
         if body.len() <= 2 {
             let (first, result) = FieldTest::parse(oa, body)?;
             return (output == result
@@ -215,26 +235,245 @@ impl<'a> RowPredicate<'a> {
     }
 }
 
+enum ValueExpr {
+    Argument,
+    Length,
+    Split(u8, FastBuiltin),
+}
+
+impl ValueExpr {
+    // The caller checks the final SEND or comparison against this operand.
+    fn parse(
+        oa: &OpArray,
+        ip: usize,
+        expr: &[Op],
+        mut builtin: impl FnMut(usize, usize) -> Option<FastBuiltin>,
+    ) -> Option<(Self, Operand)> {
+        match expr {
+            [] => return Some((Self::Argument, Operand::Cv(0))),
+            [op] if op.code == Opcode::Strlen && op.op1 == Operand::Cv(0) => {
+                return Some((Self::Length, op.result));
+            }
+            [init, sep, arg, call, begin, dim] if begin.code == Opcode::PathBegin => {
+                // A dimension passed directly to a call is a path, not FETCH_DIM_R.
+                let (Operand::Const(key), Operand::Const(index)) = (sep.op1, dim.op2) else {
+                    return None;
+                };
+                if init.jmp != 3
+                    || arg.op1 != Operand::Cv(0)
+                    || begin.ext != crate::opcode::path_base::VAR
+                    || begin.op1 != call.result
+                    || dim.code != Opcode::PathDim
+                    || dim.op1 != Operand::Path
+                    || !matches!(oa.literals[index as usize], Zval::Long(0))
+                    || builtin(ip, 2)? != FastBuiltin::Explode
+                {
+                    return None;
+                }
+                let Zval::Str(s) = &oa.literals[key as usize] else {
+                    return None;
+                };
+                let [delimiter] = s.as_bytes() else {
+                    return None;
+                };
+                return Some((Self::Split(*delimiter, FastBuiltin::Explode), Operand::Path));
+            }
+            _ => {}
+        }
+        let split = split::SplitFirst::resolve_with(oa, ip, &mut builtin)?;
+        if split.input != 0 {
+            return None;
+        }
+        let result = Operand::Tmp(split.result);
+        let (consumer, value) = match expr.get(split.next - ip..)? {
+            [] => (split.consumer, result),
+            [op] if op.code == Opcode::Strlen
+                && op.op1 == result
+                && split.consumer == FastBuiltin::Explode =>
+            {
+                (FastBuiltin::Strlen, op.result)
+            }
+            _ => return None,
+        };
+        Some((Self::Split(split.delimiter, consumer), value))
+    }
+}
+
+enum ValueTest<'a> {
+    Compare(Comparison<'a>),
+    Member(&'a ZArray, bool),
+}
+
+impl ValueTest<'_> {
+    fn scalar(&self, value: &Zval) -> Option<bool> {
+        match self {
+            Self::Compare(cmp) => cmp.accepts(value),
+            Self::Member(array, expected) => {
+                let Zval::Bool(found) = super::strict_search(FastBuiltin::InArray, value, array)?
+                else {
+                    return None;
+                };
+                Some(found == *expected)
+            }
+        }
+    }
+
+    #[inline]
+    fn bytes(&self, bytes: &[u8]) -> Option<bool> {
+        match self {
+            Self::Member(array, expected) => {
+                let found = array
+                    .try_for_each_entry(|_, candidate| {
+                        if matches!(candidate, Zval::Str(s) if s.as_bytes() == bytes) {
+                            Err(())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err();
+                Some(found == *expected)
+            }
+            Self::Compare(Comparison::IdenticalStr(s, expected)) => {
+                Some((s.as_bytes() == bytes) == *expected)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct ValuePredicate<'a> {
+    expr: ValueExpr,
+    test: ValueTest<'a>,
+}
+
+impl<'a> ValuePredicate<'a> {
+    fn parse(
+        oa: &'a OpArray,
+        body: &[Op],
+        output: Operand,
+        captures: &'a [Zval],
+        mut builtin: impl FnMut(usize, usize) -> Option<FastBuiltin>,
+    ) -> Option<Self> {
+        if oa.statics.is_empty() {
+            let [expr @ .., cmp] = body else { return None };
+            if cmp.result != output
+                || !matches!(
+                    cmp.code,
+                    Opcode::IsIdentical
+                        | Opcode::IsNotIdentical
+                        | Opcode::IsSmaller
+                        | Opcode::IsSmallerOrEqual
+                )
+            {
+                return None;
+            }
+            let (expr, value) = ValueExpr::parse(oa, 1, expr, builtin)?;
+            return Some(Self {
+                expr,
+                test: ValueTest::Compare(Comparison::parse(oa, cmp, value)?),
+            });
+        }
+        let (body, expected, result) = match body {
+            [rest @ .., op] if op.code == Opcode::BoolNot && op.result == output => {
+                (rest, false, op.op1)
+            }
+            _ => (body, true, output),
+        };
+        let [bind, _, expr @ .., needle, set, strict, call] = body else {
+            return None;
+        };
+        let [Zval::Arr(array)] = captures else {
+            return None;
+        };
+        let Operand::Const(i) = strict.op1 else {
+            return None;
+        };
+        let send = |op: &Op, n| {
+            matches!(op.code, Opcode::SendVarEx | Opcode::SendVal)
+                && op.op2.is_unused()
+                && op.ext & crate::compile::expr::SEND_ARGS == n
+        };
+        if oa.statics.len() != 1
+            || !oa.statics[0].bound
+            || bind.code != Opcode::BindStatic
+            || bind.ext & !crate::compile::stmt::STATIC_BIND_IMPLICIT != 0
+            || !matches!(bind.op1, Operand::Cv(n) if n != 0)
+            || !send(needle, 1)
+            || !send(set, 2)
+            || set.op1 != bind.op1
+            || !send(strict, 3)
+            || !matches!(oa.literals[i as usize], Zval::Bool(true))
+            || call.code != Opcode::DoFcall
+            || call.result != result
+            || !array.has_only_scalars()
+            || builtin(2, 3)? != FastBuiltin::InArray
+        {
+            return None;
+        }
+        let (expr, value) = ValueExpr::parse(oa, 3, expr, builtin)?;
+        (needle.op1 == value).then_some(Self {
+            expr,
+            test: ValueTest::Member(array, expected),
+        })
+    }
+
+    #[inline]
+    fn test(&self, value: &Zval, typed: bool) -> Option<bool> {
+        let Zval::Str(s) = value else {
+            if typed || !matches!(self.expr, ValueExpr::Argument) || !slot_is_safe_overwrite(value)
+            {
+                return None;
+            }
+            return self.test.scalar(value);
+        };
+        let (delimiter, consumer) = match self.expr {
+            ValueExpr::Argument => {
+                return match self.test {
+                    ValueTest::Compare(_) => self.test.scalar(value),
+                    ValueTest::Member(..) => self.test.bytes(s),
+                };
+            }
+            ValueExpr::Length => return self.test.scalar(&Zval::Long(s.len() as i64)),
+            ValueExpr::Split(d, consumer) => (d, consumer),
+        };
+        let part = split::bounded_prefix(s, delimiter)?;
+        if consumer == FastBuiltin::Strlen {
+            return self.test.scalar(&Zval::Long(part.len() as i64));
+        }
+        let plus = consumer == FastBuiltin::Urldecode;
+        if consumer != FastBuiltin::Explode
+            && let Some(start) = crate::builtins::string::decode_marker(part, plus)
+        {
+            // URL decoding can only shrink the bounded prefix.
+            let mut decoded = [0; split::MAX_INPUT];
+            decoded[..start].copy_from_slice(&part[..start]);
+            let len =
+                crate::builtins::string::decode_into(&part[start..], plus, &mut decoded[start..])
+                    .len();
+            return self.test.bytes(&decoded[..start + len]);
+        }
+        self.test.bytes(part)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAST_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Vm<'_> {
-    /// The caller has excluded fibers and reference elements. Only the value
-    /// parameter may be read. USE_BOTH's extra key is unobservable here.
-    /// Return the first unprocessed physical bucket, including holes.
-    pub(crate) fn filter_row_prefix(
+    fn filter_body<'a>(
         &self,
-        call: &Call,
-        input: &ZArray,
-        mode: i64,
-        out: &mut ZArray,
-    ) -> usize {
-        let func = &call.func;
-        let Some(oa) = func.op_array() else { return 0 };
+        func: &'a FuncRef,
+        param: u32,
+        extra_key: bool,
+    ) -> Option<(&'a OpArray, &'a [Op], Operand)> {
+        let oa = func.op_array()?;
         #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
         if !self.can_skip_dispatch_for_coverage() {
-            return 0;
+            return None;
         }
-        if mode == 2
-            || !(3..=9).contains(&oa.ops.len())
-            || call.magic_name.is_some()
+        if !(3..=21).contains(&oa.ops.len())
             || func.hook.is_some()
             || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::FAKE_CLOSURE)
                 != 0
@@ -248,30 +487,151 @@ impl Vm<'_> {
             || func.params[0]
                 .ty
                 .as_ref()
-                .is_some_and(|ty| ty.mask != mask::ARRAY || !ty.classes.is_empty())
+                .is_some_and(|ty| ty.mask != param || !ty.classes.is_empty())
             || func.params[0].by_ref
             || oa.is_generator
             || !oa.auto_globals.is_empty()
-            || !oa.statics.is_empty()
             || self.exiting
             || self.bailout
             || self.abandoning
             || !self.can_omit_prefix_frame()
             || self.frames.len() == self.frames.capacity()
             || !crate::kernel::stack::frame_slots_available(
-                oa.num_slots as usize + usize::from(mode == 1),
+                oa.num_slots as usize + usize::from(extra_key),
             )
         {
-            return 0;
+            return None;
         }
-        let Some(plan) = RowPredicate::parse(oa, func.ret_type.is_some()) else {
+        // Block closures may have an unreachable implicit return after the
+        // explicit one. The plans below verify every op up to that return.
+        let [recv, ops @ ..] = &oa.ops[..] else {
+            return None;
+        };
+        if recv.code != Opcode::Recv || recv.result != Operand::Cv(0) {
+            return None;
+        }
+        let end = ops.iter().position(|op| op.code == Opcode::Return)?;
+        let output = ops[end].op1;
+        match &ops[..end] {
+            [expr @ .., verify]
+                if verify.code == Opcode::VerifyReturnType && verify.result == output =>
+            {
+                Some((oa, expr, verify.op1))
+            }
+            body => Some((oa, body, output)),
+        }
+    }
+
+    /// Only value-mode closures reach this path. Keep the closure's own
+    /// static slots borrowed until the last pure test, never across fallback.
+    pub(crate) fn filter_value_prefix(
+        &mut self,
+        callback: &FixedCallback<'_, 1>,
+        input: &ZArray,
+        out: &mut ZArray,
+    ) -> usize {
+        let FixedCallback::Closure { func, closure, .. } = callback else {
             return 0;
         };
+        if input.is_empty() {
+            return 0;
+        }
+        let Some((oa, body, output)) = self.filter_body(func, mask::STRING, false) else {
+            return 0;
+        };
+        let extra = closure.extra.borrow();
+        let crate::object::Extra::Closure(data) = &*extra else {
+            return 0;
+        };
+        let captures = data.statics.borrow();
+        // Resolve cold sites in INIT order, including namespace fallback.
+        // Publish those resolutions only if a callback actually ran.
+        let mut cold = smallvec::SmallVec::<[(usize, FuncRef); 3]>::new();
+        let builtin = |ip: usize, nargs| {
+            let init = &oa.ops[ip];
+            if !matches!(
+                init.code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            ) {
+                return None;
+            }
+            if let Some(f) = oa.cached_function(ip) {
+                return split::checked_builtin(self, &f, nargs);
+            }
+            let mut lookup = |operand| {
+                let Operand::Const(i) = operand else {
+                    return None;
+                };
+                let Zval::Str(name) = &oa.literals[i as usize] else {
+                    return None;
+                };
+                self.find_function(name)
+            };
+            let f = lookup(init.op2).or_else(|| {
+                if init.code == Opcode::InitNsFcallByName {
+                    lookup(init.op1)
+                } else {
+                    None
+                }
+            })?;
+            let kind = split::checked_builtin(self, &f, nargs)?;
+            cold.push((ip, f));
+            Some(kind)
+        };
+        let Some(plan) = ValuePredicate::parse(oa, body, output, &captures, builtin) else {
+            return 0;
+        };
+        let typed = func.params[0].ty.is_some();
+        let pos = self.run_filter_prefix(input, out, |value| {
+            let keep = plan.test(value, typed)?;
+            #[cfg(test)]
+            FAST_VALUES.set(FAST_VALUES.get() + 1);
+            Some(keep)
+        });
+        if pos != 0 {
+            for (ip, f) in cold {
+                oa.set_cached_function(ip, f);
+            }
+        }
+        pos
+    }
+
+    /// The caller has excluded fibers and reference elements. Only the value
+    /// parameter may be read. USE_BOTH's extra key is unobservable here.
+    pub(crate) fn filter_row_prefix(
+        &self,
+        call: &Call,
+        input: &ZArray,
+        mode: i64,
+        out: &mut ZArray,
+    ) -> usize {
+        if mode == 2 || call.magic_name.is_some() {
+            return 0;
+        }
+        let Some((oa, body, output)) = self.filter_body(&call.func, mask::ARRAY, mode == 1) else {
+            return 0;
+        };
+        if !oa.statics.is_empty() {
+            return 0;
+        }
+        let Some(plan) = RowPredicate::parse(oa, body, output, call.func.ret_type.is_some()) else {
+            return 0;
+        };
+        self.run_filter_prefix(input, out, |value| plan.test(value))
+    }
+
+    /// Return the first unprocessed physical bucket, including holes.
+    fn run_filter_prefix(
+        &self,
+        input: &ZArray,
+        out: &mut ZArray,
+        test: impl Fn(&Zval) -> Option<bool>,
+    ) -> usize {
         let Some(processed) = input.filter_prefix(out, |value| {
             if !self.can_enter_direct_call() || crate::mem::overflow_pending() {
                 return None;
             }
-            plan.test(value)
+            test(value)
         }) else {
             return input.used();
         };
@@ -293,6 +653,176 @@ mod tests {
     use super::*;
     use crate::array::Key;
 
+    fn check_filter(src: &str, expected: &str, fast_values: usize) {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        FAST_VALUES.set(0);
+        let status = vm.run_stdin_source(src.as_bytes());
+        let output = String::from_utf8(vm.take_output()).unwrap();
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, expected);
+        assert_eq!(FAST_VALUES.get(), fast_values);
+    }
+
+    #[test]
+    fn short_lists_decode_borrowed_prefixes_and_keep_keys() {
+        check_filter(
+            r#"<?php
+            declare(strict_types=1);
+            namespace Values;
+            $blocked = ['a', '', 'two words', "b\0"];
+            foreach (['a', 'a&b', 'a&b&=0', '%61=x&two%20words=y&b%00&+'] as $s) {
+                $kept = array_filter(explode('&', $s), static function (string $x) use ($blocked): bool {
+                    return !in_array(rawurldecode(explode('=', $x)[0]), $blocked, true);
+                });
+                echo '[', implode(',', array_keys($kept)), ']';
+            }
+            "#,
+            "[][1][1][3]",
+            10,
+        );
+    }
+
+    #[test]
+    fn split_consumers_use_the_live_closure_capture() {
+        check_filter(
+            r#"<?php
+            $make = fn($set) => fn($s) => in_array(urldecode(explode(':', $s)[0]), $set, true);
+            $a = $make(['a b', '%ZZ', '']);
+            $b = $make(['a+b']);
+            $input = ['u'=>'a+b:x', 'v'=>'a%2Bb', 'w'=>'%ZZ', 'z'=>':'];
+            foreach ([$a, $b, $a] as $f) echo implode('', array_keys(array_filter($input, $f))), '/';
+            $set = ['0', 'a+b', 3];
+            echo implode('', array_keys(array_filter(['0:', 'a+b:', '3:'], fn($s) => in_array(explode(':', $s)[0], $set, true))));
+            echo implode('', array_keys(array_filter(['0:', 'a+b:', '3:'], fn($s) => in_array(strlen(explode(':', $s)[0]), $set, true))));
+            "#,
+            "uwz/v/uwz/011",
+            18,
+        );
+    }
+
+    #[test]
+    fn direct_membership_and_literal_comparisons_are_type_sensitive() {
+        check_filter(
+            r#"<?php
+            $set = [null, 0, true, 1.5, 'x'];
+            $input = [false, null, '0', 0, true, 1.5, 'x', ''];
+            echo implode('', array_keys(array_filter($input, fn($x): bool => in_array($x, $set, true)))), '/';
+            echo implode('', array_keys(array_filter($input, fn($x) => $x !== null))), '/';
+            echo implode('', array_keys(array_filter($input, fn($x) => '' !== $x))), '/';
+            echo implode('', array_filter(['', '0', 'a'], fn(string $s): bool => strlen($s) > 0)), '/';
+            echo implode('', array_filter(['a=a', '=b', 'x'], fn($s) => explode('=', $s)[0] !== '')), '/';
+            echo implode('', array_filter(['%61=1', 'b'], fn($s) => rawurldecode(explode('=', $s)[0]) === 'a'));
+            "#,
+            "13456/0234567/0123456/0a/a=ax/%61=1",
+            32,
+        );
+    }
+
+    #[test]
+    fn a_typed_miss_resumes_after_the_accepted_prefix() {
+        check_filter(
+            r#"<?php
+            declare(strict_types=1);
+            $set = ['x','1'];
+            $f = fn(string $s): bool => in_array($s, $set, true);
+            $input = ['x','removed',1,'x'];
+            unset($input[1]);
+            echo implode(',', array_keys(array_filter($input, $f))), '/';
+            try { array_filter(['x', []], $f); } catch (TypeError $e) { echo get_class($e); }
+            "#,
+            "0,2,3/TypeError",
+            2,
+        );
+    }
+
+    #[test]
+    fn non_strict_references_wrong_types_and_key_modes_fall_back() {
+        check_filter(
+            r#"<?php
+            $set = [1];
+            echo count(array_filter(['1'], fn($v) => in_array($v, $set, false)));
+            $f = function ($v) use (&$set) { return in_array($v, $set, true); };
+            echo count(array_filter([1], $f));
+            $set = ['x'];
+            $g = fn($v) => in_array($v, $set, true);
+            echo count(array_filter(['x'=>'y'], $g, ARRAY_FILTER_USE_KEY));
+            echo count(array_filter(['x'=>'y'], $g, ARRAY_FILTER_USE_BOTH));
+            echo count(array_filter(['x'], fn($v): int => in_array($v, $set, true)));
+            echo count(array_filter(['x'], fn(...$v) => in_array($v, $set, true)));
+            try { array_filter(['x'], fn($v, $extra) => in_array($v, $set, true)); }
+            catch (ArgumentCountError $e) { echo 'args'; }
+            echo count(@array_filter(['x'], fn(&$v) => in_array($v, $set, true)));
+            $set = null;
+            try { array_filter(['x'], fn($x) => in_array($x, $set, true)); }
+            catch (TypeError $e) { echo get_class($e); }
+            "#,
+            "111010args1TypeError",
+            0,
+        );
+    }
+
+    #[test]
+    fn namespaced_overrides_run_with_all_side_effects() {
+        check_filter(
+            r#"<?php
+            namespace Outer {
+                function in_array($v, $set, $strict) { echo $v; return false; }
+                $set = ['x'];
+                $f = fn($x) => !in_array($x, $set, true);
+                echo count(array_filter(['x','y'], $f)), count(array_filter(['z'], $f));
+            }
+            namespace Inner {
+                function rawurldecode($s) { echo $s; return 'override'; }
+                $set = ['override'];
+                echo count(array_filter(['a=2','b'], fn($x) => in_array(rawurldecode(explode('=', $x)[0]), $set, true)));
+            }
+            "#,
+            "xy2z1ab2",
+            0,
+        );
+    }
+
+    #[test]
+    fn nonzero_offsets_side_effects_and_long_inputs_are_not_projected() {
+        check_filter(
+            r#"<?php
+            $set = ['b'];
+            echo count(array_filter(['a=b'], fn($s) => in_array(explode('=', $s)[1], $set, true)));
+            echo count(array_filter(['a=b'], function ($s) use ($set) { echo 'called'; return in_array($s, $set, true); }));
+            $f = fn($s) => in_array(explode('|', $s)[0], $set, true);
+            echo count(array_filter(['b', 'b|'.str_repeat('x', 128), 'a'], $f));
+            "#,
+            "1called02",
+            1,
+        );
+    }
+
+    #[test]
+    fn row_literals_keep_type_order_nan_and_short_circuit_rules() {
+        check_filter(
+            r#"<?php
+            $rows = [['x'=>0], ['x'=>1], ['x'=>2], ['x'=>'1'], ['x'=>true], ['x'=>null]];
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['x'] === 1 || $r['x'] === true))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['x'] === '1' || $r['x'] === null))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['x'] >= 1 && $r['x'] < 2))), '/';
+            echo implode('', array_keys(array_filter($rows, fn($r) => $r['x'])));
+            "#,
+            "14/35/13/1234",
+            0,
+        );
+        assert_eq!(Comparison::Truthy.accepts(&Zval::Double(f64::NAN)), None);
+        let bound = Comparison::OrderedFloat {
+            bound: 2.5,
+            reversed: true,
+            inclusive: true,
+        };
+        assert_eq!(bound.accepts(&Zval::Double(2.5)), Some(true));
+        assert_eq!(bound.accepts(&Zval::Double(f64::NAN)), Some(false));
+        assert_eq!(bound.accepts(&Zval::Long(3)), None);
+    }
+
     #[test]
     fn normalized_fields_preserve_short_circuit_and_fallback() {
         let _request = crate::RequestGuard::begin();
@@ -305,11 +835,10 @@ mod tests {
             key: FieldKey::parse(&index).unwrap(),
             comparison: Comparison::Truthy,
         };
-        let limit = Zval::Long(3);
-        let equal = Comparison::Identical(&limit, true);
+        let equal = Comparison::IdenticalInt(3, true);
         assert_eq!(field.test(&row, Some((false, &equal))), Some(true));
-        let fallback = Comparison::Ordered {
-            literal: &Zval::Null,
+        let fallback = Comparison::OrderedFloat {
+            bound: 3.0,
             reversed: false,
             inclusive: false,
         };

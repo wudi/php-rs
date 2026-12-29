@@ -1,7 +1,7 @@
 //! Project the first field of a temporary split. The original calls remain
 //! available for coercion, diagnostics and non-builtin namespace resolutions.
 
-use super::{FastBuiltin, OpArray, Opcode, Operand, Vm, ZStr, Zval, acc};
+use super::{FastBuiltin, FuncRef, OpArray, Opcode, Operand, Vm, ZStr, Zval, acc};
 
 pub(crate) struct SplitFirst {
     pub(crate) delimiter: u8,
@@ -12,20 +12,36 @@ pub(crate) struct SplitFirst {
     pub(crate) next: usize,
 }
 
+pub(super) fn checked_builtin(vm: &Vm<'_>, func: &FuncRef, nargs: usize) -> Option<FastBuiltin> {
+    if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+        || !vm.bundled_function_semantics(func)
+        || !func.accepts_positional_values(nargs)
+    {
+        return None;
+    }
+    func.fast_builtin()
+}
+
 impl SplitFirst {
     pub(crate) fn resolve(vm: &Vm<'_>, oa: &OpArray, ip: usize) -> Option<Self> {
+        Self::resolve_with(oa, ip, |site, nargs| {
+            checked_builtin(vm, &oa.cached_function(site)?, nargs)
+        })
+    }
+
+    pub(super) fn resolve_with(
+        oa: &OpArray,
+        ip: usize,
+        mut builtin: impl FnMut(usize, usize) -> Option<FastBuiltin>,
+    ) -> Option<Self> {
         let ops = &oa.ops;
         let init = &ops[ip];
-        let builtin = |site, nargs| {
-            let func = oa.cached_function(site)?;
-            if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-                || !vm.bundled_function_semantics(&func)
-                || !func.accepts_positional_values(nargs)
-            {
-                return None;
-            }
-            func.fast_builtin()
-        };
+        if !matches!(
+            init.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        ) {
+            return None;
+        }
         // split_first_span proved the two positional sends, result uses
         // and constant index. Property calls can also have an eight-op span.
         let (inner, consumer) = if init.jmp == 3 && init.ext == 4 {
@@ -76,21 +92,13 @@ impl SplitFirst {
     }
 }
 
-pub(crate) fn evaluate(
-    vm: &Vm<'_>,
-    delimiter: u8,
-    input: &Zval,
-    consumer: FastBuiltin,
-) -> Option<Zval> {
-    let Zval::Str(s) = input else { return None };
+pub(super) const MAX_INPUT: usize = 128;
+
+#[inline]
+pub(super) fn bounded_prefix(s: &[u8], delimiter: u8) -> Option<&[u8]> {
     // Bound the elided array and string allocations. Leave tight budgets
     // to the original call so allocation diagnostics retain their frames.
-    if s.len() > 128
-        || !crate::mem::has_string_result_headroom(s.len())
-        || !vm.can_enter_direct_call()
-        || !vm.can_omit_prefix_frame()
-        || vm.abandoning
-    {
+    if s.len() > MAX_INPUT || !crate::mem::has_string_result_headroom(s.len()) {
         return None;
     }
     // Tiny components often have no delimiter. Avoid setting up a
@@ -101,20 +109,31 @@ pub(crate) fn evaluate(
         memchr::memchr(delimiter, s)
     }
     .unwrap_or(s.len());
+    Some(&s[..end])
+}
+
+pub(crate) fn evaluate(
+    vm: &Vm<'_>,
+    delimiter: u8,
+    input: &Zval,
+    consumer: FastBuiltin,
+) -> Option<Zval> {
+    let Zval::Str(s) = input else { return None };
+    if !vm.can_enter_direct_call() || !vm.can_omit_prefix_frame() || vm.abandoning {
+        return None;
+    }
+    let part = bounded_prefix(s, delimiter)?;
     Some(match consumer {
         // Match explode_parts' ownership for a nonempty unsplit input.
-        FastBuiltin::Explode => Zval::Str(if end == s.len() && end != 0 {
+        FastBuiltin::Explode => Zval::Str(if part.len() == s.len() && !part.is_empty() {
             s.clone()
         } else {
-            ZStr::from_slice_fast(&s[..end])
+            ZStr::from_slice_fast(part)
         }),
-        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => {
-            Zval::Str(crate::builtins::string::url_decode_string(
-                &s[..end],
-                consumer == FastBuiltin::Urldecode,
-            ))
-        }
-        FastBuiltin::Strlen => Zval::Long(end as i64),
+        FastBuiltin::Rawurldecode | FastBuiltin::Urldecode => Zval::Str(
+            crate::builtins::string::url_decode_string(part, consumer == FastBuiltin::Urldecode),
+        ),
+        FastBuiltin::Strlen => Zval::Long(part.len() as i64),
         _ => return None,
     })
 }

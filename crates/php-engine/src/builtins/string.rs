@@ -107,7 +107,7 @@ fn decode_from(st: &[u8], plus: bool, start: usize) -> Vec<u8> {
 }
 
 #[inline]
-fn decode_marker(st: &[u8], plus: bool) -> Option<usize> {
+pub(crate) fn decode_marker(st: &[u8], plus: bool) -> Option<usize> {
     if plus {
         memchr::memchr2(b'%', b'+', st)
     } else {
@@ -196,13 +196,18 @@ fn decode_suffix(st: &[u8], plus: bool, start: usize) -> ZStr {
     if suffix.len() > decoded.len() || !crate::mem::has_string_result_headroom(st.len()) {
         return ZStr::new(decode_from(st, plus, start));
     }
+    ZStr::concat_bytes(prefix, decode_into(suffix, plus, &mut decoded), false)
+}
+
+/// Decoding never expands the input. The caller bounds it by the scratch space.
+pub(crate) fn decode_into<'a>(suffix: &[u8], plus: bool, decoded: &'a mut [u8]) -> &'a [u8] {
     let mut len = 0;
     decode_bytes(suffix, plus, |span| {
         let end = len + span.len();
         copy_short_span(&mut decoded[len..end], span);
         len = end;
     });
-    ZStr::concat_bytes(prefix, &decoded[..len], false)
+    &decoded[..len]
 }
 
 fn url_encode_string(st: &[u8], raw: bool) -> Zval {
@@ -1150,12 +1155,20 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
     if search.is_empty() || search.len() > subject.len() {
         return Some(Zval::Str(subject.clone()));
     }
+    // Only a possible match needs expansion arithmetic or a substring finder.
+    let Some(candidate) = replacement_candidate(subject, search) else {
+        return Some(Zval::Str(subject.clone()));
+    };
     let mut capacity = subject.len();
     let growth = replace.len().saturating_sub(search.len());
-    if growth != 0 && subject.len() / search.len() > (LIMIT - subject.len()) / growth {
+    let remaining = subject.len() - candidate;
+    // Both factors are bounded by LIMIT. Most short replacements need no division.
+    if remaining * growth > LIMIT - subject.len()
+        && remaining / search.len() > (LIMIT - subject.len()) / growth
+    {
         let hits = match search.as_bytes() {
-            [byte] => memchr::memchr_iter(*byte, subject).count(),
-            bytes => count_non_overlapping(subject, bytes),
+            [byte] => 1 + memchr::memchr_iter(*byte, &subject[candidate + 1..]).count(),
+            bytes => count_non_overlapping(&subject[candidate..], bytes),
         };
         if hits == 0 {
             return Some(Zval::Str(subject.clone()));
@@ -1170,8 +1183,16 @@ pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) ->
             return None;
         }
     }
-    let result = replace_bounded(subject, search, replace, capacity, &mut 0);
+    let result = replace_bounded(subject, search, replace, candidate, capacity, &mut 0);
     Some(Zval::Str(result.unwrap_or_else(|| subject.clone())))
+}
+
+#[inline]
+fn replacement_candidate(subject: &[u8], search: &[u8]) -> Option<usize> {
+    memchr::memchr(
+        search[0],
+        &subject[..=subject.len().checked_sub(search.len())?],
+    )
 }
 
 // For bounded literal substitutions the output can be built in one pass.
@@ -1180,11 +1201,12 @@ fn replace_bounded(
     subject: &[u8],
     search: &[u8],
     replace: &[u8],
+    candidate: usize,
     capacity: usize,
     count: &mut i64,
 ) -> Option<ZStr> {
     if let ([from], [to]) = (search, replace) {
-        let first = memchr::memchr(*from, subject)?;
+        let first = candidate;
         let mut out = ZStr::from_slice(subject);
         let bytes = out.unique_bytes_mut();
         bytes[first] = *to;
@@ -1207,11 +1229,7 @@ fn replace_bounded(
     // Most misses need only the initial byte. Defer the substring search
     // until that byte starts a false positive.
     let mut finder = None;
-    let mut find = |bytes: &[u8]| {
-        if bytes.len() < search.len() {
-            return None;
-        }
-        let pos = memchr::memchr(search[0], &bytes[..=bytes.len() - search.len()])?;
+    let mut confirm = |bytes: &[u8], pos: usize| {
         if search.len() == 1 || bytes[pos..].starts_with(search) {
             return Some(pos);
         }
@@ -1226,7 +1244,8 @@ fn replace_bounded(
         let finder = finder.get_or_insert_with(|| memchr::memmem::Finder::new(search));
         finder.find(&bytes[pos + 1..]).map(|i| pos + 1 + i)
     };
-    let first = find(subject)?;
+    let first = confirm(subject, candidate)?;
+    let mut find = |bytes: &[u8]| confirm(bytes, replacement_candidate(bytes, search)?);
     let mut rest = &subject[first + search.len()..];
     *count += 1;
     let Some(second) = find(rest) else {
@@ -1251,6 +1270,9 @@ fn replace_bounded(
         }
         return Some(out);
     }
+    // Both matches are known. Reserve their growth even when no exact
+    // preflight was needed, avoiding a reallocation at the original length.
+    let capacity = capacity.max(subject.len() + 2 * replace.len().saturating_sub(search.len()));
     let mut out = ZStr::with_capacity(capacity);
     out.extend_from_slice(&subject[..first]);
     out.extend_from_slice(replace);
@@ -1281,7 +1303,8 @@ fn str_replace_one(
         return None;
     }
     if !ci && (replace.len() == search.len() || search.len() == subject.len() && search.len() > 1) {
-        return replace_bounded(subject, search, replace, subject.len(), count);
+        let candidate = replacement_candidate(subject, search)?;
+        return replace_bounded(subject, search, replace, candidate, subject.len(), count);
     }
     fn normalized(value: &[u8], ci: bool) -> Cow<'_, [u8]> {
         if ci {
@@ -3878,11 +3901,11 @@ fn translate_exact<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
     }
 }
 
-// The first sixteen bytes and the last N cover the input. Overlapping
+// The first M bytes and the last N cover the input. Overlapping
 // bytes are read from the original string and emitted only once.
 #[inline]
-fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
-    let first = input.first_chunk::<16>().unwrap();
+fn translate_short<const M: usize, const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
+    let first = input.first_chunk::<M>().unwrap();
     let last = input.last_chunk::<N>().unwrap();
     let translate = |b: u8| map[usize::from(b)];
     let left = first.map(translate);
@@ -3890,7 +3913,7 @@ fn translate_short<const N: usize>(input: &ZStr, map: &[u8; 256]) -> ZStr {
     if (left == *first) & (right == *last) {
         return input.clone();
     }
-    ZStr::concat_bytes(&left, &right[16 + N - input.len()..], false)
+    ZStr::concat_bytes(&left, &right[M + N - input.len()..], false)
 }
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
@@ -3903,21 +3926,10 @@ fn translate_mapped(input: &ZStr, map: &[u8; 256]) -> ZStr {
         1 => return translate_exact::<1>(input, map),
         2 => return translate_exact::<2>(input, map),
         3 => return translate_exact::<3>(input, map),
-        4 => return translate_exact::<4>(input, map),
-        5 => return translate_exact::<5>(input, map),
-        6 => return translate_exact::<6>(input, map),
-        7 => return translate_exact::<7>(input, map),
-        8 => return translate_exact::<8>(input, map),
-        9 => return translate_exact::<9>(input, map),
-        10 => return translate_exact::<10>(input, map),
-        11 => return translate_exact::<11>(input, map),
-        12 => return translate_exact::<12>(input, map),
-        13 => return translate_exact::<13>(input, map),
-        14 => return translate_exact::<14>(input, map),
-        15 => return translate_exact::<15>(input, map),
-        16 => return translate_exact::<16>(input, map),
-        17..=24 => return translate_short::<8>(input, map),
-        25..=32 => return translate_short::<16>(input, map),
+        4..=7 => return translate_short::<4, 4>(input, map),
+        8..=16 => return translate_short::<8, 8>(input, map),
+        17..=24 => return translate_short::<16, 8>(input, map),
+        25..=32 => return translate_short::<16, 16>(input, map),
         _ => {}
     }
     // A table maps every unchanged byte to itself. Start at the first
@@ -6052,8 +6064,34 @@ mod hot_string_tests {
         map.set(Key::from(""), Zval::str("ignored"));
         assert!(fast_strtr_map(&input, &map).is_none());
         let mut hits = 2;
-        let out = replace_bounded(b"\0a\0", b"\0", b"x", 3, &mut hits).unwrap();
+        let out = replace_bounded(b"\0a\0", b"\0", b"x", 0, 3, &mut hits).unwrap();
         assert_eq!((out.as_bytes(), hits), (b"xax".as_slice(), 4));
+    }
+
+    #[test]
+    fn bounded_replacements_reuse_misses_and_expand_non_overlapping_hits() {
+        let _request = crate::RequestGuard::begin();
+        for (text, search, replacement) in [
+            ("abc", "x", "long"),
+            ("ababa", "ac", "long"),
+            ("aabacaba", "aba", "ababa"),
+            ("prefix<&<", "<", "&lt;"),
+            ("ab\0ab\0", "ab\0", "ab\0cd"),
+            ("xxxxxxxxxxxyyyyyyyyyyx", "xxxxxxxxxy", ""),
+        ] {
+            let input = ZStr::from(text);
+            let result =
+                fast_str_replace(&ZStr::from(search), &ZStr::from(replacement), &input).unwrap();
+            let output = result.as_zstr().unwrap();
+            assert_eq!(
+                output.as_bytes(),
+                text.replace(search, replacement).as_bytes()
+            );
+            assert_eq!(ZStr::ptr_eq(&input, output), !text.contains(search));
+        }
+        let input = ZStr::from_slice(&[b'a'; 32769]);
+        let result = fast_str_replace(&ZStr::from("a"), &ZStr::from("ab"), &input).unwrap();
+        assert_eq!(result.as_zstr().unwrap().as_bytes(), b"ab".repeat(32769));
     }
 
     #[test]
@@ -6153,7 +6191,7 @@ mod hot_string_tests {
     fn equal_width_replacements_read_only_original_spans() {
         let _request = crate::RequestGuard::begin();
         let mut count = 0;
-        let result = replace_bounded(b"aaaaa-aa", b"aa", b"ba", 8, &mut count).unwrap();
+        let result = replace_bounded(b"aaaaa-aa", b"aa", b"ba", 0, 8, &mut count).unwrap();
         assert_eq!(result.as_bytes(), b"babaa-ba");
         assert_eq!(count, 3);
     }

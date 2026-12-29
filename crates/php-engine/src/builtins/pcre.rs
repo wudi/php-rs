@@ -478,11 +478,13 @@ fn subject_prefix(subject: &[u8]) -> &[u8] {
 
 #[inline]
 fn same_subject(saved: &[u8], subject: &[u8]) -> bool {
-    let prefix = subject_prefix(subject);
-    match prefix.len() {
-        8 => saved.first_chunk::<8>() == prefix.first_chunk::<8>(),
-        16 => saved.first_chunk::<16>() == prefix.first_chunk::<16>(),
-        _ => cached_bytes_equal(&saved[..prefix.len()], prefix),
+    // The probe has already compared the length and the reversible key.
+    // Check fixed-width prefixes directly without constructing a subslice.
+    match subject.len() {
+        0..=INLINE_SUBJECT => true,
+        9..=16 => saved.first_chunk::<8>() == subject.first_chunk::<8>(),
+        17..=24 => saved.first_chunk::<16>() == subject.first_chunk::<16>(),
+        len => cached_bytes_equal(&saved[..len - 8], &subject[..len - 8]),
     }
 }
 
@@ -1203,7 +1205,9 @@ impl MatchState {
             if candidate == key
                 && let Some(entry) = &bucket.entries[i]
                 && entry.search == search
-                && entry.pattern.ptr_eq(&pce.identity)
+                // The weak owner pins the allocation even after eviction.
+                // Compare its data address with the already borrowed pattern.
+                && std::ptr::eq(entry.pattern.as_ptr(), pce)
                 && (subject.len() <= INLINE_SUBJECT
                     || same_subject(&self.subjects[MATCH_WAYS * set + i], subject))
             {
@@ -1228,7 +1232,7 @@ impl MatchState {
         }
         let target = &mut bucket.entries[way];
         if let Some(entry) = target
-            && entry.pattern.ptr_eq(&pce.identity)
+            && std::ptr::eq(entry.pattern.as_ptr(), pce)
         {
             entry.search = slot.search;
             entry.result = result;
@@ -1671,10 +1675,11 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             // Each bit proves one exact length under the active limits.
             // Longer subjects still use the ordinary exact-search cache.
-            let class = pce
-                .byte_class
-                .as_deref()
-                .filter(|_| subject.len() < u64::BITS as usize);
+            let class = if subject.len() < u64::BITS as usize {
+                pce.byte_class.as_deref()
+            } else {
+                None
+            };
             let options = if let Some(c) = class {
                 if c.accepts(subject, g.limits_rev) {
                     return Some(Zval::Long(1));
@@ -3529,6 +3534,37 @@ mod tests {
                 cached_callback_replace(&vm, &regex, &subject, action, limit).unwrap();
             assert_eq!(hits, count);
             assert_eq!(value.as_zstr().unwrap().as_bytes(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn cached_predicates_keep_pattern_identity_and_live_limits() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let yes = ZStr::from("~(*NO_JIT)^a+$~");
+        let no = ZStr::from("~(*NO_JIT)^b+$~");
+        get_compiled(&mut vm, &yes).unwrap();
+        get_compiled(&mut vm, &no).unwrap();
+        for len in [1, 8, 9, 16, 17, 24, 25, 128] {
+            let text = &[b'a'; 128][..len];
+            for _ in 0..2 {
+                assert!(matches!(
+                    fast_preg_match_2(&vm, &yes, text),
+                    Some(Zval::Long(1))
+                ));
+                assert!(matches!(
+                    fast_preg_match_2(&vm, &no, text),
+                    Some(Zval::Long(0))
+                ));
+            }
+            vm.ini
+                .insert(ZStr::from_slice(BACKTRACK_LIMIT), ZStr::from("0"));
+            assert!(fast_preg_match_2(&vm, &yes, text).is_none());
+            vm.ini.remove(BACKTRACK_LIMIT);
+            assert!(matches!(
+                fast_preg_match_2(&vm, &yes, text),
+                Some(Zval::Long(1))
+            ));
         }
     }
 

@@ -1359,11 +1359,17 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
         if len == 0 {
             return Zval::new_arr();
         }
+        let mut out = ZArray::new();
+        let pos = vm.filter_value_prefix(&callback, &a, &mut out);
+        if pos == a.used() {
+            return Zval::arr(out);
+        }
         let invoker = callback.invoker();
         if !a.is_packed() {
-            return filter_keyed(vm, &a, 0, ZArray::new(), |vm, _, value| {
-                invoker.invoke(vm, [value])
-            });
+            return filter_keyed(vm, &a, pos, out, |vm, _, value| invoker.invoke(vm, [value]));
+        }
+        if pos != 0 {
+            return filter_packed(vm, &a, &invoker, pos, out);
         }
         // With just the frame and our local owning this scalar list, no
         // native container or reference can change its buckets in place.
@@ -1379,7 +1385,7 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
             }
             return filter_list(vm, a, &invoker, len);
         }
-        return filter_packed(vm, &a, &invoker, 0, ZArray::new());
+        return filter_packed(vm, &a, &invoker, 0, out);
     }
     filter_general(vm, &a, &cb, mode, ZArray::new())
 }
@@ -1685,6 +1691,8 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
             } else {
                 vm.filter_row_prefix(call, a, mode, &mut out)
             }
+        } else if let FilterCallback::Value(cb) = &callback {
+            vm.filter_value_prefix(cb.callback(), a, &mut out)
         } else {
             0
         };
@@ -5350,6 +5358,35 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
         php_param!(&array: (array|object))
     ) -> mixed),
 ];
+
+#[test]
+fn filter_fallback_releases_borrows_and_preserves_original_buckets() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let status = vm.run_stdin_source(
+        br#"<?php
+        $set = ['x'];
+        $keep = fn(string $v) => in_array($v, $set, true);
+        $obj = new class {
+            function __toString() {
+                global $keep;
+                echo count(array_filter(['x','y'], $keep));
+                return 'x';
+            }
+        };
+        $out = array_filter(['a'=>'x', 'b'=>$obj, 'c'=>'y', 'd'=>'x'], $keep);
+        echo implode('', array_keys($out)), (int)($out['b'] === $obj);
+        $ref = 'x';
+        $out = array_filter([&$ref, 'y'], $keep);
+        $ref = 'changed';
+        echo $out[0];
+    "#,
+    );
+    let output = String::from_utf8(vm.take_output()).unwrap();
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(output, "1abd1changed");
+}
 
 #[cfg(all(test, feature = "heap-accounting-shadow"))]
 mod sort_snapshot_tests {
