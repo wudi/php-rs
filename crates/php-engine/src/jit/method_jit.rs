@@ -997,6 +997,7 @@ fn emit_method_code(
             | Opcode::RecvVariadic
             | Opcode::FuncNumArgs
             | Opcode::BindStatic
+            | Opcode::BindGlobal
                 if let Some(next) = bindings.binding(
                     &mut a,
                     &mut slow_sites,

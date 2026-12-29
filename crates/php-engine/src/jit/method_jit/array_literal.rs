@@ -56,14 +56,21 @@ pub(super) fn emit_build(
     moving: bool,
     dst: Option<u32>,
 ) {
-    if !moving
-        && key.is_unused()
-        && !value.is_unused()
-        && let Some(dst) = dst
-    {
+    if key.is_unused() && !value.is_unused() {
         emit_operand_ptr(a, value, ARG0);
-        a.slot_addr(ARG1, MJ_SLOTS, dst);
-        a.call_abs(CALL_TMP, singleton as *const () as usize);
+        if let Some(dst) = dst {
+            a.slot_addr(ARG1, MJ_SLOTS, dst);
+        } else {
+            // Without a key the only overlap is a consumed value TMP.
+            debug_assert!(moving);
+            a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+        }
+        let helper = if moving {
+            move_singleton as *const ()
+        } else {
+            singleton as *const ()
+        };
+        a.call_abs(CALL_TMP, helper as usize);
         return;
     }
     for (operand, reg) in [(key, ARG0), (value, ARG1)] {
@@ -89,8 +96,19 @@ extern "C" fn singleton(value: &Zval, out: &mut std::mem::MaybeUninit<Zval>) -> 
     if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    let value = crate::kernel::vec::clone_slot(value);
-    out.write(Zval::arr(ZArray::from_exact_values(std::iter::once(value))));
+    let values = std::iter::once_with(|| crate::kernel::vec::clone_slot(value));
+    out.write(Zval::arr(ZArray::from_exact_values(values)));
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+/// Reserve the packed storage before taking a consumed temporary. The
+/// emitter supplies scratch when the result reuses the source slot.
+extern "C" fn move_singleton(value: &mut Zval, out: &mut std::mem::MaybeUninit<Zval>) -> usize {
+    if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return 0;
+    }
+    let values = std::iter::once_with(|| std::mem::take(value));
+    out.write(Zval::arr(ZArray::from_exact_values(values)));
     1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
 }
 
@@ -208,6 +226,29 @@ mod tests {
         // SAFETY: the wrapper accepts one live slot array and returns the
         // bridge status. All embedded code lives until request teardown.
         unsafe { std::mem::transmute(entry) }
+    }
+
+    #[test]
+    fn singleton_moves_only_valid_temporaries_after_destination_guards() {
+        let _request = crate::RequestGuard::begin();
+        let _vm = crate::Vm::new();
+        let build = compile(Operand::Tmp(1), 33);
+        let mut slots = [const { Zval::Undef }; 34];
+        slots[1] = Zval::str("owned");
+        slots[33] = Zval::new_arr();
+        assert_eq!(build(&mut slots), 0);
+        assert!(matches!(&slots[1], Zval::Str(s) if s.as_bytes() == b"owned"));
+        slots[33] = Zval::Null;
+        assert_eq!(build(&mut slots), 1);
+        assert!(slots[1].is_undef());
+        assert!(matches!(&slots[33], Zval::Arr(a) if a.query_int(0,
+            |v| matches!(v, Zval::Str(s) if s.as_bytes() == b"owned")) == Some(true)));
+        slots[33] = Zval::Long(3);
+        assert_eq!(build(&mut slots), 0);
+        slots[1] = Zval::Ref(ZRef::new(Zval::Long(7)));
+        assert_eq!(build(&mut slots), 0);
+        assert!(matches!(slots[1], Zval::Ref(_)));
+        assert!(matches!(slots[33], Zval::Long(3)));
     }
 
     #[test]

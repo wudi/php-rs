@@ -12,6 +12,32 @@ use super::{
 };
 use super::{EmitMode, PinnedTables, ScalarOps, load_fi_or_depth, load_lits};
 
+/// Reuse an existing binding without creating a symbol or changing an
+/// undefined global. Frameless activations have no frame for op_bind_global.
+extern "C" fn bind_global(vm: &Vm<'_>, name: &crate::zval::ZStr, dst: &mut Zval) -> usize {
+    let Some(main) = vm.frames.first() else {
+        return 0;
+    };
+    if !dst.is_undef() {
+        return 0;
+    }
+    let mut bind = |slot: &Zval| {
+        let Zval::Ref(r) = slot else { return 0 };
+        if !r.0.val.try_borrow().is_ok_and(|value| !value.is_undef()) {
+            return 0;
+        }
+        *dst = Zval::Ref(r.clone());
+        1
+    };
+    if let Some(i) = main.oa.as_ref().and_then(|oa| oa.var_index(name)) {
+        bind(&main.slots[i as usize])
+    } else {
+        main.sym()
+            .and_then(|sym| sym.query_zstr(name, bind))
+            .unwrap_or(0)
+    }
+}
+
 pub(super) struct Bindings<'a, 'vm> {
     pub(super) control: &'a ScalarOps<'a>,
     pub(super) vm: &'a Vm<'vm>,
@@ -88,6 +114,20 @@ impl Bindings<'_, '_> {
                 } else {
                     control.slow(a, ip);
                 }
+            }
+
+            Opcode::BindGlobal
+                if mode.is_frameless()
+                    && op.ext == 0
+                    && let (Operand::Cv(cv), Operand::Const(i)) = (op.op1, op.op2)
+                    && let Zval::Str(name) = literals.get(i as usize)? =>
+            {
+                let slow = make_slow(a, slow_sites, ip, ip + 1);
+                a.mov(ARG0, MJ_VM);
+                a.mov_imm64(ARG1, std::ptr::from_ref(name) as u64);
+                a.slot_addr(ARG2, MJ_SLOTS, cv);
+                a.call_abs(CALL_TMP, bind_global as *const () as usize);
+                a.cbz(RET0, slow);
             }
 
             Opcode::BindLexical => {

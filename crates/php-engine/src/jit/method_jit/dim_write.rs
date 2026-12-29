@@ -96,7 +96,69 @@ extern "C" fn incdec_property(
 #[cfg(test)]
 thread_local! {
     static INCDECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REFERENCE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep the reference cell borrowed only for the callback-free array write.
+/// Typed sources, a busy cell and conversions all need the VM.
+#[inline]
+fn borrow_untyped(r: &crate::zval::ZRef) -> Option<std::cell::RefMut<'_, Zval>> {
+    if r.has_sources() {
+        return None;
+    }
+    r.0.val.try_borrow_mut().ok()
+}
+
+#[inline]
+fn with_array_container_mut<T>(
+    container: &mut Zval,
+    update: impl FnOnce(&mut ArrayHandle) -> Option<T>,
+) -> Option<T> {
+    match container {
+        Zval::Arr(owner) => update(owner),
+        Zval::Ref(r) => {
+            let mut inner = borrow_untyped(r)?;
+            let Zval::Arr(owner) = &mut *inner else {
+                return None;
+            };
+            update(owner)
+        }
+        _ => None,
+    }
+}
+
+/// The plain assignment and unset bridges own all bucket, COW and operand
+/// guards. Pass the inner slot so both operations use the same reference
+/// policy. A null RHS denotes unset, a null key denotes append.
+unsafe extern "C" fn write_reference(
+    container: &Zval,
+    key: *const Zval,
+    rhs: *mut Zval,
+    move_rhs: usize,
+) -> usize {
+    let Zval::Ref(r) = container else { return 0 };
+    let Some(mut inner) = borrow_untyped(r) else {
+        return 0;
+    };
+    if !matches!(*inner, Zval::Arr(_)) {
+        return 0;
+    }
+    // SAFETY: operands live in frame slots or literals outside the borrowed
+    // cell. Only a distinct temporary can be moved. Both bridges reject
+    // reference operands without attempting to dereference them.
+    let status = unsafe {
+        if rhs.is_null() {
+            jit_unset_dim(&mut *inner, key)
+        } else {
+            jit_assign_dim(&mut *inner, key, rhs, move_rhs)
+        }
+    };
+    #[cfg(test)]
+    if status != 0 {
+        REFERENCE_WRITES.set(REFERENCE_WRITES.get() + 1);
+    }
+    status
 }
 
 /// Probe shared arrays before separating them. Only a plain, existing
@@ -135,9 +197,6 @@ extern "C" fn incdec(
     result: Option<&mut Zval>,
     kind: u32,
 ) -> usize {
-    let Zval::Arr(owner) = container else {
-        return 0;
-    };
     if result
         .as_deref()
         .is_some_and(|v| !crate::vm::execute::slot_is_safe_overwrite(v))
@@ -154,7 +213,9 @@ extern "C" fn incdec(
     } else {
         -1
     };
-    let Some((old, new)) = update_long(owner, &key, |n| n.checked_add(delta)) else {
+    let Some((old, new)) = with_array_container_mut(container, |owner| {
+        update_long(owner, &key, |n| n.checked_add(delta))
+    }) else {
         return 0;
     };
     #[cfg(test)]
@@ -171,9 +232,6 @@ extern "C" fn incdec(
 }
 
 extern "C" fn bitwise<const OP: u32>(container: &mut Zval, key: &Key, rhs: i64) -> usize {
-    let Zval::Arr(owner) = container else {
-        return 0;
-    };
     let apply = |old: i64| {
         Some(if OP == Opcode::BwOr as u32 {
             old | rhs
@@ -183,7 +241,7 @@ extern "C" fn bitwise<const OP: u32>(container: &mut Zval, key: &Key, rhs: i64) 
             old ^ rhs
         })
     };
-    if update_long(owner, key, apply).is_none() {
+    if with_array_container_mut(container, |owner| update_long(owner, key, apply)).is_none() {
         return 0;
     }
     #[cfg(test)]
@@ -220,11 +278,11 @@ extern "C" fn insert_global(
         return 0;
     }
     let insert = |slot: &mut Zval| {
-        let Zval::Arr(owner) = slot else { return None };
-        let array = ArrayHandle::get_mut(owner)?;
-        array
-            .try_set_zstr_releasable(key, || value.clone(), |_| false)
-            .then_some(())
+        with_array_container_mut(slot, |owner| {
+            ArrayHandle::get_mut(owner)?
+                .try_set_zstr_releasable(key, || crate::kernel::vec::clone_slot(value), |_| false)
+                .then_some(())
+        })
     };
     let written = if let Some(i) = main.oa.as_ref().and_then(|oa| oa.var_index(name_str)) {
         insert(&mut main.slots[i as usize])
@@ -469,35 +527,49 @@ impl Writes<'_, '_> {
                     emit_operand_ptr(a, key, reg);
                 }
             };
-            let helper = match container {
+            match container {
                 Container::Property(cv, name) => {
                     let pic = tables.pin(ObjDimPic::default()) as u64;
                     a.slot_addr(ARG0, MJ_SLOTS, cv);
                     a.mov_imm64(ARG1, name as u64);
                     a.mov_imm64(ARG2, self.scope_id.map_or(0, |id| u64::from(id) + 1));
                     key_ptr(a, ARG3);
-                    if let Some(value) = rhs {
+                    let helper = if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG4);
                         a.mov_imm64(ARG5, pic | (u64::from(move_rhs) << 63));
                         jit_assign_obj_dim_pic as *const ()
                     } else {
                         a.mov_imm64(ARG4, pic);
                         jit_unset_obj_dim_pic as *const ()
-                    }
+                    };
+                    a.call_abs(CALL_TMP, helper as usize);
                 }
                 Container::This(_) | Container::Local(_) => {
                     container.emit_direct(a, slow);
                     key_ptr(a, ARG1);
-                    if let Some(value) = rhs {
+                    let helper = if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG2);
                         a.mov_imm64(ARG3, u64::from(move_rhs));
                         jit_assign_dim as *const ()
                     } else {
                         jit_unset_dim as *const ()
+                    };
+                    let plain = a.label();
+                    let done = a.label();
+                    a.ldrb(CALL_TMP, ARG0, 0);
+                    a.cmp_w_imm(CALL_TMP, abi.tag_ref.into());
+                    a.b_cond(Cond::Ne, plain);
+                    if rhs.is_none() {
+                        a.mov_imm64(ARG2, 0);
+                        a.mov_imm64(ARG3, 0);
                     }
+                    a.call_abs(CALL_TMP, write_reference as *const () as usize);
+                    a.b(done);
+                    a.bind(plain);
+                    a.call_abs(CALL_TMP, helper as usize);
+                    a.bind(done);
                 }
-            };
-            a.call_abs(CALL_TMP, helper as usize);
+            }
             a.cbz(RET0, slow);
             self.consume_key(a, key);
             // The assignment helper rejected undefined and referenced RHS
@@ -586,6 +658,280 @@ mod tests {
                 },
             )
             .replace("$o->items", if this { "$this->items" } else { "$o->items" })
+    }
+
+    // Direct calls only send values. Exercise the frameless lowering of a
+    // required reference parameter with its already-bound CVs, recording
+    // any side exit instead of asking the VM to materialize a caller.
+    #[test]
+    fn frameless_reference_parameter_body_guards_before_consuming_operands() {
+        use super::super::{EmitMode, FRAME_RAW_END, ScalarOps, align_frame_size, emit_code};
+        use crate::{array::ZArray, zval::ZRef};
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Holder { public array $items = []; }
+            function edit(&$a, $k, $v) {
+                ++$a[$k]; $a[$k]--; --$a[$k]; $a[$k]++;
+                unset($a[$k]); $a[$k] = $v; $a[] = $v;
+            }
+        "#
+            ),
+            0
+        );
+        let func = &vm.functions[b"edit".as_slice()];
+        let oa = func.op_array().unwrap();
+        let mut a = Assembler::new();
+        let frame = align_frame_size(FRAME_RAW_END);
+        a.emit_func_prologue(frame);
+        a.mov(MJ_SLOTS, ARG0);
+        let miss = a.label();
+        let control = ScalarOps {
+            oa,
+            mode: EmitMode::Frameless {
+                meta_ptr: 0,
+                num_slots: oa.num_slots,
+                num_fe_iters: 0,
+            },
+            labels: &(0..oa.ops.len()).map(|_| a.label()).collect::<Vec<_>>(),
+            targets: &vec![false; oa.ops.len()],
+            dispatch: miss,
+            exit_interp: miss,
+            exit_frame_done: miss,
+            clone_slot: miss,
+            drop_slot: miss,
+        };
+        let writes = Writes {
+            control: &control,
+            vm: &vm,
+            func,
+            scope_id: None,
+            expected_this_ce: None,
+        };
+        let mut slow = Vec::new();
+        let mut tables = PinnedTables::default();
+        let mut ip = oa
+            .ops
+            .iter()
+            .position(|op| op.code == Opcode::IncDecDim)
+            .unwrap();
+        while oa.ops[ip].code != Opcode::Return {
+            ip = writes
+                .dimension(&mut a, ip, &mut slow, &mut tables)
+                .unwrap();
+        }
+        a.mov_imm64(RET0, 1);
+        a.emit_func_epilogue(frame);
+        a.bind(miss);
+        for site in slow {
+            a.bind(site.label);
+        }
+        a.mov_imm64(RET0, 0);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the emitted fragment only addresses the three CVs and
+        // reports a boolean hit. Its tables and code outlive all calls.
+        assert_eq!(oa.num_slots, 3);
+        let edit: extern "C" fn(&mut [Zval; 3]) -> usize = unsafe { std::mem::transmute(entry) };
+        for (key, offset) in [
+            (Zval::Long(0), Key::Int(0)),
+            (Zval::str("0"), Key::Int(0)),
+            (Zval::str("key"), Key::from("key")),
+        ] {
+            let orig =
+                ArrayHandle::new(ZArray::from_entries(vec![(offset.clone(), Zval::Long(3))]));
+            let r = ZRef::new(Zval::Arr(orig.clone()));
+            let mut slots = [Zval::Ref(r.clone()), key, Zval::Long(7)];
+            let held = r.borrow();
+            assert_eq!(edit(&mut slots), 0);
+            drop(held);
+            assert_eq!(edit(&mut slots), 1);
+            assert_eq!(
+                orig.query(&offset, |v| matches!(v, Zval::Long(3))),
+                Some(true)
+            );
+            assert!(matches!(&*r.borrow(), Zval::Arr(a) if a.len() == 2 &&
+                a.query(&offset, |v| matches!(v, Zval::Long(7))) == Some(true)));
+            let old_key = std::mem::replace(&mut slots[1], Zval::Ref(r.clone()));
+            assert_eq!(edit(&mut slots), 0);
+            slots[1] = old_key;
+            r.set(Zval::Arr(orig.clone()));
+            let mut alias = Zval::Ref(r.clone());
+            // SAFETY: the key and RHS are separate live slots. Neither
+            // rejection may consume the RHS or separate the array.
+            unsafe {
+                assert_eq!(write_reference(&slots[0], &slots[1], &mut alias, 1), 0);
+                assert_eq!(
+                    write_reference(&slots[0], std::ptr::null(), &mut alias, 1),
+                    0
+                );
+            }
+            assert!(matches!(alias, Zval::Ref(_)));
+            r.bind_property_source(&vm.classes[b"holder".as_slice()].slots[0]);
+            assert!(r.has_sources());
+            assert_eq!(edit(&mut slots), 0);
+            let [container, key, rhs] = &mut slots;
+            // SAFETY: the three operands are live, distinct slots.
+            unsafe {
+                assert_eq!(write_reference(container, key, rhs, 1), 0);
+                assert_eq!(write_reference(container, key, std::ptr::null_mut(), 0), 0);
+            }
+            assert!(matches!(rhs, Zval::Long(7)));
+            assert!(matches!(&*r.borrow(), Zval::Arr(a) if ArrayHandle::ptr_eq(a, &orig)));
+        }
+    }
+
+    fn reference_source(source: &str, global: bool, framed: bool, param: &str) -> String {
+        source
+            .replace("/* param */", if global { "" } else { param })
+            .replace("/* arg */", if global { "" } else { "$a," })
+            .replace("/* bind */", if global { "global $a;" } else { "" })
+            .replace(
+                "/* frame */",
+                if framed {
+                    "static $calls = 0; ++$calls;"
+                } else {
+                    ""
+                },
+            )
+    }
+
+    #[test]
+    fn reference_writes_preserve_aliases_and_snapshots() {
+        use crate::jit::{FramelessState, MethodState};
+
+        for (global, framed) in [(true, false), (true, true), (false, true)] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let before = (INCDECS.get(), REFERENCE_WRITES.get(), UPDATES.get());
+            let source = reference_source(
+                r#"
+                function steps(/* param */ $k, $num, $value) {
+                    /* frame */
+                    /* bind */
+                    $p = ++$a[$k];
+                    $q = $a[$num]++;
+                    $r = --$a[2];
+                    $s = $a['02']--;
+                    $a['mask'] |= 8;
+                    $a['mask'] &= 11;
+                    $a['mask'] ^= 2;
+                    $a['keep'] = $value;
+                    $a[] = $value;
+                    unset($a[$num]);
+                    $a[1] = $value;
+                    unset($a['drop']);
+                    $a[$num] = $value + 1;
+                    unset($a[3]);
+                    return $p * 1000 + $q * 100 + $r * 10 + $s;
+                }
+                $orig = ['x'=>1, 1=>3, 2=>5, '02'=>6, 'mask'=>1, 'drop'=>7];
+                $a = $orig;
+                $alias =& $a;
+                for ($i=0; $i<160; ++$i) {
+                    $a = $orig;
+                    $n = steps(/* arg */ 'x', '1', 8);
+                }
+                echo $n, ':', implode(',', $alias), ':', implode(',', $orig);
+            "#,
+                global,
+                framed,
+                "array &$a,",
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(vm.take_output(), b"2346:2,4,5,11,8,9:1,3,5,6,1,7");
+            let hits = (
+                INCDECS.get() - before.0,
+                REFERENCE_WRITES.get() - before.1,
+                UPDATES.get() - before.2,
+            );
+            assert!(
+                hits.0 > 400 && hits.1 > 700 && hits.2 > 300,
+                "global={global} framed={framed} hits={hits:?}"
+            );
+            let jit = vm.functions[b"steps".as_slice()].op_array().unwrap().jit();
+            if framed {
+                assert!(matches!(
+                    *jit.method_state.borrow(),
+                    MethodState::Compiled(_)
+                ));
+            } else {
+                let state = jit.frameless_state.borrow();
+                let FramelessState::Compiled(f) = &*state else {
+                    panic!()
+                };
+                assert_eq!(f.meta.exit_score.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_misses_preserve_diagnostics_and_typed_sources() {
+        for (global, framed) in [(true, false), (true, true), (false, true)] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let source = reference_source(
+                r#"
+                function up(/* param */ $k) { /* frame */ /* bind */ return $a[$k]++; }
+                function down(/* param */ $k) { /* frame */ /* bind */ return --$a[$k]; }
+                function selfKey(/* param */ $run) {
+                    /* frame */ /* bind */
+                    if ($run) ++$a[$a];
+                }
+                function change(/* param */ $k) {
+                    /* frame */ /* bind */
+                    $a[$k] = 9;
+                    unset($a[0]);
+                    $a[] = 7;
+                }
+                $a = [3, 4];
+                for ($i=0; $i<150; ++$i) {
+                    $a = [3, 4];
+                    up(/* arg */ 0);
+                    down(/* arg */ 1);
+                    change(/* arg */ 'x');
+                    selfKey(/* arg */ false);
+                }
+                set_error_handler(function($n, $s) { echo $s, '|'; return true; });
+                echo (int)is_null(up(/* arg */ 'missing')), $a['missing'], '|';
+                $a = [PHP_INT_MAX, PHP_INT_MIN];
+                echo (int)(up(/* arg */ 0) === PHP_INT_MAX), (int)is_float($a[0]),
+                     (int)is_float(down(/* arg */ 1)), '|';
+                $a = 5;
+                try { up(/* arg */ 0); } catch (Throwable $e) { echo $e->getMessage(), '|'; }
+                $a = [8];
+                try { selfKey(/* arg */ true); } catch (TypeError $e) { echo 'bad key|'; }
+                $v =& $a[0];
+                echo up(/* arg */ 0), $v, '|';
+                class Watch {
+                    function __destruct() {
+                        global $a;
+                        echo $a['x'], $a[0], '|';
+                        throw new Exception();
+                    }
+                }
+                $a = [5, 'x'=>new Watch];
+                try { change(/* arg */ 'x'); } catch (Exception $e) { echo count($a), '|'; }
+                class Holder { public array $a = [4,5]; }
+                $obj = new Holder;
+                $a =& $obj->a;
+                echo up(/* arg */ 0), $obj->a[0], '|';
+                change(/* arg */ 'x');
+                echo implode(',', $obj->a), '|';
+                try { $a = 42; } catch (TypeError $e) { echo 'typed'; }
+            "#,
+                global,
+                framed,
+                "&$a,",
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(vm.take_output(), br#"Undefined array key "missing"|11|111|Cannot use a scalar value as an array|bad key|89|95|2|45|5,9,7|typed"#);
+        }
     }
 
     #[test]
