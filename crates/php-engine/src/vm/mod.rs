@@ -424,9 +424,13 @@ impl Frame {
         drop(self.func);
         let live = used.min(self.slots.len());
         if live != 0 && live <= u128::BITS as usize {
-            let full = crate::kernel::vec::mask_low(live);
-            let owners = rc_mask & full;
-            if owners != full {
+            let owners = rc_mask & crate::kernel::vec::mask_low(live);
+            if owners == 0 {
+                crate::kernel::vec::release_scalar_stack_frame(&mut self.slots, live);
+                std::mem::forget(self.slots);
+                return;
+            }
+            if owners.count_ones() * 2 <= live as u32 {
                 crate::kernel::vec::release_stack_frame_masked(&mut self.slots, live, owners);
                 std::mem::forget(self.slots);
                 return;

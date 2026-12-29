@@ -1123,36 +1123,79 @@ fn release_owner_slot<const STACK: bool>(slot: &mut Zval) {
 /// out already initialized, so even a proven scalar needs an Undef store.
 /// Heap growth initializes each slot and can skip scalar runs entirely.
 fn reset_masked<const STACK: bool>(slots: &mut [Zval], rc_mask: u128) {
+    let slots = if STACK && slots.len() > 4 {
+        trim_undef_tail(slots)
+    } else {
+        slots
+    };
     let tracked = slots.len().min(u128::BITS as usize);
-    let mut owners = rc_mask & mask_low(tracked);
+    let owners = rc_mask & mask_low(tracked);
     let (prefix, tail) = slots.split_at_mut(tracked);
-    // Guard both halves until all earlier drops have completed.
-    let tail_guard = Remaining(tail.iter_mut());
-    let mut remaining = Remaining(prefix.iter_mut());
-    let mut start = 0;
-    while owners != 0 {
-        let index = owners.trailing_zeros() as usize;
-        let gap = index - start;
-        let slot = if STACK {
-            for scalar in remaining.0.by_ref().take(gap) {
-                debug_assert!(scalar_slot(scalar));
-                // SAFETY: slot is proven scalar and holds no allocation.
+    if owners == 0 {
+        debug_assert!(prefix.iter().all(scalar_slot));
+        if STACK {
+            for scalar in prefix {
+                // SAFETY: every slot in prefix is proven scalar.
                 unsafe { ptr::write(scalar, Zval::Undef) };
             }
-            remaining.0.next()
-        } else {
-            debug_assert!(remaining.0.as_slice()[..gap].iter().all(scalar_slot));
-            remaining.0.nth(gap)
-        };
-        release_owner_slot::<STACK>(slot.unwrap());
-        owners &= owners - 1;
-        start = index + 1;
+        }
+        if !tail.is_empty() {
+            reset_stack_values(tail);
+        }
+        return;
     }
-    debug_assert!(remaining.0.as_slice().iter().all(scalar_slot));
+    let owner_end = (u128::BITS - owners.leading_zeros()) as usize;
+    let (owner_prefix, scalar_suffix) = prefix.split_at_mut(owner_end);
+    debug_assert!(scalar_suffix.iter().all(scalar_slot));
     if STACK {
-        for scalar in remaining.0.by_ref() {
-            // SAFETY: remaining suffix is proven scalar and holds no allocation.
+        for scalar in scalar_suffix {
+            // SAFETY: every slot beyond the highest owner bit is proven scalar.
             unsafe { ptr::write(scalar, Zval::Undef) };
+        }
+    }
+    // Guard both halves until all earlier drops have completed.
+    let tail_guard = Remaining(tail.iter_mut());
+    let mut remaining = Remaining(owner_prefix.iter_mut());
+    let mut start = 0;
+    if owner_end <= u64::BITS as usize {
+        let mut bits = owners as u64;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            let gap = index - start;
+            let slot = if STACK {
+                for scalar in remaining.0.by_ref().take(gap) {
+                    debug_assert!(scalar_slot(scalar));
+                    // SAFETY: slot is proven scalar and holds no allocation.
+                    unsafe { ptr::write(scalar, Zval::Undef) };
+                }
+                remaining.0.next()
+            } else {
+                debug_assert!(remaining.0.as_slice()[..gap].iter().all(scalar_slot));
+                remaining.0.nth(gap)
+            };
+            release_owner_slot::<STACK>(slot.unwrap());
+            bits &= bits - 1;
+            start = index + 1;
+        }
+    } else {
+        let mut bits = owners;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            let gap = index - start;
+            let slot = if STACK {
+                for scalar in remaining.0.by_ref().take(gap) {
+                    debug_assert!(scalar_slot(scalar));
+                    // SAFETY: slot is proven scalar and holds no allocation.
+                    unsafe { ptr::write(scalar, Zval::Undef) };
+                }
+                remaining.0.next()
+            } else {
+                debug_assert!(remaining.0.as_slice()[..gap].iter().all(scalar_slot));
+                remaining.0.nth(gap)
+            };
+            release_owner_slot::<STACK>(slot.unwrap());
+            bits &= bits - 1;
+            start = index + 1;
         }
     }
     std::mem::forget(remaining);
@@ -1165,6 +1208,28 @@ fn reset_masked<const STACK: bool>(slots: &mut [Zval], rc_mask: u128) {
 
 pub(crate) fn reset_stack_values_masked(slots: &mut [Zval], rc_mask: u128) {
     reset_masked::<true>(slots, rc_mask);
+}
+
+/// Consume a stack reservation whose live prefix is proven scalar (no owners).
+#[inline(never)]
+pub(crate) fn release_scalar_stack_frame(slots: &mut ValueBuffer, used: usize) {
+    slots.clamp_frame_len(used);
+    let mut frame = std::mem::take(slots);
+    if frame.is_on_stack() {
+        let live = if frame.len() > 4 {
+            trim_undef_tail(&mut frame)
+        } else {
+            &mut frame[..]
+        };
+        for scalar in live {
+            debug_assert!(scalar_slot(scalar));
+            // SAFETY: every slot in the prefix is proven scalar.
+            unsafe { ptr::write(scalar, Zval::Undef) };
+        }
+    } else {
+        debug_assert!(frame.iter().all(scalar_slot));
+    }
+    frame.clamp_frame_len(0);
 }
 
 /// Consume the reservation, leaving the caller an empty buffer. As for
