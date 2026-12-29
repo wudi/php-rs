@@ -9,10 +9,9 @@ use super::{
     calls::temporary_send_mask,
     cflags, declared_this_prop_slot,
     dispatch::{InstanceTargets, method_name},
-    fetch_class, initializer_plan, is_framed_direct_eligible, is_frameless_eligible,
-    is_inline_literal_copyable, is_readable_op, nested_builtin, packed_argument, path_base,
-    positional_cast, resolve_folded_class_const, resolve_folded_global_const,
-    resolve_this_prop_slot,
+    fetch_class, initializer_plan, is_frameless_eligible, is_inline_literal_copyable,
+    is_readable_op, nested_builtin, packed_argument, path_base, positional_cast,
+    resolve_folded_class_const, resolve_folded_global_const, resolve_this_prop_slot,
 };
 use crate::jit::abi;
 
@@ -63,9 +62,7 @@ fn forwarded_instance_method(
     let FuncBody::User(body) = &method.body else {
         return None;
     };
-    if !is_frameless_eligible(method, body)
-        && (mode.is_frameless() || !is_framed_direct_eligible(method, body))
-    {
+    if !mode.accepts_target(method, body) {
         return None;
     }
     Some((None, method.clone(), body.clone()))
@@ -150,8 +147,7 @@ pub(super) fn analyze_virtual_user_calls(
                 for (ce, method) in targets.arms {
                     if let FuncBody::User(body) = &method.body
                         && !method.is_static()
-                        && (is_frameless_eligible(&method, body)
-                            || (!mode.is_frameless() && is_framed_direct_eligible(&method, body)))
+                        && mode.accepts_target(&method, body)
                     {
                         resolved.push((Some(ce.id), method.clone(), body.clone()));
                     }
@@ -228,8 +224,7 @@ pub(super) fn analyze_virtual_user_calls(
                     let (_, m) = ce.methods.get_index(method_idx)?;
                     if m.flags & acc::STATIC != 0
                         && let FuncBody::User(callee_oa) = &m.body
-                        && (is_frameless_eligible(m, callee_oa)
-                            || (!mode.is_frameless() && is_framed_direct_eligible(m, callee_oa)))
+                        && mode.accepts_target(m, callee_oa)
                     {
                         Some((None, m.clone(), callee_oa.clone()))
                     } else {
@@ -267,9 +262,7 @@ pub(super) fn analyze_virtual_user_calls(
                     i += 1;
                     continue;
                 };
-                if !is_frameless_eligible(&func, callee_oa)
-                    && (mode.is_frameless() || !is_framed_direct_eligible(&func, callee_oa))
-                {
+                if !mode.accepts_target(&func, callee_oa) {
                     i += 1;
                     continue;
                 }
@@ -317,8 +310,7 @@ pub(super) fn analyze_virtual_user_calls(
                     && let Some(ctor) = &ce.magic.ctor
                     && (ctor.flags & acc::PUBLIC != 0 || ctor.scope == scope_id)
                     && let FuncBody::User(ctor_oa) = &ctor.body
-                    && (is_frameless_eligible(ctor, ctor_oa)
-                        || (!mode.is_frameless() && is_framed_direct_eligible(ctor, ctor_oa))) =>
+                    && mode.accepts_target(ctor, ctor_oa) =>
             {
                 (
                     UserCallReceiver::NewObject {
@@ -1158,4 +1150,30 @@ impl ArgumentPlanner<'_, '_> {
             inter_ops,
         })
     }
+}
+
+#[test]
+fn native_early_return_materializes_only_for_argument_inspection() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        function inspectArgs($v, $fallback = 8) {
+            if ($v) return $fallback;
+            return implode(',', func_get_args());
+        }
+        function forwardArgs($v) { return inspectArgs($v, 2, 3); }
+        for ($i = 0; $i < 160; ++$i) $n = forwardArgs(1);
+        echo $n, ':', forwardArgs(0), ':', inspectArgs(0);
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"2:0,2,3:0");
+    let func = &vm.functions[b"inspectargs".as_slice()];
+    let oa = func.op_array().unwrap();
+    assert!(oa.ops.iter().any(|op| op.code == Opcode::FuncGetArgs));
+    assert_ne!(oa.jit().frameless_entry.get(), 0);
 }

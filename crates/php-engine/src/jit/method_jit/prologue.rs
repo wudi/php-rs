@@ -18,6 +18,7 @@ pub(super) struct Entry<'a> {
     pub(super) expected_this_ce: Option<ClassId>,
     pub(super) mode: EmitMode,
     pub(super) has_native_calls: bool,
+    pub(super) cache_cursor: bool,
     pub(super) needs_header: bool,
     pub(super) needs_called_scope: bool,
 }
@@ -31,6 +32,7 @@ impl Entry<'_> {
             expected_this_ce,
             mode,
             has_native_calls,
+            cache_cursor,
             needs_header,
             needs_called_scope,
         } = self;
@@ -247,6 +249,9 @@ impl Entry<'_> {
         // Match the actual IP before bypassing the indirect dispatch table.
         // Holes, missing defaults and other resume points keep their own IP.
         if !mode.is_frameless() {
+            if cache_cursor {
+                super::foreach::invalidate_cursor(a);
+            }
             if let Some(start) = MJ_SAVED_SP {
                 a.mov(RET0, start);
             } else {

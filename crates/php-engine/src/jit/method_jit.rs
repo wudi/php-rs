@@ -319,6 +319,13 @@ impl EmitMode {
     fn is_frameless(self) -> bool {
         matches!(self, Self::Frameless { .. })
     }
+
+    /// A framed caller can use either entry. Check its cheaper signature
+    /// rules first and defer scanning the body until planning native sends.
+    fn accepts_target(self, func: &FuncRef, oa: &OpArray) -> bool {
+        (!self.is_frameless() && is_framed_direct_eligible(func, oa))
+            || is_frameless_eligible(func, oa)
+    }
 }
 
 /// Immutable control-flow and slot helpers shared by scalar opcode emitters.
@@ -477,35 +484,46 @@ impl VirtualUserCall {
     }
 }
 
+/// Both direct entries require positional value sends. An omitted optional
+/// reference receives its own local default. Callers check the supplied prefix.
+fn accepts_direct_values(func: &FuncRef, oa: &OpArray) -> bool {
+    !oa.is_generator
+        && oa.auto_globals.is_empty()
+        && func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
+            == 0
+        && func.accepts_positional_values(func.required as usize)
+}
+
+pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
+    !func.is_variadic() && accepts_direct_values(func, oa)
+}
+
 /// Check whether `oa` is eligible for Frameless Direct JIT compilation.
 pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
     let abi = ZvalAbi::get();
     if !abi.zobj_fast_layout || !abi.fast_rc_at_zero {
         return false;
     }
-    if oa.is_generator
-        || oa.ops.len() < 2
+    if !accepts_direct_values(func, oa)
+        || oa.ops.is_empty()
+        || (oa.ops.len() == 1 && oa.ops[0].code != Opcode::Return)
         || oa.ops.len() > 2048
         || oa.num_slots > 128
-        || !oa.auto_globals.is_empty()
         || oa.try_catch.iter().any(|tc| tc.finally_op != 0)
         || (!oa.statics.is_empty() && !func.is_closure())
         || (func.is_variadic() && func.params.last().is_none_or(|p| p.by_ref))
-        || func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
-            != 0
-        // A missing optional reference receives a local default. Callers
-        // check the supplied prefix before entering the value-only ABI.
-        || !func.accepts_positional_values(func.required as usize)
     {
         return false;
     }
     if collect_fe_iter_tmps(oa).is_none() {
         return false;
     }
-    // The dedicated FuncNumArgs opcode can use the packed call information.
-    // Other forms of frame inspection still require a real frame.
+    // FUNC_GET_ARGS always materializes at the opcode. A preceding early
+    // return can stay native, while an unconditional inspection gains nothing.
+    let mut early_return = false;
     for op in &oa.ops {
-        if op.code == Opcode::FuncGetArgs {
+        early_return |= op.code == Opcode::Return;
+        if op.code == Opcode::FuncGetArgs && !early_return {
             return false;
         }
         if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName)
@@ -790,7 +808,19 @@ fn emit_method_code(
             .values()
             .any(|v| v.nested_user_call.is_some());
 
+    // Only ordinary by-value loops have a stable cursor between RESET and
+    // FREE. Exception handlers and generators can retire it out of line.
+    let cache_cursor = !mode.is_frameless()
+        && abi.slot_inline_matches_zval
+        && !oa.is_generator
+        && oa.try_catch.is_empty()
+        && oa.ops.iter().any(|op| op.code == Opcode::FeFetchR)
+        && !oa
+            .ops
+            .iter()
+            .any(|op| matches!(op.code, Opcode::FeResetRw | Opcode::FeFetchRw));
     prologue::Entry {
+        cache_cursor,
         func,
         oa,
         scope_id,
@@ -1051,6 +1081,7 @@ fn emit_method_code(
 
             Opcode::FeResetR | Opcode::FeFetchR | Opcode::FeFree => {
                 calls.checked_leaf = iteration::Iteration {
+                    cache_cursor,
                     vm,
                     oa,
                     scope_id,
@@ -1303,17 +1334,6 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
 
 /// Optional receiver guard, selected declaration and user bytecode.
 type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
-
-#[allow(clippy::too_many_arguments)]
-/// Check whether a user function/method is eligible for `jit_call_user_framed_direct`.
-pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
-    !oa.is_generator
-        && oa.auto_globals.is_empty()
-        && !func.is_variadic()
-        && func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
-            == 0
-        && func.accepts_positional_values(func.required as usize)
-}
 
 #[cfg(test)]
 mod tests {

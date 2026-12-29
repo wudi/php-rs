@@ -17,12 +17,26 @@ pub(super) fn fused_verify(ops: &[Op], ip: usize) -> bool {
 /// if some other instruction uses that slot. An interpreted verification
 /// either proceeds straight to RETURN or throws, so a framed method with
 /// exception handlers must retain the ordinary cleanup on resumption.
-fn temporary_slots(ops: &[Op]) -> u128 {
+fn temporary_slots(ops: &[Op], frameless: bool) -> u128 {
     let mut slots = 0;
     let mut ip = 0;
     while ip < ops.len() {
         let op = &ops[ip];
-        let fused = fused_verify(ops, ip);
+        // A fused comparison branches directly without storing a boolean.
+        // Framed entries can resume inside the pair with a live TMP. Other
+        // uses of the same slot, including the inputs, still count below.
+        let fused = fused_verify(ops, ip)
+            || (frameless
+                && matches!(
+                    op.code,
+                    Opcode::IsIdentical
+                        | Opcode::IsNotIdentical
+                        | Opcode::IsSmaller
+                        | Opcode::IsSmallerOrEqual
+                        | Opcode::IsEqual
+                        | Opcode::IsNotEqual
+                )
+                && super::comparison::fuses_comparison(ops, ip));
         // The implicit missing-return check has no input. It always
         // materializes to report the error before writing its result.
         let missing = op.code == Opcode::VerifyReturnType && op.op1.is_unused();
@@ -82,7 +96,7 @@ impl ReturnExits {
         let cleanup = (eligible && oa.num_slots <= u128::BITS).then(|| Cleanup {
             slots: oa.num_slots,
             locals: oa.vars.len() as u32,
-            temps: temporary_slots(&oa.ops),
+            temps: temporary_slots(&oa.ops, mode.is_frameless()),
         });
         Self {
             full: a.label(),
@@ -160,7 +174,7 @@ mod tests {
         let plan = |ops: &[Op]| Cleanup {
             slots: 4,
             locals: 2,
-            temps: temporary_slots(ops),
+            temps: temporary_slots(ops, true),
         };
         assert_eq!(plan(&ops).prefix(Tmp(2), 0), 2);
         assert_eq!(plan(&ops).prefix(Cv(1), 0), 3);
@@ -181,10 +195,26 @@ mod tests {
         let plan = Cleanup {
             slots: 4,
             locals: 1,
-            temps: temporary_slots(&ops),
+            temps: temporary_slots(&ops, true),
         };
         assert_eq!(plan.prefix(Unused, 0), 2);
         assert_eq!(plan.prefix(Tmp(1), 0), 1);
+    }
+
+    #[test]
+    fn fused_boolean_does_not_extend_the_native_owner_prefix() {
+        let mut ops = [
+            Op::new(Opcode::IsIdentical, Cv(0), Operand::Const(0), Tmp(5), 1),
+            Op::new(Opcode::JmpZ, Tmp(5), Unused, Unused, 1),
+            Op::new(Opcode::Return, Cv(0), Unused, Unused, 2),
+            Op::new(Opcode::Return, Cv(1), Unused, Unused, 3),
+        ];
+        ops[0].ext = super::super::FUSE_NEXT_BRANCH;
+        ops[1].jmp = 3;
+        assert_eq!(temporary_slots(&ops, true), 0);
+        assert_eq!(temporary_slots(&ops, false), 1 << 5);
+        ops[0].op1 = Tmp(5);
+        assert_eq!(temporary_slots(&ops, true), 1 << 5);
     }
 
     #[test]

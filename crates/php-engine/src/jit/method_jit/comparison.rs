@@ -9,18 +9,18 @@ use super::{
     jit_case_dispatch, make_slow, scalar::emit_loose_comparison,
 };
 
-impl ScalarOps<'_> {
-    fn fuses_comparison(&self, ip: usize) -> bool {
-        let op = &self.oa.ops[ip];
-        op.ext == FUSE_NEXT_BRANCH
-            && self.oa.ops.get(ip + 1).is_some_and(|b| {
-                matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
-                    && b.op1 == op.result
-                    && (b.jmp as usize) < self.oa.ops.len()
-                    && (b.jmp as usize) > ip + 1
-            })
-    }
+pub(super) fn fuses_comparison(ops: &[super::Op], ip: usize) -> bool {
+    let op = &ops[ip];
+    op.ext == FUSE_NEXT_BRANCH
+        && ops.get(ip + 1).is_some_and(|b| {
+            matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                && b.op1 == op.result
+                && (b.jmp as usize) < ops.len()
+                && (b.jmp as usize) > ip + 1
+        })
+}
 
+impl ScalarOps<'_> {
     pub(super) fn identity(
         &self,
         a: &mut Assembler,
@@ -34,7 +34,7 @@ impl ScalarOps<'_> {
             && is_readable_op(op.op1)
             && is_readable_op(op.op2)
         {
-            let fuse_branch = self.fuses_comparison(ip);
+            let fuse_branch = fuses_comparison(&self.oa.ops, ip);
             let slow = make_slow(a, slow_sites, ip, ip + 1);
             if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
                 emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);
@@ -120,7 +120,7 @@ impl ScalarOps<'_> {
             && is_readable_op(op.op1)
             && is_readable_op(op.op2)
         {
-            let fuse_branch = self.fuses_comparison(ip);
+            let fuse_branch = fuses_comparison(&self.oa.ops, ip);
             let slow = make_slow(a, slow_sites, ip, ip + 1);
             if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
                 emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow);

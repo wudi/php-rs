@@ -146,7 +146,8 @@ extern "C" fn read_reinsert(container: &mut Zval, key: &Zval, dst: &mut Zval) ->
     let Some(value) = ArrayHandle::get_mut(owner).and_then(|a| a.try_reinsert_zstr(key)) else {
         return 0;
     };
-    *dst = value;
+    // The destination guard excludes every owner except a string.
+    crate::jit::abi::overwrite_scalar_slot(dst, value);
     1
 }
 
@@ -159,6 +160,12 @@ pub(super) fn emit(
     slot: usize,
     labels: &[Label],
 ) {
+    // A validated reinsert consumes the entire read/write sequence. Avoid
+    // probing a string offset and guarding the same result before that write.
+    let move_key = scope.and_then(|id| Some((id, reinsert(oa, ip, id)?, *labels.get(ip + 10)?)));
+    if move_key.is_none() {
+        emit_property_offset(a, abi, oa, ip, (MJ_THIS_PROPS, slot as u32), scope, labels);
+    }
     let [read, dim, ..] = &oa.ops[ip..] else {
         return;
     };
@@ -222,10 +229,7 @@ pub(super) fn emit(
         }
         emit_store_bool_const(a, abi, MJ_SLOTS, dst, false);
         a.b(labels[ip + 2]);
-    } else if let Some(scope) = scope
-        && let Some(local) = reinsert(oa, ip, scope)
-        && let Some(&done) = labels.get(ip + 10)
-    {
+    } else if let Some((scope, local, done)) = move_key {
         // A subclass can change the write visibility or install a setter.
         a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
         a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
@@ -703,6 +707,29 @@ mod tests {
     use super::*;
     use crate::array::ZArray;
     use crate::zval::ZRef;
+
+    #[test]
+    fn reinsert_only_commits_to_an_independent_plain_local() {
+        let _request = crate::RequestGuard::begin();
+        let table = ZArray::from_unique_str_keys(
+            8,
+            [("one".into(), Zval::Long(1)), ("two".into(), Zval::Long(2))],
+        );
+        let mut container = Zval::Arr(ArrayHandle::new(table));
+        let key = Zval::Str("one".into());
+        let mut alias = Zval::Ref(ZRef::new(Zval::Null));
+        assert_eq!(read_reinsert(&mut container, &key, &mut alias), 0);
+        let shared = container.clone();
+        let mut dst = Zval::Str("old".into());
+        assert_eq!(read_reinsert(&mut container, &key, &mut dst), 0);
+        drop(shared);
+        assert_eq!(read_reinsert(&mut container, &key, &mut dst), 1);
+        assert!(matches!(dst, Zval::Long(1)));
+        let Zval::Arr(array) = container else {
+            unreachable!()
+        };
+        assert_eq!(array.find_str_pos(b"one"), Some(2));
+    }
 
     #[test]
     fn shared_property_probe_stops_at_copy_on_write() {

@@ -49,6 +49,7 @@ pub(super) struct Iteration<'a, 'vm> {
     pub(super) inlined_leaf_calls: &'a HashMap<usize, InlinedLeafCall>,
     pub(super) inline: Option<&'a [u32]>,
     pub(super) drop_slot: Label,
+    pub(super) cache_cursor: bool,
 }
 
 impl Iteration<'_, '_> {
@@ -64,6 +65,9 @@ impl Iteration<'_, '_> {
         let ops = &self.oa.ops;
         let op = &ops[ip];
         let op_labels = self.op_labels;
+        if self.cache_cursor && op.code != Opcode::FeFetchR {
+            super::foreach::invalidate_cursor(a);
+        }
         let slot = if op.code == Opcode::FeResetR {
             op.result
         } else {
@@ -164,7 +168,15 @@ impl Iteration<'_, '_> {
         let direct_value =
             !check_leaf && op.result.is_unused() && matches!(op.op2, Operand::Cv(_)) && dst != iter;
         if direct_pair || direct_value {
-            emit_framed_fetch(a, iter, dst, pair, op_labels[op.jmp as usize], slow);
+            emit_framed_fetch(
+                a,
+                iter,
+                dst,
+                pair,
+                op_labels[op.jmp as usize],
+                slow,
+                self.cache_cursor,
+            );
             return None;
         }
         a.mov(ARG0, MJ_VM);

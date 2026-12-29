@@ -15,6 +15,10 @@ use crate::zval::ZStr;
 /// must already be constants. The caller owns every embedded address.
 pub(super) enum BuiltinLeaf {
     Table(ByteTable),
+    Edge {
+        suffix: bool,
+        needle: ZStr,
+    },
     Test(*const BuiltinTest),
     PregMatch {
         pattern: *const ZStr,
@@ -98,6 +102,24 @@ impl BuiltinLeaf {
                 && (builtin != FastBuiltin::Strpbrk || accepts(Ty::False)))
             .then_some(Self::Table(table));
         }
+        if matches!(
+            builtin,
+            FastBuiltin::StrStartsWith | FastBuiltin::StrEndsWith
+        ) && accepts(Ty::True)
+            && accepts(Ty::False)
+            && call.inter_ops.is_empty()
+            && let [
+                VirtualArg::Op(Operand::Cv(0)),
+                VirtualArg::Op(Operand::Const(i)),
+            ] = call.args.as_slice()
+            && let Some(Zval::Str(needle)) = oa.literals.get(*i as usize)
+            && leaf::getter_return_verification(tail, result.result).is_some()
+        {
+            return Some(Self::Edge {
+                suffix: builtin == FastBuiltin::StrEndsWith,
+                needle: needle.clone(),
+            });
+        }
         let (test, tail) = tail.split_first()?;
         if !matches!(test.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
             || !matches!(test.result, Operand::Tmp(_))
@@ -171,6 +193,8 @@ impl BuiltinLeaf {
     pub(super) fn emit(
         &self,
         a: &mut Assembler,
+        vm: &Vm<'_>,
+        tables: &mut PinnedTables,
         arm: UserCallArm,
         input: VirtualArg,
         dst: u32,
@@ -182,7 +206,12 @@ impl BuiltinLeaf {
         a.cbz(MJ_SCR1, miss);
         a.cmp_imm(MJ_TIMEOUT, 1);
         a.b_cond(Cond::Ls, miss);
-        emit_leaf_capacity(a, arm.callee_num_slots, miss);
+        if matches!(self, Self::Edge { .. }) {
+            // The other leaves validate live request state in their helpers.
+            leaf::emit_leaf_guard(a, vm, arm.callee_num_slots, miss, None);
+        } else {
+            emit_leaf_capacity(a, arm.callee_num_slots, miss);
+        }
         let emit_test = |a: &mut Assembler, plan, helper: *const ()| {
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, plan);
@@ -194,6 +223,22 @@ impl BuiltinLeaf {
             a.cbz(RET0, miss);
         };
         match self {
+            Self::Edge { suffix, needle } => {
+                emit_varg_ptr(a, input, ARG0);
+                a.mov_imm64(ARG1, tables.pin(Zval::Str(needle.clone())) as u64);
+                let hit = super::identity::emit_string_edge(
+                    a,
+                    abi::ZvalAbi::get(),
+                    *suffix,
+                    Some(needle.as_bytes()),
+                    miss,
+                );
+                // Transferred buffers and long needles use the original call.
+                a.b(miss);
+                a.bind(hit);
+                a.load_scratch(RET0, RET1);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+            }
             Self::Table(table) => {
                 table.emit::<true>(a, input, miss);
                 a.load_scratch(RET0, RET1);
@@ -298,4 +343,37 @@ fn strict_predicates_use_cached_matches_and_replay_errors() {
     "#), 0);
     assert_eq!(vm.take_output(), b"300,2,4,1,0");
     assert!(PREG_TEST_HITS.get() > before);
+}
+
+#[test]
+fn string_edge_wrappers_preserve_binary_data_and_coercions() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        function prefix(string $s): bool { return str_starts_with($s, "\0\xff"); }
+        function suffix($s): bool { return str_ends_with($s, "x\0\xfe"); }
+        function emptyNeedle($s) { return str_ends_with($s, ""); }
+        function edges($s) { return (int)prefix($s) + 2*(int)suffix($s) + 4*(int)emptyNeedle($s); }
+        for ($i = 0; $i < 160; ++$i) $n = edges("\0\xffx\0\xfe");
+        echo $n, edges(""), edges("\0\xff"), edges("x\0\xfe"), edges(123);
+        try { edges([]); } catch (TypeError $e) { echo 'T'; }
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"74564T");
+    for name in ["prefix", "suffix", "emptyneedle"] {
+        let func = &vm.functions[name.as_bytes()];
+        let mut tables = PinnedTables::default();
+        assert!(
+            matches!(
+                BuiltinLeaf::analyze(&vm, func, func.op_array().unwrap(), &mut tables),
+                Some(BuiltinLeaf::Edge { .. })
+            ),
+            "{name}"
+        );
+    }
 }

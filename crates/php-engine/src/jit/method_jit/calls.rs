@@ -538,7 +538,7 @@ pub(super) fn emit_virtual_user_call(
         && let Operand::Tmp(dst) = do_op.result
     {
         debug_assert!(ucall.receiver == UserCallReceiver::None);
-        Some(leaf.emit(a, *arm, *input, dst))
+        Some(leaf.emit(a, vm, pinned_tables, *arm, *input, dst))
     } else {
         None
     };
@@ -821,13 +821,11 @@ pub(super) fn emit_virtual_user_call(
             emit_nested_entry(a, abi, ucall, resume, lbl_arm_ready);
         } else if ucall.arms.len() == 1
             && !may_have_extra
-            && ucall.inter_ops.is_empty()
-            && matches!(
+            && (matches!(
                 ucall.receiver,
-                UserCallReceiver::This
-                    | UserCallReceiver::None
-                    | UserCallReceiver::NewObject { .. }
-            )
+                UserCallReceiver::This | UserCallReceiver::None
+            ) || (ucall.inter_ops.is_empty()
+                && matches!(ucall.receiver, UserCallReceiver::NewObject { .. })))
         {
             let miss = a.label();
             committed_miss = Some(miss);
@@ -1091,12 +1089,20 @@ pub(super) fn emit_virtual_user_call(
 
     let prepare_sends =
         |a: &mut Assembler, pinned_consts: &mut Vec<Zval>, pinned_tables: &mut PinnedTables| {
+            // A nested call already evaluated the prefix. Keep those owners
+            // and recheck every send after the inner call, including values
+            // previously known to be plain. A miss must complete the call.
+            let producers = if ucall.nested_user_call.is_some() {
+                &[][..]
+            } else {
+                &ucall.inter_ops
+            };
             emit_virtual_inter_ops(
                 a,
                 abi,
                 vm,
                 literals,
-                &ucall.inter_ops,
+                producers,
                 lbl_abort_post_closure,
                 pinned_consts,
                 pinned_tables,
@@ -1108,7 +1114,7 @@ pub(super) fn emit_virtual_user_call(
                 abi,
                 literals,
                 &ucall.args,
-                &ucall.inter_ops,
+                producers,
                 lbl_abort_post_closure,
             );
         };

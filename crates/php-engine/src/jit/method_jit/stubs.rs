@@ -325,6 +325,12 @@ fn emit_short_cleanup(
     steps
 }
 
+/// Use the array's own conservative storage and promotion checks. The
+/// layout of its private flags is independent of the JIT value ABI.
+extern "C" fn scalar_array(slot: &crate::zval::Zval) -> usize {
+    usize::from(matches!(slot, crate::zval::Zval::Arr(array) if array.has_only_scalars()))
+}
+
 fn emit_cleanup_slot(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -394,9 +400,17 @@ fn emit_cleanup_slot(
     a.b(lbl_c_cleanup);
 
     a.bind(final_owner);
-    // Only strings can be freed independently of the remaining slots.
+    // Keep the count and slot intact until a final array is known to
+    // contain only scalars and strings. The probe clobbers the raw pair.
+    let drop = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-    a.b_cond(Cond::Hs, lbl_c_cleanup);
+    a.b_cond(Cond::Lo, drop);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_arr.into());
+    a.b_cond(Cond::Ne, lbl_c_cleanup);
+    a.add_imm(ARG0, MJ_THIS, offset as u16);
+    a.call_abs(CALL_TMP, scalar_array as *const () as usize);
+    a.cbz(RET0, lbl_c_cleanup);
+    a.bind(drop);
     a.ldp_slot(ARG0, ARG1, MJ_THIS, offset / 16, MJ_SCR3);
     a.bl(lbl_stub_drop);
 
@@ -457,8 +471,7 @@ fn emit_frameless_slot_cleanup(
     a.b_cond(Cond::Ne, lbl_loop);
     a.b(lbl_done);
 
-    // Remaining `rc == 1` Obj/Arr or `Ref` slots: hand off to `jit_reset_frameless_slots`
-    // which drops them cleanly and drains `safepoint::DTORS`!
+    // The first possible GC root or destructor starts the VM-owned suffix.
     a.bind(lbl_c_cleanup);
     a.mov(ARG0, MJ_VM);
     a.mov(ARG1, MJ_THIS);
@@ -727,4 +740,91 @@ fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>, (borrow,
     a.ret();
     a.bind(fallback);
     a.tail_call_abs(jit_assign_ref_slot as *const () as usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::{ArrayHandle, ZArray};
+    use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn native_cleanup_stops_at_the_first_complex_owner() {
+        let _request = crate::RequestGuard::begin();
+        let vm = Vm::new();
+        let abi = ZvalAbi::get();
+        let mut a = Assembler::new();
+        let frame = align_frame_size(FRAME_RAW_END);
+        let release = a.call_label(method_stubs(&vm, true).unwrap().release);
+        let fallback = a.label();
+        a.emit_func_prologue(frame);
+        a.mov(MJ_VM, ARG0);
+        a.mov(MJ_THIS, ARG1);
+        for index in 0..4 {
+            let next = a.label();
+            emit_cleanup_slot(&mut a, abi, index * 16, release, next, fallback);
+            a.bind(next);
+        }
+        a.mov_imm64(RET0, 1);
+        a.emit_func_epilogue(frame);
+        a.bind(fallback);
+        a.mov_imm64(RET0, 0);
+        a.emit_func_epilogue(frame);
+        let (entry, _) = emit_code(a.finish().unwrap()).unwrap();
+        // SAFETY: the wrapper accesses four initialized slots in ascending
+        // order and returns before calling the VM's suffix reset.
+        let run: extern "C" fn(&Vm<'_>, &mut [Zval; 4]) -> usize =
+            unsafe { std::mem::transmute(entry) };
+        let array = |v| Zval::Arr(ArrayHandle::new(ZArray::from_list(vec![v])));
+        let leaf = array(Zval::Str("leaf".into()));
+        let mut slots = [Zval::Long(9), leaf.clone(), leaf, array(Zval::Null)];
+        assert_eq!(run(&vm, &mut slots), 1);
+        assert!(slots.iter().all(Zval::is_undef));
+
+        for owner in [array(Zval::new_arr()), Zval::Ref(ZRef::new(Zval::Long(1)))] {
+            let mut slots = [array(Zval::Long(1)), owner, Zval::Long(3), Zval::new_arr()];
+            assert_eq!(run(&vm, &mut slots), 0);
+            assert!(slots[0].is_undef() && !slots[1].is_undef());
+            assert!(matches!(slots[2..], [Zval::Long(3), Zval::Arr(_)]));
+        }
+    }
+
+    #[test]
+    fn mixed_slots_release_in_php_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Marker {
+                function __construct(public $name) {}
+                function __destruct() { echo $this->name; }
+            }
+            function dispose($n, $a, $rows, $c) {
+                $tail = [$n, 'last'];
+                return $n;
+            }
+            for ($i = 0; $i < 160; ++$i) {
+                $v = dispose([$i], new Marker('a'), [new Marker('b')], new Marker('c'));
+            }
+            echo $v[0];
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            format!("{}159", "abc".repeat(160)).as_bytes()
+        );
+        assert_ne!(
+            vm.functions[b"dispose".as_slice()]
+                .op_array()
+                .unwrap()
+                .jit()
+                .frameless_entry
+                .get(),
+            0
+        );
+    }
 }

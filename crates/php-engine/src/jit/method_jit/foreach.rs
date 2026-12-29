@@ -2,12 +2,34 @@
 //! The cursor is committed only after both the bucket and key are valid.
 
 use super::{
-    ARG0, ARG1, ARG2, ARG3, ARG4, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1, MJ_SCR2,
-    MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, Op, Opcode, Operand, OutsideMask, RET0, RET1, SP,
-    Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop, emit_quiet_release,
-    emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_SCR0, MJ_SCR1,
+    MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS, MJ_VM, Op, Opcode, Operand, OutsideMask, RET0,
+    RET1, SP, Vm, Zval, ZvalAbi, emit_guard_scalar_slot, emit_overwrite_slot_and_drop,
+    emit_quiet_release, emit_retain_pair, emit_retain_plain, emit_store_undef, plain_tag_mask,
 };
 use crate::jit::abi::{jit_fe_fetch_r_inline, jit_fe_finish_inline};
+
+use std::mem::{MaybeUninit, offset_of};
+
+/// Framed code has no materialization packet. Borrow those words for a
+/// view of the top VM iterator. Its vector owns the position and its
+/// ArrayHandle keeps the COW snapshot alive. Never retain a frame pointer.
+const VIEW: u32 = super::OFF_PARENT_MAT_PKT;
+#[repr(C)]
+struct FramedCursor {
+    position: *mut usize,
+    data: *const u8,
+    length: usize,
+    iter: u32,
+}
+const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::OFF_FL_LINK);
+
+/// A push can move the iterator vector and a pop can release the snapshot.
+/// Invalidate before either opcode, even when the VM will execute it.
+pub(super) fn invalidate_cursor(a: &mut Assembler) {
+    let zero = a.store_operand(MJ_SCR0, 0);
+    a.str(zero, SP, VIEW);
+}
 
 pub(super) struct Pair {
     pub(super) tmp: u32,
@@ -22,10 +44,15 @@ impl Pair {
     /// Once the value is installed, a key miss can only resume at ASSIGN.
     fn emit(self, a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
         let ordinary = a.label();
-        let assign = a.label();
         // A shared, buffered receiver can be retired without a call. Keep
         // the key in registers on subsequent iterations over object arrays.
         super::slots::emit_receiver_release(a, abi, dst, ordinary);
+        self.install(a, abi, dst);
+        a.bind(ordinary);
+    }
+
+    fn install(&self, a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
+        let assign = a.label();
         a.ldp_slot(MJ_SCR1, MJ_SCR3, MJ_SCR5, 0, MJ_SCR4);
         emit_retain_pair(a, abi, plain_tag_mask(abi), MJ_SCR1, MJ_SCR3);
         a.stp_slot(MJ_SCR1, MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
@@ -36,7 +63,6 @@ impl Pair {
         a.bind(assign);
         a.stp_slot(RET0, RET1, MJ_SLOTS, self.tmp, MJ_SCR3);
         a.b(self.assign);
-        a.bind(ordinary);
     }
 }
 
@@ -56,11 +82,12 @@ extern "C" fn next_pair(
     dst: &mut Zval,
     cv: &mut Zval,
     tmp: &mut Zval,
+    view: Option<&mut MaybeUninit<FramedCursor>>,
 ) -> Step {
     if !tmp.is_undef() {
         return Step::Retry;
     }
-    let step = next_entry(vm, iter, dst, Some((cv, tmp)));
+    let step = next_entry(vm, iter, dst, Some((cv, tmp)), view);
     #[cfg(test)]
     if matches!(step, Step::Fetched) {
         crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
@@ -68,19 +95,25 @@ extern "C" fn next_pair(
     step
 }
 
-extern "C" fn next_value(vm: &mut Vm<'_>, iter: u32, dst: &mut Zval) -> Step {
-    next_entry(vm, iter, dst, None)
+extern "C" fn next_value(
+    vm: &mut Vm<'_>,
+    iter: u32,
+    dst: &mut Zval,
+    view: Option<&mut MaybeUninit<FramedCursor>>,
+) -> Step {
+    next_entry(vm, iter, dst, None, view)
 }
 
 /// Only the cold iterator state is accessed through the VM. Neither bridge
-/// can call PHP with live slot pointers. Resolve the cursor on each step
-/// because the loop body can replace the store or seek a shared iterator.
+/// can call PHP with live slot pointers. SPL always resolves the live
+/// cursor because the body can replace its store or seek the iterator.
 #[inline(always)]
 fn next_entry(
     vm: &mut Vm<'_>,
     iter: u32,
     dst: &mut Zval,
     keys: Option<(&mut Zval, &mut Zval)>,
+    view: Option<&mut MaybeUninit<FramedCursor>>,
 ) -> Step {
     use crate::vm::execute::can_release_slot;
     use crate::vm::iter::FeIter;
@@ -120,6 +153,16 @@ fn next_entry(
                 return Step::End;
             };
             *pos = next;
+            if let Some(view) = view
+                && let Some((data, len, hash)) = arr.jit_fe_read_slice_ptr()
+            {
+                view.write(FramedCursor {
+                    position: pos,
+                    data,
+                    length: len | (usize::from(hash) << 63),
+                    iter,
+                });
+            }
             install_entry::<false>(dst, keys, key, value)
         }
         _ => Step::Retry,
@@ -188,10 +231,66 @@ pub(super) fn emit_framed_fetch(
     pair: Option<Pair>,
     end: Label,
     slow: Label,
+    cache: bool,
 ) {
+    let done = a.label();
+    if cache {
+        let seed = a.label();
+        let fallback = a.label();
+        let abi = ZvalAbi::get();
+        a.ldr(MJ_SCR1, SP, VIEW);
+        a.cbz(MJ_SCR1, seed);
+        a.ldr_w(MJ_SCR0, SP, VIEW + offset_of!(FramedCursor, iter) as u32);
+        a.cmp_u32(MJ_SCR0, iter, MJ_SCR3);
+        a.b_cond(Cond::Ne, fallback);
+        if let Some(pair) = &pair {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, pair.tmp, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef.into());
+            a.b_cond(Cond::Ne, fallback);
+        }
+        a.ldr(MJ_SCR1, MJ_SCR1, 0);
+        a.ldr(MJ_SCR3, SP, VIEW + offset_of!(FramedCursor, data) as u32);
+        a.ldr(MJ_SCR4, SP, VIEW + offset_of!(FramedCursor, length) as u32);
+        emit_snapshot_scan(
+            a,
+            abi,
+            pair.is_some(),
+            abi.zref_fast_layout,
+            false,
+            end,
+            fallback,
+        );
+
+        // Until the old destination can retire quietly, the key and
+        // bucket are borrowed and the VM position is unchanged.
+        a.mov(ARG5, MJ_SCR1);
+        super::slots::emit_receiver_release(a, abi, dst, fallback);
+        a.ldr(MJ_SCR4, SP, VIEW);
+        a.str(ARG5, MJ_SCR4, 0);
+        if let Some(pair) = &pair {
+            emit_retain_plain(a, abi, 0xffff | (1 << abi.tag_long));
+            pair.install(a, abi, dst);
+        } else {
+            a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR3);
+            emit_retain_plain(a, abi, plain_tag_mask(abi));
+            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+            a.b(done);
+        }
+        a.bind(fallback);
+        // A retry may hand the cursor back to the interpreter. Only a
+        // fresh, successful array fetch can publish the view again.
+        invalidate_cursor(a);
+        a.bind(seed);
+    }
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, iter as u64);
     a.slot_addr(ARG2, MJ_SLOTS, dst);
+    let view = if pair.is_some() { ARG5 } else { ARG3 };
+    if cache {
+        a.add_imm(view, SP, VIEW as u16);
+    } else {
+        a.mov_imm64(view, 0);
+    }
     if let Some(pair) = pair {
         debug_assert!(dst != pair.cv && dst != pair.tmp && pair.cv != pair.tmp);
         a.slot_addr(ARG3, MJ_SLOTS, pair.cv);
@@ -208,6 +307,7 @@ pub(super) fn emit_framed_fetch(
         a.b_cond(Cond::Eq, end);
         a.b_cond(Cond::Hi, slow);
     }
+    a.bind(done);
 }
 
 /// Scan one representation of a retained array snapshot. On success SCR5
@@ -267,7 +367,7 @@ fn emit_fe_scan(
 
 /// Validate the key before committing the iterator. Inline retention keeps
 /// the next position in SCR1 and the bucket value address in SCR5 live.
-fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
+fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, retain: bool, fallback: Label) {
     if abi.bucket_key_minus_val > 0 {
         a.add_imm(MJ_SCR3, MJ_SCR3, abi.bucket_key_minus_val as u16);
     } else {
@@ -282,12 +382,51 @@ fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label) {
     a.b_cond(Cond::Hs, fallback);
     // The inline string key has the same representation as Zval::Str.
     a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
-    emit_retain_plain(a, abi, 0xffff);
+    if retain {
+        emit_retain_plain(a, abi, 0xffff);
+    }
     a.b(ready);
     a.bind(integer);
     a.mov_imm64(RET0, abi.raw_long_tag_word);
     a.ldr(RET1, MJ_SCR3, 8);
     a.bind(ready);
+}
+
+/// SCR3 and SCR4 are the slice pointer and tagged length. The framed
+/// path borrows the key until the destination release guard succeeds.
+fn emit_snapshot_scan(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    keyed: bool,
+    allow_ref: bool,
+    retain_key: bool,
+    exhausted: Label,
+    fallback: Label,
+) {
+    let hash = a.label();
+    let commit = a.label();
+    // Bit 63 distinguishes 32-byte buckets from 16-byte packed slots.
+    a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
+    a.cbnz(MJ_SCR5, hash);
+    emit_fe_scan(a, abi, 4, false, allow_ref, exhausted, fallback);
+    if keyed {
+        a.mov_imm64(RET0, abi.raw_long_tag_word);
+        a.sub_imm(RET1, MJ_SCR1, 1);
+    }
+    a.b(commit);
+
+    a.bind(hash);
+    if !keyed || abi.slot_key_matches_zval {
+        a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
+        emit_fe_scan(a, abi, 5, keyed, allow_ref, exhausted, fallback);
+        if keyed {
+            emit_fe_bucket_key(a, abi, retain_key, fallback);
+        }
+    } else {
+        a.b(fallback);
+    }
+
+    a.bind(commit);
 }
 
 /// Both layouts share destination checks, cursor commit, value acquisition
@@ -310,8 +449,6 @@ pub(super) fn emit_fe_fetch_inline(
     if abi.slot_inline_matches_zval {
         let fallback = a.label();
         let exhausted = a.label();
-        let hash = a.label();
-        let commit = a.label();
         a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
         a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
         a.b_cond(Cond::Eq, fallback);
@@ -327,29 +464,15 @@ pub(super) fn emit_fe_fetch_inline(
         a.cbz(MJ_SCR3, fallback);
         a.ldr(MJ_SCR1, SP, fe_off + 8);
         a.ldr(MJ_SCR4, SP, fe_off + 24);
-        // Bit 63 distinguishes 32-byte buckets from 16-byte packed slots.
-        a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
-        a.cbnz(MJ_SCR5, hash);
-        let allow_ref = !dst_is_tmp && abi.zref_fast_layout;
-        emit_fe_scan(a, abi, 4, false, allow_ref, exhausted, fallback);
-        if matches!(key, Operand::Tmp(_)) {
-            a.mov_imm64(RET0, abi.raw_long_tag_word);
-            a.sub_imm(RET1, MJ_SCR1, 1);
-        }
-        a.b(commit);
-
-        a.bind(hash);
-        if key.is_unused() || abi.slot_key_matches_zval {
-            a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
-            emit_fe_scan(a, abi, 5, !key.is_unused(), allow_ref, exhausted, fallback);
-            if matches!(key, Operand::Tmp(_)) {
-                emit_fe_bucket_key(a, abi, fallback);
-            }
-        } else {
-            a.b(fallback);
-        }
-
-        a.bind(commit);
+        emit_snapshot_scan(
+            a,
+            abi,
+            !key.is_unused(),
+            !dst_is_tmp && abi.zref_fast_layout,
+            true,
+            exhausted,
+            fallback,
+        );
         a.str(MJ_SCR1, SP, fe_off + 8);
         if let Some(pair) = pair {
             pair.emit(a, abi, dst);
@@ -477,16 +600,16 @@ mod tests {
         let mut cv = Zval::Undef;
         let mut tmp = Zval::Undef;
         assert!(matches!(
-            next_pair(&mut vm, 8, &mut dst, &mut cv, &mut tmp),
+            next_pair(&mut vm, 8, &mut dst, &mut cv, &mut tmp, None),
             Step::Retry
         ));
         assert!(matches!(
-            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp, None),
             Step::Retry
         ));
         std::mem::swap(&mut dst, &mut cv);
         assert!(matches!(
-            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp, None),
             Step::Assign
         ));
         assert!(matches!(
@@ -495,7 +618,7 @@ mod tests {
         ));
         tmp = Zval::Undef;
         assert!(matches!(
-            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp),
+            next_pair(&mut vm, 7, &mut dst, &mut cv, &mut tmp, None),
             Step::End
         ));
     }
@@ -578,6 +701,99 @@ mod tests {
         );
         assert_eq!(vm.take_output(), b"ka3a9bka3a9b9ka9C9");
         assert!(DIRECT_PAIRS.get() - before > 200);
+    }
+
+    #[test]
+    fn framed_nested_loops_reacquire_the_outer_snapshot() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function nestedPairs($rows, $inner) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $k => $v) {
+                    $out .= $k . $v;
+                    if ($v !== 'c') continue;
+                    foreach ($inner as $i => $s) {
+                        $out .= $i . $s;
+                        if ($i === 1 && $inner instanceof ArrayIterator) $inner->seek(2);
+                    }
+                }
+                return $out;
+            }
+            $rows = ['a', 'b', 'c', 'd', 'e'];
+            $inner = ['x', 'y', 'z', 'w'];
+            for ($i = 0; $i < 160; ++$i) $v = nestedPairs($rows, $inner);
+            echo $v, '|', nestedPairs($rows, new ArrayIterator($inner));
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"0a1b2c0x1y2z3w3d4e|0a1b2c0x1y3w3d4e");
+    }
+
+    #[test]
+    fn framed_snapshots_skip_repeated_bridges_and_follow_cow() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let pairs = DIRECT_PAIRS.get();
+        let values = DIRECT_VALUES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function pairsOf($rows) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $k => $v) {
+                    $out .= $k . $v;
+                    if ($k === 1) { unset($rows[3]); $rows[] = 'new'; }
+                }
+                return $out;
+            }
+            function valuesOnly($rows) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $v) $out .= $v;
+                return $out;
+            }
+            function aliases($rows) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                foreach ($rows as $v => $v) $out .= $v;
+                return $out;
+            }
+            $packed = ['a','b','c','d','e','f','g'];
+            unset($packed[2]);
+            $mixed = $packed;
+            $mixed['extra'] = 'z';
+            unset($mixed[4]);
+            for ($i=0; $i<160; ++$i) {
+                $p = pairsOf($packed);
+                $h = pairsOf($mixed);
+                $v = valuesOnly($mixed);
+                $a = aliases($mixed);
+            }
+            echo $p, '|', $h, '|', $v, '|', $a;
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"0a1b3d4e5f6g|0a1b3d5f6gextraz|abdfgz|01356extra"
+        );
+        // One bridge seeds each cursor after the fused first step. A
+        // bridge on every iteration would exceed these bounds severalfold.
+        assert!((100..=320).contains(&(DIRECT_PAIRS.get() - pairs)));
+        assert!((50..=160).contains(&(DIRECT_VALUES.get() - values)));
     }
 
     #[test]

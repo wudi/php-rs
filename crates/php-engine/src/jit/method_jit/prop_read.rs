@@ -66,15 +66,6 @@ impl Reads<'_, '_> {
                     a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
                     a.tst_w(MJ_SCR0, MJ_SCR1);
                     a.b_cond(Cond::Ne, slow);
-                    emit_property_offset(
-                        a,
-                        abi,
-                        oa,
-                        ip,
-                        (MJ_THIS_PROPS, prop_slot as u32),
-                        scope_id,
-                        op_labels,
-                    );
                     property_dim::emit(a, abi, oa, scope_id, ip, prop_slot, op_labels);
                     a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
                     emit_clone_defined_prop_to_slot(

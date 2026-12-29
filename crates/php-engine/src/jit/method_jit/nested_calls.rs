@@ -3,13 +3,12 @@
 //! prefix. Framed calls can also use the committed call packet.
 
 use super::{
-    BuiltinDispatch, ClassId, FastBuiltin, FuncBody, FuncRef, HashMap, InlinedLeafCall, Op,
-    OpArray, Opcode, Operand, PinnedTables, Rc, ResolvedUserCall, UserCallArm, UserCallReceiver,
-    VirtualArg, VirtualBuiltinCall, VirtualInterOp, VirtualUserCall, Vm, Zval, acc,
-    assertion_sends, assertion_target, dispatch::InstanceTargets, fetch_class,
-    is_direct_jit_safe_builtin, is_framed_direct_eligible, is_frameless_eligible,
-    is_inline_literal_copyable, is_readable_op, lexical_constructor, resolve_folded_class_const,
-    resolve_this_prop_slot,
+    BuiltinDispatch, ClassId, EmitMode, FastBuiltin, FuncBody, FuncRef, HashMap, InlinedLeafCall,
+    Op, OpArray, Opcode, Operand, PinnedTables, Rc, ResolvedUserCall, UserCallArm,
+    UserCallReceiver, VirtualArg, VirtualBuiltinCall, VirtualInterOp, VirtualUserCall, Vm, Zval,
+    acc, assertion_sends, assertion_target, dispatch::InstanceTargets, fetch_class,
+    is_direct_jit_safe_builtin, is_frameless_eligible, is_inline_literal_copyable, is_readable_op,
+    lexical_constructor, resolve_folded_class_const, resolve_this_prop_slot,
 };
 use crate::jit::abi::{PendingOuter, PendingReceiver};
 
@@ -414,8 +413,7 @@ pub(super) fn promote_nested_user_calls(
                     }
                     if let FuncBody::User(body) = &method.body
                         && !method.is_static()
-                        && (is_frameless_eligible(&method, body)
-                            || is_framed_direct_eligible(&method, body))
+                        && EmitMode::Framed.accepts_target(&method, body)
                     {
                         res.push((Some(ce.id), method.clone(), body.clone()));
                     }
@@ -444,8 +442,7 @@ pub(super) fn promote_nested_user_calls(
                     let (_, m) = ce.methods.get_index(method_idx)?;
                     if let FuncBody::User(callee_oa) = &m.body
                         && m.is_static()
-                        && (is_frameless_eligible(m, callee_oa)
-                            || is_framed_direct_eligible(m, callee_oa))
+                        && EmitMode::Framed.accepts_target(m, callee_oa)
                     {
                         Some((None, m.clone(), callee_oa.clone()))
                     } else {
@@ -488,8 +485,7 @@ pub(super) fn promote_nested_user_calls(
                     && let Some(ctor) = &ce.magic.ctor
                     && (ctor.flags & acc::PUBLIC != 0 || ctor.scope == scope_id)
                     && let FuncBody::User(ctor_oa) = &ctor.body
-                    && (is_frameless_eligible(ctor, ctor_oa)
-                        || is_framed_direct_eligible(ctor, ctor_oa)) =>
+                    && EmitMode::Framed.accepts_target(ctor, ctor_oa) =>
             {
                 (
                     UserCallReceiver::NewObject {
@@ -739,4 +735,38 @@ pub(super) fn promote_nested_user_calls(
         i = end + 1;
     }
     promoted_any
+}
+
+#[test]
+fn framed_prefix_survives_a_nested_mutation_and_throw() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    assert_eq!(
+        vm.run_direct(
+            r#"
+        class Sequence {
+            public int $value = 0;
+            function advance() { return ++$this->value; }
+            function combine($before, $after) {
+                if ($after === 120) throw new Exception('stop');
+                return $before . '/' . $after;
+            }
+            function run() {
+                static $calls = 0;
+                ++$calls;
+                return $this->combine($this->value, $this->advance());
+            }
+        }
+        $seq = new Sequence;
+        for ($i = 0; $i < 160; ++$i) {
+            try { $v = $seq->run(); }
+            catch (Exception $e) { echo $e->getTrace()[1]['function'], ':', $seq->value, ':'; }
+        }
+        echo $v;
+    "#
+        ),
+        0
+    );
+    assert_eq!(vm.take_output(), b"run:120:159/160");
 }
