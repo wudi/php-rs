@@ -268,16 +268,39 @@ pub struct ObjectCold {
     pub slot_flags_overflow: Vec<u8>,
 }
 
-/// Only references need separation or typed-source bookkeeping.
+/// Scalars occupy a contiguous tag range. Copy those slots directly and
+/// acquire the common owners without entering reference-source handling.
 #[inline(always)]
 fn copy_property<const SEPARATE: bool>(value: &Zval) -> Zval {
-    if let Zval::Ref(reference) = value {
-        if SEPARATE && reference.refcount() == 1 {
-            return clone_default_slot(&reference.borrow());
-        }
-        return clone_default_slot(value);
+    if matches!(
+        value,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ) {
+        return clone_slot(value);
     }
-    clone_slot(value)
+    if let Zval::Str(text) = value {
+        return Zval::Str(text.clone());
+    }
+    if let Zval::Arr(array) = value {
+        return Zval::Arr(array.clone());
+    }
+    if let Zval::Obj(object) = value {
+        return Zval::Obj(object.clone());
+    }
+    copy_other_property::<SEPARATE>(value)
+}
+
+/// A clone separates a sole reference. Retained references, including
+/// those in evaluated defaults, must mark their type source as shared.
+#[cold]
+fn copy_other_property<const SEPARATE: bool>(value: &Zval) -> Zval {
+    if SEPARATE
+        && let Zval::Ref(reference) = value
+        && reference.refcount() == 1
+    {
+        return clone_default_slot(&reference.borrow());
+    }
+    clone_default_slot(value)
 }
 
 impl TailRef<'_, Zval> {
@@ -1291,7 +1314,7 @@ impl ZObj {
 
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
         let props = self.props.borrow();
-        let slots = ObjectTailSlot::from_properties(&props, copy_property::<true>);
+        let slots = ObjectTailSlot::from_slice(&props, copy_property::<true>);
         drop(props);
         Self::allocate(self.ce.clone(), slots, extra)
     }
@@ -1318,8 +1341,9 @@ impl ZObj {
         let slots = match kind {
             DefaultKind::Undef => ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef),
             DefaultKind::Null => ObjectTailSlot::repeat(ce.slots.len(), Zval::Null),
-            DefaultKind::Scalar | DefaultKind::General => {
-                ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow())
+            DefaultKind::Scalar => ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow()),
+            DefaultKind::General => {
+                ObjectTailSlot::from_slice(&ce.defaults.borrow(), clone_default_slot)
             }
         };
         Self::allocate(ce, slots, create())
@@ -2074,8 +2098,6 @@ mod tests {
             Zval::Str(ZStr::one_byte(b'x')),
             Zval::Double(-0.0),
         ];
-        // The owner-copy callback must be unreachable even for string views.
-        drop(ObjectTailSlot::from_properties(&values, |_| unreachable!()));
         let text = ZStr::interned(ZStr::from_slice(b"counted interned view").rc());
         assert!(text.is_interned() && text.counted().is_some());
         let array = ArrayHandle::new(ZArray::new());

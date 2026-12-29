@@ -378,6 +378,27 @@ impl Frame {
         }
     }
 
+    /// Only a detached stack or empty frame with no auxiliary owners.
+    /// The caller routes allocated argument views, closures and retained
+    /// call buffers through ordinary in-place destruction.
+    #[inline(always)]
+    fn retire_plain(mut self, used: usize) {
+        debug_assert!(self.cold.is_none() && self.closure.is_none());
+        debug_assert!(!self.args.has_storage() && self.calls.capacity() == 0);
+        debug_assert!(self.slots.is_on_stack() || self.slots.capacity() == 0);
+        self.slots.clamp_frame_len(used);
+        // These fields own nothing. Remove their normal and unwind cleanup
+        // before dropping the leading owners. Rust still drops any receiver
+        // and both class handles in declaration order, even on unwind.
+        std::mem::forget(self.calls);
+        std::mem::forget(self.args);
+        std::mem::forget(self.closure);
+        std::mem::forget(self.cold);
+        drop(self.func);
+        drop(self.oa);
+        drop(self.slots);
+    }
+
     #[inline]
     pub fn ctor_this(&self) -> Option<&ZObj> {
         // A NEW frame already owns its receiver. A second owner here would

@@ -202,23 +202,6 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
     }
 }
 
-/// Keep a one-byte separator and short spans inline. For larger inputs
-/// let the platform copy routine select the width.
-///
-/// SAFETY: dst must be writable for src.len() bytes and disjoint from src.
-#[inline(always)]
-unsafe fn copy_concat_span(src: &[u8], dst: *mut u8) {
-    unsafe {
-        if let [byte] = src {
-            dst.write(*byte);
-        } else if src.len() <= 16 {
-            copy_span(src, dst);
-        } else {
-            ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        }
-    }
-}
-
 /// An opaque strong owner of shared PHP string bytes.
 #[repr(C)]
 pub struct StringHandle {
@@ -545,38 +528,33 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn concat_handles(left: &Self, right: &Self) -> Self {
-        if left.byte_len() == 0 {
-            return right.clone();
+        // Test the actual spans so the two copies also know their lengths
+        // are nonzero, including for transferred byte buffers.
+        let (a, b) = (left.as_bytes(), right.as_bytes());
+        if a.is_empty() | b.is_empty() {
+            return if a.is_empty() { right } else { left }.clone();
         }
-        let suffix = right.as_bytes();
-        if suffix.is_empty() {
-            return left.clone();
-        }
-        left.alloc_concat(suffix, 0, Some(right), left.concat_flags(right))
-    }
-
-    // Detached append and fresh concatenation initialize the same header.
-    #[inline]
-    fn alloc_concat(
-        &self,
-        suffix: &[u8],
-        min_cap: usize,
-        owner: Option<&Self>,
-        flags: StringViewFlags,
-    ) -> Self {
-        let prefix = self.as_bytes();
-        let ptr = Self::alloc_inline(prefix.len() + suffix.len(), min_cap, || {
-            self.concat_source(owner)
-        });
-        // SAFETY: the fresh allocation covers both spans and is disjoint
-        // from the inputs. The handles can share their source allocation.
+        // Both lengths are bounded by isize::MAX. A one-byte separator
+        // needs only a load and store, even next to a large span.
+        let ptr = Self::alloc_inline(a.len() + b.len(), 0, || left.concat_source(Some(right)));
+        // SAFETY: both sources stay live, even for self-concat. The fresh
+        // allocation covers their sum and is disjoint from both inputs.
         unsafe {
             let data = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            copy_concat_span(prefix, data);
-            copy_concat_span(suffix, data.add(prefix.len()));
+            if let [byte] = a {
+                data.write(*byte);
+            } else {
+                ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
+            }
+            let suffix = data.add(a.len());
+            if let [byte] = b {
+                suffix.write(*byte);
+            } else {
+                ptr::copy_nonoverlapping(b.as_ptr(), suffix, b.len());
+            }
         }
         Self {
-            flags,
+            flags: left.concat_flags(right),
             ptr,
             _not_send: PhantomData,
         }
@@ -823,7 +801,11 @@ impl StringHandle {
             Err(capacity) => {
                 // Initialize both spans before releasing the old owner. The
                 // suffix may borrow another view of the same string.
-                *self = self.alloc_concat(suffix, capacity, owner, flags);
+                let mut result = Self::alloc_with_spans(self.as_bytes(), suffix, capacity, || {
+                    self.concat_source(owner)
+                });
+                result.flags = flags;
+                *self = result;
                 return;
             }
         }
@@ -831,7 +813,7 @@ impl StringHandle {
         // reserved space for the suffix. Publish the length after the copy.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            copy_concat_span(suffix, data.add(old_len));
+            ptr::copy_nonoverlapping(suffix.as_ptr(), data.add(old_len), suffix.len());
             (*self.ptr.as_ptr()).len = len;
         }
     }

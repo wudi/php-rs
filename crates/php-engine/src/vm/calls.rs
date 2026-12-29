@@ -1822,6 +1822,7 @@ impl Vm<'_> {
     #[inline(never)]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
         let state: &mut super::VmState = self;
+        let top = state.frames.len() == fi + 1;
         let frame = &mut state.frames[fi];
         // Read both retirement flags before releasing the receiver. The
         // stack allocator must erase an extra scalar on reuse too.
@@ -1833,14 +1834,24 @@ impl Vm<'_> {
         frame.release_borrowed_this();
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        // recycle_into leaves a full pool's buffer on the frame. Truncate
-        // detaches the suffix before dropping its owners in place, including
-        // any retained calls, closures and argument views. The single-frame
-        // case needs neither a frame copy nor separate tests for those fields.
-        frame.calls.recycle_into(&mut state.frame_pool.calls);
-        if frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0) {
-            frame.slots.clamp_frame_len(used);
-            state.frames.truncate(fi);
+        // A leaf has no payload. Only an allocated buffer needs a second
+        // capacity check after recycling, since the pool can be full.
+        let retained_calls = if frame.calls.capacity() != 0 {
+            frame.calls.recycle_into(&mut state.frame_pool.calls);
+            frame.calls.capacity() != 0
+        } else {
+            false
+        };
+        if top && frame.cold.is_none() && (frame.slots.is_on_stack() || frame.slots.capacity() == 0)
+        {
+            if retained_calls | frame.args.has_storage() | frame.closure.is_some() {
+                // Keep the full drop glue in place for frames with payloads.
+                // truncate detaches the frame before releasing its owners.
+                frame.slots.clamp_frame_len(used);
+                state.frames.truncate(fi);
+            } else {
+                state.frames.pop().unwrap().retire_plain(used);
+            }
             return;
         }
         self.recycle_frame_storage(fi, used);

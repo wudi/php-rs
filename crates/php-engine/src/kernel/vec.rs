@@ -1097,10 +1097,6 @@ fn reset_stack_live(mut live: &mut [Zval]) -> &mut [Zval] {
     while let Some(slot) = live.first_mut() {
         // Permanent string tags adjoin the scalar range. Neither needs
         // a payload load, even when interleaved with counted strings.
-        if slot.is_undef() {
-            live = &mut live[1..];
-            continue;
-        }
         if !inert_slot(slot) {
             match slot {
                 Zval::Str(text) => {

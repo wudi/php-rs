@@ -565,6 +565,12 @@ impl Arguments {
         }
     }
 
+    /// Even a zero-length view can own a reservation or a shared prefix.
+    #[inline(always)]
+    pub(crate) fn has_storage(&self) -> bool {
+        self.storage.is_some()
+    }
+
     /// An opaque identity; never used to reconstruct a pointer or ownership.
     pub(crate) fn identity(&self) -> usize {
         self.storage

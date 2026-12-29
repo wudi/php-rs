@@ -603,38 +603,27 @@ impl ObjectTailSlot {
         slot
     }
 
-    /// Reevaluation can install owners even in a scalar declaration.
+    /// A scalar declaration can still contain counted strings or an owner
+    /// installed by reevaluation. Check the current tags as a group before
+    /// copying, and retain owners through the usual guarded initializer.
     #[inline]
     pub(crate) fn from_scalar_defaults(values: &[Zval]) -> Self {
-        Self::from_properties(values, super::vec::clone_default_slot)
-    }
-
-    /// Copy the owner-free prefix in bulk. Only the suffix needs per-slot
-    /// retention, including arrays even when their tables are immutable.
-    #[inline]
-    pub(crate) fn from_properties(values: &[Zval], copy: impl Fn(&Zval) -> Zval) -> Self {
-        let prefix = values
-            .iter()
-            .take_while(|value| match value {
-                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => true,
-                Zval::Str(text) => text.counted().is_none(),
-                _ => false,
-            })
-            .count();
+        let plain = values.iter().fold(true, |plain, value| {
+            plain
+                & matches!(
+                    value,
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                )
+        });
+        if !plain {
+            return Self::from_slice(values, super::vec::clone_default_slot);
+        }
         let mut slot = Self::reserve(values.len(), true);
         let tail = slot.values.ptr.as_ptr();
-        if prefix != 0 {
-            // SAFETY: the tail is fresh and disjoint. Scalars and permanent
-            // string views in the checked prefix own no counts.
-            unsafe { ptr::copy_nonoverlapping(values.as_ptr(), tail, prefix) };
-            slot.values.init = prefix;
-        }
-        for (i, source) in values.iter().enumerate().skip(prefix) {
-            let value = copy(source);
-            // SAFETY: i is the next uninitialized slot within capacity.
-            unsafe { tail.add(i).write(value) };
-            slot.values.init = i + 1;
-        }
+        // SAFETY: the tail is fresh and disjoint, and every value in the slice
+        // has a scalar tag that owns no counted resources.
+        unsafe { ptr::copy_nonoverlapping(values.as_ptr(), tail, values.len()) };
+        slot.values.init = values.len();
         slot
     }
 

@@ -490,12 +490,12 @@ fn fetch_other_dimension(
 }
 
 /// Keep reference classification and borrow guards off the plain array path.
-/// A failed borrow or a typed source leaves the opcode for the VM.
+/// Reading an existing array preserves any typed property source on the cell;
+/// only a busy borrow or non-array leaves the opcode for the VM.
 #[cold]
 #[inline(never)]
 fn read_referenced_array<T: Default>(container: &Zval, read: impl FnOnce(&ZArray) -> T) -> T {
     if let Zval::Ref(r) = container
-        && !r.has_sources()
         && let Ok(inner) = r.0.val.try_borrow()
         && let Zval::Arr(array) = &*inner
     {
@@ -732,19 +732,36 @@ pub(super) fn with_array_mut<T>(
     Some(op(owner))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REFERENCE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_reference_writes() -> usize {
+    TEST_REFERENCE_WRITES.get()
+}
+
 /// The key and RHS are distinct from the container but may share a CV.
 /// Neither writer dereferences a key or RHS that aliases this reference.
+/// Mutating elements of an existing array preserves its `array` type and any
+/// typed property sources attached to the reference cell.
+#[cold]
 #[inline(never)]
 fn write_referenced_array(
     container: &Zval,
     write: impl FnOnce(&mut ArrayHandle) -> usize,
 ) -> usize {
     if let Zval::Ref(r) = container
-        && !r.has_sources()
         && let Ok(mut inner) = r.0.val.try_borrow_mut()
         && let Zval::Arr(owner) = &mut *inner
     {
-        return write(owner);
+        let status = write(owner);
+        #[cfg(test)]
+        if status != 0 {
+            TEST_REFERENCE_WRITES.set(TEST_REFERENCE_WRITES.get() + 1);
+        }
+        return status;
     }
     0
 }
@@ -1317,11 +1334,7 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
     // a single raw pointer and must be rejected before forming any borrow.
     unsafe {
         let busy = plain.borrow_mut();
-        for mut container in [
-            Zval::Ref(typed.clone()),
-            Zval::Ref(ZRef::new(Zval::Null)),
-            Zval::Ref(plain.clone()),
-        ] {
+        for mut container in [Zval::Ref(ZRef::new(Zval::Null)), Zval::Ref(plain.clone())] {
             assert_eq!(
                 jit_isset_dim::<false>(&container, &key, out.as_mut_ptr()),
                 0
@@ -1343,10 +1356,28 @@ fn referenced_dimension_misses_leave_slots_and_owners_intact() {
         assert_eq!(jit_assign_dim(ptr, &alias, &mut rhs, 1), 0);
         assert_eq!(jit_unset_dim(ptr, &alias), 0);
         assert!(matches!(alias, Zval::Ref(ref r) if ZRef::ptr_eq(r, &plain)));
-        assert!(matches!(out.assume_init(), Zval::Long(-1)));
+        assert!(matches!(out.assume_init_ref(), Zval::Long(-1)));
+
+        // Mutating elements of a typed `array` property reference preserves
+        // its type and sources while separating from shared snapshots.
+        let mut typed_slot = Zval::Ref(typed.clone());
+        assert_eq!(
+            jit_isset_dim::<false>(&typed_slot, &key, out.as_mut_ptr()),
+            1
+        );
+        assert!(matches!(out.assume_init_ref(), Zval::Bool(true)));
+        assert_eq!(jit_guarded_dim::<true>(&typed_slot, &key, &mut out), 1);
+        assert!(matches!(out.assume_init_ref(), Zval::Long(5)));
+        assert_eq!(jit_assign_dim(&mut typed_slot, &key, &mut rhs, 0), 1);
+        assert_eq!(
+            jit_assign_dim(&mut typed_slot, std::ptr::null(), &mut rhs, 0),
+            1
+        );
+        assert_eq!(jit_unset_dim(&mut typed_slot, &key), 1);
+        assert!(typed.has_sources());
     }
     assert!(matches!(rhs, Zval::Long(12)));
     assert!(
-        matches!((&*plain.borrow(), &*typed.borrow()), (Zval::Arr(a), Zval::Arr(b)) if ArrayHandle::ptr_eq(a, b) && a.len() == 1)
+        matches!((&*plain.borrow(), &*typed.borrow()), (Zval::Arr(a), Zval::Arr(b)) if !ArrayHandle::ptr_eq(a, b) && a.len() == 1 && b.len() == 1)
     );
 }

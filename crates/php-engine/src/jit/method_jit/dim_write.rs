@@ -96,20 +96,12 @@ extern "C" fn incdec_property(
 #[cfg(test)]
 thread_local! {
     static INCDECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static REFERENCE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Keep the reference cell borrowed only for the callback-free array write.
-/// Typed sources, a busy cell and conversions all need the VM.
-#[inline]
-fn borrow_untyped(r: &crate::zval::ZRef) -> Option<std::cell::RefMut<'_, Zval>> {
-    if r.has_sources() {
-        return None;
-    }
-    r.0.val.try_borrow_mut().ok()
-}
-
+/// Mutating elements of an existing array preserves its `array` type and any
+/// typed property sources; a busy cell or non-array falls back to the VM.
 #[inline]
 fn with_array_container_mut<T>(
     container: &mut Zval,
@@ -118,7 +110,7 @@ fn with_array_container_mut<T>(
     match container {
         Zval::Arr(owner) => update(owner),
         Zval::Ref(r) => {
-            let mut inner = borrow_untyped(r)?;
+            let mut inner = r.0.val.try_borrow_mut().ok()?;
             let Zval::Arr(owner) = &mut *inner else {
                 return None;
             };
@@ -126,39 +118,6 @@ fn with_array_container_mut<T>(
         }
         _ => None,
     }
-}
-
-/// The plain assignment and unset bridges own all bucket, COW and operand
-/// guards. Pass the inner slot so both operations use the same reference
-/// policy. A null RHS denotes unset, a null key denotes append.
-unsafe extern "C" fn write_reference(
-    container: &Zval,
-    key: *const Zval,
-    rhs: *mut Zval,
-    move_rhs: usize,
-) -> usize {
-    let Zval::Ref(r) = container else { return 0 };
-    let Some(mut inner) = borrow_untyped(r) else {
-        return 0;
-    };
-    if !matches!(*inner, Zval::Arr(_)) {
-        return 0;
-    }
-    // SAFETY: operands live in frame slots or literals outside the borrowed
-    // cell. Only a distinct temporary can be moved. Both bridges reject
-    // reference operands without attempting to dereference them.
-    let status = unsafe {
-        if rhs.is_null() {
-            jit_unset_dim(&mut *inner, key)
-        } else {
-            jit_assign_dim(&mut *inner, key, rhs, move_rhs)
-        }
-    };
-    #[cfg(test)]
-    if status != 0 {
-        REFERENCE_WRITES.set(REFERENCE_WRITES.get() + 1);
-    }
-    status
 }
 
 /// Probe shared arrays before separating them. Only a plain, existing
@@ -527,49 +486,35 @@ impl Writes<'_, '_> {
                     emit_operand_ptr(a, key, reg);
                 }
             };
-            match container {
+            let helper = match container {
                 Container::Property(cv, name) => {
                     let pic = tables.pin(ObjDimPic::default()) as u64;
                     a.slot_addr(ARG0, MJ_SLOTS, cv);
                     a.mov_imm64(ARG1, name as u64);
                     a.mov_imm64(ARG2, self.scope_id.map_or(0, |id| u64::from(id) + 1));
                     key_ptr(a, ARG3);
-                    let helper = if let Some(value) = rhs {
+                    if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG4);
                         a.mov_imm64(ARG5, pic | (u64::from(move_rhs) << 63));
                         jit_assign_obj_dim_pic as *const ()
                     } else {
                         a.mov_imm64(ARG4, pic);
                         jit_unset_obj_dim_pic as *const ()
-                    };
-                    a.call_abs(CALL_TMP, helper as usize);
+                    }
                 }
                 Container::This(_) | Container::Local(_) => {
                     container.emit_direct(a, slow);
                     key_ptr(a, ARG1);
-                    let helper = if let Some(value) = rhs {
+                    if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG2);
                         a.mov_imm64(ARG3, u64::from(move_rhs));
                         jit_assign_dim as *const ()
                     } else {
                         jit_unset_dim as *const ()
-                    };
-                    let plain = a.label();
-                    let done = a.label();
-                    a.ldrb(CALL_TMP, ARG0, 0);
-                    a.cmp_w_imm(CALL_TMP, abi.tag_ref.into());
-                    a.b_cond(Cond::Ne, plain);
-                    if rhs.is_none() {
-                        a.mov_imm64(ARG2, 0);
-                        a.mov_imm64(ARG3, 0);
                     }
-                    a.call_abs(CALL_TMP, write_reference as *const () as usize);
-                    a.b(done);
-                    a.bind(plain);
-                    a.call_abs(CALL_TMP, helper as usize);
-                    a.bind(done);
                 }
-            }
+            };
+            a.call_abs(CALL_TMP, helper as usize);
             a.cbz(RET0, slow);
             self.consume_key(a, key);
             // The assignment helper rejected undefined and referenced RHS
@@ -762,25 +707,41 @@ mod tests {
             let mut alias = Zval::Ref(r.clone());
             // SAFETY: the key and RHS are separate live slots. Neither
             // rejection may consume the RHS or separate the array.
+            let [container, key_slot, _] = &mut slots;
             unsafe {
-                assert_eq!(write_reference(&slots[0], &slots[1], &mut alias, 1), 0);
+                assert_eq!(jit_assign_dim(container, key_slot, &mut alias, 1), 0);
                 assert_eq!(
-                    write_reference(&slots[0], std::ptr::null(), &mut alias, 1),
+                    jit_assign_dim(container, std::ptr::null(), &mut alias, 1),
                     0
                 );
             }
             assert!(matches!(alias, Zval::Ref(_)));
+            // Mutating an existing array through a typed property reference
+            // preserves its `array` type and sources while separating from
+            // shared snapshots.
             r.bind_property_source(&vm.classes[b"holder".as_slice()].slots[0]);
             assert!(r.has_sources());
-            assert_eq!(edit(&mut slots), 0);
+            assert_eq!(edit(&mut slots), 1);
+            assert!(r.has_sources());
+            assert_eq!(
+                orig.query(&offset, |v| matches!(v, Zval::Long(3))),
+                Some(true)
+            );
+            assert!(
+                matches!(&*r.borrow(), Zval::Arr(a) if !ArrayHandle::ptr_eq(a, &orig)
+                && a.len() == 2
+                && a.query(&offset, |v| matches!(v, Zval::Long(7))) == Some(true))
+            );
+            // A non-array typed reference still falls back without consuming RHS.
+            r.set(Zval::Null);
             let [container, key, rhs] = &mut slots;
             // SAFETY: the three operands are live, distinct slots.
             unsafe {
-                assert_eq!(write_reference(container, key, rhs, 1), 0);
-                assert_eq!(write_reference(container, key, std::ptr::null_mut(), 0), 0);
+                assert_eq!(jit_assign_dim(container, key, rhs, 1), 0);
+                assert_eq!(jit_unset_dim(container, key), 0);
             }
             assert!(matches!(rhs, Zval::Long(7)));
-            assert!(matches!(&*r.borrow(), Zval::Arr(a) if ArrayHandle::ptr_eq(a, &orig)));
+            assert!(matches!(&*r.borrow(), Zval::Null));
         }
     }
 
@@ -807,7 +768,11 @@ mod tests {
             let _request = crate::RequestGuard::begin();
             let mut vm = super::super::Vm::new();
             vm.capture_output();
-            let before = (INCDECS.get(), REFERENCE_WRITES.get(), UPDATES.get());
+            let before = (
+                INCDECS.get(),
+                crate::jit::abi::test_reference_writes(),
+                UPDATES.get(),
+            );
             let source = reference_source(
                 r#"
                 function steps(/* param */ $k, $num, $value) {
@@ -846,7 +811,7 @@ mod tests {
             assert_eq!(vm.take_output(), b"2346:2,4,5,11,8,9:1,3,5,6,1,7");
             let hits = (
                 INCDECS.get() - before.0,
-                REFERENCE_WRITES.get() - before.1,
+                crate::jit::abi::test_reference_writes() - before.1,
                 UPDATES.get() - before.2,
             );
             assert!(
