@@ -1985,6 +1985,17 @@ impl Vm<'_> {
         frame.calls.push_pooled_with(&mut state.call_buf_pool, init);
     }
 
+    /// The prefix guard also checks pending interrupts. Use the combined
+    /// VM guard when a compiled initializer omits the constructor frame.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn can_inline_initializer(&self) -> bool {
+        self.can_omit_direct_call()
+    }
+
     /// Compiled RETURN supplies the live prefix. Truncation detaches the
     /// frame before dropping it in place, preserving field order without
     /// copying the frame and its buffers onto the native stack.

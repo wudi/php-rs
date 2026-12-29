@@ -2090,7 +2090,7 @@ fn enter_prepared_method(vm: &mut Vm<'_>, fi: usize, op: &Op) -> PendingDispatch
         };
         Some(entry)
     };
-    enter_reserved_method(vm, fi, op, oa.clone(), scope, entry, unused)
+    enter_reserved_method(vm, fi, op, scope, entry, unused)
 }
 
 /// Only a reserved user frame needs space for the detached Call and
@@ -2100,41 +2100,72 @@ fn enter_reserved_method(
     vm: &mut Vm<'_>,
     fi: usize,
     op: &Op,
-    oa: crate::opcode::OpArrayRef,
     scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
     entry: Option<super::method_jit::MethodEntryFn>,
     unused: bool,
 ) -> PendingDispatch {
     use crate::vm::fflags;
     let mut call = vm.frames[fi].calls.pop().unwrap();
+    let oa = call.func.op_array().unwrap();
     let entry = if let Some(entry) = entry {
         entry
     } else {
-        // A frameless call can reenter PHP. Recheck the published framed
-        // entry only if it declines the call.
-        match oa
-            .jit()
-            .try_call_pending(vm, &mut call, &oa, scope.as_ref())
+        // Borrow the code through the detached function owner. As in
+        // try_call_pending, materialization must recover the called scope
+        // from the receiver or declaration and see only defined values.
+        let scope_matches = match (&call.this, &call.called_scope) {
+            (Some(obj), Some(ce)) => obj.ce().id == ce.id,
+            (None, None) => scope.is_none(),
+            (None, Some(ce)) => {
+                call.func.is_static() && scope.as_ref().is_some_and(|s| s.id == ce.id)
+            }
+            _ => false,
+        };
+        if scope_matches
+            && !call
+                .args
+                .iter()
+                .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
         {
-            super::FramelessCallOutcome::Skipped(()) => {}
-            super::FramelessCallOutcome::Unwound => return PendingDispatch::Entered,
-            super::FramelessCallOutcome::Returned(value) => {
-                #[cfg(test)]
-                if call.is_ctor {
-                    super::TEST_RESERVED_CTORS.set(super::TEST_RESERVED_CTORS.get() + 1);
-                }
-                drop(call);
-                if unused {
-                    drop(value);
-                    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
-                        vm.run_dtors_safe();
+            let nargs = call.args.len();
+            let outcome = oa.jit().try_call_reserved(
+                vm,
+                &call.func,
+                oa,
+                scope.as_ref(),
+                &mut call.this,
+                call.implicit_this,
+                call.is_ctor,
+                &mut call.args,
+                nargs,
+            );
+            #[cfg(test)]
+            if !matches!(outcome, super::FramelessCallOutcome::Skipped(())) {
+                super::TEST_PENDING_ENTRIES.set(super::TEST_PENDING_ENTRIES.get() + 1);
+            }
+            match outcome {
+                super::FramelessCallOutcome::Skipped(()) => {}
+                super::FramelessCallOutcome::Unwound => return PendingDispatch::Entered,
+                super::FramelessCallOutcome::Returned(value) => {
+                    #[cfg(test)]
+                    if call.is_ctor {
+                        super::TEST_RESERVED_CTORS.set(super::TEST_RESERVED_CTORS.get() + 1);
                     }
-                } else {
-                    vm.set(fi, op.result, value);
+                    drop(call);
+                    if unused {
+                        drop(value);
+                        if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                            vm.run_dtors_safe();
+                        }
+                    } else {
+                        vm.set(fi, op.result, value);
+                    }
+                    return PendingDispatch::Entered;
                 }
-                return PendingDispatch::Entered;
             }
         }
+        // A frameless call can reenter PHP. Recheck the published framed
+        // entry only if it declines the call.
         let Some(entry) = oa.jit().fast_method_entry(call.func.scope) else {
             vm.frames[fi].calls.push(call);
             return PendingDispatch::User;
@@ -2146,6 +2177,7 @@ fn enter_reserved_method(
     call.args.resize_undef(oa.num_slots as usize);
     // Build directly in the reserved frame slot. Keep the code owner
     // used by run_pending_entry independent of the child's lifetime.
+    let oa = oa.clone();
     let child_oa = oa.clone();
     vm.frames.push_with(
         #[inline(always)]
@@ -2473,6 +2505,21 @@ pub(super) extern "C" fn jit_send_closure(
 ) -> SlowOpResult {
     let ip = site.declaration;
     let builtin = if let Some(target) = &site.target {
+        if let Some((call_ip, call)) = &site.invoke
+            && site.argument == 0
+            && !target.arg_by_ref(0)
+            && vm.frames.len() == fi + 1
+            && site.tail.as_ref().is_none_or(|tail| {
+                tail.transform.is_none() && tail.source(&vm.frames[fi].slots, target, 1).is_some()
+            })
+            && !vm.jit_has_pending_events()
+            && !vm.timer.armed()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && let Some(args) =
+                crate::args::ArgumentValues::try_stack_capacity(target.num_params().clamp(4, 8))
+        {
+            return invoke_closure_builtin(vm, fi, site, target, *call_ip, call, args);
+        }
         // Build the pending call with its final SEND reservation. Stack
         // slots are preinitialized, uncharged and invisible at length zero.
         debug_assert!(site.init);
@@ -2580,6 +2627,73 @@ pub(super) extern "C" fn jit_send_closure(
     SlowOpResult {
         next_ip: send + 1,
         status: 0,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_CLOSURE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// INIT through the final SEND cannot run PHP on this path. Keep the
+/// reservation local until the builtin takes it or an exit needs a Call.
+fn invoke_closure_builtin(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ClosureSend,
+    target: &crate::func::FuncRef,
+    call_ip: usize,
+    op: &Op,
+    mut args: crate::args::ArgumentValues,
+) -> SlowOpResult {
+    let init = site.declaration - 1;
+    vm.frames[fi].ip = site.declaration as u32;
+    let closure = match vm.create_closure_for_send(fi, &site.func, &site.captures, site.tmp) {
+        Some(obj) if !vm.jit_has_pending_events() => obj,
+        closure => {
+            drop(args);
+            vm.push_resolved_call(fi, init, || crate::vm::Call::new(target.clone()));
+            return match closure {
+                Some(obj) => finish_closure_declaration(vm, fi, site, obj),
+                None if vm.jit_has_pending_events() => finish_committed_op(vm, fi, init),
+                None => resume_slow_op(vm, fi, site.declaration),
+            };
+        }
+    };
+    args.push(Zval::Obj(closure));
+    #[cfg(test)]
+    super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
+    if let Some(tail) = &site.tail {
+        // The declaration only copied captures. Acquire the checked CV
+        // after the closure, in SEND order, without retaining a frame borrow.
+        args.push(crate::kernel::vec::clone_slot(
+            &vm.frames[fi].slots[tail.cv as usize],
+        ));
+        #[cfg(test)]
+        super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
+    }
+    // do_call installs the internal frame and retires it after interrupt
+    // processing. Its line lookup reads the instruction at caller.ip - 1.
+    vm.frames[fi].ip = call_ip as u32 + 1;
+    let args = crate::value_buffer::ValueBuffer::from_values(args);
+    let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+    #[cfg(test)]
+    DIRECT_CLOSURE_CALLS.set(DIRECT_CLOSURE_CALLS.get() + 1);
+    vm.do_call(
+        fi,
+        crate::vm::Call::with_args(target.clone(), args),
+        op.result,
+        unused,
+        false,
+    );
+    let status = if vm.frames.len() == fi + 1 {
+        usize::from(vm.jit_has_pending_events())
+    } else {
+        finish_pending_child(vm, fi + 1, false)
+    };
+    SlowOpResult {
+        next_ip: call_ip + 1,
+        status,
     }
 }
 
@@ -3483,22 +3597,32 @@ unsafe fn call_fixed(
     // the resume point while the caller is still borrowed.
     caller.ip = site.resume;
     let oa = &site.oa;
-    oa.jit()
-        .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
+    let jit = oa.jit();
+    // Only cold callees need hotness samples. A paused compiled entry
+    // is republished by observe_framed_return after enough successful runs.
+    if jit.frameless_entry.get() == 0
+        && matches!(*jit.frameless_state.borrow(), super::FramelessState::Cold)
+    {
+        let _ =
+            jit.get_or_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
+    }
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
     let argc = args.len();
     let mut slots = direct_slots(vm, oa.num_slots as usize);
     // Write straight to each fresh slot. Keep moved and copied arguments
     // separate so neither needs a common intermediate Zval.
-    for (i, (dst, &arg)) in slots[..argc].iter_mut().zip(args).enumerate() {
-        debug_assert!(dst.is_undef());
-        if site.moves & (1 << i) != 0 {
-            let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
-            std::mem::forget(std::mem::replace(dst, moved));
-        } else {
-            let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
-            std::mem::forget(std::mem::replace(dst, copy));
+    if argc != 0 {
+        let mut moves = site.moves;
+        for (dst, &arg) in slots[..argc].iter_mut().zip(args) {
+            if moves & 1 != 0 {
+                let moved = std::mem::take(unsafe { &mut *arg.cast_mut() });
+                super::OpArrayJit::install_argument(dst, moved);
+            } else {
+                let copy = crate::kernel::vec::clone_slot(unsafe { &*arg });
+                super::OpArrayJit::install_argument(dst, copy);
+            }
+            moves >>= 1;
         }
     }
     // Capture the count by value so short calls keep their constant
@@ -3719,8 +3843,9 @@ impl DirectFrame<'_> {
         frame.called_scope = self
             .this
             .as_ref()
-            .map(|o| o.ce().clone())
-            .or_else(|| frame.scope.clone());
+            .map(ZObj::ce)
+            .or(frame.scope.as_ref())
+            .cloned();
         frame.ip = self.entry;
         frame.num_args = self.argc;
         frame.this = self.this;
@@ -6123,6 +6248,7 @@ fn initialized_props(
     use crate::class::DefaultKind;
     use crate::kernel::vec::clone_default_slot;
     use crate::object::ObjectProps;
+    use crate::owned_vec::OwnedVec;
 
     let count = class.slots.len();
     debug_assert!((1..=16).contains(&count) && (1..=count.min(8)).contains(&args.len()));
@@ -6153,44 +6279,61 @@ fn initialized_props(
         });
     }
 
-    // Four bits per property fit the entire plan in one word. The high
-    // bit selects an argument and the low three bits hold its index.
+    // A full declaration-order write is already the final property table.
+    // Validate before allocating, then copy directly into the exact extent.
+    if args.len() == count && plan.slots[..count] == [0, 1, 2, 3, 4, 5, 6, 7][..count] {
+        if !args
+            .iter()
+            .zip(plan.kinds)
+            .all(|(arg, kind)| initializer_accepts(arg, kind))
+        {
+            return None;
+        }
+        return Some(ObjectProps::Heap(OwnedVec::from_exact_iter(
+            args.iter().copied().map(clone_default_slot),
+        )));
+    }
+
     // Check even overwritten arguments, but retain only the last writer.
-    let mut sources = 0u64;
+    // A byte per slot covers the entire plan without packing indices.
+    const DEFAULT: u8 = u8::MAX;
+    let mut sources = [DEFAULT; 16];
     for (i, &arg) in args.iter().enumerate() {
         if !initializer_accepts(arg, plan.kinds[i]) {
             return None;
         }
-        let shift = 4 * plan.slots[i];
-        sources = (sources & !(0xf << shift)) | ((8 | i as u64) << shift);
+        sources[plan.slots[i] as usize] = i as u8;
     }
     // A complete permutation needs no borrow, even for general defaults.
-    let assigned = 0x8888_8888_8888_8888u64 >> (4 * (16 - count));
+    let sources = &sources[..count];
+    if args.len() == count && !sources.contains(&DEFAULT) {
+        return Some(ObjectProps::Heap(OwnedVec::from_exact_iter(
+            sources
+                .iter()
+                .map(|&i| clone_default_slot(args[i as usize])),
+        )));
+    }
     let kind = if class.defaults_ready.get() {
         class.default_kind
     } else {
         DefaultKind::General
     };
-    let defaults = if kind == DefaultKind::General && sources & assigned != assigned {
+    let defaults = if kind == DefaultKind::General {
         Some(class.defaults.try_borrow().ok()?)
     } else {
         None
     };
-    let mut values = crate::owned_vec::OwnedVec::with_capacity(count);
-    for slot in 0..count {
-        let source = sources & 0xf;
-        sources >>= 4;
-        let value = if source >= 8 {
-            clone_default_slot(args[(source - 8) as usize])
+    let values = OwnedVec::from_exact_iter(sources.iter().enumerate().map(|(slot, &source)| {
+        if source != DEFAULT {
+            clone_default_slot(args[source as usize])
         } else if let Some(values) = &defaults {
             clone_default_slot(&values[slot])
         } else if kind == DefaultKind::Null {
             Zval::Null
         } else {
             Zval::Undef
-        };
-        values.push(value);
-    }
+        }
+    }));
     Some(ObjectProps::Heap(values))
 }
 
@@ -6208,7 +6351,7 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     out: *mut Zval,
 ) -> usize {
     let vm = unsafe { &*vm };
-    if !vm.can_enter_direct_call() || !vm.can_omit_prefix_frame() || vm.abandoning {
+    if !vm.can_inline_initializer() {
         return 0;
     }
     let plan = unsafe { &*plan_ptr };
@@ -6225,12 +6368,24 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
         std::rc::Rc::increment_strong_count(ptr);
         std::rc::Rc::from_raw(ptr)
     };
-    let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 0;
-    }
-    // The interpreter releases the constructor's extra $this owner here.
-    obj.note_possible_root();
+    let obj = match props {
+        // The combined helper buffers the root immediately. With a tight
+        // memory budget check allocation failure before notifying the GC.
+        crate::object::ObjectProps::Two([a, b])
+            if !a.is_ref() && !b.is_ref() && crate::mem::has_reference_headroom() =>
+        {
+            ZObj::new_two_plain_with_root(ce, a, b)
+        }
+        props => {
+            let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
+            if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+                return 0;
+            }
+            // The interpreter releases the constructor's extra $this owner here.
+            obj.note_possible_root();
+            obj
+        }
+    };
     unsafe { *out = Zval::Obj(obj) };
     1 + usize::from(vm.safepoint.get() != 0)
 }
@@ -7827,3 +7982,25 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
 /// Silence unused import warnings for items used by loop_jit / func_jit.
 #[allow(dead_code)]
 fn _keep_imports(_: (&Op, &Key, &PropertyWrite, ClassId)) {}
+
+#[test]
+fn fused_closure_enters_builtin_without_a_pending_call() {
+    let _guard = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    vm.capture_output();
+    let before = DIRECT_CLOSURE_CALLS.get();
+    let status = vm.run_stdin_source(
+        br#"<?php
+        function transform($values, $offset) {
+            return array_map(static fn($v) => $v + $offset, $values);
+        }
+        for ($i = 0; $i < 120; ++$i) {
+            $result = transform([1, 2], $i);
+        }
+        echo $result[1];
+    "#,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(vm.take_output(), b"121");
+    assert!(DIRECT_CLOSURE_CALLS.get() - before > 80);
+}
