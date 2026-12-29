@@ -474,7 +474,7 @@ impl super::ArrayHandle {
         let copy = self.copy_with(|| {
             let buckets = crate::owned_vec::OwnedVec::with_packed_capacity(body.bucket_capacity());
             let mut copy =
-                body.copy_with_data::<false>(Self::as_ptr(self), ArrayData::Packed(buckets));
+                body.copy_with_data::<false>(Self::as_ptr(self), ArrayData::Packed(buckets), 0);
             copy.n_live = 0;
             copy.record_shrink();
             ZArray::from_body(copy)

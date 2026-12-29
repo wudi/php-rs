@@ -177,16 +177,16 @@ unsafe fn copy_span(src: &[u8], dst: *mut u8) {
     // SAFETY: each width is at most len, and the last copy ends at len.
     // The two destinations may overlap each other, never the source.
     unsafe {
-        if len <= 8 {
-            if len >= 4 {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, 4);
-                ptr::copy_nonoverlapping(src.as_ptr().add(len - 4), dst.add(len - 4), 4);
-            } else if len != 0 {
+        if len < 4 {
+            if len != 0 {
                 *dst = src[0];
                 if len >= 2 {
                     ptr::copy_nonoverlapping(src.as_ptr().add(len - 2), dst.add(len - 2), 2);
                 }
             }
+        } else if len <= 8 {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, 4);
+            ptr::copy_nonoverlapping(src.as_ptr().add(len - 4), dst.add(len - 4), 4);
         } else if len <= 16 {
             ptr::copy_nonoverlapping(src.as_ptr(), dst, 8);
             ptr::copy_nonoverlapping(src.as_ptr().add(len - 8), dst.add(len - 8), 8);
@@ -664,7 +664,10 @@ impl StringHandle {
         flags: StringViewFlags,
     ) -> Result<Option<&mut BufferedString>, usize> {
         let h = self.header();
-        let unique = !self.is_immortal() && h.rc.get() == 1;
+        // Static headers keep the sentinel count from make_static_header
+        // for their entire lifetime. Only counted owners can reach one.
+        let unique = h.rc.get() == 1;
+        debug_assert!(!unique || !self.is_immortal());
         // An exact detach never needs the source allocation's capacity
         // (stored before the header for large strings).
         if exact && !unique {
@@ -672,7 +675,7 @@ impl StringHandle {
         }
         let capacity = self.inline_capacity();
         let buffered = h.bin == BUFFER_BIN;
-        if unique && (buffered || capacity >= min_cap) {
+        if unique & (buffered | (capacity >= min_cap)) {
             h.invalidate_content();
             self.flags = flags;
             // SAFETY: only a unique BUFFER_BIN owner can expose its buffer.
@@ -855,6 +858,22 @@ mod tests {
             drop(copies);
             assert_eq!(counted.rc_count(), 1);
             assert_eq!(permanent.rc_count(), permanent_count);
+        }
+    }
+
+    #[test]
+    fn static_bytes_detach_even_when_the_write_fits_the_header_capacity() {
+        for byte in [0, b'a', 0xff] {
+            let original = StringHandle::static_byte(byte);
+            let mut changed = original.clone();
+            let hash = original.cached_hash();
+            changed.set_metadata(0);
+            changed.unique_bytes_mut()[0] = !byte;
+            assert_ne!(original.identity(), changed.identity());
+            assert_eq!(changed.as_bytes(), &[!byte]);
+            assert_eq!(changed.cached_hash(), 0);
+            assert_eq!(original.as_bytes(), &[byte]);
+            assert_eq!(original.cached_hash(), hash);
         }
     }
 

@@ -556,7 +556,7 @@ impl ArrayBody {
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         if self.n_live == 0 {
-            return self.copy_with_data::<true>(source, ArrayData::default());
+            return self.copy_with_data::<true>(source, ArrayData::default(), 0);
         }
         self.copy_nonempty(source, inserting)
     }
@@ -569,6 +569,9 @@ impl ArrayBody {
             != Self::MAY_HAVE_DIRECT_REFS;
         let inline = no_refs && flags & Self::HAS_PROMOTED_SLOT == 0;
         let scalar = flags & Self::MAY_HAVE_OWNED_VAL == 0;
+        // A bulk copy has ruled out direct references, including by a
+        // cached scan. Slow copies record the owners that actually survive.
+        let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
         let capacity = self.bucket_capacity();
         let data = match &self.data {
             ArrayData::Packed(slots) => {
@@ -577,7 +580,12 @@ impl ArrayBody {
                 } else if inline {
                     ArrayData::Packed(slots.clone_packed_no_refs_memcpy(capacity))
                 } else {
-                    ArrayData::Packed(Self::copy_shared_slots(slots, capacity, source, no_refs))
+                    ArrayData::Packed(Self::copy_shared_slots(
+                        slots,
+                        capacity,
+                        source,
+                        &mut copied_flags,
+                    ))
                 }
             }
             ArrayData::Hash(buckets, ix) => {
@@ -597,12 +605,12 @@ impl ArrayBody {
                     // Reserve from the source slab for object leaves too.
                     buckets.clone_hash_no_refs_memcpy(capacity)
                 } else {
-                    Self::copy_shared_buckets(buckets, capacity, source, no_refs)
+                    Self::copy_shared_buckets(buckets, capacity, source, &mut copied_flags)
                 };
                 ArrayData::Hash(copy, ix.duplicate(inserting))
             }
         };
-        self.copy_with_data::<false>(source, data)
+        self.copy_with_data::<false>(source, data, copied_flags)
     }
 
     // Isolate the partial-copy guard for promoted slots and references
@@ -612,20 +620,28 @@ impl ArrayBody {
         slots: &[ArraySlot<Zval>],
         capacity: usize,
         source: *const ZArray,
-        no_refs: bool,
+        flags: &mut u8,
     ) -> OwnedVec<ArraySlot<Zval>> {
+        *flags = 0;
         OwnedVec::from_packed_iter(
             capacity,
             slots.iter().map(|slot| {
                 if slot.is_hole() {
                     ArraySlot::hole()
-                } else if no_refs {
-                    ArraySlot::new((**slot).clone())
                 } else {
-                    ArraySlot::new(dup_bucket_val(source, slot))
+                    Self::copy_shared_value(slot, source, flags)
                 }
             }),
         )
+    }
+
+    // The copy owns inline slots again. A promoted read or an unwrapped
+    // reference need not force another slow copy or a nested drop.
+    #[inline(always)]
+    fn copy_shared_value(slot: &Zval, source: *const ZArray, flags: &mut u8) -> ArraySlot<Zval> {
+        let value = dup_bucket_val(source, slot);
+        *flags |= Self::value_flags(&value);
+        ArraySlot::new(value)
     }
 
     /// Keep read-version resolution and reference separation outside the
@@ -635,8 +651,9 @@ impl ArrayBody {
         buckets: &[Bucket],
         capacity: usize,
         source: *const ZArray,
-        no_refs: bool,
+        flags: &mut u8,
     ) -> OwnedVec<Bucket> {
+        *flags = 0;
         OwnedVec::from_exact_iter_with_capacity(
             capacity,
             buckets.iter().map(|bucket| {
@@ -648,11 +665,7 @@ impl ArrayBody {
                 } else {
                     Bucket {
                         key: ArraySlot::new(bucket.key.clone()),
-                        val: ArraySlot::new(if no_refs {
-                            (*bucket.val).clone()
-                        } else {
-                            dup_bucket_val(source, &bucket.val)
-                        }),
+                        val: Self::copy_shared_value(&bucket.val, source, flags),
                     }
                 }
             }),
@@ -664,6 +677,7 @@ impl ArrayBody {
         &self,
         source: *const ZArray,
         data: ArrayData,
+        flags: u8,
     ) -> ArrayBody {
         debug_assert_eq!(EMPTY, self.n_live == 0);
         ArrayBody {
@@ -672,11 +686,7 @@ impl ArrayBody {
             next_free: self.next_free,
             next_free_present: self.next_free_present,
             has_duplicate_keys: self.has_duplicate_keys && !EMPTY,
-            flags: Cell::new(if EMPTY {
-                0
-            } else {
-                self.flags.get() & Self::VALUE_FLAGS
-            }),
+            flags: Cell::new(flags),
             // array_dup rewinds an exhausted mutable cursor before the
             // separating write can make the old end position live again.
             ip: if EMPTY
@@ -763,13 +773,13 @@ impl Drop for ArrayBody {
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
             ArrayData::Hash(buckets, _) if plain => {
-                // No PHP finalizer or shared read can observe these releases.
-                // Leave each retired value inert, then detach the prefix and
-                // release the remaining key owners in place.
-                for bucket in &mut *buckets {
-                    bucket.val.clear_plain_string();
+                // Only string owners remain. No PHP finalizer or read can
+                // observe the order. Pop before release so the vector still
+                // guards the unvisited prefix and allocation on unwind.
+                while let Some(Bucket { key, val }) = buckets.pop() {
+                    val.release_plain();
+                    key.release_inline_key();
                 }
-                buckets.clear_keys_only_no_val_drop();
             }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
@@ -807,6 +817,14 @@ impl ArrayBody {
         let promoted = self.has_flag(Self::HAS_PROMOTED_SLOT);
         match &mut self.data {
             ArrayData::Packed(slots) => {
+                // Leave a singleton's backing allocation in the body unless
+                // a deep child actually needs a suspended parent.
+                if slots.len() == 1 {
+                    if let Some(child) = DropIter::release(slots.pop().unwrap()) {
+                        DropIter::Packed(std::mem::take(slots).into_iter()).drop_nested(child);
+                    }
+                    return;
+                }
                 let mut rest = std::mem::take(slots).into_iter();
                 if let Some(child) = DropIter::next_packed(&mut rest) {
                     DropIter::Packed(rest).drop_nested(child);
@@ -1045,7 +1063,9 @@ impl ArrayBody {
         entries: impl IntoIterator<Item = (ZStr, Zval)>,
     ) -> Self {
         let shift = Self::capacity_shift(capacity);
-        let mut buckets = OwnedVec::with_capacity(1 << shift);
+        // Use the same first slab as incremental mixed insertion. Physical
+        // growth up to PHP's logical capacity preserves bucket tokens.
+        let mut buckets = OwnedVec::with_capacity(if capacity <= 4 { 4 } else { 1 << shift });
         // The probe buffer has its own load factor and power-of-two
         // rounding. Size it for the producer's bound, not the rounded
         // PHP bucket allocation.
@@ -1060,13 +1080,8 @@ impl ArrayBody {
             });
             hash
         }));
-        let mut body = Self::new();
-        body.flags.set(flags);
-        body.n_live = buckets.len() as u32;
-        body.storage_flags
-            .set((shift << 1) | if body.n_live > 0 { 0x80 } else { 0 });
-        body.data = ArrayData::Hash(buckets, index);
-        body
+        let count = buckets.len();
+        Self::initialized(ArrayData::Hash(buckets, index), count, shift, flags)
     }
 
     /// A packed list `[v0, v1, ...]`.
@@ -1077,8 +1092,18 @@ impl ArrayBody {
     /// Dense lists can write straight from the producer, including a
     /// single value, without driving a second iterator for possible holes.
     #[inline]
-    fn from_values(vals: impl ExactSizeIterator<Item = Zval>) -> ArrayBody {
+    fn from_values(mut vals: impl ExactSizeIterator<Item = Zval>) -> ArrayBody {
         let count = vals.len();
+        if count == 1 {
+            // A single literal has a known reservation and no partial
+            // prefix to guard. Keep the allocation before operand transfer.
+            let mut slots = OwnedVec::with_packed_capacity(8);
+            let value = vals.next().expect("packed value");
+            let flags = Self::value_flags(&value);
+            slots.push(ArraySlot::new(value));
+            assert!(vals.next().is_none(), "packed value count");
+            return Self::packed_body(slots, 1, 3, flags);
+        }
         let shift = Self::capacity_shift(count);
         let capacity = if count == 0 { 0 } else { 1 << shift };
         let mut flags = 0;
@@ -1145,12 +1170,21 @@ impl ArrayBody {
         capacity_shift: u8,
         init_flags: u8,
     ) -> ArrayBody {
-        let used = data.len();
+        Self::initialized(ArrayData::Packed(data), n, capacity_shift, init_flags)
+    }
+
+    /// Publish the final storage directly, with no intermediate empty table.
+    #[inline(always)]
+    fn initialized(data: ArrayData, n: usize, capacity_shift: u8, init_flags: u8) -> ArrayBody {
+        let (next_free, next_free_present) = match &data {
+            ArrayData::Packed(slots) => (slots.len() as i64, n > 0),
+            ArrayData::Hash(..) => (0, false),
+        };
         ArrayBody {
-            data: ArrayData::Packed(data),
+            data,
             n_live: n as u32,
-            next_free: used as i64,
-            next_free_present: n > 0,
+            next_free,
+            next_free_present,
             has_duplicate_keys: false,
             flags: Cell::new(init_flags),
             ip: 0,
@@ -1527,13 +1561,14 @@ impl ArrayBody {
     #[inline(never)]
     fn matches_long_key(stored: &ZStr, key: &ZStr) -> bool {
         let (a, b) = (stored.as_bytes(), key.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        if b.len() <= 16 {
-            debug_assert!(b.len() >= 8);
-            return (a.first_chunk::<8>() == b.first_chunk::<8>())
-                & (a.last_chunk::<8>() == b.last_chunk::<8>());
+        let len = b.len();
+        if (8..=16).contains(&len) {
+            if a.len() != len {
+                return false;
+            }
+            // Both slices cover two (possibly overlapping) full words.
+            let tail = len - 8;
+            return (a[..8] == b[..8]) & (a[tail..] == b[tail..]);
         }
         a == b
     }
@@ -1673,6 +1708,11 @@ impl ArrayBody {
         if used < self.bucket_capacity() {
             return false;
         }
+        self.resize_full_hash(used)
+    }
+
+    #[inline(never)]
+    fn resize_full_hash(&mut self, used: usize) -> bool {
         let live = self.n_live as usize;
         if used > live + (live >> 5) {
             self.compact();
@@ -2413,6 +2453,76 @@ const _: () = {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn small_literal_growth_keeps_logical_offsets_and_cow_probes() {
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 7 == 7)
+            .take(9)
+            .collect();
+        for count in 1..=6 {
+            let mut table = ZArray::from_unique_str_keys(
+                count,
+                keys[..count]
+                    .iter()
+                    .map(|k| (k.clone(), Zval::Str(k.clone()))),
+            );
+            {
+                let body = table.body.borrow();
+                let ArrayData::Hash(buckets, index) = &body.data else {
+                    unreachable!()
+                };
+                assert_eq!(body.bucket_capacity(), 8);
+                assert_eq!(buckets.capacity(), if count <= 4 { 4 } else { 8 });
+                assert_eq!(index.slot_count(), 8);
+                assert_eq!(body.next_index(), 0);
+            }
+            let snapshot = table.clone();
+            let token = table.bucket_token(0);
+            for key in &keys[count..8] {
+                table.set(Key::Str(key.clone()), Zval::Null);
+            }
+            assert!(
+                table
+                    .query_bucket(&token, |v| matches!(v, Zval::Str(_)))
+                    .unwrap()
+            );
+            table.set(Key::from("0"), Zval::Long(5));
+            assert!(table.query_bucket(&token, |_| ()).is_none());
+            assert_eq!(table.find_pos(&Key::Int(0)), Some(8));
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(table.find_zstr_pos(key), (i < 8).then_some(i));
+                assert_eq!(snapshot.find_zstr_pos(key), (i < count).then_some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_copy_tracks_the_separated_value_while_a_read_survives() {
+        let _request = crate::RequestGuard::begin();
+        for mixed in [false, true] {
+            let mut table =
+                ZArray::from_exact_values(std::iter::once(Zval::Ref(ZRef::new(Zval::Long(17)))));
+            if mixed {
+                table.make_hash();
+            }
+            let read = table.read_entry_at(0).unwrap();
+            let copy = table.clone();
+            assert_eq!(copy.next_index(), 1);
+            assert_eq!(copy.body.borrow().flags.get() & ArrayBody::VALUE_FLAGS, 0);
+            assert!(matches!(copy.get_int(0).as_deref(), Some(Zval::Long(17))));
+            assert!(matches!(read.value(), Zval::Ref(_)));
+            let alias = ZRef::new(Zval::str("retained"));
+            drop(copy.native_replace_at(0, Zval::Ref(alias.clone())));
+            let separated = copy.clone();
+            assert!(
+                matches!(separated.get_int(0).as_deref(), Some(Zval::Ref(r)) if ZRef::ptr_eq(r, &alias))
+            );
+            assert_eq!(alias.refcount(), 3);
+        }
+    }
 
     #[test]
     fn filtered_string_tables_preserve_capacity_and_probe_order() {

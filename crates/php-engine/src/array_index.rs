@@ -68,12 +68,17 @@ impl HashIndex {
 
     #[inline]
     pub(super) fn with_capacity(capacity: usize) -> Self {
-        let cap = (capacity.saturating_mul(4) / 3 + 1)
-            .max(8)
-            .next_power_of_two();
-        let cap_u32 = u32::try_from(cap).expect("array hash index capacity overflow");
+        // Up to six live entries fit at 3/4 load. Keep the allocation and
+        // empty fill constant-sized for the smallest probe table.
+        let slots = if capacity <= 6 {
+            KernelU64Buf::new_filled(8, EMPTY_ENTRY)
+        } else {
+            let cap = (capacity.saturating_mul(4) / 3 + 1).next_power_of_two();
+            let cap = u32::try_from(cap).expect("array hash index capacity overflow");
+            KernelU64Buf::new_filled(cap, EMPTY_ENTRY)
+        };
         Self {
-            slots: KernelU64Buf::new_filled(cap_u32, EMPTY_ENTRY),
+            slots,
             live: 0,
             used: 0,
         }
@@ -244,12 +249,11 @@ impl HashIndex {
         assert_eq!(self.used, 0);
         let slots = self.slots.as_mut_slice();
         let limit = slots.len() / 4 * 3;
-        let mut count = 0;
-        for hash in hashes {
+        let count = hashes.fold(0, |count, hash| {
             assert!(count < limit, "too many entries for preallocated index");
             Self::place_entry(slots, pack(hash, count as u32));
-            count += 1;
-        }
+            count + 1
+        });
         self.live = count as u32;
         self.used = self.live;
     }
