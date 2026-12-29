@@ -184,6 +184,7 @@ mod target {
 
     // Loop JIT register allocation (AAPCS64: X19..X28 & D8..D15 callee-saved).
     pub(crate) const LOOP_SLOTS: Reg = Reg::X19;
+    pub(crate) const LOOP_FPRS_PRESERVED: bool = true;
     pub(crate) const LOOP_TIMEOUT: Reg = Reg::X20;
     pub(crate) const LOOP_CV_GPRS: &[Reg] = &[
         Reg::X21,
@@ -304,6 +305,7 @@ mod target {
     // Loop JIT register allocation (System V AMD64: RBX, R12..R15 callee-saved;
     // XMM2..XMM15 live purely inside the C-call-free loop body).
     pub(crate) const LOOP_SLOTS: Reg = Reg::Rbx;
+    pub(crate) const LOOP_FPRS_PRESERVED: bool = false;
     pub(crate) const LOOP_TIMEOUT: Reg = Reg::R12;
     pub(crate) const LOOP_CV_GPRS: &[Reg] = &[Reg::R13, Reg::R14, Reg::R15];
     pub(crate) const LOOP_CV_FPRS: &[FReg] = &[

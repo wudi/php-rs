@@ -1,0 +1,182 @@
+//! Block parameters are simultaneous assignments on incoming edges. Every
+//! ordinary definition dominates its uses within a block or in the preheader.
+
+use crate::opcode::Opcode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ValueId(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Type {
+    Int,
+    Float,
+    Bool,
+    /// Pointer to a borrowed string Zval (including buffered strings).
+    StrPtr,
+    /// A one-byte PHP string, represented by its unsigned byte.
+    Byte,
+    /// Opaque address or a non-owning scratch slot guard.
+    Any,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub ip: usize,
+    pub slots: Vec<(u32, ValueId)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Search {
+    Position,
+    Span { accept: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Param,
+    Const(u64),
+    Copy(ValueId),
+    GuardTag(u32, Type),
+    LoadSlot(u32),
+    LoadByte(u32),
+    Literal(u32),
+    Property(usize),
+    VerifyCall(usize, usize),
+    Len(ValueId),
+    Data(ValueId),
+    Mask([u64; 4]),
+    PackedData(u32),
+    PackedLen(ValueId),
+    Fetch {
+        data: ValueId,
+        len: ValueId,
+        index: ValueId,
+    },
+    Binary(Opcode, ValueId, ValueId),
+    Unary(Opcode, ValueId),
+    Scan(Search, ValueId, ValueId, Option<ValueId>, Option<ValueId>),
+}
+
+impl Kind {
+    pub fn operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
+        match self {
+            Self::Copy(x)
+            | Self::Len(x)
+            | Self::PackedLen(x)
+            | Self::Data(x)
+            | Self::Unary(_, x) => visit(x),
+            Self::Binary(_, x, y) => {
+                visit(x);
+                visit(y);
+            }
+            Self::Fetch { data, len, index } => {
+                visit(data);
+                visit(len);
+                visit(index);
+            }
+            Self::Scan(_, s, pattern, off, len) => {
+                visit(s);
+                visit(pattern);
+                for x in off.iter_mut().chain(len) {
+                    visit(x);
+                }
+            }
+            Self::Param
+            | Self::Const(_)
+            | Self::GuardTag(..)
+            | Self::LoadSlot(_)
+            | Self::PackedData(_)
+            | Self::LoadByte(_)
+            | Self::Literal(_)
+            | Self::Property(_)
+            | Self::VerifyCall(..)
+            | Self::Mask(_) => {}
+        }
+    }
+
+    pub fn calls(self) -> bool {
+        matches!(
+            self,
+            Self::Scan(..)
+                | Self::PackedData(_)
+                | Self::LoadByte(_)
+                | Self::VerifyCall(..)
+                | Self::Property(_)
+                | Self::Data(_)
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Value {
+    pub kind: Kind,
+    pub ty: Type,
+    /// State immediately before an instruction with a slow path.
+    pub exit: Option<Snapshot>,
+}
+
+impl Value {
+    pub fn uses(&self, mut visit: impl FnMut(ValueId)) {
+        let mut kind = self.kind;
+        kind.operands(|v| visit(*v));
+        if let Some(state) = &self.exit {
+            for &(_, v) in &state.slots {
+                visit(v);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Edge {
+    Jump(BlockId, Vec<ValueId>),
+    Exit(Snapshot),
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Block {
+    pub params: Vec<ValueId>,
+    pub body: Vec<ValueId>,
+    /// A conditional edge followed by an unconditional fallback.
+    pub branch: Option<(ValueId, bool, Edge)>,
+    pub next: Option<Edge>,
+}
+
+impl Block {
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+        self.branch.iter().map(|b| &b.2).chain(&self.next)
+    }
+    pub fn terminator_uses(&self, mut visit: impl FnMut(ValueId)) {
+        if let Some((test, ..)) = self.branch {
+            visit(test);
+        }
+        for edge in self.edges() {
+            match edge {
+                Edge::Jump(_, args) => args.iter().copied().for_each(&mut visit),
+                Edge::Exit(s) => s.slots.iter().for_each(|&(_, v)| visit(v)),
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Graph {
+    pub values: Vec<Value>,
+    pub entry: Block,
+    pub blocks: Vec<Block>,
+    pub poll: Snapshot,
+}
+
+impl Graph {
+    pub fn value(&mut self, kind: Kind, ty: Type, exit: Option<Snapshot>) -> ValueId {
+        let id = ValueId(self.values.len());
+        self.values.push(Value { kind, ty, exit });
+        id
+    }
+
+    pub fn ty(&self, v: ValueId) -> Type {
+        self.values[v.0].ty
+    }
+}

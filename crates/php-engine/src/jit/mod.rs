@@ -5,6 +5,7 @@
 //! - `asm_arm64` / `asm_x86_64`: zero-dependency native macro-assemblers with label patching.
 //! - `arch`: target ABI register constants and stack-frame helpers.
 //! - `abi`: runtime-verified `Zval`/`ArraySlot` layout constants and safe C-ABI bridges.
+//! - `ir`: shared SSA loop compiler with guarded string reads and linear-scan allocation.
 //! - `loop_jit`: OSR hot-loop compiler with unboxed register promotion, LICM, and inlining.
 //! - `func_jit`: standalone native function/method compiler with direct native calls & PICs.
 //! - `method_jit`: mixed-value bytecode compiler with framed and frameless entries.
@@ -37,6 +38,11 @@ pub(crate) mod asm_x86_64;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) mod func_jit;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod ir;
 #[cfg(all(
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -196,6 +202,7 @@ pub(crate) fn enabled() -> bool {
 enum LoopState {
     Cold,
     Compiled(loop_jit::LoopEntryFn),
+    Ir(loop_jit::LoopEntryFn),
     Unsupported,
 }
 
@@ -295,6 +302,7 @@ pub(crate) struct OpArrayJit {
     method_entry: Cell<usize>,
     method_inline_return: Cell<bool>,
     method_needs_cold_check: Cell<bool>,
+    method_unsupported: Cell<bool>,
     method_state: RefCell<MethodState>,
     /// Retired compiled methods kept alive until request end so recursive
     /// activations still executing old code/metadata never see freed memory.
@@ -310,6 +318,7 @@ pub(crate) struct OpArrayJit {
     /// Nonzero while a compiled entry is unpublished after repeated exits.
     frameless_pause: Cell<u16>,
     frameless_recompiles: Cell<u8>,
+    frameless_unsupported: Cell<bool>,
     frameless_state: RefCell<FramelessState>,
     /// Retired frameless artifacts kept alive until request end.
     retired_frameless: RefCell<Vec<method_jit::CompiledFrameless>>,
@@ -342,6 +351,7 @@ impl OpArrayJit {
                 method_entry: Cell::new(0),
                 method_inline_return: Cell::new(false),
                 method_needs_cold_check: Cell::new(false),
+                method_unsupported: Cell::new(true),
                 method_state: RefCell::new(MethodState::Unsupported),
                 retired_methods: RefCell::new(Vec::new()),
                 frameless_entry: Cell::new(0),
@@ -349,6 +359,7 @@ impl OpArrayJit {
                 frameless_hits: Cell::new(0),
                 frameless_pause: Cell::new(0),
                 frameless_recompiles: Cell::new(0),
+                frameless_unsupported: Cell::new(true),
                 frameless_state: RefCell::new(FramelessState::Unsupported),
                 retired_frameless: RefCell::new(Vec::new()),
                 compiled_scope: Cell::new(0),
@@ -396,6 +407,7 @@ impl OpArrayJit {
             method_entry: Cell::new(0),
             method_inline_return: Cell::new(false),
             method_needs_cold_check: Cell::new(false),
+            method_unsupported: Cell::new(false),
             method_state: RefCell::new(MethodState::Cold),
             retired_methods: RefCell::new(Vec::new()),
             frameless_entry: Cell::new(0),
@@ -403,6 +415,7 @@ impl OpArrayJit {
             frameless_hits: Cell::new(0),
             frameless_pause: Cell::new(0),
             frameless_recompiles: Cell::new(0),
+            frameless_unsupported: Cell::new(false),
             frameless_state: RefCell::new(FramelessState::Cold),
             retired_frameless: RefCell::new(Vec::new()),
             compiled_scope: Cell::new(0),
@@ -484,7 +497,8 @@ impl OpArrayJit {
         if self.has_compiled_loop.get() {
             return 0;
         }
-        if !matches!(*self.frameless_state.borrow(), FramelessState::Cold) {
+        // Compiled entries are either published above or paused.
+        if self.frameless_unsupported.get() || self.frameless_pause.get() != 0 {
             return 0;
         }
         thread_local! {
@@ -541,7 +555,7 @@ impl OpArrayJit {
         if self.frameless_entry.get() != 0 || self.frameless_pause.get() != 0 {
             return;
         }
-        if matches!(&*self.frameless_state.borrow(), FramelessState::Unsupported) {
+        if self.frameless_unsupported.get() {
             return;
         }
         let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj);
@@ -747,10 +761,14 @@ impl OpArrayJit {
     // A caller can still be executing the previous version on a suspended
     // or recursive stack, even when publishing its replacement failed.
     fn replace_method_state(&self, state: MethodState) {
+        self.method_unsupported
+            .set(matches!(state, MethodState::Unsupported));
+        // OSR also queries this bit when a loop suppresses the fast entry.
+        self.method_inline_return
+            .set(matches!(&state, MethodState::Compiled(m) if m.can_inline_return));
         match &state {
             MethodState::Compiled(m) if !self.has_compiled_loop.get() => {
                 self.method_entry.set(m.entry as usize);
-                self.method_inline_return.set(m.can_inline_return);
                 self.method_needs_cold_check.set(
                     self.method_recompiles.get() < 2
                         && (m.can_upgrade_return || !m.cold_sites.is_empty()),
@@ -758,7 +776,6 @@ impl OpArrayJit {
             }
             _ => {
                 self.method_entry.set(0);
-                self.method_inline_return.set(false);
                 self.method_needs_cold_check.set(false);
             }
         }
@@ -768,6 +785,8 @@ impl OpArrayJit {
     }
 
     fn replace_frameless_state(&self, state: FramelessState) {
+        self.frameless_unsupported
+            .set(matches!(state, FramelessState::Unsupported));
         self.frameless_pause.set(0);
         self.frameless_prefix.set(match &state {
             FramelessState::Compiled(f)
@@ -830,6 +849,7 @@ impl OpArrayJit {
             self.method_entry.set(0);
             self.method_inline_return.set(false);
             self.method_needs_cold_check.set(false);
+            self.method_unsupported.set(!enabled());
             *self.method_state.borrow_mut() = if enabled() {
                 MethodState::Cold
             } else {
@@ -842,6 +862,7 @@ impl OpArrayJit {
             self.frameless_recompiles.set(0);
             self.frameless_pause.set(0);
             self.compiled_scope.set(0);
+            self.frameless_unsupported.set(!enabled());
             *self.frameless_state.borrow_mut() = if enabled() {
                 FramelessState::Cold
             } else {
@@ -862,7 +883,7 @@ impl OpArrayJit {
         scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
         this_obj: Option<&ZObj>,
     ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
-        if !self.check_or_bind_scope(scope.map(|s| s.id)) {
+        if self.frameless_unsupported.get() || !self.check_or_bind_scope(scope.map(|s| s.id)) {
             return None;
         }
         if self.has_compiled_loop.get() {
@@ -959,7 +980,9 @@ impl OpArrayJit {
         can_inline_return_caller: bool,
         timeout_countdown: &mut u32,
     ) -> Option<MethodRunOutcome> {
-        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH {
+        if self.method_unsupported.get()
+            || vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
+        {
             return None;
         }
         if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
@@ -1395,7 +1418,9 @@ impl OpArrayJit {
         start_ip: usize,
         timeout_countdown: &mut u32,
     ) -> Option<MethodRunOutcome> {
-        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH {
+        if self.method_unsupported.get()
+            || vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
+        {
             return None;
         }
         // Only engage after `loop_jit` has explicitly marked this loop header Unsupported,
@@ -1992,16 +2017,11 @@ impl OpArrayJit {
         for slot in loops.iter_mut() {
             if slot.header_ip as usize == target {
                 return match slot.state {
-                    LoopState::Compiled(_) => true,
+                    LoopState::Compiled(_) | LoopState::Ir(_) => true,
                     LoopState::Unsupported => {
-                        if !allow_method_osr {
-                            return false;
-                        }
-                        match &*self.method_state.borrow() {
-                            MethodState::Compiled(m) => !m.can_inline_return,
-                            MethodState::Cold => true,
-                            MethodState::Unsupported => false,
-                        }
+                        allow_method_osr
+                            && !self.method_unsupported.get()
+                            && !self.method_inline_return.get()
                     }
                     LoopState::Cold => {
                         self.dirty.set(true);
@@ -2036,7 +2056,10 @@ impl OpArrayJit {
             let slot = &mut loops[idx];
             match slot.state {
                 LoopState::Unsupported => return None,
-                LoopState::Compiled(f) => (idx, slot.backedge_ip as usize, Some(f), 0),
+                LoopState::Ir(_) if vm.sandbox.is_some() => return None,
+                LoopState::Ir(f) | LoopState::Compiled(f) => {
+                    (idx, slot.backedge_ip as usize, Some(f), 0)
+                }
                 LoopState::Cold => {
                     self.dirty.set(true);
                     slot.hits = slot.hits.saturating_add(1);
@@ -2063,7 +2086,8 @@ impl OpArrayJit {
                     self.loops.borrow_mut()[slot_idx].hits = 0;
                     return None;
                 }
-                match loop_jit::compile_loop(vm, fi, oa, ip, backedge_ip) {
+                let ir_entry = ir::compile_loop(vm, fi, oa, ip, backedge_ip);
+                match ir_entry.or_else(|| loop_jit::compile_loop(vm, fi, oa, ip, backedge_ip)) {
                     Some(f) => {
                         #[cfg(test)]
                         TEST_COMPILED_LOOPS.set(TEST_COMPILED_LOOPS.get() + 1);
@@ -2072,7 +2096,13 @@ impl OpArrayJit {
                         loops[slot_idx].fails = 0;
                         loops[slot_idx].last_failed_closure = 0;
                         self.published(vm, oa);
-                        loops[slot_idx].state = LoopState::Compiled(f);
+                        // Both tiers live in the request arena. The IR embeds no
+                        // pointers to its compilation graph or to frame storage.
+                        loops[slot_idx].state = if ir_entry.is_some() {
+                            LoopState::Ir(f)
+                        } else {
+                            LoopState::Compiled(f)
+                        };
                         self.has_compiled_loop.set(true);
                         self.method_entry.set(0);
                         f
