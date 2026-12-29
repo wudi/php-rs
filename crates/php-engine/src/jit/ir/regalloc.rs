@@ -96,6 +96,7 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
         }
         for edge in b.edges() {
             match edge {
+                Edge::FuncRet(_) => {}
                 Edge::Exit(s) => note(s),
                 Edge::Jump(dest, args) => {
                     let hot = if index.is_some_and(|i| cfg.dominates(dest.0, i)) {
@@ -128,7 +129,11 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
     let mut loc = vec![Loc::Imm(0); g.values.len()];
     let mut active = Vec::<ValueId>::new();
     let mut area = vec![0; g.values.len()];
-    let mut next = FIRST_TRIP + 8;
+    let mut next = if g.function.is_some() {
+        FUNC_SAVE_BYTES
+    } else {
+        FIRST_TRIP + 8
+    };
     let mut slice_params = 0;
     for &id in &order {
         let v = &g.values[id.0];
@@ -139,6 +144,7 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 continue;
             }
             Kind::Poll
+            | Kind::InitChild(..)
             | Kind::Store { .. }
             | Kind::VerifyCall(..)
             | Kind::GuardTag(..)
@@ -160,7 +166,14 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
             _ => {}
         }
         let r = &ranges[id.0];
-        active.retain(|old| ranges[old.0].end >= r.start);
+        // Function calls consume even the failure cleanup input before
+        // writing the result. A dying argument can donate its register.
+        let reuse = matches!(
+            v.kind,
+            Kind::CallSelf(..) | Kind::CallMethod(..) | Kind::NewPair(..)
+        );
+        active
+            .retain(|old| ranges[old.0].end > r.start || (!reuse && ranges[old.0].end == r.start));
         // Inputs must survive ABI argument setup too. Results start after
         // the call, so a result dying before the next call may be volatile.
         let crosses = calls
@@ -173,6 +186,24 @@ pub(super) fn allocate(g: &Graph) -> Option<Plan> {
                 .chain(LOOP_TMP_FPRS.iter().filter(|_| !crosses))
                 .copied()
                 .map(Loc::Fpr)
+                .collect()
+        } else if let Some(function) = &g.function {
+            // Entry words are read sequentially. Keep their destinations out of
+            // the incoming register bank until the last word has been captured.
+            let preserved = crosses || matches!(v.kind, Kind::FuncArg(_));
+            let bank = if function.factory {
+                &[FACTORY_D, FACTORY_LEFT][..]
+            } else {
+                FUNC_ALLOC_GPRS
+            };
+            bank.iter()
+                .chain(
+                    LOOP_TMP_GPRS
+                        .iter()
+                        .filter(|r| !preserved && ![FUNC_SCR3, FUNC_SCR4, FUNC_SCR5].contains(r)),
+                )
+                .copied()
+                .map(Loc::Gpr)
                 .collect()
         } else {
             LOOP_CV_GPRS

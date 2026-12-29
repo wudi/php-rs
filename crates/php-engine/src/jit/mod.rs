@@ -5,9 +5,8 @@
 //! - `asm_arm64` / `asm_x86_64`: zero-dependency native macro-assemblers with label patching.
 //! - `arch`: target ABI register constants and stack-frame helpers.
 //! - `abi`: runtime-verified `Zval`/`ArraySlot` layout constants and safe C-ABI bridges.
-//! - `ir`: shared SSA loop compiler with guarded string reads and linear-scan allocation.
+//! - `ir`: shared SSA compiler for loops, functions and methods with native calls and PICs.
 //! - `loop_jit`: OSR hot-loop compiler with unboxed register promotion, LICM, and inlining.
-//! - `func_jit`: standalone native function/method compiler with direct native calls & PICs.
 //! - `method_jit`: mixed-value bytecode compiler with framed and frameless entries.
 //!
 //! On WASI and other targets, `OpArrayJit` compiles to a zero-overhead stub.
@@ -33,11 +32,6 @@ pub(crate) mod arch;
 pub(crate) mod asm_arm64;
 #[cfg(all(not(target_os = "wasi"), target_arch = "x86_64"))]
 pub(crate) mod asm_x86_64;
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-pub(crate) mod func_jit;
 #[cfg(all(
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -229,7 +223,7 @@ struct LoopSlot {
 #[derive(Clone, Copy)]
 enum FuncState {
     Cold,
-    Compiled(func_jit::CompiledFunc),
+    Compiled(ir::CompiledFunc),
     Unsupported,
 }
 
@@ -830,9 +824,9 @@ impl OpArrayJit {
     pub(crate) fn compiled_obj_method_zero_arg(
         &self,
         ce_id: crate::class::ClassId,
-    ) -> Option<func_jit::ObjMethodEntry> {
+    ) -> Option<ir::ObjMethodEntry> {
         match self.func_state.get() {
-            FuncState::Compiled(func_jit::CompiledFunc::ObjMethodInt {
+            FuncState::Compiled(ir::CompiledFunc::ObjMethodInt {
                 entry,
                 expected_ce_id,
                 num_params: 0,
@@ -1721,7 +1715,7 @@ impl OpArrayJit {
         }
     }
 
-    /// Execute a hot user function/method via native ARM64 JIT when eligible
+    /// Execute a hot user function/method via the native JIT when eligible
     /// (`args` are already materialized in a `Call`'s argument slice).
     #[inline]
     pub(crate) fn try_call_func(
@@ -1753,7 +1747,7 @@ impl OpArrayJit {
         let caller_literals = &frame.oa()?.literals;
 
         match compiled {
-            func_jit::CompiledFunc::IntFunc {
+            ir::CompiledFunc::IntFunc {
                 entry,
                 num_params,
                 returns_void,
@@ -1785,7 +1779,7 @@ impl OpArrayJit {
                     Zval::Long(ret.value)
                 })
             }
-            func_jit::CompiledFunc::ObjMethodInt {
+            ir::CompiledFunc::ObjMethodInt {
                 entry,
                 expected_ce_id,
                 num_params,
@@ -1812,7 +1806,7 @@ impl OpArrayJit {
                 }
                 Some(Zval::Long(ret.value))
             }
-            func_jit::CompiledFunc::ObjMethodArrayInt {
+            ir::CompiledFunc::ObjMethodArrayInt {
                 entry,
                 expected_ce_id,
             } => {
@@ -1834,7 +1828,7 @@ impl OpArrayJit {
                 }
                 Some(Zval::Long(ret.value))
             }
-            func_jit::CompiledFunc::ObjFactoryInt { entry } => {
+            ir::CompiledFunc::ObjFactoryInt { entry } => {
                 if sends.len() != 1 {
                     return None;
                 }
@@ -1852,7 +1846,7 @@ impl OpArrayJit {
                 let obj = unsafe { std::mem::transmute::<usize, ZObj>(ret.value as usize) };
                 Some(Zval::Obj(obj))
             }
-            func_jit::CompiledFunc::RefArrayIntFunc { .. } => None,
+            ir::CompiledFunc::RefArrayIntFunc { .. } => None,
         }
     }
 
@@ -1889,7 +1883,7 @@ impl OpArrayJit {
         func: &FuncRef,
         oa: &crate::opcode::OpArrayRef,
         this_obj: Option<&ZObj>,
-    ) -> Option<func_jit::CompiledFunc> {
+    ) -> Option<ir::CompiledFunc> {
         match self.func_state.get() {
             FuncState::Compiled(c) => Some(c),
             FuncState::Unsupported => None,
@@ -1905,7 +1899,7 @@ impl OpArrayJit {
                 if hits < threshold {
                     return None;
                 }
-                match func_jit::compile_func(func, oa, this_obj) {
+                match ir::compile_func(func, oa, this_obj) {
                     Some(c) => {
                         #[cfg(test)]
                         TEST_COMPILED_FUNCS.set(TEST_COMPILED_FUNCS.get() + 1);
@@ -1926,13 +1920,13 @@ impl OpArrayJit {
     fn invoke_compiled_func(
         &self,
         vm: &Vm<'_>,
-        compiled: func_jit::CompiledFunc,
+        compiled: ir::CompiledFunc,
         this_obj: Option<&ZObj>,
         args: &mut [Zval],
     ) -> Option<Zval> {
         let (depth, budget) = self.func_budgets(vm)?;
         match compiled {
-            func_jit::CompiledFunc::IntFunc {
+            ir::CompiledFunc::IntFunc {
                 entry,
                 num_params,
                 returns_void,
@@ -1958,7 +1952,7 @@ impl OpArrayJit {
                     Zval::Long(ret.value)
                 })
             }
-            func_jit::CompiledFunc::RefArrayIntFunc {
+            ir::CompiledFunc::RefArrayIntFunc {
                 entry,
                 num_int_params,
                 returns_void,
@@ -1971,8 +1965,7 @@ impl OpArrayJit {
                     let Zval::Long(n) = val else { return None };
                     iargs[idx] = *n;
                 }
-                let (ptr, len) = func_jit::prepare_packed_long_array(&mut args[0])?;
-                let ret = unsafe { entry(depth, budget, ptr, len, iargs[0], iargs[1]) };
+                let ret = ir::call_packed(entry, &mut args[0], depth, budget, iargs)?;
                 if ret.status != 0 {
                     return None;
                 }
@@ -1982,7 +1975,7 @@ impl OpArrayJit {
                     Zval::Long(ret.value)
                 })
             }
-            func_jit::CompiledFunc::ObjMethodInt {
+            ir::CompiledFunc::ObjMethodInt {
                 entry,
                 expected_ce_id,
                 num_params,
@@ -2003,7 +1996,7 @@ impl OpArrayJit {
                 }
                 Some(Zval::Long(ret.value))
             }
-            func_jit::CompiledFunc::ObjMethodArrayInt {
+            ir::CompiledFunc::ObjMethodArrayInt {
                 entry,
                 expected_ce_id,
             } => {
@@ -2021,7 +2014,7 @@ impl OpArrayJit {
                 }
                 Some(Zval::Long(ret.value))
             }
-            func_jit::CompiledFunc::ObjFactoryInt { entry } => {
+            ir::CompiledFunc::ObjFactoryInt { entry } => {
                 if args.len() != 1 {
                     return None;
                 }
@@ -2713,13 +2706,13 @@ mod tests {
         );
     }
 
-    fn eval_php_assert_func_jit(src: &str, name: &str) -> String {
+    fn eval_php_assert_compiled_func(src: &str, name: &str) -> String {
         let before = super::TEST_COMPILED_FUNCS.get();
         let out = eval_php(src);
         let after = super::TEST_COMPILED_FUNCS.get();
         assert!(
             after > before,
-            "Func JIT did NOT compile for case `{name}` (before={before}, after={after})"
+            "No native function was compiled for case `{name}` (before={before}, after={after})"
         );
         out
     }
@@ -2728,7 +2721,7 @@ mod tests {
     fn func_and_method_jit_end_to_end_correctness() {
         // 1. Recursive fib (direct `bl self_entry`)
         assert_eq!(
-            eval_php_assert_func_jit(
+            eval_php_assert_compiled_func(
                 "<?php
                 function fib($n) { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
                 echo fib(20);",
@@ -2738,7 +2731,7 @@ mod tests {
         );
         // 2. Recursive quicksort with by-reference packed integer array
         assert_eq!(
-            eval_php_assert_func_jit(
+            eval_php_assert_compiled_func(
                 "<?php
                 function qsort(array &$a, int $lo, int $hi): void {
                     if ($lo >= $hi) return;
@@ -2766,7 +2759,7 @@ mod tests {
         );
         // 3. Polymorphic OOP dispatch (`Add::eval` with PIC inlining `Lit::eval`!)
         assert_eq!(
-            eval_php_assert_func_jit(
+            eval_php_assert_compiled_func(
                 "<?php
                 interface Expr { public function eval(): int; }
                 class Lit implements Expr {
@@ -2816,7 +2809,7 @@ mod tests {
         );
         // 5. Nested self-recursive Ackermann (`ack($m - 1, ack($m, $n - 1))`)
         assert_eq!(
-            eval_php_assert_func_jit(
+            eval_php_assert_compiled_func(
                 "<?php
                 function ack(int $m, int $n): int {
                     if ($m === 0) return $n + 1;
@@ -2991,7 +2984,7 @@ mod tests {
         );
         // 4. Standalone `ObjMethodArrayInt` (`GuardLoop::run(array $rows): int`)!
         assert_eq!(
-            eval_php_assert_func_jit(
+            eval_php_assert_compiled_func(
                 "<?php
                 final class GRow { public function __construct(public int $start) {} }
                 final class GLoop {
@@ -4062,7 +4055,7 @@ mod tests {
 
     #[test]
     fn integer_guard_restarts_before_the_first_effect() {
-        let out = eval_php_assert_func_jit(
+        let out = eval_php_assert_compiled_func(
             r#"<?php
                 function report($n) { echo "seen:$n;"; }
                 function guarded($n) {

@@ -1,4 +1,5 @@
-//! Speculative OSR for scalar control flow, byte strings and declared properties.
+//! Whole functions and speculative OSR share scalar control flow, byte
+//! strings, packed arrays and declared property reads.
 //! CV and property writes stay in SSA until exit. Packed stores commit in
 //! order after proving exclusive ownership and scalar replacement. Calls into
 //! PHP and operations that can move an owner end the region.
@@ -6,6 +7,7 @@
 mod build;
 mod cfg;
 mod emit;
+mod func;
 #[path = "ir.rs"]
 mod graph;
 mod liveness;
@@ -17,6 +19,7 @@ mod tests;
 use super::{abi::ZvalAbi, loop_jit::LoopEntryFn};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::vm::Vm;
+pub(super) use func::{CompiledFunc, ObjMethodEntry, call_packed, compile_func};
 
 /// A short positional call with a literal pattern, offset or length, or a
 /// unary call on an indexed byte. Only the builder has the resolved callee

@@ -2705,3 +2705,327 @@ fn exact_integer_division_and_boolean_arithmetic_preserve_failed_operands() {
         assert!(matches!(vm.frames[fi].slots[1], Zval::Long(v) if v == x));
     }
 }
+
+fn standalone(vm: &mut Vm<'_>, name: &[u8]) -> CompiledFunc {
+    let f = vm.find_function(name).unwrap();
+    let oa = f.op_array().unwrap();
+    compile_func(&f, oa, None).unwrap_or_else(|| panic!("failed to compile {:?}", &oa.ops[..]))
+}
+
+#[test]
+fn recursive_integer_entries_capture_nested_sends_and_check_budgets() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function fib($n) { return $n < 2 ? $n : fib($n-1) + fib($n-2); }
+        function ack($m, $n) {
+            if ($m === 0) return $n+1;
+            if ($n === 0) return ack($m-1, 1);
+            return ack($m-1, ack($m, $n-1));
+        }
+        function tak($x, $y, $z) {
+            if ($x <= $y) return $z;
+            return tak(tak($x-1,$y,$z), tak($y-1,$z,$x), tak($z-1,$x,$y));
+        }
+        function total($n) {
+            $v = 0;
+            while ($n > 0) { $v += $n; --$n; }
+            return $v;
+        }
+        function add_one($x) { return $x+1; }
+        for ($i=0;$i<8;++$i) add_one($i);
+        echo is_float(add_one(PHP_INT_MAX)) ? 'float' : 'int';
+    "#,
+        b"float",
+    );
+    for (name, args, expected) in [
+        ("fib", [12, 0, 0], 144),
+        ("ack", [3, 4, 0], 125),
+        ("tak", [3, 2, 1], 2),
+        ("total", [12, 0, 0], 78),
+    ] {
+        let CompiledFunc::IntFunc { entry, .. } = standalone(&mut vm, name.as_bytes()) else {
+            panic!()
+        };
+        let [x, y, z] = args;
+        // SAFETY: the request owns the entry and all arguments are integers.
+        let call = |depth, budget| unsafe { entry(depth, budget, x, y, z, 0) };
+        let ret = call(512, 1024);
+        assert_eq!((ret.status, ret.value), (0, expected), "{name}");
+        assert_eq!(call(512, 2).status, 1, "{name}");
+        if name != "total" {
+            assert_eq!(call(2, 1024).status, 1, "{name}");
+        }
+    }
+    let CompiledFunc::IntFunc { entry, .. } = standalone(&mut vm, b"add_one") else {
+        panic!()
+    };
+    assert_eq!(unsafe { entry(10, 10, i64::MAX, 0, 0, 0) }.status, 1);
+}
+
+#[test]
+fn packed_swap_restores_speculative_writes_on_late_miss() {
+    use crate::array::ZArray;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function exchange(array &$a, int $n) {
+            $first = $a[0]; $a[0] = $a[1]; $a[1] = $first;
+            return $a[$n] + 1;
+        }
+        $v = [2, 5];
+        for ($i=0;$i<8;++$i) exchange($v,0);
+        $v = [PHP_INT_MAX, 9];
+        echo is_float(exchange($v, 1)) && $v === [9, PHP_INT_MAX] ? 'once' : 'wrong';
+    "#,
+        b"once",
+    );
+    let CompiledFunc::RefArrayIntFunc { entry, .. } = standalone(&mut vm, b"exchange") else {
+        panic!()
+    };
+    let mut arr = Zval::arr(ZArray::from_list(vec![Zval::Long(2), Zval::Long(5)]));
+    let saved = arr.clone();
+    assert!(call_packed(entry, &mut arr, 10, 10, [0, 0]).is_none());
+    drop(saved);
+    assert_eq!(
+        call_packed(entry, &mut arr, 10, 10, [-1, 0])
+            .unwrap()
+            .status,
+        1
+    );
+    let ret = call_packed(entry, &mut arr, 10, 10, [0, 0]).unwrap();
+    assert_eq!((ret.status, ret.value), (0, 6));
+}
+
+#[test]
+fn polymorphic_method_pic_and_packed_row_class_guards() {
+    use crate::array::ZArray;
+    use crate::object::{Extra, ZObj};
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Digit { public function __construct(public int $v) {} function eval(): int { return $this->v; } }
+        class Unit { function eval(): int { return 1; } }
+        class Twice {
+            function __construct(public int $v) {}
+            function eval(): int { return 2 * $this->v; }
+        }
+        class Sum {
+            public function __construct(public $a, public $b) {}
+            function eval(): int { return $this->a->eval() + $this->b->eval(); }
+            function rows(array $items): int {
+                $s = 0;
+                foreach ($items as $k => $row) $s += $row->v + $k;
+                return $s;
+            }
+        }
+        $d = new Digit(4); $u = new Unit;
+        $s = new Sum($d, $u);
+        echo $s->eval(), '/', $s->rows([$d,$d]);
+        $s->a = new Twice(5);
+        $s->eval();
+    "#,
+        b"5/9",
+    );
+    let sum = vm.classes[b"sum".as_slice()].clone();
+    let unit = ZObj::new(vm.classes[b"unit".as_slice()].clone(), vec![], Extra::None);
+    let digit = ZObj::new(
+        vm.classes[b"digit".as_slice()].clone(),
+        vec![Zval::Long(6)],
+        Extra::None,
+    );
+    let obj = ZObj::new(
+        sum.clone(),
+        vec![Zval::Obj(unit.clone()), Zval::Obj(digit.clone())],
+        Extra::None,
+    );
+    let twice = ZObj::new(
+        vm.classes[b"twice".as_slice()].clone(),
+        vec![Zval::Long(5)],
+        Extra::None,
+    );
+    let f = &twice.ce().methods[b"eval".as_slice()];
+    let oa = f.op_array().unwrap();
+    for _ in 0..crate::jit::FUNC_HOT_THRESHOLD {
+        oa.jit().try_call_func(&vm, f, oa, Some(&twice), &mut []);
+    }
+    assert!(
+        oa.jit()
+            .compiled_obj_method_zero_arg(twice.ce().id)
+            .is_some()
+    );
+    let method = |name: &[u8]| {
+        let f = &sum.methods[name];
+        let oa = f.op_array().unwrap();
+        compile_func(f, oa, Some(&obj)).unwrap_or_else(|| panic!("{:?}", &oa.ops[..]))
+    };
+    let CompiledFunc::ObjMethodInt { entry, .. } = method(b"eval") else {
+        panic!()
+    };
+    // SAFETY: all borrowed receivers and the class table outlive the entries.
+    let eval = |o: &ZObj| unsafe { entry(32, 32, o.as_ptr(), 0, 0) };
+    let ret = eval(&obj);
+    assert_eq!((ret.status, ret.value), (0, 7));
+    assert_eq!(eval(&unit).status, 1);
+    let nested = ZObj::new(
+        sum.clone(),
+        vec![Zval::Obj(obj.clone()), Zval::Obj(digit.clone())],
+        Extra::None,
+    );
+    assert_eq!(eval(&nested).value, 13);
+    nested.props.borrow_mut()[1] = Zval::Obj(twice);
+    assert_eq!(eval(&nested).value, 17);
+    nested.props.borrow_mut()[1] = Zval::Obj(ZObj::new_empty(
+        vm.find_class_noload(b"stdclass").unwrap(),
+        Extra::None,
+    ));
+    assert_eq!(eval(&nested).status, 1);
+    let CompiledFunc::ObjMethodArrayInt { entry, .. } = method(b"rows") else {
+        panic!()
+    };
+    let rows = |second| {
+        let array = ZArray::from_list(vec![Zval::Obj(digit.clone()), Zval::Obj(second)]);
+        let (ptr, len) = array.jit_packed_slice_ptr().unwrap();
+        unsafe { entry(20, 20, obj.as_ptr(), ptr, len) }
+    };
+    let ret = rows(digit.clone());
+    assert_eq!((ret.status, ret.value), (0, 13));
+    assert_eq!(rows(unit).status, 1);
+    digit.props.borrow_mut()[0] = Zval::Null;
+    assert_eq!(eval(&obj).status, 1);
+}
+
+#[test]
+fn recursive_factory_transfers_distinct_owned_children() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        class Pair {
+            public ?Pair $one;
+            public ?Pair $two;
+            function __construct(?Pair $a = null, ?Pair $b = null) {
+                $this->one = $a; $this->two = $b;
+            }
+        }
+        function grow(int $d): Pair {
+            if ($d <= 0) return new Pair(null, null);
+            return new Pair(grow($d-1), grow($d-1));
+        }
+        $p = grow(4);
+        echo $p->one !== $p->two ? 'distinct' : 'aliased';
+    "#,
+        b"distinct",
+    );
+    let CompiledFunc::ObjFactoryInt { entry } = standalone(&mut vm, b"grow") else {
+        panic!()
+    };
+    // SAFETY: only a successful result transfers one owned handle.
+    assert_eq!(unsafe { entry(2, 10, 3) }.status, 1);
+    let ret = unsafe { entry(10, 10, 1) };
+    assert_eq!(ret.status, 0);
+    let root = unsafe { std::mem::transmute::<usize, crate::object::ZObj>(ret.value as usize) };
+    let props = root.props.borrow();
+    let [Zval::Obj(left), Zval::Obj(right)] = &props[..] else {
+        panic!()
+    };
+    assert!(!crate::object::ZObj::ptr_eq(left, right));
+    assert!(root.handle() < left.handle() && left.handle() < right.handle());
+    assert!(matches!(&left.props.borrow()[..], [Zval::Null, Zval::Null]));
+}
+
+#[test]
+fn quicksort_keeps_shared_packed_view_across_recursive_partitions() {
+    use crate::array::ZArray;
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function qsort(array &$a, int $lo, int $hi): void {
+            if ($lo >= $hi) return;
+            $pivot = $a[$hi];
+            $i = $lo;
+            for ($j = $lo; $j < $hi; ++$j) {
+                if ($a[$j] < $pivot) {
+                    $t = $a[$i]; $a[$i] = $a[$j]; $a[$j] = $t;
+                    ++$i;
+                }
+            }
+            $a[$hi] = $a[$i]; $a[$i] = $pivot;
+            qsort($a, $lo, $i-1);
+            qsort($a, $i+1, $hi);
+        }
+    "#,
+        b"",
+    );
+    let CompiledFunc::RefArrayIntFunc {
+        entry,
+        returns_void: true,
+        ..
+    } = standalone(&mut vm, b"qsort")
+    else {
+        panic!()
+    };
+    let values = [7, 3, -1, 8, 3, 1, 5];
+    let mut arr = Zval::arr(ZArray::from_list(values.map(Zval::Long).to_vec()));
+    let check = |array: &Zval, expected: &[i64]| {
+        let Zval::Arr(a) = array else { panic!() };
+        for (i, x) in expected.iter().enumerate() {
+            assert!(matches!(a.get_int(i as i64).as_deref(), Some(Zval::Long(n)) if n == x));
+        }
+    };
+    assert_eq!(
+        call_packed(entry, &mut arr, 2, 100, [0, 6]).unwrap().status,
+        1
+    );
+    check(&arr, &values);
+    assert_eq!(
+        call_packed(entry, &mut arr, 100, 100, [0, 6])
+            .unwrap()
+            .status,
+        0
+    );
+    check(&arr, &[-1, 1, 3, 3, 5, 7, 8]);
+}
+
+#[test]
+fn calls_preserve_four_arguments_and_live_temporaries_across_spills() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    run(
+        &mut vm,
+        r#"
+        function rotate($n, $a, $b, $c) {
+            if ($n === 0) return 100*$a + 10*$b + $c;
+            return $a + rotate($n-1, $c, $a, $b) + $b + $c;
+        }
+        function inside($x): bool { return $x >= 0 && $x < 10; }
+    "#,
+        b"",
+    );
+    let CompiledFunc::IntFunc { entry, .. } = standalone(&mut vm, b"rotate") else {
+        panic!()
+    };
+    let ret = unsafe { entry(100, 100, 10, 1, 2, 3) };
+    assert_eq!((ret.status, ret.value), (0, 372));
+    let CompiledFunc::IntFunc {
+        entry,
+        returns_bool: true,
+        ..
+    } = standalone(&mut vm, b"inside")
+    else {
+        panic!()
+    };
+    for (n, expected) in [(-1, 0), (0, 1), (9, 1), (10, 0)] {
+        let ret = unsafe { entry(100, 100, n, 0, 0, 0) };
+        assert_eq!((ret.status, ret.value), (0, expected));
+    }
+}

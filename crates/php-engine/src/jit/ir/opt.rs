@@ -85,6 +85,7 @@ fn rewrite_state(s: &mut Snapshot, aliases: &[ValueId]) {
 
 fn rewrite_edge(edge: &mut Edge, aliases: &[ValueId]) {
     match edge {
+        Edge::FuncRet(v) => *v = aliases[v.0],
         Edge::Exit(s) => rewrite_state(s, aliases),
         Edge::Jump(_, args) => {
             for v in args {
@@ -240,7 +241,13 @@ fn simplify_params(g: &mut Graph, cfg: &Cfg) {
 
 fn numberable(v: &Value) -> bool {
     match v.kind {
-        Kind::Poll | Kind::Store { .. } | Kind::PackedTest { .. } => false,
+        Kind::CallSelf(..)
+        | Kind::CallMethod(..)
+        | Kind::InitChild(..)
+        | Kind::NewPair(..)
+        | Kind::Poll
+        | Kind::Store { .. }
+        | Kind::PackedTest { .. } => false,
         // A fixed view survives writes, but a packed element can change
         // through any alias. Only string bytes are immutable.
         Kind::Fetch { .. } => v.ty == Type::Byte,
@@ -393,7 +400,12 @@ fn dce(g: &mut Graph) {
         b.terminator_uses(|v| stack.push(v));
         for &id in &b.body {
             let v = &g.values[id.0];
-            if v.exit.is_some() || matches!(v.kind, Kind::Store { .. } | Kind::Poll) {
+            if v.exit.is_some()
+                || matches!(
+                    v.kind,
+                    Kind::Store { .. } | Kind::Poll | Kind::InitChild(..)
+                )
+            {
                 stack.push(id);
             }
         }

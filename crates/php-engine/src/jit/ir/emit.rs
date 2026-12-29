@@ -1,7 +1,10 @@
-//! Shared OSR lowering. Scratch registers never hold a live SSA value at a
+//! Shared function and OSR lowering. Scratch registers never hold a live SSA value at a
 //! guard. Side exits can therefore use the same moves as ordinary phi edges.
 
 use std::mem::MaybeUninit;
+#[path = "emit_func.rs"]
+mod function;
+pub(super) use function::emit_function;
 
 use super::graph::*;
 use super::regalloc::*;
@@ -299,13 +302,41 @@ struct Emitter<'a> {
     labels: Vec<Label>,
     exits: Vec<(Label, &'a Snapshot)>,
     miss: Label,
+    entry: Label,
+    done: Label,
     uses: Vec<usize>,
 }
 
-pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
+fn emitter<'a>(g: &'a Graph, plan: &'a Plan) -> Emitter<'a> {
     let mut a = Assembler::new();
     let miss = a.label();
     let labels = g.blocks.iter().map(|_| a.label()).collect();
+    let entry = a.label();
+    let done = a.label();
+    let mut uses = vec![0; g.values.len()];
+    for b in &g.blocks {
+        for &id in &b.body {
+            g.values[id.0].uses(|x| uses[x.0] += 1);
+        }
+        b.terminator_uses(|x| uses[x.0] += 1);
+    }
+    Emitter {
+        entry,
+        done,
+        uses,
+        a,
+        g,
+        plan,
+        labels,
+        exits: vec![],
+        miss,
+    }
+}
+
+pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
+    let mut e = emitter(g, plan);
+    let (done, miss) = (e.done, e.miss);
+    let a = &mut e.a;
     a.emit_loop_prologue(plan.frame);
     a.str(ARG0, SP, VM);
     a.mov(LOOP_SLOTS, ARG1);
@@ -317,22 +348,6 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
         a.mov_imm64(A, 1);
         a.str(A, SP, FIRST_TRIP);
     }
-    let mut uses = vec![0; g.values.len()];
-    for b in &g.blocks {
-        for &id in &b.body {
-            g.values[id.0].uses(|x| uses[x.0] += 1);
-        }
-        b.terminator_uses(|x| uses[x.0] += 1);
-    }
-    let mut e = Emitter {
-        uses,
-        a,
-        g,
-        plan,
-        labels,
-        exits: vec![],
-        miss,
-    };
     e.block(&g.entry, Some(BlockId(0)));
     for (i, block) in g.blocks.iter().enumerate() {
         e.a.bind(e.labels[i]);
@@ -343,7 +358,6 @@ pub(super) fn emit(g: &Graph, plan: &Plan) -> Option<LoopEntryFn> {
         }
         e.block(block, Some(BlockId(i + 1)));
     }
-    let done = e.a.label();
     for (label, state) in std::mem::take(&mut e.exits) {
         e.a.bind(label);
         e.materialize(state);
@@ -373,6 +387,11 @@ impl<'a> Emitter<'a> {
 
     fn edge(&mut self, edge: &'a Edge, fallthrough: Option<BlockId>) {
         match edge {
+            Edge::FuncRet(value) => {
+                read(&mut self.a, RET1, self.plan.loc[value.0]);
+                self.a.mov_imm64(RET0, 0);
+                self.a.b(self.done);
+            }
             Edge::Exit(state) => {
                 let l = self.exit(state);
                 self.a.b(l);
@@ -451,6 +470,7 @@ impl<'a> Emitter<'a> {
         }
         if let Some((test, sense, edge)) = &b.branch {
             let direct = match edge {
+                Edge::FuncRet(_) => None,
                 Edge::Exit(s) => Some(self.exit(s)),
                 Edge::Jump(dest, _)
                     if (dest.0 == 0 && !self.g.previous.is_empty())
@@ -500,11 +520,25 @@ impl<'a> Emitter<'a> {
         let dst = loc[id.0];
         let a = &mut self.a;
         match v.kind {
+            Kind::FuncArg(_)
+            | Kind::CallSelf(..)
+            | Kind::CallMethod(..)
+            | Kind::ObjectSlot(..)
+            | Kind::SlotLong(_)
+            | Kind::SlotNull(_)
+            | Kind::PackedObject(..)
+            | Kind::InitChild(..)
+            | Kind::NewPair(..) => self.function_instruction(id),
             Kind::Param | Kind::Copy(_) => unreachable!(),
             Kind::Const(_) => {}
             Kind::Poll => {
-                a.cbz(LOOP_TIMEOUT, slow.unwrap());
-                a.sub_imm(LOOP_TIMEOUT, LOOP_TIMEOUT, 1);
+                if self.g.function.is_some() {
+                    a.subs_imm(FUNC_TIMEOUT, FUNC_TIMEOUT, 1);
+                    a.b_cond(Cond::Le, self.miss);
+                } else {
+                    a.cbz(LOOP_TIMEOUT, slow.unwrap());
+                    a.sub_imm(LOOP_TIMEOUT, LOOP_TIMEOUT, 1);
+                }
             }
             Kind::IssetLocal(slot, empty) => {
                 a.slot_addr(ARG0, LOOP_SLOTS, slot);

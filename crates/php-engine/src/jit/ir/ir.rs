@@ -96,6 +96,20 @@ pub(super) enum ArraySource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Param,
+    /// Unboxed function ABI word following the two budgets.
+    FuncArg(u8),
+    /// Captured SEND values and an optional owned parent to release on failure.
+    CallSelf([Option<ValueId>; 4], Option<ValueId>),
+    CallMethod(ValueId, usize),
+    /// Guarded address of a declared Zval, borrowed for this activation.
+    ObjectSlot(ValueId, u32),
+    SlotLong(ValueId),
+    SlotNull(ValueId),
+    PackedObject(ValueId, ValueId, ValueId, crate::class::ClassId),
+    /// Allocate a private object with two null slots before evaluating children.
+    NewPair(usize),
+    /// Move one owned child into its proven empty slot.
+    InitChild(ValueId, ValueId, u32),
     /// Budget check at an inner cycle entry. The outer poll precedes block 0.
     Poll,
     /// Unique, fixed-size packed storage. Stores cannot resize or release owners.
@@ -175,7 +189,16 @@ pub(super) enum Kind {
 impl Kind {
     pub fn operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
         match self {
-            Self::Copy(x)
+            Self::CallSelf(args, cleanup) => {
+                for v in args.iter_mut().flatten().chain(cleanup) {
+                    visit(v);
+                }
+            }
+            Self::CallMethod(x, _)
+            | Self::ObjectSlot(x, _)
+            | Self::SlotLong(x)
+            | Self::SlotNull(x)
+            | Self::Copy(x)
             | Self::ToFloat(x)
             | Self::ToInt(x)
             | Self::AsciiCase { byte: x, .. }
@@ -201,7 +224,8 @@ impl Kind {
                 x.operands(&mut visit);
                 y.operands(&mut visit);
             }
-            Self::Binary(_, x, y)
+            Self::InitChild(x, y, _)
+            | Self::Binary(_, x, y)
             | Self::IssetOffset { len: x, index: y }
             | Self::CheckedOffset { len: x, index: y } => {
                 visit(x);
@@ -222,7 +246,8 @@ impl Kind {
                 visit(index);
                 visit(value);
             }
-            Self::Fetch { data, len, index }
+            Self::PackedObject(data, len, index, _)
+            | Self::Fetch { data, len, index }
             | Self::PackedTest {
                 data, len, index, ..
             } => {
@@ -244,6 +269,8 @@ impl Kind {
                 }
             }
             Self::Param
+            | Self::NewPair(_)
+            | Self::FuncArg(_)
             | Self::Poll
             | Self::IssetLocal(..)
             | Self::WritableData(_)
@@ -264,7 +291,10 @@ impl Kind {
     pub fn calls(self) -> bool {
         matches!(
             self,
-            Self::Scan(..)
+            Self::CallSelf(..)
+                | Self::CallMethod(..)
+                | Self::NewPair(..)
+                | Self::Scan(..)
                 | Self::WritableData(_)
                 | Self::IssetLocal(..)
                 | Self::PackedTest { .. }
@@ -305,6 +335,7 @@ impl Value {
 pub(super) enum Edge {
     Jump(BlockId, Vec<ValueId>),
     Exit(Snapshot),
+    FuncRet(ValueId),
 }
 
 #[derive(Default, Debug)]
@@ -327,6 +358,7 @@ impl Block {
         for edge in self.edges() {
             match edge {
                 Edge::Jump(_, args) => args.iter().copied().for_each(&mut visit),
+                Edge::FuncRet(v) => visit(*v),
                 Edge::Exit(s) => s.slots.iter().for_each(|&(_, v)| visit(v)),
             }
         }
@@ -335,6 +367,7 @@ impl Block {
 
 #[derive(Default, Debug)]
 pub(super) struct Graph {
+    pub function: Option<super::func::Function>,
     pub values: Vec<Value>,
     pub entry: Block,
     pub blocks: Vec<Block>,
