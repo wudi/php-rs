@@ -581,6 +581,37 @@ fn reassigned_scalar_roots_survive_plain_and_mixed_cycles() {
 }
 
 #[test]
+fn reference_to_a_buffered_object_stays_external_until_a_back_edge_is_found() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    reset();
+    let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"link".into()));
+    let target = ZObj::new(ce, vec![Zval::Null], Extra::None);
+    let weak = target.downgrade();
+    let reference = ZRef::new(Zval::Obj(target.clone()));
+    possible_ref_root(&reference.0);
+    target.props.borrow_mut()[0] = Zval::Obj(target.clone());
+    drop(target);
+    let dead = scalar_tree_cycle(Zval::Null);
+    assert_eq!(vm.gc_collect_cycles(), 3);
+    assert!(dead.upgrade().is_none());
+    assert_eq!(vm.gc_scratch.fast_release.len(), 1);
+    assert_eq!(vm.gc_scratch.mixed_nodes.capacity(), 0);
+    assert_eq!(status(), (1, 3, THRESHOLD_DEFAULT, 0));
+
+    // The same root now has an incoming edge. A retry must include
+    // the reference in the graph without counting it as garbage.
+    let target = ZObj::from_rc(weak.upgrade().unwrap());
+    target.props.borrow_mut()[0] = Zval::Ref(reference.clone());
+    drop(reference);
+    drop(target);
+    assert_eq!(vm.gc_collect_cycles(), 1);
+    assert!(weak.upgrade().is_none());
+    assert!(vm.gc_scratch.mixed_nodes.capacity() >= 2);
+    assert_eq!(status(), (2, 4, THRESHOLD_DEFAULT, 0));
+}
+
+#[test]
 fn scalar_root_preserves_compaction_order_on_white_destructor_retry() {
     let _request = crate::RequestGuard::begin();
     let mut vm = Vm::new();
@@ -889,6 +920,62 @@ fn shared_table_with_repeated_edges_preserves_live_cycles_and_handle_order() {
         let second = ZObj::new_empty(ce, Extra::None);
         assert_eq!((first.handle(), second.handle()), handles);
     }
+}
+
+#[test]
+fn dynamic_edges_preserve_handle_order_and_rebuffer_survivors() {
+    let _request = crate::RequestGuard::begin();
+    let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"link".into()));
+    for mixed in [false, true] {
+        let mut vm = Vm::new();
+        reset();
+        let root = ZObj::new_empty(ce.clone(), Extra::None);
+        let child = ZObj::new(ce.clone(), vec![Zval::Obj(root.clone())], Extra::None);
+        let live = ZObj::new_empty(ce.clone(), Extra::None);
+        let handles = (root.handle(), child.handle());
+        let values = vec![nested(Zval::Obj(child), 2), Zval::Obj(live.clone())];
+        root.dyn_props
+            .replace(Some(BoxArray::new(ZArray::from_list(values))));
+        drop(root);
+        let force = ZRef::new(Zval::new_arr());
+        if mixed {
+            possible_ref_root(&force.0);
+        }
+        assert_eq!(vm.gc_collect_cycles(), 4);
+        assert_eq!(status(), (1, 4, THRESHOLD_DEFAULT, 1));
+        assert_eq!((live.gc_idx.get(), live.refcount()), (1, 1));
+        assert_eq!(vm.gc_scratch.fast_release.len(), if mixed { 0 } else { 2 });
+        assert_eq!(vm.gc_scratch.fast_array_keys.capacity(), 0);
+        let first = ZObj::new_empty(ce.clone(), Extra::None);
+        let second = ZObj::new_empty(ce.clone(), Extra::None);
+        assert_eq!((first.handle(), second.handle()), handles);
+    }
+}
+
+#[test]
+fn dense_release_recovers_large_incoming_counts_from_the_pinned_owner() {
+    let _request = crate::RequestGuard::begin();
+    let mut vm = Vm::new();
+    reset();
+    let ce = crate::class::class_by_id(crate::class::reserve_class_id(&"link".into()));
+    let root = ZObj::new(ce.clone(), vec![Zval::Null], Extra::None);
+    let child = ZObj::new(ce.clone(), vec![Zval::Obj(root.clone())], Extra::None);
+    let sibling = ZObj::new_empty(ce.clone(), Extra::None);
+    let handles = (root.handle(), child.handle(), sibling.handle());
+    // The sibling separates releases 65,535 and 65,536. Truncating the
+    // count would retire the child first and swap their reused handles.
+    let mut values: Vec<_> = (0..u16::MAX).map(|_| Zval::Obj(child.clone())).collect();
+    values.push(Zval::Obj(sibling));
+    values.push(Zval::Obj(child));
+    root.props.borrow_mut()[0] = Zval::arr(ZArray::from_list(values));
+    drop(root);
+    assert_eq!(vm.gc_collect_cycles(), 4);
+    assert_eq!(vm.gc_scratch.fast_release.len(), 3);
+    assert_eq!(status(), (1, 4, THRESHOLD_DEFAULT, 0));
+    let first = ZObj::new_empty(ce.clone(), Extra::None);
+    let second = ZObj::new_empty(ce.clone(), Extra::None);
+    let third = ZObj::new_empty(ce, Extra::None);
+    assert_eq!((first.handle(), second.handle(), third.handle()), handles);
 }
 
 #[test]

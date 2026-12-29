@@ -58,9 +58,15 @@ impl Node {
     /// The collector owns one hold. Read the remaining incoming count on
     /// the first release, after root holds and callbacks have gone away.
     #[inline]
-    fn release_edge(&mut self, graph: &Graph, key: Key) -> bool {
+    fn release_edge(&mut self, graph: &Graph, key: Key, objects: &[ZObj]) -> bool {
         if self.rc == 0 {
-            self.rc = graph.strong_count(key) - 1;
+            // Dead objects already have a pinned owner, reindexed after
+            // any destructor callbacks. No store lookup or upgrade is needed.
+            self.rc = if self.kind == NodeKind::Obj {
+                objects[self.hold].refcount() as isize - 1
+            } else {
+                graph.strong_count(key) - 1
+            };
         }
         self.rc -= 1;
         self.rc <= 0
@@ -903,16 +909,16 @@ impl Collector {
         let mut count = 0;
         stack.push(root);
         while let Some(k) = stack.pop() {
+            if self.node(k).color != Color::White {
+                continue;
+            }
             if self.graph.strong_count(k) == 0 {
                 // A native trace can have visited a temporary that was not
                 // retained. Expired handles are not collectable heap nodes.
                 self.node(k).color = Color::Black;
                 continue;
             }
-            let n = self.node(k);
-            if n.color != Color::White {
-                continue;
-            }
+            let n = self.nodes[k].as_mut().unwrap();
             n.color = Color::Dead;
             // The trial count is no longer needed. Count actual releases
             // separately once all temporary root holds have gone away.
@@ -944,11 +950,11 @@ impl Collector {
         &mut self,
         starts: &[Key],
         garbage: &[Key],
-        object_count: usize,
+        objects: &[ZObj],
         work: &mut Traversal,
     ) -> Vec<usize> {
         if let Some(snapshot) = &work.strong {
-            return self.snapshot_release_order(starts, garbage, object_count, snapshot);
+            return self.snapshot_release_order(starts, garbage, objects, snapshot);
         }
         // A garbage root is destroyed when the collector reaches its slot.
         // A child is destroyed inline only on the last incoming release.
@@ -958,7 +964,7 @@ impl Collector {
             Edge(Key),
             Finish(usize),
         }
-        let mut release_order = Vec::with_capacity(object_count);
+        let mut release_order = Vec::with_capacity(objects.len());
         let mut stack = Vec::new();
         for &root in starts.iter().chain(garbage) {
             stack.push(Release::Root(root));
@@ -977,7 +983,7 @@ impl Collector {
                 if node.color != Color::Dead {
                     continue;
                 }
-                if edge && !node.release_edge(&self.graph, key) {
+                if edge && !node.release_edge(&self.graph, key, objects) {
                     continue;
                 }
                 node.color = Color::Done;
@@ -997,13 +1003,13 @@ impl Collector {
         &mut self,
         starts: &[Key],
         garbage: &[Key],
-        object_count: usize,
+        objects: &[ZObj],
         snapshot: &StrongEdges,
     ) -> Vec<usize> {
-        if object_count <= 1 {
+        if objects.len() <= 1 {
             return Vec::new();
         }
-        let mut order = Vec::with_capacity(object_count);
+        let mut order = Vec::with_capacity(objects.len());
         let mut stack = Vec::new();
         for &root in starts.iter().chain(garbage) {
             let node = self.nodes[root].as_mut().unwrap();
@@ -1015,7 +1021,7 @@ impl Collector {
             while let Some((parent, children)) = stack.last_mut() {
                 if let Some(&child) = children.next() {
                     let node = self.nodes[child].as_mut().unwrap();
-                    if node.color == Color::Dead && node.release_edge(&self.graph, child) {
+                    if node.color == Color::Dead && node.release_edge(&self.graph, child, objects) {
                         node.color = Color::Done;
                         stack.push((child, snapshot.get(child).iter()));
                     }
@@ -1027,7 +1033,7 @@ impl Collector {
                     stack.pop();
                 }
             }
-            if order.len() == object_count {
+            if order.len() == objects.len() {
                 break;
             }
         }
@@ -1047,23 +1053,34 @@ impl Vm<'_> {
         // its allocations outside the request heap accounting, including root
         // discovery before the graph is built.
         let _gc_pause = crate::mem::pause();
-        let mut graph;
-        let (root_count, nodes) = match self.try_gc_run_plain_objects(&carry, scratch) {
+        let transferred = match self.try_gc_run_plain_objects(&carry, scratch) {
             PlainPass::Collected(count, scanned) => return (count, scanned, None),
-            PlainPass::Mixed(count) if scratch.slots.is_empty() => {
-                graph = Graph::default();
-                (count, scratch.transfer_object_roots(&mut graph, count))
+            PlainPass::Mixed(count) if scratch.slots.is_empty() => Some(count),
+            PlainPass::Skipped | PlainPass::Mixed(_) => None,
+        };
+        self.gc_run_mixed(carry, scratch, transferred)
+    }
+
+    // Keep the graph, traversal and destructor state off the dense pass's
+    // stack. Each walk has a distinct entry point in sampling profiles.
+    #[inline(never)]
+    fn gc_run_mixed(
+        &mut self,
+        carry: Vec<ZObj>,
+        scratch: &mut GcScratch,
+        transferred: Option<usize>,
+    ) -> (usize, usize, Option<Vec<ZObj>>) {
+        let mut graph = Graph::default();
+        let (root_count, nodes) = if let Some(count) = transferred {
+            (count, scratch.transfer_object_roots(&mut graph, count))
+        } else {
+            // Reference roots were only provisionally excluded. Undo
+            // every speculative hold before seeding mixed trial counts.
+            for owner in scratch.fast_objs.drain(..).flatten() {
+                owner.gc_mark.set(u32::MAX);
             }
-            PlainPass::Skipped | PlainPass::Mixed(_) => {
-                // Scalar references were only provisionally excluded. Undo
-                // every speculative hold before seeding mixed trial counts.
-                for owner in scratch.fast_objs.drain(..).flatten() {
-                    owner.gc_mark.set(u32::MAX);
-                }
-                graph = Graph::default();
-                let count = scratch.gather_roots(&mut graph, &carry);
-                (count, std::mem::take(&mut scratch.mixed_nodes))
-            }
+            let count = scratch.gather_roots(&mut graph, &carry);
+            (count, std::mem::take(&mut scratch.mixed_nodes))
         };
         let roots = &mut scratch.roots;
         let refs = &mut scratch.refs;
@@ -1338,7 +1355,7 @@ impl Vm<'_> {
                 c.graph.reference(reference);
             }
         }
-        let release_order = c.object_release_order(&starts, &garbage, held_objs.len(), &mut work);
+        let release_order = c.object_release_order(&starts, &garbage, &held_objs, &mut work);
         c.graph.clear();
         // A map can be created or destroyed by a destructor during this pass.
         let held_entries = if crate::builtins::classobj::has_registered_maps() {

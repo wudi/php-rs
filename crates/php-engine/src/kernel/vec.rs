@@ -1376,26 +1376,28 @@ fn reset_stack_owners(mut slots: &mut [Zval], _reservation: Option<StackFreeGuar
     }
 }
 
-/// Property cleanup holds the object store exclusively. Stop before a
-/// release can register a GC root or destroy a nested value. Strings and
-/// scalar tables can be released in full under the store borrow.
+/// Retire each property once, asking the store to prepare an object
+/// before consuming its count. A rejected slot and its suffix remain
+/// initialized for ordinary destruction, including on unwind.
 #[inline(always)]
-pub(crate) fn reset_property_prefix(live: &mut [Zval]) -> usize {
+pub(crate) fn reset_property_prefix(
+    live: &mut [Zval],
+    mut prepare: impl FnMut(&crate::object::ZObj) -> bool,
+) -> usize {
     for (index, slot) in live.iter_mut().enumerate() {
         if inert_slot(slot) {
             continue;
-        } else if let Zval::Str(text) = slot {
-            drop(take_slot_owner!(slot, text));
-        } else if let Zval::Arr(array) = slot
-            && (crate::array::ArrayHandle::strong_count(array) > 1 || array.has_only_scalars())
-        {
-            drop(take_slot_owner!(slot, array));
-        } else if let Zval::Obj(object) = slot
-            && object.is_buffered_and_shared()
-        {
-            take_slot_owner!(slot, object).drop_borrow();
-        } else {
-            return index;
+        }
+        match slot {
+            Zval::Str(text) => drop(take_slot_owner!(slot, text)),
+            Zval::Arr(array)
+                if crate::array::ArrayHandle::strong_count(array) > 1
+                    || array.has_only_scalars() =>
+            {
+                drop(take_slot_owner!(slot, array));
+            }
+            Zval::Obj(object) if prepare(object) => take_slot_owner!(slot, object).drop_borrow(),
+            _ => return index,
         }
     }
     live.len()
@@ -1680,8 +1682,8 @@ pub(crate) struct KernelU64Buf {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KernelU64Buf>() == 16);
 
-/// A thread-local allocator recovered before moving storage into a new
-/// array. It carries no request epoch and cannot travel between workers.
+/// A worker's accounting key, shared by array storage and the object
+/// store. It carries no request epoch and cannot travel between workers.
 pub(crate) struct IndexHeap(NonNull<crate::mem::HeapAccounting>);
 
 impl IndexHeap {
@@ -1711,7 +1713,7 @@ impl IndexHeap {
     #[inline(always)]
     pub(crate) fn accounting(&self) -> &crate::mem::HeapAccounting {
         // SAFETY: both constructors point to the same destructor-free
-        // accounting key, which outlives every array on this thread.
+        // accounting key, which outlives the store and arrays on this thread.
         unsafe { self.0.as_ref() }
     }
 }

@@ -20,7 +20,8 @@ use crate::kernel::rc::{
     FlexRc, FlexWeak, ObjectSlot, ObjectSlots, ObjectTailEpoch, ObjectTailSlot, STORE, TailCell,
     TailRef,
 };
-use crate::kernel::vec::{clone_default_slot, clone_slot};
+use crate::kernel::vec::{IndexHeap, clone_default_slot, clone_slot};
+use crate::mem::HeapAccounting;
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -648,6 +649,9 @@ pub(crate) struct ObjectState {
     roots: RefCell<RootBuffer>,
     // Clearing a raw slot must never depend on borrowing the free list.
     objects: ObjectSlots,
+    // Cache only the destructor-free key. Each reservation still reads
+    // the current slab cache, pause depth and request epoch.
+    heap: std::cell::OnceCell<IndexHeap>,
     // Keep the hot LIFO pair and pool flags directly in Cells so common
     // alloc/release paths need only a single RefCell borrow of `objects`.
     free_head: Cell<[u32; 2]>,
@@ -673,6 +677,7 @@ impl ObjectState {
         Self {
             roots: RefCell::new(RootBuffer::new()),
             objects,
+            heap: std::cell::OnceCell::new(),
             free_head: Cell::new([0; 2]),
             no_reuse: Cell::new(false),
             gc_pending: Cell::new(false),
@@ -691,6 +696,11 @@ impl ObjectState {
             }),
             dtors: RefCell::new(Vec::new()),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn heap(&self) -> &HeapAccounting {
+        self.heap.get_or_init(IndexHeap::current).accounting()
     }
 
     #[inline(always)]
@@ -784,35 +794,15 @@ impl ObjectState {
     /// store. Recheck aliases after each preceding owner has been released.
     #[inline]
     fn release_property_prefix(&self, slots: &mut [Zval], depth: u8) -> usize {
-        let first = crate::kernel::vec::reset_property_prefix(slots);
-        if first == slots.len() {
-            return first;
-        }
-        first + self.release_child_prefix(&mut slots[first..], depth)
-    }
-
-    fn release_child_prefix(&self, mut slots: &mut [Zval], depth: u8) -> usize {
-        let len = slots.len();
-        while let [Zval::Obj(child), ..] = slots {
+        crate::kernel::vec::reset_property_prefix(slots, |child| {
             if child.refcount() == 1 {
-                if depth == 0 || !self.release_plain_child(child, depth - 1) {
-                    return len - slots.len();
-                }
-            } else if child.flags() & oflags::FREE_CALLED == 0
-                && self.roots.borrow_mut().buffer_object(child.rc())
-            {
-                // The ordinary drop path also handles threshold overflow.
-                return len - slots.len();
+                return depth != 0 && self.release_plain_child(child, depth - 1);
             }
-            let Zval::Obj(child) = std::mem::take(&mut slots[0]) else {
-                unreachable!()
-            };
-            child.drop_borrow();
-            slots = &mut slots[1..];
-            let consumed = crate::kernel::vec::reset_property_prefix(slots);
-            slots = &mut slots[consumed..];
-        }
-        len - slots.len()
+            // Overflow needs the ordinary path after all borrows have ended.
+            child.gc_idx.get() != 0
+                || child.flags() & oflags::FREE_CALLED != 0
+                || !self.roots.borrow_mut().buffer_object(child.rc())
+        })
     }
 
     /// The slot still owns the last strong handle. Only consume a prefix
@@ -1201,7 +1191,11 @@ impl ZObj {
 
     #[inline]
     pub(crate) fn new_empty(ce: Rc<ClassEntry>, extra: Extra) -> ZObj {
-        Self::allocate(ce, ObjectTailSlot::repeat(0, Zval::Undef), extra)
+        Self::allocate(
+            ce,
+            |heap| ObjectTailSlot::repeat(heap, 0, Zval::Undef),
+            extra,
+        )
     }
 
     #[inline]
@@ -1212,7 +1206,7 @@ impl ZObj {
     ) -> ZObj {
         Self::allocate(
             ce,
-            ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source)),
+            |heap| ObjectTailSlot::from_iter(heap, values.inspect(Self::mark_shared_source)),
             extra,
         )
     }
@@ -1224,9 +1218,15 @@ impl ZObj {
         values: impl std::ops::Deref<Target = [Zval]>,
         extra: Extra,
     ) -> ZObj {
-        let slots = ObjectTailSlot::from_slice(&values, copy_property::<false>);
-        drop(values);
-        Self::allocate(ce, slots, extra)
+        Self::allocate(
+            ce,
+            |heap| {
+                let slots = ObjectTailSlot::from_slice(heap, &values, copy_property::<false>);
+                drop(values);
+                slots
+            },
+            extra,
+        )
     }
 
     /// Probe allocations must leave object numbering and GC roots untouched.
@@ -1237,7 +1237,7 @@ impl ZObj {
     pub(crate) fn new_unregistered_for_probe(ce: Rc<ClassEntry>, props: Vec<Zval>) -> ZObj {
         let obj = Self::allocate_with(
             ce,
-            ObjectTailSlot::from_iter(props.into_iter()),
+            crate::mem::with_heap(|heap| ObjectTailSlot::from_iter(heap, props.into_iter())),
             Extra::None,
             None,
         );
@@ -1266,8 +1266,9 @@ impl ZObj {
         ce: Rc<ClassEntry>,
         values: impl ExactSizeIterator<Item = Zval>,
     ) -> ZObj {
-        let slots = ObjectTailSlot::from_iter(values.inspect(Self::mark_shared_source));
-        Self::finish_with_root(ce, slots)
+        Self::finish_with_root(ce, |heap| {
+            ObjectTailSlot::from_iter(heap, values.inspect(Self::mark_shared_source))
+        })
     }
 
     /// The initializer has already rejected references and nonscalar owners.
@@ -1277,8 +1278,9 @@ impl ZObj {
     ))]
     #[inline(always)]
     pub(crate) fn new_with_root_from_ptrs(ce: Rc<ClassEntry>, args: &[&Zval]) -> ZObj {
-        let slots = ObjectTailSlot::from_slice(args, |arg| clone_default_slot(arg));
-        Self::finish_with_root(ce, slots)
+        Self::finish_with_root(ce, |heap| {
+            ObjectTailSlot::from_slice(heap, args, |arg| clone_default_slot(arg))
+        })
     }
 
     /// The handle borrow ends before publishing the root. Overflow can
@@ -1291,8 +1293,12 @@ impl ZObj {
         )
     ))]
     #[inline]
-    fn finish_with_root(ce: Rc<ClassEntry>, slots: ObjectTailSlot) -> ZObj {
+    fn finish_with_root(
+        ce: Rc<ClassEntry>,
+        init: impl FnOnce(&HeapAccounting) -> ObjectTailSlot,
+    ) -> ZObj {
         STORE.with(|state| {
+            let slots = init(state.heap());
             let obj = Self::allocate_with(ce, slots, Extra::None, Some(state));
             let flags = state.safepoint.get_or_init(crate::safepoint::handle);
             if flags.get() & crate::safepoint::OVERFLOW == 0
@@ -1312,10 +1318,11 @@ impl ZObj {
     }
 
     pub(crate) fn clone_with_extra(&self, extra: Extra) -> ZObj {
-        let props = self.props.borrow();
-        let slots = ObjectTailSlot::from_slice(&props, copy_property::<true>);
-        drop(props);
-        Self::allocate(self.ce.clone(), slots, extra)
+        Self::allocate(
+            self.ce.clone(),
+            |heap| ObjectTailSlot::from_slice(heap, &self.props.borrow(), copy_property::<true>),
+            extra,
+        )
     }
 
     #[inline]
@@ -1332,25 +1339,35 @@ impl ZObj {
     /// and invoking native creation or handle registration.
     #[inline]
     pub(crate) fn from_defaults_with(ce: Rc<ClassEntry>, create: impl FnOnce() -> Extra) -> ZObj {
-        // General tables always copy the current slots, even during evaluation.
-        let slots = match ce.default_kind {
-            DefaultKind::Undef if ce.defaults_ready.get() => {
-                ObjectTailSlot::repeat(ce.slots.len(), Zval::Undef)
-            }
-            DefaultKind::Null if ce.defaults_ready.get() => {
-                ObjectTailSlot::repeat(ce.slots.len(), Zval::Null)
-            }
-            DefaultKind::Scalar if ce.defaults_ready.get() => {
-                ObjectTailSlot::from_scalar_defaults(&ce.defaults.borrow())
-            }
-            _ => ObjectTailSlot::from_slice(&ce.defaults.borrow(), copy_property::<false>),
-        };
-        Self::allocate(ce, slots, create())
+        STORE.with(|state| {
+            let heap = state.heap();
+            // General tables always copy the current slots, even during evaluation.
+            let slots = match ce.default_kind {
+                DefaultKind::Undef if ce.defaults_ready.get() => {
+                    ObjectTailSlot::repeat(heap, ce.slots.len(), Zval::Undef)
+                }
+                DefaultKind::Null if ce.defaults_ready.get() => {
+                    ObjectTailSlot::repeat(heap, ce.slots.len(), Zval::Null)
+                }
+                DefaultKind::Scalar if ce.defaults_ready.get() => {
+                    ObjectTailSlot::from_scalar_defaults(heap, &ce.defaults.borrow())
+                }
+                _ => {
+                    ObjectTailSlot::from_slice(heap, &ce.defaults.borrow(), copy_property::<false>)
+                }
+            };
+            // No store or defaults borrow survives across native creation.
+            Self::allocate_with(ce, slots, create(), Some(state))
+        })
     }
 
     #[inline(always)]
-    fn allocate(ce: Rc<ClassEntry>, slots: ObjectTailSlot, extra: Extra) -> ZObj {
-        STORE.with(|state| Self::allocate_with(ce, slots, extra, Some(state)))
+    fn allocate(
+        ce: Rc<ClassEntry>,
+        init: impl FnOnce(&HeapAccounting) -> ObjectTailSlot,
+        extra: Extra,
+    ) -> ZObj {
+        STORE.with(|state| Self::allocate_with(ce, init(state.heap()), extra, Some(state)))
     }
 
     #[inline(always)]
@@ -1883,7 +1900,7 @@ mod tests {
         let first = bare_object();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             STORE.with(|state| {
-                ObjectTailSlot::repeat(3, Zval::Null)
+                ObjectTailSlot::repeat(state.heap(), 3, Zval::Null)
                     .finish(|| std::panic::resume_unwind(Box::new(())), Some(state))
             })
         }));
@@ -2149,7 +2166,7 @@ mod tests {
         ]);
         let object = ZObj::allocate(
             ce,
-            ObjectTailSlot::from_scalar_defaults(&values),
+            |heap| ObjectTailSlot::from_scalar_defaults(heap, &values),
             Extra::None,
         );
         drop(values);
@@ -2293,7 +2310,7 @@ mod tests {
             let object = ZObj::allocate(
                 bare_object().ce.clone(),
                 // Model the original table before any copy marks its sources.
-                ObjectTailSlot::from_iter(props.iter().map(clone_slot)),
+                |heap| ObjectTailSlot::from_iter(heap, props.iter().map(clone_slot)),
                 Extra::None,
             );
             drop(props);

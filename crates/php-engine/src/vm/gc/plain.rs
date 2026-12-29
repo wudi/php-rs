@@ -1,20 +1,17 @@
 //! Dense trial deletion for objects and arrays with stable edges.
 
 use super::roots::{Root, compact_roots};
-use super::{
-    Color, GcScratch, RootBuffer, STATS, clear_roots, hrtime, needs_dtor, next_white,
-    suppress_roots,
-};
+use super::{Color, GcScratch, RootBuffer, STATS, hrtime, needs_dtor, next_white, suppress_roots};
 use crate::array::ArrayHandle;
 use crate::kernel::rc::FlexRc;
-use crate::object::{Extra, ZObj, ZObject, oflags, with_root_slots};
+use crate::object::{Extra, ZObj, ZObject, oflags, with_root_slots, with_roots};
 use crate::vm::Vm;
-use crate::zval::{Reference, Zval};
+use crate::zval::Zval;
 
 #[derive(Clone, Copy, PartialEq)]
 enum FastPayload {
     Plain,
-    ScalarProperties,
+    DynamicProperties,
     EmptyMap,
     LiveOnly,
     Array,
@@ -30,6 +27,9 @@ pub(super) struct FastGcNode {
     arrays: u32,
     payload: FastPayload,
     color: Color,
+    // Save the real owner count while the header is hot. The sentinel
+    // falls back to the pinned header for exceptionally high fan-in.
+    incoming: u16,
     // The grey walk appends adjacency lists in dense index order.
     edge_end: u32,
 }
@@ -43,8 +43,17 @@ impl FastGcNode {
             arrays: 0,
             payload: FastPayload::Plain,
             color: Color::White,
+            incoming: u16::try_from(remaining).unwrap_or(u16::MAX),
             edge_end: 0,
         }
+    }
+
+    #[inline]
+    fn child(owners: usize, temporary: usize) -> Option<Self> {
+        let incoming = owners.checked_sub(temporary)?;
+        let mut node = Self::new(incoming);
+        node.remaining = u32::try_from(incoming.checked_sub(1)?).unwrap_or(u32::MAX);
+        Some(node)
     }
 
     #[inline]
@@ -63,18 +72,16 @@ impl FastGcNode {
 pub(super) enum PlainPass {
     Skipped,
     Collected(usize, usize),
-    /// Object roots own trial holds. With scalar references the original
+    /// Object roots own trial holds. With reference roots the original
     /// buffer also remains available for mixed root discovery.
     Mixed(usize),
 }
 
-fn scalar_reference(reference: &Reference) -> bool {
-    reference.val.try_borrow().is_ok_and(|value| {
-        matches!(
-            &*value,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-        )
-    })
+fn scalar_payload(value: &Zval) -> bool {
+    matches!(
+        value,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+    )
 }
 
 /// A private tree has no incoming edges except its owning slot and no
@@ -121,10 +128,11 @@ fn private_scalar_array_count(array: &ArrayHandle, depth: usize) -> Option<u32> 
 
 impl GcScratch {
     /// A buffered reference can have been reassigned since its insertion.
-    /// Scalar payloads have no outgoing edges. Only proven live captures
-    /// can retain them. Leave the buffer and indices intact until
-    /// that walk succeeds so a mixed retry can gather every original root.
-    fn try_scalar_ref_roots(
+    /// A scalar has no outgoing edges. An object already in the root
+    /// buffer will be traced anyway. Its reference owner remains external
+    /// because the dense walk rejects edges to non-scalar references.
+    /// Keep the original buffer intact until that proof succeeds.
+    fn try_live_ref_roots(
         &mut self,
         roots: &RootBuffer,
         objects: &[crate::kernel::rc::ObjectSlot],
@@ -134,8 +142,24 @@ impl GcScratch {
             if let Root::Ref(weak) = root
                 && let Some(owner) = weak.upgrade()
             {
-                if owner.gc_idx.get() as usize != index + 1 || !scalar_reference(&owner) {
+                if owner.gc_idx.get() as usize != index + 1 {
                     return None;
+                }
+                let value = owner.val.try_borrow().ok()?;
+                if !scalar_payload(&value) {
+                    let Zval::Obj(target) = &*value else {
+                        return None;
+                    };
+                    let slot_index = target.gc_idx.get().checked_sub(1)? as usize;
+                    let Root::Obj(handle, slot) = roots.slots.get(slot_index)? else {
+                        return None;
+                    };
+                    if target.gc_mark.get() != u32::MAX
+                        || !std::ptr::eq(slot.as_ptr(), target.inner())
+                        || !objects.get(*handle as usize)?.ptr_eq(target.inner())
+                    {
+                        return None;
+                    }
                 }
                 references += 1;
                 if references == roots.references {
@@ -174,9 +198,9 @@ impl GcScratch {
         let mut key = child.gc_mark.get();
         if key == u32::MAX {
             key = self.fast_objs.len() as u32;
-            let remaining = child.refcount().checked_sub(1 + temporary)?;
+            let node = FastGcNode::child(child.refcount(), temporary)?;
             child.gc_mark.set(key);
-            self.fast_nodes.push(FastGcNode::new(remaining));
+            self.fast_nodes.push(node);
             self.fast_objs.push(Some(child.rc().clone()));
         } else {
             let node = &mut self.fast_nodes[key as usize];
@@ -197,26 +221,30 @@ impl GcScratch {
         if ArrayHandle::weak_count(array) != 0 {
             return None;
         }
-        let key = match self.fast_array_keys.entry(ArrayHandle::as_ptr(array)) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let key = *entry.get();
-                let node = &mut self.fast_nodes[key as usize];
-                node.remaining = node.remaining.checked_sub(1)?;
-                key
+        let owners = ArrayHandle::strong_count(array);
+        let key = self.fast_objs.len() as u32;
+        // A sole real owner cannot occur on another edge. A previously
+        // discovered table would also have a collector hold by now.
+        if owners != 1 + temporary {
+            match self.fast_array_keys.entry(ArrayHandle::as_ptr(array)) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let existing = *entry.get();
+                    let node = &mut self.fast_nodes[existing as usize];
+                    node.remaining = node.remaining.checked_sub(1)?;
+                    self.fast_edges.push(existing);
+                    return Some(());
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(key);
+                }
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let key = self.fast_objs.len() as u32;
-                let remaining = ArrayHandle::strong_count(array).checked_sub(1 + temporary)?;
-                let mut node = FastGcNode::new(remaining);
-                node.payload = FastPayload::Array;
-                node.arrays = self.fast_arrays.len() as u32;
-                self.fast_arrays.push(array.clone());
-                self.fast_nodes.push(node);
-                self.fast_objs.push(None);
-                entry.insert(key);
-                key
-            }
-        };
+        }
+        let mut node = FastGcNode::child(owners, temporary)?;
+        node.payload = FastPayload::Array;
+        node.arrays = self.fast_arrays.len() as u32;
+        self.fast_arrays.push(array.clone());
+        self.fast_nodes.push(node);
+        self.fast_objs.push(None);
         self.fast_edges.push(key);
         Some(())
     }
@@ -226,13 +254,16 @@ impl GcScratch {
         if array.has_only_scalars() {
             return Some(());
         }
+        // The queue can grow as we discover children. This table already
+        // has a trial count, so a short pin cannot affect a back edge.
+        self.trace_table(&array.clone(), limit)
+    }
+
+    fn trace_table(&mut self, array: &crate::array::ZArray, limit: usize) -> Option<()> {
         if array.len() >= limit.checked_sub(self.fast_edges.len())? {
             return None;
         }
-        // The queue can grow as we discover children. This table already
-        // has a trial count, so a short pin cannot affect a back edge.
         array
-            .clone()
             .try_for_each_entry(|_, value| {
                 match value {
                     Zval::Obj(child) => self.object_edge(child, 0).ok_or(())?,
@@ -259,7 +290,7 @@ impl GcScratch {
                     match value {
                         Zval::Obj(child) if !closure.fake => self.object_edge(child, 0)?,
                         Zval::Arr(array) if !closure.fake => self.array_edge(array, 0)?,
-                        Zval::Ref(r) if scalar_reference(&r.0) => {}
+                        Zval::Ref(r) if r.0.val.try_borrow().is_ok_and(|v| scalar_payload(&v)) => {}
                         Zval::Undef
                         | Zval::Null
                         | Zval::Bool(_)
@@ -306,12 +337,7 @@ impl GcScratch {
         }
         let dynamic = obj.dyn_props.try_borrow().ok()?;
         let extra = obj.extra.try_borrow().ok()?;
-        if let Some(table) = &*dynamic {
-            if !matches!(*extra, Extra::None) || !table.has_only_scalars() {
-                return None;
-            }
-            self.fast_nodes[k].payload = FastPayload::ScalarProperties;
-        }
+        let declared_start = self.fast_edges.len();
         for value in obj.props.borrow().iter() {
             match value {
                 Zval::Obj(child) => self.object_edge(child, 0)?,
@@ -327,8 +353,24 @@ impl GcScratch {
                 _ => {}
             }
         }
-        if !matches!(*extra, Extra::None) {
+        if let Some(table) = &*dynamic {
+            if !matches!(*extra, Extra::None) {
+                return None;
+            }
+            // Dynamic buckets precede declared slots during release. When
+            // both contribute edges the mixed walk must recover that order.
+            if !table.has_only_scalars() {
+                if declared_start != self.fast_edges.len() {
+                    return None;
+                }
+                self.trace_table(table, limit)?;
+            }
+            self.fast_nodes[k].payload = FastPayload::DynamicProperties;
+        } else if !matches!(*extra, Extra::None) {
             self.fast_nodes[k].payload = self.trace_extra(&extra, limit)?;
+        }
+        if needs_dtor(obj) {
+            self.fast_nodes[k].payload = FastPayload::LiveOnly;
         }
         Some(())
     }
@@ -397,6 +439,7 @@ impl Vm<'_> {
         pass
     }
 
+    #[inline(never)]
     fn gc_run_dense(&mut self, carry: &[ZObj], scratch: &mut GcScratch) -> PlainPass {
         if !carry.is_empty() || crate::builtins::classobj::has_active_maps() {
             return PlainPass::Skipped;
@@ -416,7 +459,7 @@ impl Vm<'_> {
             scratch.fast_nodes.clear();
             scratch.fast_edges.clear();
             if roots.references != 0 {
-                return scratch.try_scalar_ref_roots(roots, objects);
+                return scratch.try_live_ref_roots(roots, objects);
             }
             let objs = &mut scratch.fast_objs;
             let nodes = &mut scratch.fast_nodes;
@@ -486,20 +529,29 @@ impl Vm<'_> {
             let mut next = Some(start);
             while let Some(ku) = next {
                 let node = &mut nodes[ku as usize];
-                let incoming = if let Some(obj) = &objs[ku as usize] {
-                    if node.payload == FastPayload::LiveOnly || needs_dtor(obj) {
-                        stack.clear();
-                        return PlainPass::Mixed(root_count);
-                    }
+                if node.payload == FastPayload::LiveOnly {
+                    stack.clear();
+                    return PlainPass::Mixed(root_count);
+                }
+                if node.payload != FastPayload::Array {
                     object_count += 1;
                     scalar_arrays += node.arrays as usize;
-                    FlexRc::strong_count(obj) - 1
+                }
+                // Every real owner is a white incoming edge. Ordinary
+                // graphs need only the dense node and edge arrays here.
+                node.remaining = if node.incoming != u16::MAX {
+                    u32::from(node.incoming)
                 } else {
-                    ArrayHandle::strong_count(&scratch.fast_arrays[node.arrays as usize]) - 1
+                    let owners = match &objs[ku as usize] {
+                        Some(obj) => FlexRc::strong_count(obj),
+                        None => {
+                            ArrayHandle::strong_count(&scratch.fast_arrays[node.arrays as usize])
+                        }
+                    };
+                    // Tracer temporaries are gone. Only the trial hold remains.
+                    debug_assert!(owners - 1 <= edges.len());
+                    (owners - 1) as u32
                 };
-                // Each remaining real owner is a white incoming edge.
-                debug_assert!(incoming <= edges.len());
-                node.remaining = incoming as u32;
                 garbage.push(ku);
                 let children = FastGcNode::children(nodes, edges, ku as usize);
                 next = next_white(children, stack, |child| {
@@ -509,10 +561,25 @@ impl Vm<'_> {
             }
         }
 
-        // No more mixed exits. Retire the original scalar reference slots
+        // No more mixed exits. Retire the original reference slots
         // before releasing any properties that can buffer surviving owners.
         if !scratch.slots.is_empty() {
-            clear_roots();
+            // The dense prefix already pins every validated object root.
+            // Avoid a second table lookup and retain/release for each one.
+            for obj in objs[..root_count].iter().flatten() {
+                obj.gc_idx.set(0);
+            }
+            with_roots(|roots| {
+                let mut roots = roots.borrow_mut();
+                for entry in &roots.slots {
+                    if let Root::Ref(weak) = entry
+                        && let Some(owner) = weak.upgrade()
+                    {
+                        owner.gc_idx.set(0);
+                    }
+                }
+                roots.clear();
+            });
             scratch.slots.clear();
         }
         if scanned != 0 {
@@ -557,7 +624,12 @@ impl Vm<'_> {
                         node.remaining -= 1;
                         if node.remaining == 0 {
                             node.color = Color::Done;
-                            rel_stack.push((child, FastGcNode::edge_range(nodes, child as usize)));
+                            let range = FastGcNode::edge_range(nodes, child as usize);
+                            if !range.is_empty() {
+                                rel_stack.push((child, range));
+                            } else if nodes[child as usize].payload != FastPayload::Array {
+                                release_order.push(child);
+                            }
                         }
                     }
                 }
@@ -591,7 +663,7 @@ impl Vm<'_> {
             if let Some(o) = &objs[ku as usize] {
                 o.props.release_for_gc(|_, _| {});
                 match node.payload {
-                    FastPayload::ScalarProperties => drop(o.dyn_props.borrow_mut().take()),
+                    FastPayload::DynamicProperties => drop(o.dyn_props.borrow_mut().take()),
                     FastPayload::EmptyMap => drop(o.extra.replace(Extra::None)),
                     _ => {}
                 }

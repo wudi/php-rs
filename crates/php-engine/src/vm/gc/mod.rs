@@ -143,6 +143,11 @@ pub fn is_immutable(a: &ArrayHandle) -> bool {
 pub fn take_pending() -> bool {
     let was = GC_FLAGS.with(|f| {
         let cur = f.get();
+        // Ordinary destructor safepoints have no pending collection.
+        // Leave both mirrors untouched without looking up the store.
+        if cur & GC_FLAG_PENDING == 0 {
+            return false;
+        }
         let next = cur & !GC_FLAG_PENDING;
         f.set(next);
         let _ = try_with_roots(|r| {
@@ -150,7 +155,7 @@ pub fn take_pending() -> bool {
                 r.flags = next;
             }
         });
-        cur & GC_FLAG_PENDING != 0
+        true
     });
     if was {
         crate::object::set_store_gc_pending(false);

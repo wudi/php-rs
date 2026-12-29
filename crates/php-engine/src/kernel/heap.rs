@@ -453,20 +453,22 @@ pub(crate) unsafe fn alloc_bytes(size: usize) -> (NonNull<u8>, u8, usize) {
     unsafe { alloc_storage::<true>(size) }
 }
 
-/// Charge small object property tables using the same accounting lookup
-/// as the slab allocation. Large storage already carries its entire charge.
+/// Use the store's accounting key for both the slab and the tail charge.
+/// Large storage already carries its entire charge.
 #[inline(always)]
-pub(super) unsafe fn alloc_tail_bytes(size: usize, charge_bytes: usize) -> (NonNull<u8>, u32) {
+pub(super) unsafe fn alloc_tail_bytes(
+    local: &crate::mem::HeapAccounting,
+    size: usize,
+    charge_bytes: usize,
+) -> (NonNull<u8>, u32) {
     if let Some(bin) = size_to_bin(size) {
-        return crate::mem::with_heap(|local| {
-            let ptr = local.slabs.alloc_bin::<true>(bin as usize);
-            let epoch = if charge_bytes == 0 {
-                0
-            } else {
-                local.charge_object_tail(charge_bytes)
-            };
-            (ptr, epoch)
-        });
+        let ptr = local.slabs.alloc_bin::<true>(bin as usize);
+        let epoch = if charge_bytes == 0 {
+            0
+        } else {
+            local.charge_object_tail(charge_bytes)
+        };
+        return (ptr, epoch);
     }
     (unsafe { alloc_large(size, true) }.0, 0)
 }

@@ -468,7 +468,7 @@ pub(crate) struct TailSlot<H, T> {
 
 impl<H, T> TailSlot<H, T> {
     #[inline(always)]
-    fn reserve(len: usize, charge: bool) -> Self {
+    fn reserve(heap: &HeapAccounting, len: usize, charge: bool) -> Self {
         assert!(align_of::<FlexRcInner<H, T>>() <= 8 && align_of::<T>() <= 8);
         let cap = u32::try_from(len).expect("tail length overflow");
         let bytes = total_bytes::<H, T>(cap);
@@ -477,7 +477,7 @@ impl<H, T> TailSlot<H, T> {
         } else {
             0
         };
-        let (raw, epoch) = unsafe { alloc_tail_bytes(bytes, charge_bytes) };
+        let (raw, epoch) = unsafe { alloc_tail_bytes(heap, bytes, charge_bytes) };
         let ptr = raw.cast::<FlexRcInner<H, T>>();
         // SAFETY: derive both regions from the original allocation before
         // creating any references. Neither region overlaps the other.
@@ -532,7 +532,7 @@ impl<H, T> FlexRc<H, T> {
         mut init: impl FnMut(usize) -> Result<T, E>,
         build_header: impl FnOnce(TailCell<T>, FlexWeak<H, T>) -> H,
     ) -> Result<Self, E> {
-        let mut slot = TailSlot::<H, T>::reserve(len, false);
+        let mut slot = crate::mem::with_heap(|heap| TailSlot::<H, T>::reserve(heap, len, false));
         for i in 0..len {
             let value = init(i)?;
             // SAFETY: i is the next uninitialized slot within capacity.
@@ -576,10 +576,9 @@ pub(crate) type ObjectTailSlot = TailSlot<crate::object::ZObject, crate::zval::Z
 
 impl ObjectTailSlot {
     #[inline(always)]
-    pub(crate) fn repeat(len: usize, value: crate::zval::Zval) -> Self {
-        use crate::zval::Zval;
+    pub(crate) fn repeat(heap: &HeapAccounting, len: usize, value: Zval) -> Self {
         assert!(matches!(value, Zval::Undef | Zval::Null));
-        let mut slot = Self::reserve(len, true);
+        let mut slot = Self::reserve(heap, len, true);
         let tail = slot.values.ptr.as_ptr();
         for i in 0..len {
             // SAFETY: these two variants own no resources. The loop cannot
@@ -591,8 +590,12 @@ impl ObjectTailSlot {
     }
 
     #[inline(always)]
-    pub(crate) fn from_slice<S>(values: &[S], copy: impl Fn(&S) -> crate::zval::Zval) -> Self {
-        let mut slot = Self::reserve(values.len(), true);
+    pub(crate) fn from_slice<S>(
+        heap: &HeapAccounting,
+        values: &[S],
+        copy: impl Fn(&S) -> Zval,
+    ) -> Self {
+        let mut slot = Self::reserve(heap, values.len(), true);
         let tail = slot.values.ptr.as_ptr();
         for (i, source) in values.iter().enumerate() {
             let value = copy(source);
@@ -607,7 +610,7 @@ impl ObjectTailSlot {
     /// installed by reevaluation. Check the current tags as a group before
     /// copying, and retain owners through the usual guarded initializer.
     #[inline]
-    pub(crate) fn from_scalar_defaults(values: &[Zval]) -> Self {
+    pub(crate) fn from_scalar_defaults(heap: &HeapAccounting, values: &[Zval]) -> Self {
         let plain = values.iter().fold(true, |plain, value| {
             plain
                 & matches!(
@@ -616,9 +619,9 @@ impl ObjectTailSlot {
                 )
         });
         if !plain {
-            return Self::from_slice(values, super::vec::clone_default_slot);
+            return Self::from_slice(heap, values, super::vec::clone_default_slot);
         }
-        let mut slot = Self::reserve(values.len(), true);
+        let mut slot = Self::reserve(heap, values.len(), true);
         let tail = slot.values.ptr.as_ptr();
         // SAFETY: the tail is fresh and disjoint, and every value in the slice
         // has a scalar tag that owns no counted resources.
@@ -628,9 +631,12 @@ impl ObjectTailSlot {
     }
 
     #[inline(always)]
-    pub(crate) fn from_iter(values: impl ExactSizeIterator<Item = crate::zval::Zval>) -> Self {
+    pub(crate) fn from_iter(
+        heap: &HeapAccounting,
+        values: impl ExactSizeIterator<Item = Zval>,
+    ) -> Self {
         let len = values.len();
-        let mut slot = Self::reserve(len, true);
+        let mut slot = Self::reserve(heap, len, true);
         let tail = slot.values.ptr.as_ptr();
         // ExactSizeIterator is safe to implement. Bound writes even if an
         // iterator misreports its size, then reject a short prefix once.
@@ -1379,11 +1385,13 @@ mod tests {
         let fail = || std::panic::resume_unwind(Box::new(()));
         for fail_at in [2, 4] {
             let failed = catch_unwind(AssertUnwindSafe(|| {
-                let slot = ObjectTailSlot::from_slice(&[0, 1, 2, 3], |&i| {
-                    if i == fail_at {
-                        fail();
-                    }
-                    Zval::Str(text.clone())
+                let slot = crate::mem::with_heap(|heap| {
+                    ObjectTailSlot::from_slice(heap, &[0, 1, 2, 3], |&i| {
+                        if i == fail_at {
+                            fail();
+                        }
+                        Zval::Str(text.clone())
+                    })
                 });
                 slot.finish(fail, None);
             }));
@@ -1485,7 +1493,7 @@ mod tests {
         drop(original);
         let result = std::panic::catch_unwind(|| {
             STORE.with(|state| {
-                ObjectTailSlot::repeat(2, Zval::Null)
+                ObjectTailSlot::repeat(state.heap(), 2, Zval::Null)
                     .finish(|| panic!("header construction failed"), Some(state))
             })
         });
