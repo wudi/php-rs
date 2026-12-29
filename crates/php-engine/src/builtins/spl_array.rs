@@ -44,11 +44,12 @@ impl Backing {
     // array_dup retains the append index even on an empty input.
     // Only a mixed table with holes needs a compaction pass.
     fn duplicate(a: &ZArray) -> Self {
-        let mut copy = ArrayHandle::new(a.clone());
-        if !copy.is_packed() && copy.len() != copy.used() {
-            ArrayHandle::get_mut(&mut copy).unwrap().compact();
+        let mut copy = a.clone();
+        if !copy.is_packed() {
+            // compact checks the live count under the same table borrow.
+            copy.compact();
         }
-        Self::Array(copy)
+        Self::Array(ArrayHandle::new(copy))
     }
 }
 

@@ -1019,14 +1019,16 @@ fn map_keyed(
     by_ref: bool,
     n: usize,
 ) -> Zval {
-    // Mixed inputs stay mixed even when their surviving keys are 0..n.
-    let mut out = if !a.is_packed() {
-        ZArray::from_unique_str_keys(n, [])
+    // Packed maps reserve nNumUsed, including holes. Reserving only the
+    // live count can turn a high first integer key into a mixed table.
+    let used = a.used();
+    let mut out = if a.is_packed() {
+        ZArray::with_capacity(used)
     } else {
-        ZArray::with_capacity(n)
+        ZArray::from_unique_str_keys(n, [])
     };
     let invoker = callback.invoker();
-    for position in 0..a.used() {
+    for position in 0..used {
         let input = if by_ref {
             a.entry_at(position)
                 .map(|(key, value)| (key, (*value).clone()))
@@ -1159,7 +1161,7 @@ fn array_map_multiple(vm: &mut Vm, args: &CallArgs) -> Zval {
         let Some(value) = value else {
             return Zval::Null;
         };
-        out.push(value);
+        append_map_result(&mut out, value);
     }
     Zval::arr(out)
 }
@@ -1238,7 +1240,21 @@ enum FilterCallback<'a> {
 
 /// The caller excluded complex values and bounded the table size. NAN
 /// diagnostics still need the original frame and a live bucket cursor.
-pub(crate) fn filter_scalars(input: &ZArray) -> Option<Zval> {
+pub(crate) fn filter_scalars(input: &ArrayHandle) -> Option<Zval> {
+    // The direct call owns its temporary until the result is installed.
+    // A shared input needs a separate table even when every value passes.
+    if ArrayHandle::strong_count(input) == 1
+        && !input.is_empty()
+        && input.is_packed()
+        && input.used() == input.len()
+        && input.next_index() == input.len() as i64
+        && input.can_replay_literal()
+        && input
+            .try_for_each_entry(|_, v| (filter_truth(v) == Some(true)).then_some(()).ok_or(()))
+            .is_ok()
+    {
+        return Some(Zval::Arr(input.clone()));
+    }
     let mut out = ZArray::new();
     if input.filter_prefix(&mut out, filter_truth).is_some() {
         return None;
@@ -1259,7 +1275,6 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
     if mode != 1
         && mode != 2
         && matches!(cb, Zval::Obj(_))
-        && a.is_packed()
         && vm.fiber_yielder().is_none()
         && a.has_only_scalars()
         && let Some(callback) = vm.closure_callback(&cb, |_| false)
@@ -1269,6 +1284,11 @@ pub(crate) fn filter_values(vm: &mut Vm, [input, cb]: [Zval; 2], mode: i64) -> Z
             return Zval::new_arr();
         }
         let invoker = callback.invoker();
+        if !a.is_packed() {
+            return filter_keyed(vm, &a, 0, ZArray::new(), |vm, _, value| {
+                invoker.invoke(vm, [value])
+            });
+        }
         // With just the frame and our local owning this scalar list, no
         // native container or reference can change its buckets in place.
         if ArrayHandle::strong_count(&a) == 2
@@ -1460,41 +1480,59 @@ fn filter_packed(
     vm: &mut Vm,
     a: &ZArray,
     invoker: &CallbackInvoker<'_, 1>,
-    mut pos: usize,
+    start: usize,
     mut out: ZArray,
 ) -> Zval {
-    // Physical positions are the integer keys, even across holes.
-    // Pass strings directly so the callback sees only its argument owner.
-    // Read accepted strings from the bucket after returning from PHP.
-    while let Some((next, _, mut value)) = a.next_valid_entry(pos, false) {
-        pos = next;
-        let arg = if matches!(value, Zval::Str(_)) {
-            std::mem::take(&mut value)
-        } else {
-            crate::kernel::vec::clone_slot(&value)
+    // Foreach fixes nNumUsed before the first call. A native store can
+    // replace the accepted operand or append beyond the original range.
+    for pos in start..a.used() {
+        let Some(value) = packed_argument(a, pos) else {
+            continue;
         };
-        let Some(r) = invoker.invoke(vm, [arg]) else {
+        let Some(r) = invoker.invoke(vm, [value]) else {
             return Zval::Null;
         };
         let Some(keep) = filter_result(vm, &r) else {
             return Zval::Null;
         };
-        if keep {
-            if value.is_undef() {
-                let Some(live) = a.query_entry_at(next - 1, |_, v| dup_value(v)) else {
-                    continue;
-                };
-                value = live;
-            }
+        if keep && let Some(mut value) = a.query_entry_at(pos, |_, v| dup_value(v)) {
             // Build the first kept bucket directly. Later dense results
             // can use spare packed capacity, but holes retain their keys.
-            if next == 1 {
+            if pos == 0 {
                 out = ZArray::from_exact_values(std::iter::once(value));
-            } else if (next - 1) as i64 != out.next_index()
+            } else if pos as i64 != out.next_index()
                 || !out.push_reserved(|| std::mem::take(&mut value))
             {
-                out.set(Key::Int((next - 1) as i64), value);
+                out.set(Key::Int(pos as i64), value);
             }
+        }
+    }
+    Zval::arr(out)
+}
+
+/// Snapshot only the callback argument and a stable key read. A rejected
+/// bucket never needs a PHP key owner. As in array.c, copy the accepted
+/// operand after the callback, with no table borrow spanning the call.
+#[cfg(not(target_os = "wasi"))]
+fn filter_keyed(
+    vm: &mut Vm,
+    a: &ZArray,
+    start: usize,
+    mut out: ZArray,
+    invoke: impl Fn(&mut Vm, &Key, Zval) -> Option<Zval>,
+) -> Zval {
+    for pos in start..a.used() {
+        let Some((key, value)) = a.map_input_at(pos) else {
+            continue;
+        };
+        let Some(result) = invoke(vm, &key, value) else {
+            return Zval::Null;
+        };
+        let Some(keep) = filter_result(vm, &result) else {
+            return Zval::Null;
+        };
+        if keep && let Some(value) = a.query_entry_at(pos, |_, v| dup_value(v)) {
+            out.set(key.clone(), value);
         }
     }
     Zval::arr(out)
@@ -1507,7 +1545,12 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
     if cb.is_null() {
         // A NAN conversion can invoke an error handler. Finish the plain
         // prefix under one borrow, then release it before any diagnostics.
-        if let Some(processed) = a.filter_prefix(&mut out, filter_truth) {
+        // The bulk copier retains wrappers. zval_add_ref instead unwraps
+        // a reference owned solely by this bucket, leaving the source intact.
+        if let Some(processed) = a.filter_prefix(&mut out, |value| match value {
+            Zval::Ref(r) if r.refcount() == 1 => None,
+            _ => filter_truth(value),
+        }) {
             for (entry, key, value) in a.filter_inputs(true).skip(processed) {
                 if !vm.is_true(&value) {
                     continue;
@@ -1518,7 +1561,7 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
                 // The handler can change a referenced NAN before the test.
                 let warned = matches!(value, Zval::Double(d) if d.is_nan());
                 if let Some(Some(value)) =
-                    entry.query(|_, v| (!warned || truthy(v)).then(|| v.clone()))
+                    entry.query(|_, v| (!warned || truthy(v)).then(|| dup_value(v)))
                 {
                     out.set(key.clone(), value);
                 }
@@ -1535,7 +1578,7 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         both = cb;
         FilterCallback::Both(both.invoker())
     } else {
-        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback, |_| true) else {
+        let Some(cb) = vm.resolve_fixed_callback(cb, &mut fallback, |_| mode != 2) else {
             return Zval::Null;
         };
         unary = cb;
@@ -1546,14 +1589,13 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         }
     };
     #[cfg(not(target_os = "wasi"))]
-    if vm.fiber_yielder().is_none() && !has_direct_references(a) {
+    if mode != 2 && vm.fiber_yielder().is_none() && !has_direct_references(a) {
         let resolved = match &callback {
             FilterCallback::Value(cb) | FilterCallback::Key(cb) => cb.callback().resolved_call(),
             FilterCallback::Both(cb) => cb.callback().resolved_call(),
         };
-        let mut pos = if let Some(call) = resolved {
+        let pos = if let Some(call) = resolved {
             if mode != 1
-                && mode != 2
                 && a.len() == a.used()
                 && let Some(builtin) = vm.unary_callback_builtin(call)
             {
@@ -1573,32 +1615,16 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         if pos == a.used() {
             return Zval::arr(out);
         }
-        if let FilterCallback::Value(cb) = &callback
-            && a.is_packed()
-        {
-            return filter_packed(vm, a, cb, pos, out);
-        }
-        while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
-            pos = next;
-            let result = match &callback {
-                FilterCallback::Value(cb) => cb.invoke(vm, [value.clone()]),
-                FilterCallback::Key(cb) => cb.invoke(vm, [key_zv.clone()]),
-                FilterCallback::Both(cb) => cb.invoke(vm, [value.clone(), key_zv.clone()]),
-            };
-            let Some(r) = result else { return Zval::Null };
-            let Some(keep) = filter_result(vm, &r) else {
-                return Zval::Null;
-            };
-            if keep {
-                let k = match key_zv {
-                    Zval::Long(i) => Key::Int(i),
-                    Zval::Str(s) => Key::Str(s),
-                    _ => unreachable!(),
-                };
-                out.set(k, value);
+        return match &callback {
+            FilterCallback::Value(cb) if a.is_packed() => filter_packed(vm, a, cb, pos, out),
+            FilterCallback::Value(cb) => {
+                filter_keyed(vm, a, pos, out, |vm, _, v| cb.invoke(vm, [v]))
             }
-        }
-        return Zval::arr(out);
+            FilterCallback::Both(cb) => {
+                filter_keyed(vm, a, pos, out, |vm, k, v| cb.invoke(vm, [v, key_zval(k)]))
+            }
+            FilterCallback::Key(_) => unreachable!(),
+        };
     }
     for (entry, key, value) in a.filter_inputs(mode != 2) {
         let result = match &callback {
@@ -1613,7 +1639,7 @@ fn filter_general(vm: &mut Vm, a: &ZArray, cb: &Zval, mode: i64, mut out: ZArray
         if keep {
             // array.c copies operand after the callback, while the foreach
             // key was cached before it. A pending Fiber write can change it.
-            let Some(value) = entry.query(|_, value| value.clone()) else {
+            let Some(value) = entry.query(|_, value| dup_value(value)) else {
                 continue;
             };
             out.set(key.clone(), value);

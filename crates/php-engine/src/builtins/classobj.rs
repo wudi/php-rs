@@ -802,25 +802,21 @@ fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
 }
 
 fn get_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    if !has_arg(args, 0) {
-        match caller_scope(vm) {
-            Some(s) => {
-                // builtin_functions.c:637: still allowed, but deprecated
-                vm.deprecated("Calling get_class() without arguments is deprecated");
-                if vm.exception.is_some() {
-                    return Zval::Null;
-                }
-                return Zval::Str(s.name.clone());
-            }
-            None => {
+    match args.deref_value(0) {
+        Some(Zval::Obj(o)) => Zval::Str(o.class_name().clone()),
+        None | Some(Zval::Undef) => {
+            let Some(scope) = caller_scope(vm) else {
                 vm.plain_error("get_class() without arguments must be called from within a class");
                 return Zval::Null;
+            };
+            // builtin_functions.c:637: still allowed, but deprecated
+            vm.deprecated("Calling get_class() without arguments is deprecated");
+            if vm.exception.is_some() {
+                return Zval::Null;
             }
+            Zval::Str(scope.name.clone())
         }
-    }
-    match arg(args, 0) {
-        Zval::Obj(o) => Zval::Str(o.class_name().clone()),
-        other => {
+        Some(other) => {
             vm.type_error(format!(
                 "get_class(): Argument #1 ($object) must be of type object, {} given",
                 other.value_name()
@@ -1174,12 +1170,17 @@ fn get_class_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut buffer = [0; 128];
     let m = lookup_name_arg(vm, args, 1, &mut buffer, true);
-    let (ce, obj) = match arg(args, 0) {
-        Zval::Obj(o) => (o.ce().clone(), Some(o)),
-        Zval::Str(s) => match vm.find_class(&s) {
-            Some(c) => (c, None),
-            None => return Zval::Bool(false),
-        },
+    let subject = arg(args, 0);
+    let resolved;
+    let (ce, obj) = match &subject {
+        Zval::Obj(o) => (o.ce(), Some(o)),
+        Zval::Str(s) => {
+            let Some(c) = vm.find_class(s) else {
+                return Zval::Bool(false);
+            };
+            resolved = c;
+            (&resolved, None)
+        }
         other => {
             vm.type_error(format!(
                 "method_exists(): Argument #1 ($object_or_class) must be of type object|string, {} given",
@@ -1204,11 +1205,11 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if let Some(o) = obj {
         // PDO's driver methods come from the object handler, not the class
-        if super::pdo::driver_method(vm, &o, &m).is_some() {
+        if super::pdo::driver_method(vm, o, &m).is_some() {
             return Zval::Bool(true);
         }
         // SPL delegating iterators forward to the inner iterator
-        if super::spl_iterators::forward(&o, &m).is_some() {
+        if super::spl_iterators::forward(o, &m).is_some() {
             return Zval::Bool(true);
         }
     }
@@ -1216,54 +1217,55 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    if let (Some(object_arg), Some(name_arg)) = (args.get(0), args.get(1))
-        && let (Zval::Obj(object), Zval::Str(name)) = (&*object_arg, &*name_arg)
-        && crate::vm::objects::plain_stdclass(object)
-    {
-        // Match the standard dynamic property lookup, including null values
-        // and the rejection of mangled names.
-        return Zval::Bool(
-            name.first() != Some(&0)
-                && object
-                    .dyn_props
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|props| props.query_zstr(name, |_| ()).is_some()),
-        );
-    }
-    let mut buffer = [0; 128];
-    let p = lookup_name_arg(vm, args, 1, &mut buffer, false);
-    let (ce, obj) = match arg(args, 0) {
-        Zval::Obj(o) => (o.ce().clone(), Some(o)),
-        Zval::Str(s) => match vm.find_class(&s) {
-            Some(c) => (c, None),
-            None => return Zval::Bool(false),
-        },
+    let subject = arg(args, 0);
+    match subject {
+        Zval::Obj(o) => {
+            // No autoload here. Keep the original string for both the
+            // declared-property lookup and any native property handler.
+            let name = object_lookup_name(vm, args);
+            if crate::vm::objects::plain_stdclass(&o) {
+                let found = name.first() != Some(&0)
+                    && o.dyn_props
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|props| props.query_zstr(&name, |_| ()).is_some());
+                o.drop_borrow();
+                return Zval::Bool(found);
+            }
+            if declared_property_exists(o.ce(), &name) {
+                return Zval::Bool(true);
+            }
+            // An ancestor's private property may be visible to the caller.
+            let scope = caller_scope(vm);
+            Zval::Bool(vm.property_exists_scoped(&o, &name, scope.as_ref()))
+        }
+        Zval::Str(s) => {
+            let mut buffer = [0; 128];
+            let name = lookup_name_arg(vm, args, 1, &mut buffer, false);
+            Zval::Bool(
+                vm.find_class(&s)
+                    .is_some_and(|ce| declared_property_exists(&ce, &name)),
+            )
+        }
         other => {
             vm.type_error(format!(
                 "property_exists(): Argument #1 ($object_or_class) must be of type object|string, {} given",
                 other.value_name()
             ));
-            return Zval::Null;
+            Zval::Null
         }
-    };
-    // public / protected / a private property of this class: true without
-    // consulting the caller (`_property_exists` before `has_property`)
-    if ce
-        .props
-        .get(p.as_ref())
-        .is_some_and(|i| i.flags & crate::func::acc::PRIVATE == 0 || i.ce == ce.id)
-    {
-        return Zval::Bool(true);
     }
-    if let Some(o) = obj {
-        // an ancestor's private property is visible to the calling scope
-        // (`std_has_property` PROPERTY_EXISTS)
-        let name = ZStr::from_slice(&p);
-        let scope = caller_scope(vm);
-        return Zval::Bool(vm.property_exists_scoped(&o, &name, scope.as_ref()));
-    }
-    Zval::Bool(false)
+}
+
+fn object_lookup_name(vm: &Vm, args: &CallArgs) -> ZStr {
+    args.string_value(1)
+        .unwrap_or_else(|| ZStr::new(vm.zval_to_bytes_silent(&arg(args, 1))))
+}
+
+fn declared_property_exists(ce: &ClassEntry, name: &[u8]) -> bool {
+    ce.props
+        .get(name)
+        .is_some_and(|i| i.flags & acc::PRIVATE == 0 || i.ce == ce.id)
 }
 
 /// Snapshot short names on the stack. An autoloader can inspect the
@@ -1322,23 +1324,31 @@ fn enum_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
-    let v = arg(args, 0);
-    let mut buffer = [0; 128];
-    let cname = lookup_name_arg(vm, args, 1, &mut buffer, false);
-    let allow_string = if has_arg(args, 2) {
-        crate::vm::ops::truthy(&arg(args, 2))
-    } else {
-        subclass_only
+    let subject = arg(args, 0);
+    let allow_string = || match args.deref_value(2) {
+        None | Some(Zval::Undef) => subclass_only,
+        Some(value) => crate::vm::ops::truthy(&value),
     };
-    let ce = match &v {
-        Zval::Obj(o) => o.ce().clone(),
-        Zval::Str(s) if allow_string => match vm.find_class(s) {
-            Some(c) => c,
-            None => return Zval::Bool(false),
-        },
+    let resolved;
+    let (ce, target) = match &subject {
+        Zval::Obj(o) => {
+            // The target lookup cannot autoload. Pass the string directly
+            // to the case-insensitive lookup, which has its own buffer.
+            let name = object_lookup_name(vm, args);
+            (o.ce(), vm.find_class_noload(&name))
+        }
+        Zval::Str(s) if allow_string() => {
+            let mut buffer = [0; 128];
+            let name = lookup_name_arg(vm, args, 1, &mut buffer, false);
+            let Some(c) = vm.find_class(s) else {
+                return Zval::Bool(false);
+            };
+            resolved = c;
+            (&resolved, vm.find_class_noload(&name))
+        }
         _ => return Zval::Bool(false),
     };
-    let Some(target) = vm.find_class_noload(&cname) else {
+    let Some(target) = target else {
         return Zval::Bool(false);
     };
     if subclass_only && ce.id == target.id {
