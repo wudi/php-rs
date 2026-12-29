@@ -274,6 +274,14 @@ impl ArraySlot<crate::zval::Zval> {
     /// Keep the key alive through the value release, including on unwind.
     #[inline(always)]
     pub(crate) fn release_with_key(self, key: ArraySlot<crate::array::Key>) {
+        self.release_replaced();
+        key.release_inline_key();
+    }
+
+    /// Retire a checked write after the table borrow has ended. Promoted
+    /// versions stay shared with their readers until the last read ends.
+    #[inline(always)]
+    pub(crate) fn release_replaced(self) {
         use crate::zval::Zval;
         match self.0 {
             Repr::Inline(Zval::Obj(object)) => Self::release_object(object),
@@ -284,14 +292,13 @@ impl ArraySlot<crate::zval::Zval> {
             | Repr::Hole => {
                 std::mem::forget(self);
             }
-            _ => self.release_other_leaf(),
+            _ => self.release_other_value(),
         }
-        key.release_inline_key();
     }
 
-    // Keep resource and indirect-property drop glue outside the bucket loop.
+    // Keep general drop glue outside the bucket loop and checked writes.
     #[inline(never)]
-    fn release_other_leaf(self) {
+    fn release_other_value(self) {
         drop(self);
     }
 
@@ -378,8 +385,13 @@ impl ArraySlot<crate::zval::Zval> {
 
     #[inline(always)]
     pub(crate) fn displace(&mut self, value: crate::zval::Zval) -> crate::slot::DisplacedValue {
+        self.replace_live(value).into_displaced()
+    }
+
+    #[inline(always)]
+    pub(crate) fn replace_live(&mut self, value: crate::zval::Zval) -> Self {
         assert!(!self.is_hole(), "cannot replace a deleted array bucket");
-        std::mem::replace(self, Self::new(value)).into_displaced()
+        std::mem::replace(self, Self::new(value))
     }
 
     #[inline(always)]

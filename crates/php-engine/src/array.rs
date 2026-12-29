@@ -358,6 +358,46 @@ pub struct Bucket {
     pub(crate) val: ArraySlot<Zval>,
 }
 
+impl Bucket {
+    #[inline(always)]
+    fn hole() -> Self {
+        Self {
+            key: ArraySlot::new(Key::Int(0)),
+            val: ArraySlot::hole(),
+        }
+    }
+}
+
+/// A value from an unpromoted table with no counted value owners.
+/// Only the table copy can certify this without inspecting each tag.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) struct ScalarSlot<'a>(&'a ArraySlot<Zval>);
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+impl<'a> ScalarSlot<'a> {
+    #[inline(always)]
+    pub(crate) fn slot(self) -> &'a ArraySlot<Zval> {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyPurpose {
+    PreserveKeys,
+    Insert,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    Remove,
+}
+
 enum ArrayData {
     /// True 16-byte packed array: position `i` implicitly has key `Key::Int(i as i64)`.
     Packed(OwnedVec<ArraySlot<Zval>>),
@@ -551,23 +591,29 @@ impl ArrayBody {
     /// self-reference is shared so a later write through it is visible in
     /// every copy (bug #69376).
     #[inline]
-    fn copy(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
+    fn copy(&self, source: *const ZArray, purpose: CopyPurpose) -> ArrayBody {
         // array_dup resets an empty copy to uninitialized minimum-size
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         if self.n_live == 0 {
             return self.copy_with_data::<true>(source, ArrayData::default(), 0);
         }
-        self.copy_nonempty(source, inserting)
+        self.copy_nonempty(source, purpose)
+    }
+
+    #[inline(always)]
+    fn can_copy_inline(&self) -> bool {
+        let flags = self.flags.get();
+        let no_refs = flags & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
+            != Self::MAY_HAVE_DIRECT_REFS;
+        no_refs && flags & Self::HAS_PROMOTED_SLOT == 0
     }
 
     // Keep the allocation and partial-copy unwind guards off the empty path.
     #[inline(never)]
-    fn copy_nonempty(&self, source: *const ZArray, inserting: bool) -> ArrayBody {
+    fn copy_nonempty(&self, source: *const ZArray, purpose: CopyPurpose) -> ArrayBody {
         let flags = self.flags.get();
-        let no_refs = flags & (Self::NO_DIRECT_REFS | Self::MAY_HAVE_DIRECT_REFS)
-            != Self::MAY_HAVE_DIRECT_REFS;
-        let inline = no_refs && flags & Self::HAS_PROMOTED_SLOT == 0;
+        let inline = self.can_copy_inline();
         let scalar = flags & Self::MAY_HAVE_OWNED_VAL == 0;
         // A bulk copy has ruled out direct references, including by a
         // cached scan. Slow copies record the owners that actually survive.
@@ -589,16 +635,7 @@ impl ArrayBody {
                 }
             }
             ArrayData::Hash(buckets, ix) => {
-                // A separating write can add a key even to a dense map.
-                // Leave room for that insertion and, after unsets, for
-                // replacing holes at the tail. Keep PHP's capacity intact.
-                let used = buckets.len();
-                let holes = used - self.n_live as usize;
-                let capacity = if holes == 0 {
-                    used + usize::from(inserting && used < capacity)
-                } else {
-                    used + holes.min(8).min(capacity.saturating_sub(used))
-                };
+                let capacity = self.hash_copy_capacity(buckets.len(), purpose);
                 let copy = if scalar {
                     buckets.clone_hash_scalars(capacity)
                 } else if inline {
@@ -607,10 +644,85 @@ impl ArrayBody {
                 } else {
                     Self::copy_shared_buckets(buckets, capacity, source, &mut copied_flags)
                 };
-                ArrayData::Hash(copy, ix.duplicate(inserting))
+                ArrayData::Hash(copy, ix.duplicate(purpose))
             }
         };
         self.copy_with_data::<false>(source, data, copied_flags)
+    }
+
+    // Preserve the physical reserve (and its charge) of a full copy
+    // followed by the write, including the slack for existing holes.
+    #[inline]
+    fn hash_copy_capacity(&self, used: usize, purpose: CopyPurpose) -> usize {
+        let holes = used - self.n_live as usize;
+        let capacity = self.bucket_capacity();
+        if holes == 0 {
+            used + usize::from(purpose == CopyPurpose::Insert && used < capacity)
+        } else {
+            used + holes.min(8).min(capacity.saturating_sub(used))
+        }
+    }
+
+    /// The probe belongs to the source. Keep offsets stable for the index
+    /// and foreach cursors, but never acquire either owner of the deleted
+    /// bucket. Even a singleton retains its initialized hash allocation.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(never)]
+    fn copy_removing(&self, source: *const ZArray, pos: usize, slot: Option<usize>) -> Self {
+        let ArrayData::Hash(buckets, index) = &self.data else {
+            unreachable!("string removal requires hash storage");
+        };
+        let capacity = self.hash_copy_capacity(buckets.len(), CopyPurpose::Remove);
+        let flags = self.flags.get();
+        let mut copied_flags = flags & (Self::VALUE_FLAGS & !Self::MAY_HAVE_DIRECT_REFS);
+        let copy = if flags & Self::MAY_HAVE_OWNED_VAL == 0 {
+            Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
+                key: ArraySlot::new(bucket.key.inline_key().clone()),
+                val: crate::kernel::vec::copy_scalar_slot(ScalarSlot(&bucket.val)),
+            })
+        } else if self.can_copy_inline() {
+            Self::copy_except(buckets, capacity, pos, |bucket| Bucket {
+                key: ArraySlot::new(bucket.key.inline_key().clone()),
+                val: bucket.val.copy_inline(),
+            })
+        } else {
+            copied_flags = 0;
+            Self::copy_except(buckets, capacity, pos, |bucket| {
+                Self::copy_shared_bucket(bucket, source, &mut copied_flags)
+            })
+        };
+        let mut index = index.duplicate(CopyPurpose::Remove);
+        Self::remove_index_entry(&mut index, buckets, pos, slot);
+        let mut body =
+            self.copy_with_data::<false>(source, ArrayData::Hash(copy, index), copied_flags);
+        body.finish_removal(pos);
+        body
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn copy_except(
+        buckets: &[Bucket],
+        capacity: usize,
+        pos: usize,
+        mut copy: impl FnMut(&Bucket) -> Bucket,
+    ) -> OwnedVec<Bucket> {
+        OwnedVec::from_exact_iter_with_capacity(
+            capacity,
+            buckets.iter().enumerate().map(|(at, bucket)| {
+                if at == pos {
+                    Bucket::hole()
+                } else {
+                    copy(bucket)
+                }
+            }),
+        )
     }
 
     // Isolate the partial-copy guard for promoted slots and references
@@ -656,20 +768,22 @@ impl ArrayBody {
         *flags = 0;
         OwnedVec::from_exact_iter_with_capacity(
             capacity,
-            buckets.iter().map(|bucket| {
-                if bucket.val.is_hole() {
-                    Bucket {
-                        key: ArraySlot::new(Key::Int(0)),
-                        val: ArraySlot::hole(),
-                    }
-                } else {
-                    Bucket {
-                        key: ArraySlot::new(bucket.key.clone()),
-                        val: Self::copy_shared_value(&bucket.val, source, flags),
-                    }
-                }
-            }),
+            buckets
+                .iter()
+                .map(|bucket| Self::copy_shared_bucket(bucket, source, flags)),
         )
+    }
+
+    #[inline(always)]
+    fn copy_shared_bucket(bucket: &Bucket, source: *const ZArray, flags: &mut u8) -> Bucket {
+        if bucket.val.is_hole() {
+            Bucket::hole()
+        } else {
+            Bucket {
+                key: ArraySlot::new(bucket.key.clone()),
+                val: Self::copy_shared_value(&bucket.val, source, flags),
+            }
+        }
     }
 
     #[inline(always)]
@@ -773,13 +887,12 @@ impl Drop for ArrayBody {
         let plain = !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL);
         match &mut self.data {
             ArrayData::Hash(buckets, _) if plain => {
-                // Only string owners remain. No PHP finalizer or read can
-                // observe the order. Pop before release so the vector still
-                // guards the unvisited prefix and allocation on unwind.
-                while let Some(Bucket { key, val }) = buckets.pop() {
-                    val.release_plain();
-                    key.release_inline_key();
+                // Clear counted values in place. Until the last release
+                // succeeds the vector still guards every key and live slot.
+                for bucket in &mut *buckets {
+                    bucket.val.clear_plain_string();
                 }
+                buckets.clear_keys_only_no_val_drop();
             }
             ArrayData::Hash(buckets, _) => Self::drop_leaf_buckets(buckets),
             ArrayData::Packed(slots) if plain => {
@@ -2035,12 +2148,7 @@ impl ArrayBody {
         let old = match &mut self.data {
             ArrayData::Packed(slots) => slots[p].remove(),
             ArrayData::Hash(buckets, ix) => {
-                if let Some(slot) = index_slot {
-                    ix.remove_entry(slot, p as u32);
-                } else {
-                    let h = hash_key(&buckets[p].key);
-                    ix.remove(h, |&q| q as usize == p);
-                }
+                Self::remove_index_entry(ix, buckets, p, index_slot);
                 let old = buckets[p].val.remove();
                 // PHP releases a deleted string key even when its bucket remains a
                 // hole. Retaining that owner until compaction changes refcounts/usage.
@@ -2048,6 +2156,22 @@ impl ArrayBody {
                 old
             }
         };
+        self.finish_removal(p);
+        old
+    }
+
+    #[inline]
+    fn remove_index_entry(ix: &mut HashIndex, buckets: &[Bucket], p: usize, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            ix.remove_entry(slot, p as u32);
+        } else {
+            // Duplicate names use a reverse scan and have no saved probe.
+            ix.remove(hash_key(&buckets[p].key), |&q| q as usize == p);
+        }
+    }
+
+    #[inline]
+    fn finish_removal(&mut self, p: usize) {
         self.n_live -= 1;
         let len = self.data.len();
         // the internal pointer moves past a deleted current element
@@ -2060,27 +2184,25 @@ impl ArrayBody {
         }
         // trailing tombstones are trimmed (nNumUsed shrinks)
         if p + 1 == len {
-            match &mut self.data {
-                ArrayData::Packed(slots) => {
-                    while let Some(s) = slots.last() {
-                        if !s.is_undef() {
-                            break;
-                        }
-                        slots.pop();
-                    }
-                }
-                ArrayData::Hash(buckets, _) => {
-                    while let Some(b) = buckets.last() {
-                        if !b.val.is_undef() {
-                            break;
-                        }
-                        buckets.pop();
-                    }
+            self.trim_deleted_tail();
+        }
+    }
+
+    #[inline(never)]
+    fn trim_deleted_tail(&mut self) {
+        match &mut self.data {
+            ArrayData::Packed(slots) => {
+                while slots.last().is_some_and(ArraySlot::is_undef) {
+                    slots.pop();
                 }
             }
-            self.record_shrink();
+            ArrayData::Hash(buckets, _) => {
+                while buckets.last().is_some_and(|b| b.val.is_undef()) {
+                    buckets.pop();
+                }
+            }
         }
-        old
+        self.record_shrink();
     }
 
     fn record_shrink(&mut self) {
@@ -2448,6 +2570,196 @@ const _: () = {
     assert!(size_of::<ArraySlot<Key>>() == 16);
     assert!(size_of::<ArraySlot<Zval>>() == 16);
 };
+
+#[cfg(all(
+    test,
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod removal_tests {
+    use super::*;
+    use crate::zval::ZRef;
+
+    #[test]
+    fn separating_unset_keeps_offsets_cursors_and_append_history() {
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..8)
+            .map(|i| ZStr::from_slice(format!("field{i}").as_bytes()))
+            .collect();
+        for (count, holes, remove) in [
+            (1, &[][..], 0),
+            (6, &[], 0),
+            (6, &[], 3),
+            (6, &[], 5),
+            (8, &[0, 2, 3], 1),
+            (8, &[0, 5, 6], 7),
+        ] {
+            let mut table = ZArray::new();
+            for (i, key) in keys[..count].iter().enumerate() {
+                table.set(Key::Str(key.clone()), Zval::Long(i as i64));
+            }
+            for &i in holes {
+                table.remove(&Key::Str(keys[i].clone()));
+            }
+            table.set_next_free(91);
+            table.note_splice(&ZArray::new(), CursorPositions::from([0, 1, 3, 4]));
+            table.set_ip(remove);
+            let original = ArrayHandle::new(table);
+            original.for_each_direct_ref(|_| unreachable!());
+            let mut copy = original.clone();
+            assert!(copy.try_remove_zstr_releasable(&keys[remove], |_| true));
+            let live: Vec<_> = (0..count)
+                .filter(|&i| i != remove && !holes.contains(&i))
+                .collect();
+            let used = live.last().map_or(0, |last| last + 1);
+            assert_eq!((copy.len(), copy.used()), (live.len(), used));
+            assert_eq!(
+                copy.ip(),
+                live.iter().copied().find(|&i| i > remove).unwrap_or(used)
+            );
+            assert_eq!(copy.iter_id(), original.iter_id());
+            assert_eq!(copy.generation(), original.generation());
+            assert_eq!(
+                copy.copy_src(),
+                Some(ArrayHandle::as_ptr(&original) as usize)
+            );
+            assert_eq!(copy.splice_gen(), original.splice_gen());
+            assert_eq!(copy.splice_position(2), Some(3));
+            assert_eq!(copy.next_index(), 91);
+            assert_eq!(
+                copy.shrink_gen(),
+                original.shrink_gen() + u32::from(used < count)
+            );
+            if used < count {
+                assert_eq!(copy.shrink_to(), used as u32);
+            }
+            assert!(original.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+            assert!(!copy.body.borrow().has_flag(ArrayBody::MAY_HAVE_OWNED_VAL));
+            assert_eq!(original.find_zstr_pos(&keys[remove]), Some(remove));
+            assert_eq!(original.ip(), remove);
+            assert_eq!(copy.find_zstr_pos(&keys[remove]), None);
+            let mut cursor = 0;
+            for i in live {
+                let (at, entry) = copy.cursor_entry(cursor, false, true);
+                assert_eq!(at, i);
+                assert!(
+                    matches!(entry, Some((Zval::Str(key), Zval::Long(v))) if key == keys[i] && v == i as i64)
+                );
+                assert_eq!(copy.find_zstr_pos(&keys[i]), Some(i));
+                cursor = at + 1;
+            }
+            assert!(copy.cursor_entry(cursor, false, true).1.is_none());
+            // A full eight-bucket table compacts its holes on the append.
+            let append_at = if used == 8 { copy.len() } else { used };
+            ArrayHandle::make_mut(&mut copy).push(Zval::Null);
+            assert_eq!(copy.find_pos(&Key::Int(91)), Some(append_at));
+            assert_eq!(original.len(), count - holes.len());
+        }
+    }
+
+    #[test]
+    fn separating_unset_never_reads_the_removed_reference_payload() {
+        let _request = crate::RequestGuard::begin();
+        let removed = ZStr::from_slice(b"removed");
+        let shared = ZRef::new(Zval::Bool(true));
+        let original = ArrayHandle::new(ZArray::from_entries(vec![
+            (Key::from("unwrap"), Zval::Ref(ZRef::new(Zval::Long(17)))),
+            (Key::Str(removed.clone()), Zval::Ref(ZRef::new(Zval::Null))),
+            (Key::from("alias"), Zval::Ref(shared.clone())),
+        ]));
+        let read = original.read_entry_at(1).unwrap();
+        let Zval::Ref(reference) = read.value() else {
+            unreachable!()
+        };
+        // A full COW copy would borrow this unique reference to unwrap it.
+        assert_eq!(reference.refcount(), 1);
+        let _held = reference.borrow_mut();
+        let mut copy = original.clone();
+        assert!(copy.try_remove_zstr_releasable(&removed, |_| true));
+        assert_eq!(removed.rc_count(), 2);
+        assert_eq!(copy.find_zstr_pos(&removed), None);
+        assert!(matches!(
+            copy.query_str(b"unwrap", Zval::clone),
+            Some(Zval::Long(17))
+        ));
+        assert!(
+            matches!(copy.query_str(b"alias", Zval::clone), Some(Zval::Ref(r)) if ZRef::ptr_eq(&shared, &r))
+        );
+        assert!(copy.body.borrow().has_flag(ArrayBody::MAY_HAVE_DIRECT_REFS));
+        assert!(!copy.body.borrow().has_flag(ArrayBody::HAS_PROMOTED_SLOT));
+    }
+
+    #[test]
+    fn separating_unset_skips_object_retirement_and_retains_other_owners() {
+        use crate::class::ClassEntry;
+        use crate::object::ZObj;
+
+        let _request = crate::RequestGuard::begin();
+        let ce = ClassEntry::shared(ClassEntry::placeholder(0, "test".into()));
+        let obj = ZObj::from_defaults(&ce);
+        let kept = ZObj::from_defaults(&ce);
+        let key = ZStr::from_slice(b"deleted");
+        let text = ZStr::from_slice(b"retained");
+        let mut table = ZArray::new();
+        table.set(Key::from("string"), Zval::Str(text.clone()));
+        table.set(Key::Str(key.clone()), Zval::Obj(obj.clone()));
+        table.set(Key::from("other"), Zval::Obj(kept.clone()));
+        let original = ArrayHandle::new(table);
+        let mut copy = original.clone();
+        assert_eq!(obj.gc_idx.get(), 0);
+        assert!(copy.try_remove_zstr_releasable(&key, |_| true));
+        assert_eq!(obj.gc_idx.get(), 0);
+        assert_eq!(obj.refcount(), 2);
+        assert_eq!(kept.refcount(), 3);
+        assert_eq!(original.find_zstr_pos(&key), Some(1));
+        assert_eq!(copy.find_zstr_pos(&key), None);
+        assert_eq!(text.rc_count(), 3);
+        assert!(matches!(
+            copy.cursor_entry(0, true, false),
+            (2, Some((_, Zval::Obj(_))))
+        ));
+        let ptr = ArrayHandle::as_ptr(&copy);
+        assert!(copy.try_remove_zstr_releasable(&ZStr::from_slice(b"string"), |_| true));
+        assert_eq!(ArrayHandle::as_ptr(&copy), ptr);
+        assert_eq!(text.rc_count(), 2);
+        drop(copy);
+        assert_eq!(kept.refcount(), 2);
+    }
+
+    #[test]
+    fn separating_unset_charges_exactly_the_full_copy_then_delete_usage() {
+        use crate::mem;
+        let _request = crate::RequestGuard::begin();
+        mem::reset_request();
+        mem::calibrate();
+        for count in [1, 6, 128, 513, 1536] {
+            let mut table = ZArray::new();
+            for i in 0..count {
+                table.set(Key::from(format!("item{i}").as_str()), Zval::Long(i));
+            }
+            if count > 6 {
+                table.remove(&Key::from("item1"));
+                table.remove(&Key::from("item2"));
+            }
+            let original = ArrayHandle::new(table);
+            for pos in [0, count / 2, count - 1] {
+                let key = ZStr::from_slice(format!("item{pos}").as_bytes());
+                let before = mem::usage_now();
+                let mut control = original.clone();
+                drop(ArrayHandle::make_mut(&mut control).remove(&Key::Str(key.clone())));
+                let expected = mem::usage_now();
+                assert!(expected > before);
+                drop(control);
+                assert_eq!(mem::usage_now(), before);
+                let mut copy = original.clone();
+                assert!(copy.try_remove_zstr_releasable(&key, |_| true));
+                assert_eq!(mem::usage_now(), expected, "count={count}, pos={pos}");
+                drop(copy);
+                assert_eq!(mem::usage_now(), before);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod entry_read_tests {
@@ -3196,7 +3508,7 @@ mod bucket_token_tests {
                     }
                 }
                 body.set_ip(ip);
-                let snapshot = body.copy(std::ptr::null(), false);
+                let snapshot = body.copy(std::ptr::null(), CopyPurpose::PreserveKeys);
                 body.compact();
                 assert_eq!(body.ip(), keep.iter().filter(|&&i| i < ip).count());
                 let ArrayData::Hash(_, index) = &body.data else {
@@ -3288,6 +3600,48 @@ mod bucket_token_tests {
 #[cfg(test)]
 mod escaping_bucket_tests {
     use super::*;
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn removing_the_last_duplicate_keeps_the_earlier_bucket_and_splice_history() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"duplicate");
+        let mut table = ZArray::new();
+        table.set(Key::Str(key.clone()), Zval::Long(1));
+        table.set(Key::Int(40), Zval::Bool(true));
+        {
+            let mut body = table.body.borrow_mut();
+            body.has_duplicate_keys = true;
+            body.hash_insert_new(Key::Str(key.clone()), Zval::Long(2));
+            body.cursors.shift(-1);
+            body.cursors = body.cursors.after_splice([0, 2, 3].into());
+        }
+        table.end_ip();
+        let source = ArrayHandle::new(table);
+        let mut copy = source.clone();
+        assert!(copy.try_remove_zstr_releasable(&key, |v| matches!(v, Zval::Long(2))));
+        assert_eq!(source.find_zstr_pos(&key), Some(2));
+        assert_eq!(copy.find_zstr_pos(&key), Some(0));
+        assert_eq!(copy.foreach_epoch(), source.foreach_epoch());
+        assert_eq!(copy.foreach_offset(), -1);
+        assert_eq!(copy.splice_gen(), source.splice_gen());
+        assert_eq!(copy.splice_position(1), Some(2));
+        assert_eq!(copy.copy_src(), Some(ArrayHandle::as_ptr(&source) as usize));
+        assert_eq!(copy.shrink_to(), 2);
+        assert_eq!(copy.next_index(), 41);
+        ArrayHandle::make_mut(&mut copy).push(Zval::Long(3));
+        assert_eq!(copy.ip(), 2);
+        assert!(matches!(
+            copy.cursor_entry(2, false, true),
+            (2, Some((Zval::Long(41), Zval::Long(3))))
+        ));
+        assert!(copy.try_remove_zstr_releasable(&key, |v| matches!(v, Zval::Long(1))));
+        assert_eq!(copy.find_zstr_pos(&key), None);
+        assert_eq!(source.len(), 3);
+    }
 
     #[test]
     fn body_promotion_keeps_php_header_counts_and_allocation_charge() {

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::CopyPurpose;
 use crate::kernel::vec::KernelU64Buf;
 
 const EMPTY: u32 = u32::MAX;
@@ -39,15 +40,15 @@ pub(super) struct Vacancy {
 const _: () = assert!(size_of::<HashIndex>() == 24);
 
 impl HashIndex {
-    /// A known insertion will write a probe slot immediately unless it
-    /// rehashes into a fresh buffer. Avoid sharing just to detach again.
+    /// An insertion at the load limit will rehash into a new buffer.
+    /// Removal always writes the existing chain, even at that limit.
     #[inline]
-    pub(super) fn duplicate(&self, inserting: bool) -> Self {
+    pub(super) fn duplicate(&self, purpose: CopyPurpose) -> Self {
         Self {
-            slots: if inserting && !self.needs_rehash() {
-                self.slots.copy_buf()
-            } else {
-                self.slots.clone_buf()
+            slots: match purpose {
+                CopyPurpose::PreserveKeys => self.slots.clone_buf(),
+                CopyPurpose::Insert if self.needs_rehash() => self.slots.clone_buf(),
+                _ => self.slots.copy_buf(),
             },
             live: self.live,
             used: self.used,
@@ -198,7 +199,7 @@ impl HashIndex {
         // low 32 bits of the original hash for the new probe.
         let hash = u64::from(vacant.tag);
         if compacted || self.needs_rehash() {
-            self.insert_unique(hash, value);
+            self.insert_after_resize(hash, value);
             return;
         }
         let entry = &mut self.slots.as_mut_slice()[vacant.slot as usize];
@@ -207,6 +208,13 @@ impl HashIndex {
         self.used += u32::from(vacant.empty);
         self.live += 1;
         *entry = pack(hash, value);
+    }
+
+    // Compaction invalidates the saved probe, and a full index needs
+    // a fresh one after rehashing. Keep both off the vacant-slot path.
+    #[inline(never)]
+    fn insert_after_resize(&mut self, hash: u64, value: u32) {
+        self.insert_unique(hash, value);
     }
 
     #[inline]
@@ -393,6 +401,45 @@ impl HashIndex {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn removal_owns_wrapped_probes_even_at_the_load_limit() {
+        let _request = crate::RequestGuard::begin();
+        let hash = u64::from(u32::MAX);
+        let mut source = HashIndex::with_capacity(4);
+        for pos in 0..6 {
+            source.insert_unique(hash, pos);
+        }
+        source.remove_entry(0, 1);
+        assert!(source.needs_rehash());
+        for removed in [0, 2, 5] {
+            let (slot, _) = source.find_entry(hash, |&p| p == removed).unwrap();
+            let mut copy = source.duplicate(CopyPurpose::Remove);
+            let storage = copy.slots.as_slice().as_ptr();
+            assert_ne!(storage, source.slots.as_slice().as_ptr());
+            copy.remove_entry(slot, removed);
+            assert_eq!(storage, copy.slots.as_slice().as_ptr());
+            assert_eq!(
+                (copy.live, copy.used),
+                (4, if removed == 5 { 5 } else { 6 })
+            );
+            copy.insert_unique(hash, 6);
+            for p in 0..=6 {
+                assert_eq!(
+                    copy.find(hash, |&q| q == p),
+                    (p != 1 && p != removed).then_some(p)
+                );
+                assert_eq!(
+                    source.find(hash, |&q| q == p),
+                    (p != 1 && p != 6).then_some(p)
+                );
+            }
+        }
+    }
+
     #[test]
     fn cloned_probe_chains_detach_on_either_owners_first_write() {
         let _request = crate::RequestGuard::begin();
@@ -402,8 +449,8 @@ mod tests {
                 source.insert_unique(7, pos);
             }
             source.remove(7, |&pos| pos == 1);
-            let mut left = source.duplicate(false);
-            let mut right = left.duplicate(false);
+            let mut left = source.duplicate(CopyPurpose::PreserveKeys);
+            let mut right = left.duplicate(CopyPurpose::PreserveKeys);
             let original = source.slots.as_slice().as_ptr();
             if source.slot_count() < 2048 {
                 assert_eq!(original, left.slots.as_slice().as_ptr());
@@ -411,7 +458,7 @@ mod tests {
             } else {
                 assert_ne!(original, left.slots.as_slice().as_ptr());
             }
-            let inserting = source.duplicate(true);
+            let inserting = source.duplicate(CopyPurpose::Insert);
             assert_ne!(original, inserting.slots.as_slice().as_ptr());
             left.insert_unique(7, 5);
             assert_ne!(original, left.slots.as_slice().as_ptr());
@@ -441,7 +488,7 @@ mod tests {
         for tag in [hash, hash - 1] {
             let vacant = source.find_or_vacant(tag, |_| false).unwrap_err();
             assert_eq!(vacant.empty, tag != hash);
-            let mut copy = source.duplicate(true);
+            let mut copy = source.duplicate(CopyPurpose::Insert);
             copy.insert_probed(vacant, 6, false);
             assert_eq!(copy.slot_count(), 16);
             assert_eq!(copy.find(tag, |&pos| pos == 6), Some(6));

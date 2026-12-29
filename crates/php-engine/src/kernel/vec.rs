@@ -791,6 +791,23 @@ impl KernelVec<crate::array::Bucket> {
     }
 }
 
+/// The private witness comes from the table's no-owner flag. Copy the
+/// whole representation, including holes and permanent string views.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[inline(always)]
+pub(crate) fn copy_scalar_slot(
+    scalar: crate::array::ScalarSlot<'_>,
+) -> crate::array_storage::ArraySlot<Zval> {
+    let slot = scalar.slot();
+    debug_assert!(slot.is_hole() || inert_slot(slot));
+    // SAFETY: the source slot is initialized and owns neither a read
+    // version nor a counted payload. Both copies may be dropped independently.
+    unsafe { ptr::read(slot) }
+}
+
 /// Copy a complete slot after obtaining the same owner as `Zval::clone`.
 /// This keeps scalar tags and payloads together when filling a property table.
 #[inline(always)]
@@ -947,6 +964,25 @@ fn drop_prefix_owner<T>(owner: T, tail: &mut [Zval]) {
 /// nor the untouched suffix can own a value when this returns.
 #[inline(always)]
 fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
+    // The short, bounded walk avoids slicing per slot and returns before
+    // the backwards scan for entirely inert frames.
+    let slots = if slots.len() <= 4 {
+        let mut cleared = 0;
+        for slot in slots.iter_mut() {
+            if !inert_slot(slot) {
+                break;
+            }
+            // SAFETY: scalars and permanent strings own no count.
+            unsafe { ptr::write(slot, Zval::Undef) };
+            cleared += 1;
+        }
+        if cleared == slots.len() {
+            return &mut [];
+        }
+        &mut slots[cleared..]
+    } else {
+        slots
+    };
     let mut live = match slots {
         [prefix @ .., Zval::Undef] => {
             let mut tail = skip_undef_groups(prefix);
@@ -2180,6 +2216,68 @@ mod tests {
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn tiny_live_prefix_releases_aliases_and_resets_the_whole_reservation() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        let array = ArrayHandle::new(ZArray::new());
+        for len in 0..=4 {
+            for mut pattern in 0..5_usize.pow(len) {
+                let mut slots = KernelVec::try_stack_capacity(4).unwrap();
+                let ptr = slots.as_ptr();
+                for _ in 0..len {
+                    slots.push(match pattern % 5 {
+                        0 => Zval::Undef,
+                        1 => Zval::Long(17),
+                        2 => Zval::Str(ZStr::one_byte(b'a')),
+                        3 => Zval::Str(text.clone()),
+                        _ => Zval::Arr(array.clone()),
+                    });
+                    pattern /= 5;
+                }
+                drop(slots);
+                assert_eq!(text.rc_count(), 1);
+                assert_eq!(ArrayHandle::strong_count(&array), 1);
+                let reused = KernelVec::frame_slots_on_stack(4);
+                assert_eq!(reused.as_ptr(), ptr);
+                assert!(reused.iter().all(Zval::is_undef));
+            }
+        }
+    }
+
+    #[test]
+    fn short_stack_returns_ignore_moved_owners_after_the_live_prefix() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"moved tail");
+        for len in 0..=4 {
+            let mut slots = KernelVec::frame_slots_on_stack(len + 1);
+            let base = slots.as_ptr();
+            let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+            let weak = ArrayHandle::downgrade(&array);
+            slots[0] = Zval::Str(text.clone());
+            for slot in &mut slots[1..] {
+                *slot = Zval::Arr(array.clone());
+            }
+            let moved = slots.remove(0);
+            drop(array);
+            assert_eq!(weak.strong_count(), len);
+            drop(slots);
+            assert_eq!(weak.strong_count(), 0);
+            assert_eq!(text.rc_count(), 2);
+            let next = KernelVec::frame_slots_on_stack(len + 1);
+            assert_eq!(next.as_ptr(), base);
+            assert!(next.iter().all(Zval::is_undef));
+            drop(moved);
+            assert_eq!(text.rc_count(), 1);
+        }
     }
 
     #[test]

@@ -7,7 +7,10 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
+use super::{
+    ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, CopyPurpose, CursorPositions,
+    Key,
+};
 use crate::array_storage::{ArraySlot, SlotRead};
 use crate::zval::{ZStr, Zval};
 
@@ -368,12 +371,16 @@ impl super::ArrayHandle {
         {
             return false;
         }
-        let inserting = probe.is_err();
+        let purpose = if probe.is_err() {
+            CopyPurpose::Insert
+        } else {
+            CopyPurpose::PreserveKeys
+        };
         let value = produce();
         let assign = |table: &mut ArrayBody| match probe {
             Ok(pos) => {
                 table.note_val(&value);
-                Some(table.val_slot_mut_known(pos).displace(value))
+                Some(table.val_slot_mut_known(pos).replace_live(value))
             }
             Err(vacant) => {
                 table.insert_probed(key, value, vacant);
@@ -385,7 +392,7 @@ impl super::ArrayHandle {
             // duplicated. The copy can consume the original probe directly.
             let mut old = None;
             let copy = self.copy_with(|| {
-                let mut copy = body.copy(Self::as_ptr(self), inserting);
+                let mut copy = body.copy(Self::as_ptr(self), purpose);
                 old = assign(&mut copy);
                 ZArray::from_body(copy)
             });
@@ -397,12 +404,13 @@ impl super::ArrayHandle {
             drop(body);
             assign(&mut Self::make_mut(self).body.borrow_mut())
         };
-        drop(displaced);
+        if let Some(old) = displaced {
+            old.release_replaced();
+        }
         true
     }
 
-    /// Validate before separating. A nonempty COW copy preserves both
-    /// bucket offsets and the complete hash index. No PHP code runs between
+    /// Validate before separating. No PHP code runs between
     /// this probe and the removal, including when detaching weak handles.
     #[cfg(all(
         not(target_os = "wasi"),
@@ -422,18 +430,10 @@ impl super::ArrayHandle {
             return false;
         }
         if Self::strong_count(self) > 1 {
-            // The copy has its own inline storage. Remove at the probed
-            // position before publishing it, keeping the displaced value
-            // alive until the new header has replaced the old owner.
-            let mut removed = None;
-            let copy = self.copy_with(|| {
-                let mut copy = body.copy(Self::as_ptr(self), false);
-                removed = Some(copy.remove_at_indexed(pos, slot));
-                ZArray::from_body(copy)
-            });
+            let copy = self
+                .copy_with(|| ZArray::from_body(body.copy_removing(Self::as_ptr(self), pos, slot)));
             drop(body);
             *self = copy;
-            drop(removed);
             return true;
         }
         drop(body);
@@ -508,7 +508,11 @@ impl super::ArrayHandle {
 
 impl Clone for ZArray {
     fn clone(&self) -> Self {
-        Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self), false))
+        Self::from_body(
+            self.body
+                .borrow()
+                .copy(std::ptr::from_ref(self), CopyPurpose::PreserveKeys),
+        )
     }
 }
 
@@ -1090,11 +1094,11 @@ impl ZArray {
             }
             let value = val();
             let flags = ArrayBody::value_flags(&value);
-            let old = slot.displace(value);
+            let old = slot.replace_live(value);
             body.note_value_flags(flags);
             old
         };
-        drop(displaced);
+        displaced.release_replaced();
         true
     }
 
@@ -1118,14 +1122,16 @@ impl ZArray {
                 }
                 let v = val();
                 body.note_val(&v);
-                Some(body.val_slot_mut_known(pos).displace(v))
+                Some(body.val_slot_mut_known(pos).replace_live(v))
             } else {
                 let v = val();
                 body.insert_missing(Key::Int(key), v);
                 None
             }
         };
-        drop(displaced);
+        if let Some(old) = displaced {
+            old.release_replaced();
+        }
         true
     }
 
@@ -2140,6 +2146,68 @@ impl ZArray {
 mod scalar_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_write_retires_a_promoted_version_only_after_its_last_read() {
+        use crate::array::ArrayHandle;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"old value");
+        let key = Key::from("field");
+        let table = ZArray::from_entries(vec![(key.clone(), Zval::Str(text.clone()))]);
+        // Keep the immutable slot version across weak-header detachment.
+        let read = {
+            let mut body = table.body.borrow_mut();
+            let read = body.val_slot_mut_known(0).snapshot();
+            body.note_read(&read);
+            read
+        };
+        let mut owner = ArrayHandle::new(table);
+        let weak = ArrayHandle::downgrade(&owner);
+        assert!(owner.try_set_shared_releasable(key.clone(), || Zval::Long(42), |_| true));
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(owner.get(&key).as_deref(), Some(Zval::Long(42))));
+        assert!(matches!(&*read, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+        assert_eq!(text.rc_count(), 2);
+        drop(read);
+        assert_eq!(text.rc_count(), 1);
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_writes_retire_inline_strings_once_across_separation() {
+        use crate::array::ArrayHandle;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"key and value");
+        let mut table = ZArray::from_list(vec![Zval::Str(text.clone())]);
+        assert!(table.try_set_int_releasable(0, || Zval::Bool(false), |_| true));
+        assert_eq!(text.rc_count(), 1);
+        assert!(table.try_set_zstr_releasable(&text, || Zval::Str(text.clone()), |_| true));
+        assert_eq!(text.rc_count(), 3);
+        assert!(!table.try_set_zstr_releasable(&text, || panic!(), |_| false));
+        assert_eq!(text.rc_count(), 3);
+        let source = ArrayHandle::new(table);
+        let mut copy = source.clone();
+        assert!(copy.try_set_shared_releasable(Key::Str(text.clone()), || Zval::Null, |_| true));
+        assert_eq!(text.rc_count(), 4);
+        let writer = ArrayHandle::make_mut(&mut copy);
+        assert!(writer.try_set_zstr_releasable(&text, || Zval::Str(text.clone()), |_| true));
+        assert_eq!(text.rc_count(), 5);
+        assert!(writer.try_set_zstr_releasable(&text, || Zval::Double(1.5), |_| true));
+        assert_eq!(text.rc_count(), 4);
+        drop(source);
+        assert_eq!(text.rc_count(), 2);
+        drop(copy);
+        assert_eq!(text.rc_count(), 1);
+    }
 
     #[test]
     fn escaped_leaf_requires_private_storage_and_an_available_borrow() {

@@ -402,9 +402,14 @@ impl StringHandle {
             .checked_add(right.len())
             .expect("string length overflow");
         let need_cap = min_cap.max(len);
-        let (header_ptr, bin, cap) = if need_cap <= MAX_SMALL_SIZE - HEADER_SIZE {
-            let (raw, bin, actual) =
-                unsafe { alloc_storage_from::<true>(HEADER_SIZE + need_cap, source()) };
+        // Bound the lookup in the allocator's eight-byte units before
+        // adding the header, even for a near-usize::MAX capacity.
+        const HEADER_UNITS: usize = HEADER_SIZE / 8;
+        let units = need_cap.div_ceil(8);
+        let (header_ptr, bin, cap) = if units <= MAX_SMALL_SIZE / 8 - HEADER_UNITS {
+            let size = (HEADER_UNITS + units) * 8;
+            // SAFETY: the rounded header and payload fit a single slab.
+            let (raw, bin, actual) = unsafe { alloc_storage_from::<true>(size, source()) };
             (
                 raw.cast::<PhpStringHeader>(),
                 bin,
@@ -1063,6 +1068,31 @@ mod tests {
                 assert_eq!(result.cached_hash(), 0);
                 assert_eq!(result.metadata(), 0);
                 assert_eq!(result.rc_count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn slab_rounding_uses_the_smallest_bin_covering_both_spans_and_reserve() {
+        let _request = crate::RequestGuard::begin();
+        let limit = MAX_SMALL_SIZE - HEADER_SIZE;
+        for size in super::super::heap::BIN_SIZES {
+            let Some(bound) = size.checked_sub(HEADER_SIZE) else {
+                continue;
+            };
+            for capacity in [bound.saturating_sub(1), bound, bound + 1] {
+                let bytes = vec![b'x'; capacity];
+                let (left, right) = bytes.split_at(capacity / 2);
+                for (a, b) in [(left, right), (&[][..], &[][..])] {
+                    let text = StringHandle::alloc_with_spans(a, b, capacity, || {
+                        assert!(capacity <= limit);
+                        None
+                    });
+                    assert_eq!(text.byte_len(), a.len() + b.len());
+                    let expected = super::super::heap::size_to_bin(HEADER_SIZE + capacity);
+                    assert_eq!(text.header().bin, expected.unwrap_or(LARGE_BIN));
+                    assert!(text.inline_capacity() >= capacity);
+                }
             }
         }
     }
