@@ -3833,13 +3833,12 @@ impl Vm<'_> {
         if call.has_named || call.named.is_some() || !self.can_dispatch_unnamed_builtin(call) {
             return None;
         }
-        self.prepared_positional_result(call)
+        self.prepared_positional_result(&call.func, &call.args)
     }
 
     /// Keep the pending call intact until the operation accepts its inputs.
     #[inline(always)]
-    pub(super) fn prepared_positional_result(&self, call: &Call) -> Option<Zval> {
-        let func = &call.func;
+    pub(super) fn prepared_positional_result(&self, func: &FuncRef, args: &[Zval]) -> Option<Zval> {
         let builtin = func.fast_builtin();
         if (builtin.is_none() && func.flags & acc::FAST_STRING_QUERY == 0)
             || self.exiting
@@ -3849,7 +3848,7 @@ impl Vm<'_> {
         {
             return None;
         }
-        self.eval_prepared_query(func, builtin, &call.args)
+        self.eval_prepared_query(func, builtin, args)
     }
 
     // Ordinary framed calls need neither the query operand scratch space

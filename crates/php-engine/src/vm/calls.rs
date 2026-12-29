@@ -199,18 +199,6 @@ impl PositionalBuiltin {
             [_, _] if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) => {
                 Some(BuiltinPlan::Callback(CallbackPlan::Map))
             }
-            [_, _] if std::ptr::fn_addr_eq(handler, string::parse_str as BuiltinFn) => {
-                Some(BuiltinPlan::ParseQuery)
-            }
-            [_, _] if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn) => {
-                Some(BuiltinPlan::ReplacePair)
-            }
-            [_, _, _, _] if std::ptr::fn_addr_eq(handler, pcre::preg_match_all as BuiltinFn) => {
-                Some(BuiltinPlan::MatchAll)
-            }
-            [_, _, _, ..] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) => {
-                Some(BuiltinPlan::LiteralReplace)
-            }
             [_, ..] if std::ptr::fn_addr_eq(handler, array::array_filter as BuiltinFn) => {
                 // The snapshot supplies null for an omitted callback.
                 if self.args.len() == 1 && !matches!(option(1)?, Zval::Null) {
@@ -231,6 +219,18 @@ impl PositionalBuiltin {
                     limit: *limit,
                     flags: *flags,
                 }))
+            }
+            [_, _] if std::ptr::fn_addr_eq(handler, string::parse_str as BuiltinFn) => {
+                Some(BuiltinPlan::ParseQuery)
+            }
+            [_, _] if std::ptr::fn_addr_eq(handler, array::array_replace as BuiltinFn) => {
+                Some(BuiltinPlan::ReplacePair)
+            }
+            [_, _, _, _] if std::ptr::fn_addr_eq(handler, pcre::preg_match_all as BuiltinFn) => {
+                Some(BuiltinPlan::MatchAll)
+            }
+            [_, _, _, ..] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) => {
+                Some(BuiltinPlan::LiteralReplace)
             }
             _ => None,
         }
@@ -3119,7 +3119,7 @@ impl Vm<'_> {
                 self.dispatch_pending_call(fi, op.result, unused);
                 return;
             }
-            if let Some(value) = self.prepared_positional_result(call) {
+            if let Some(value) = self.prepared_positional_result(&call.func, &call.args) {
                 self.frames[fi].calls.drop_last();
                 self.finish_prepared_builtin(fi, op, value);
                 return;
@@ -3143,6 +3143,62 @@ impl Vm<'_> {
             }
         }
         self.dispatch_pending_call(fi, op.result, unused);
+    }
+
+    /// Dispatch a resolved global call after all sends have completed. The
+    /// caller owns the arguments and has already advanced past DO_FCALL.
+    #[cfg(any(
+        test,
+        all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "entry point for the JIT closure sender")
+    )]
+    pub(crate) fn dispatch_direct_positional_builtin(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        func: FuncRef,
+        args: crate::value_buffer::ValueBuffer,
+    ) {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        let observable = !self.can_skip_dispatch_for_coverage();
+        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+        let observable = false;
+
+        // With no receiver, constructor or closure binding, these cover
+        // can_dispatch_unnamed_builtin plus depth, stack and event checks.
+        if let FuncBody::Builtin(handler) = func.body
+            && func.scope.is_none()
+            && func.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
+            && func.hook.is_none()
+            && !observable
+            && self.can_omit_direct_call()
+            && self.bundled_function_semantics(&func)
+            && args
+                .iter()
+                .all(|v| !matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+        {
+            if let Some(value) = self.prepared_positional_result(&func, &args) {
+                drop(func);
+                drop(args);
+                self.finish_prepared_builtin(fi, op, value);
+                return;
+            }
+            let builtin = PositionalBuiltin {
+                func,
+                args,
+                dynamic: false,
+            };
+            self.dispatch_positional_builtin(fi, op, builtin, handler);
+            return;
+        }
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        self.do_call(fi, Call::with_args(func, args), op.result, unused, false);
     }
 
     /// The builtin arity cache is independent of user reference plans.
@@ -3316,6 +3372,15 @@ impl Vm<'_> {
                     BuiltinDispatch::Frame(Some(2))
                 };
             }
+            // Null callbacks have no callable to resolve. The plan has
+            // already checked the filter mode and omitted defaults.
+            (Some(BuiltinPlan::Callback(CallbackPlan::Map)), [Zval::Null, Zval::Arr(_)])
+            | (
+                Some(BuiltinPlan::Callback(CallbackPlan::Filter(_))),
+                [Zval::Arr(_)]
+                | [Zval::Arr(_), Zval::Null]
+                | [Zval::Arr(_), Zval::Null, Zval::Long(_)],
+            ) if call.func.plain_builtin_arity(call.args.len()) => Some(call.args.len()),
             (Some(BuiltinPlan::Callback(CallbackPlan::Map)), [Zval::Obj(cb), Zval::Arr(input)])
                 if call.func.plain_builtin_arity(2)
                     && let Some(entry) = self.map_callback_entry(cb, input) =>
@@ -3374,6 +3439,23 @@ impl Vm<'_> {
             drop(call);
         } else {
             super::gc::suppress_roots(|| drop(call));
+        }
+        if let Operand::Tmp(dst) = op.result
+            && let Some(value) = value
+        {
+            let slot = &mut self.frames[fi].slots[dst as usize];
+            if super::execute::slot_is_safe_overwrite(slot) {
+                #[cfg(feature = "vm-profile")]
+                crate::vm_profile::count(|c| &c.tmp_writes);
+                // Only a string owns storage among the guarded values.
+                match std::mem::replace(slot, value) {
+                    Zval::Str(text) => drop(text),
+                    scalar => std::mem::forget(scalar),
+                }
+                return;
+            }
+            self.set(fi, op.result, value);
+            return;
         }
         self.store_builtin_result(fi, op.result, value);
     }
@@ -7008,6 +7090,56 @@ pub fn callable_name(v: &Zval) -> ZStr {
 mod adjacent_call_tests {
     use super::*;
     use crate::vm::execute::DispatchCursor;
+
+    #[test]
+    fn direct_positional_builtin_preserves_pending_calls_and_frame_checks() {
+        use crate::value_buffer::ValueBuffer;
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let strlen = vm.find_function(b"strlen").unwrap();
+        let map = vm.find_function(b"array_map").unwrap();
+        let mut caller = Frame::with_slots(strlen.clone(), None, ValueBuffer::undef(1));
+        caller.calls.push(Call::new(map.clone()));
+        vm.frames.push(caller);
+        let op = Op::new(
+            Opcode::DoFcall,
+            Operand::Unused,
+            Operand::Unused,
+            Operand::Tmp(0),
+            1,
+        );
+
+        let mut args = ValueBuffer::with_capacity(1);
+        args.push(Zval::from("abc"));
+        vm.dispatch_direct_positional_builtin(0, &op, strlen.clone(), args);
+        assert!(matches!(vm.frames[0].slots[0], Zval::Long(3)));
+
+        vm.frames[0].slots[0] = Zval::from("old");
+        let mut args = ValueBuffer::with_capacity(2);
+        args.push(Zval::Null);
+        args.push(Zval::new_arr());
+        vm.dispatch_direct_positional_builtin(0, &op, map.clone(), args);
+        assert!(matches!(vm.frames[0].slots[0], Zval::Arr(_)));
+        // Neither the prepared query nor the null callback needed a frame.
+        assert!(vm.args_pool.is_empty());
+
+        let mut args = ValueBuffer::with_capacity(1);
+        args.push(Zval::Ref(ZRef::new(Zval::from("text"))));
+        vm.dispatch_direct_positional_builtin(0, &op, strlen.clone(), args);
+        assert!(matches!(vm.frames[0].slots[0], Zval::Long(4)));
+        assert!(!vm.args_pool.is_empty());
+
+        vm.error_handler_call = true;
+        vm.dispatch_direct_positional_builtin(0, &op, strlen, ValueBuffer::new());
+        assert!(!vm.error_handler_call);
+        assert_eq!(
+            vm.exception.as_ref().unwrap().ce().name.as_bytes(),
+            b"ArgumentCountError"
+        );
+        assert_eq!(vm.frames.len(), 1);
+        assert_eq!(vm.frames[0].calls.len(), 1);
+        assert!(FuncRef::ptr_eq(&vm.frames[0].calls[0].func, &map));
+    }
 
     #[test]
     fn integer_defaults_follow_the_declaration_and_live_constant_table() {
