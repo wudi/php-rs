@@ -3111,7 +3111,7 @@ impl Vm<'_> {
                                     op,
                                     ip,
                                     &mut frame.cold,
-                                    || state.cold_frame_pool.pop(),
+                                    || state.frame_pool.cold.pop(),
                                 ) =>
                             {
                                 ip = next;
@@ -5536,7 +5536,7 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    #[inline]
+    #[inline(never)]
     fn run_jit_child(&mut self, fi: usize) {
         use crate::jit::MethodRunOutcome;
 
@@ -5632,6 +5632,7 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
+    #[inline(never)]
     fn finish_jit_dispatch(
         &mut self,
         fi: usize,

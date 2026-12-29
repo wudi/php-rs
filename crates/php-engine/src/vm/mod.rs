@@ -253,18 +253,31 @@ pub struct Frame {
 impl Frame {
     pub fn new(func: FuncRef, oa: Option<OpArrayRef>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
-        Self::with_slots(func, oa, crate::value_buffer::ValueBuffer::undef(n))
+        let scope = func.scope.map(crate::class::class_by_id);
+        Self::with_slots_and_scope(func, oa, ValueBuffer::undef(n), scope)
     }
 
-    /// Construct a frame around already initialized, exclusively owned slots.
-    #[inline]
-    pub(crate) fn with_slots(
-        func: FuncRef,
-        oa: Option<OpArrayRef>,
-        slots: crate::value_buffer::ValueBuffer,
-    ) -> Frame {
-        let scope = func.scope.map(crate::class::class_by_id);
-        Self::with_slots_and_scope(func, oa, slots, scope)
+    fn main(oa: OpArrayRef) -> Frame {
+        let main = FuncRef::new(Func {
+            name: ZStr::empty(),
+            scope: None,
+            flags: 0,
+            params: Vec::new(),
+            required: 0,
+            ret_type: None,
+            body: FuncBody::User(oa.clone()),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+        let slots = ValueBuffer::undef(oa.num_slots as usize);
+        let mut frame = Self::with_slots_and_scope(main, Some(oa), slots, None);
+        frame.flags = fflags::MAIN | fflags::NESTED;
+        frame
     }
 
     #[inline]
@@ -294,6 +307,29 @@ impl Frame {
             call_line: 0,
             cold: None,
         }
+    }
+
+    /// Install into a retired shell without dropping a second whole frame.
+    /// The call buffer is the only allocation that can stay attached.
+    #[inline]
+    fn install(&mut self, frame: Frame) {
+        self.func = frame.func;
+        self.oa = frame.oa;
+        self.ip = frame.ip;
+        self.slots = frame.slots;
+        self.this = frame.this;
+        self.scope = frame.scope;
+        self.called_scope = frame.called_scope;
+        if frame.calls.capacity() != 0 {
+            self.calls = frame.calls;
+        }
+        self.args = frame.args;
+        self.num_args = frame.num_args;
+        self.ret_op = frame.ret_op;
+        self.flags = frame.flags;
+        self.closure = frame.closure;
+        self.call_line = frame.call_line;
+        self.cold = frame.cold;
     }
 
     #[inline]
@@ -507,8 +543,228 @@ pub struct ServerRequest {
 /// Recorded non-fatal error deferred until compilation/linking completes.
 pub type RecordedError = (i64, Vec<u8>, ZStr, u32);
 
-/// Contiguous VM frames with capacity accounted by their owner.
-pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
+/// The pool shares one inert function across the inactive stack suffix.
+/// A shell must never pin a user function or its declaration graph.
+#[derive(Default)]
+pub(crate) struct FramePool {
+    empty_func: Option<FuncRef>,
+    calls: Vec<crate::owned_vec::OwnedVec<Call>>,
+    #[allow(clippy::vec_box)] // Retain the allocation used by Frame::cold.
+    cold: Vec<Box<FrameCold>>,
+}
+
+/// Live frames form a prefix. The initialized suffix holds empty shells
+/// until the next call at that depth. Keep the four fully initialized words
+/// read by the native request guard, including the allocation address. Only
+/// the owning vector is used to access memory.
+#[repr(C)]
+pub struct FrameStack {
+    storage: Box<crate::owned_vec::OwnedVec<Frame>>,
+    base: usize,
+    live: usize,
+    capacity: usize,
+}
+
+impl FrameStack {
+    pub(crate) fn new() -> Self {
+        Self::from_storage(Default::default())
+    }
+
+    fn from_storage(storage: crate::owned_vec::OwnedVec<Frame>) -> Self {
+        Self {
+            base: storage.as_ptr().addr(),
+            live: storage.len(),
+            capacity: storage.capacity(),
+            storage: Box::new(storage),
+        }
+    }
+
+    fn from_exact_iter(iter: impl ExactSizeIterator<Item = Frame>) -> Self {
+        Self::from_storage(crate::owned_vec::OwnedVec::from_exact_iter(iter))
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self::from_storage(crate::owned_vec::OwnedVec::with_capacity(capacity))
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn sync_storage(&mut self) {
+        self.live = self.storage.len();
+        self.base = self.storage.as_ptr().addr();
+        self.capacity = self.storage.capacity();
+    }
+
+    #[cfg(all(
+        test,
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.discard_shells();
+        self.storage.reserve_exact(additional);
+        self.sync_storage();
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, frame: Frame) {
+        self.push_with(|| frame);
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_with(&mut self, init: impl FnOnce() -> Frame) {
+        if self.live < self.storage.len() {
+            let frame = init();
+            self.storage[self.live].install(frame);
+            self.live += 1;
+        } else {
+            self.storage.push_with(init);
+            self.sync_storage();
+        }
+    }
+
+    /// Ordinary calls can initialize the live fields directly. Transferred
+    /// frames and JIT materialization use push_with for their full metadata.
+    #[inline]
+    fn push_scoped(
+        &mut self,
+        func: FuncRef,
+        oa: Option<OpArrayRef>,
+        slots: ValueBuffer,
+        scope: Option<Rc<ClassEntry>>,
+    ) -> &mut Frame {
+        let index = self.live;
+        if index == self.storage.len() {
+            self.storage
+                .push_with(|| Frame::with_slots_and_scope(func, oa, slots, scope));
+            self.sync_storage();
+        } else {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.frames);
+            debug_assert!(slots.len() >= oa.as_ref().map_or(0, |o| o.num_slots as usize));
+            let frame = &mut self.storage[index];
+            debug_assert!(frame.calls.is_empty() && frame.cold.is_none());
+            frame.func = func;
+            frame.oa = oa;
+            frame.slots = slots;
+            frame.scope = scope;
+            frame.ip = 0;
+            frame.num_args = 0;
+            frame.ret_op = Operand::Unused;
+            frame.flags = 0;
+            frame.call_line = 0;
+            self.live += 1;
+        }
+        &mut self.storage[index]
+    }
+
+    /// Detach before any release. A panic still leaves all remaining
+    /// fields owned by the initialized suffix.
+    #[inline]
+    fn detach_top(&mut self, index: usize) -> &mut Frame {
+        assert_eq!(index + 1, self.live);
+        self.live = index;
+        &mut self.storage[index]
+    }
+
+    // Transfers (generators, fibers and exception unwinds) move live
+    // frames only. Empty shells never travel with a suspended stack.
+    #[inline]
+    fn discard_shells(&mut self) {
+        self.storage.truncate(self.live);
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Frame> {
+        self.discard_shells();
+        let frame = self.storage.pop()?;
+        self.live -= 1;
+        Some(frame)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.live = self.live.min(len);
+        self.storage.truncate(self.live);
+    }
+
+    fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn split_off(&mut self, at: usize) -> crate::owned_vec::OwnedVec<Frame> {
+        self.discard_shells();
+        let suffix = self.storage.split_off(at);
+        self.sync_storage();
+        suffix
+    }
+
+    #[cfg(any(not(target_os = "wasi"), test))]
+    pub(crate) fn extend_owned(&mut self, frames: impl Into<crate::owned_vec::OwnedVec<Frame>>) {
+        self.discard_shells();
+        self.storage.extend_owned(frames.into());
+        self.sync_storage();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn extend_remaining(&mut self, frames: crate::owned_vec::IntoIter<Frame>) {
+        self.discard_shells();
+        self.storage.extend_remaining(frames);
+        self.sync_storage();
+    }
+}
+
+#[cfg(test)]
+impl From<FrameStack> for crate::owned_vec::OwnedVec<Frame> {
+    fn from(mut frames: FrameStack) -> Self {
+        frames.discard_shells();
+        *frames.storage
+    }
+}
+
+impl Default for FrameStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for FrameStack {
+    type Target = [Frame];
+
+    #[inline(always)]
+    fn deref(&self) -> &[Frame] {
+        &self.storage[..self.live]
+    }
+}
+
+impl std::ops::DerefMut for FrameStack {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Frame] {
+        &mut self.storage[..self.live]
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameStack {
+    type Item = &'a Frame;
+    type IntoIter = std::slice::Iter<'a, Frame>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
 pub(crate) const JIT_MAX_FRAMES: usize = calls::MAX_FRAMES;
@@ -774,11 +1030,7 @@ pub struct VmState {
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
     pub(crate) slot_pool: crate::value_buffer::SlotPool,
-    /// Recycled `Box<FrameCold>` allocations for FPM fast mode (preserves the
-    /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
-    #[allow(clippy::vec_box)]
-    pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
-    pub(crate) call_buf_pool: Vec<crate::owned_vec::OwnedVec<Call>>,
+    pub(crate) frame_pool: FramePool,
     // Both key components are internal identities assigned by the engine.
     pub(crate) scoped_closure_cache:
         crate::array::FastHashMap<(usize, crate::class::ClassId), FuncRef>,
@@ -1375,8 +1627,7 @@ impl Vm<'_> {
             cache_source: false,
             fpm_fast_cache: false,
             slot_pool: Default::default(),
-            cold_frame_pool: Vec::new(),
-            call_buf_pool: Vec::new(),
+            frame_pool: FramePool::default(),
             scoped_closure_cache: Default::default(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
@@ -1982,7 +2233,9 @@ impl Vm<'_> {
         let state: &mut VmState = self;
         let frame = &mut state.frames[fi];
         frame.ip = ip as u32 + 1;
-        frame.calls.push_pooled_with(&mut state.call_buf_pool, init);
+        frame
+            .calls
+            .push_pooled_with(&mut state.frame_pool.calls, init);
     }
 
     /// The prefix guard also checks pending interrupts. Use the combined
@@ -1996,9 +2249,8 @@ impl Vm<'_> {
         self.can_omit_direct_call()
     }
 
-    /// Compiled RETURN supplies the live prefix. Truncation detaches the
-    /// frame before dropping it in place, preserving field order without
-    /// copying the frame and its buffers onto the native stack.
+    /// Compiled RETURN supplies the live slot prefix. Keep retirement off
+    /// the native dispatch stack, including cleanup after a side exit.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -2399,25 +2651,7 @@ impl Vm<'_> {
             Some(oa) => {
                 let carried = self.frame_symbols(0);
                 self.frames.clear();
-                let main = FuncRef::new(Func {
-                    name: ZStr::empty(),
-                    scope: None,
-                    flags: 0,
-                    params: Vec::new(),
-                    required: 0,
-                    ret_type: None,
-                    body: FuncBody::User(oa.clone()),
-                    attrs: Vec::new(),
-                    doc: None,
-                    line_start: 0,
-                    line_end: 0,
-                    trait_scope: None,
-                    hook: None,
-                    statics: Default::default(),
-                });
-                let mut f = Frame::new(main, Some(oa));
-                f.flags = fflags::MAIN | fflags::NESTED;
-                self.frames.push(f);
+                self.frames.push(Frame::main(oa));
                 self.main_finished = false;
                 self.attach_symbols(carried);
                 self.create_jit_globals();
@@ -2512,7 +2746,8 @@ impl Vm<'_> {
         let first = self.extension_lifecycle.needs_startup();
         if first {
             if self.frames.is_empty() {
-                let mut frame = Frame::new(self.dummy_func(), None);
+                let mut frame =
+                    Frame::with_slots_and_scope(self.dummy_func(), None, ValueBuffer::new(), None);
                 frame.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(frame);
             }
@@ -2779,25 +3014,7 @@ impl Vm<'_> {
                 // frame with the compiled script's CV layout.
                 let carried = self.frame_symbols(0);
                 self.frames.clear();
-                let main = FuncRef::new(Func {
-                    name: ZStr::empty(),
-                    scope: None,
-                    flags: 0,
-                    params: Vec::new(),
-                    required: 0,
-                    ret_type: None,
-                    body: FuncBody::User(oa.clone()),
-                    attrs: Vec::new(),
-                    doc: None,
-                    line_start: 0,
-                    line_end: 0,
-                    trait_scope: None,
-                    hook: None,
-                    statics: Default::default(),
-                });
-                let mut f = Frame::new(main, Some(oa.clone()));
-                f.flags = fflags::MAIN | fflags::NESTED;
-                self.frames.push(f);
+                self.frames.push(Frame::main(oa.clone()));
                 self.main_finished = false;
                 self.attach_symbols(carried);
                 self.create_jit_globals();

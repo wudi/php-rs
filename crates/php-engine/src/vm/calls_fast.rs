@@ -42,6 +42,47 @@ impl super::execute::DispatchCursor<'_> {
     }
 }
 
+/// NEW can see adjacent sends directly or the arguments already evaluated
+/// by a pending call. Only the latter owns the argument values.
+pub(super) enum ConstructorArgs<'a> {
+    Sends(&'a [Op]),
+    Prepared(&'a [Zval]),
+}
+
+#[inline(always)]
+fn send_value<'a>(send: &Op, slots: &'a [Zval], literals: &'a [Zval]) -> Option<&'a Zval> {
+    match send.op1 {
+        Operand::Cv(i) => Some(&slots[i as usize]),
+        Operand::Const(i) => Some(&literals[i as usize]),
+        _ => None,
+    }
+}
+
+/// Adjacent and prepared queries borrow the same exact argument shapes.
+/// Reject references and holes while collecting addresses, before calling
+/// an evaluator. Short calls need no general-purpose argument buffer.
+#[inline(always)]
+fn with_query_args<'a, T: 'a>(
+    inputs: &'a [T],
+    read: impl Fn(&'a T) -> Option<&'a Zval>,
+    eval: impl FnOnce(&[&Zval]) -> Option<Zval>,
+) -> Option<Zval> {
+    let plain = |input| match read(input)? {
+        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => None,
+        value => Some(value),
+    };
+    let args: &[&Zval] = match inputs {
+        [] => &[],
+        [a] => &[plain(a)?],
+        [a, b] => &[plain(a)?, plain(b)?],
+        [a, b, c] => &[plain(a)?, plain(b)?, plain(c)?],
+        [a, b, c, d] => &[plain(a)?, plain(b)?, plain(c)?, plain(d)?],
+        [a, b, c, d, e] => &[plain(a)?, plain(b)?, plain(c)?, plain(d)?, plain(e)?],
+        _ => return None,
+    };
+    eval(args)
+}
+
 /// The adjacent-send pass proved that these are positional CVs or
 /// literals. The request-local call cache, including a previously resolved
 /// namespace fallback, remains the sole authority for the callee.
@@ -58,19 +99,11 @@ pub(super) fn resolved_query(
     {
         return None;
     }
-    let read = |send: &Op| match send.op1 {
-        Operand::Cv(i) => match &slots[i as usize] {
-            Zval::Undef | Zval::Ref(_) => None,
-            value => Some(value),
-        },
-        Operand::Const(i) => Some(&literals[i as usize]),
-        _ => None,
-    };
-    match sends {
-        [one] => pure_query(builtin, &[read(one)?]),
-        [one, two] => pure_query(builtin, &[read(one)?, read(two)?]),
-        _ => None,
-    }
+    with_query_args(
+        sends,
+        |send| send_value(send, slots, literals),
+        |args| pure_query(builtin, args),
+    )
 }
 
 /// The registered string handlers take a contiguous slice. Stage only
@@ -206,25 +239,22 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
     }
 
     #[inline]
-    fn search(array: &ZArray, builtin: FastBuiltin, found: impl Fn(&Zval) -> bool) -> Zval {
+    fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
+        let found = |value: &Zval| match value {
+            Zval::Ref(r) => matches_reference(r, &matches),
+            value => matches(value),
+        };
         if builtin == FastBuiltin::ArraySearch {
             return find_key(array, found);
         }
         Zval::Bool(contains(array, found))
     }
 
-    fn scan(array: &ZArray, builtin: FastBuiltin, matches: impl Fn(&Zval) -> bool) -> Zval {
-        search(array, builtin, |value| match value {
-            Zval::Ref(r) => matches_reference(r, &matches),
-            value => matches(value),
-        })
-    }
-
     match needle {
         Zval::Str(text) => {
             // Compare short strings with overlapping fixed-width loads.
             // For longer strings check both ends before comparing the middle.
-            #[inline]
+            #[inline(never)]
             fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
                 match b.len() {
                     0 => true,
@@ -258,19 +288,19 @@ fn strict_search(builtin: FastBuiltin, needle: &Zval, array: &ZArray) -> Option<
                 }
                 equal_bytes(s.as_bytes(), bytes)
             };
-            Some(search(array, builtin, move |value| match value {
-                Zval::Str(s) => equal(s),
-                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Str(s) if equal(s))),
-                _ => false,
-            }))
+            Some(scan(
+                array,
+                builtin,
+                move |v| matches!(v, Zval::Str(s) if equal(s)),
+            ))
         }
         Zval::Long(n) => {
             let n = *n;
-            Some(search(array, builtin, move |value| match value {
-                Zval::Long(i) => *i == n,
-                Zval::Ref(r) => matches_reference(r, &|v| matches!(v, Zval::Long(i) if *i == n)),
-                _ => false,
-            }))
+            Some(scan(
+                array,
+                builtin,
+                move |v| matches!(v, Zval::Long(i) if *i == n),
+            ))
         }
         Zval::Null | Zval::Bool(_) | Zval::Double(_) | Zval::Obj(_) => {
             Some(scan(array, builtin, |value| match (needle, value) {
@@ -461,6 +491,18 @@ pub(super) fn positional_slots(
 }
 
 impl Frame {
+    #[inline]
+    fn method_receiver(&self, operand: Operand) -> Option<&ZObj> {
+        match operand {
+            Operand::Unused => self.this.as_ref(),
+            Operand::Cv(i) | Operand::Tmp(i) => match &self.slots[i as usize] {
+                Zval::Obj(o) => Some(o),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Check the complete SEND sequence before publishing any aliases.
     /// A later diagnostic must still see the original caller on fallback.
     pub(super) fn can_bind_sends(&self, sends: &[Op], mask: u8) -> bool {
@@ -706,8 +748,8 @@ impl Vm<'_> {
         // the request heap. Never elide an allocation or its limit check.
         // The leaf only reads plain values and cannot reenter the VM.
         // It never uses the slots, so checking the contiguous tail suffices.
-        crate::kernel::stack::frame_slots_available(func.op_array()?.num_slots as usize)
-            .then_some(())
+        let count = func.op_array()?.num_slots as usize;
+        (count == 0 || crate::kernel::stack::frame_slots_available(count)).then_some(())
     }
 
     #[inline(always)]
@@ -1684,54 +1726,93 @@ impl Vm<'_> {
         }
     }
 
-    /// compile_params emits one RECV and one ASSIGN_OBJ / OP_DATA pair
-    /// per promoted parameter. An immediate implicit return leaves no body
-    /// to execute. Validate every destination before committing any write.
-    pub(super) fn init_promoted_properties(
+    /// Promoted and explicit assignments share the same bytecode. Prove
+    /// the whole body before writing anything, including the source CV of
+    /// each assignment. A cold property cache runs the original handlers.
+    pub(super) fn init_constructor_properties(
         &self,
         fi: usize,
         ctor: &FuncRef,
         oa: &OpArray,
         receiver: &ZObj,
-        sends: &[Op],
+        args: ConstructorArgs<'_>,
     ) -> Option<()> {
-        let n = sends.len();
+        let n = match args {
+            ConstructorArgs::Sends(sends) => sends.len(),
+            ConstructorArgs::Prepared(values) => values.len(),
+        };
+        let (ret, body) = oa.ops.split_last()?;
+        let (receives, assignments) = body.split_at_checked(n)?;
+        let (assignments, remainder) = assignments.as_chunks::<2>();
         if n != ctor.params.len()
-            || oa.ops.len() != 3 * n + 1
-            || oa.ops.last()?.code != Opcode::Return
-            || oa.ops.last()?.ext & crate::opcode::IMPLICIT_RETURN == 0
+            || n > crate::opcode::MAX_ADJACENT_ARGS as usize
+            || assignments.len() > n
+            || !remainder.is_empty()
+            || ret.code != Opcode::Return
+            || ret.ext & crate::opcode::IMPLICIT_RETURN == 0
+            || ctor.is_variadic()
+            || ctor.ret_type.is_some()
+            || oa.is_generator
             || receiver.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
         {
             return None;
         }
         self.check_leaf_frame(fi, ctor, Operand::Unused)?;
+        if n == 0 {
+            return Some(());
+        }
         let caller = &self.frames[fi];
-        let literals = &caller.oa.as_ref()?.literals;
-        let mut writes = [(0, &Zval::Undef); crate::opcode::MAX_ADJACENT_ARGS as usize];
-        let writes = writes.get_mut(..n)?;
-        let mut props = receiver.props.borrow_mut();
-        for (i, (param, send)) in ctor.params.iter().zip(sends).enumerate() {
-            if param.promoted == 0 || param.by_ref {
+        let mut values = [&Zval::Undef; crate::opcode::MAX_ADJACENT_ARGS as usize];
+        let values = &mut values[..n];
+        for (i, param) in ctor.params.iter().enumerate() {
+            let recv = &receives[i];
+            if param.by_ref || recv.code != Opcode::Recv || recv.result != Operand::Cv(i as u32) {
                 return None;
             }
-            let value = match send.op1 {
-                Operand::Cv(cv) => &caller.slots[cv as usize],
-                Operand::Const(index) => &literals[index as usize],
-                _ => return None,
+            let value = match args {
+                ConstructorArgs::Prepared(args) => &args[i],
+                ConstructorArgs::Sends(sends) => match sends[i].op1 {
+                    Operand::Cv(cv) => &caller.slots[cv as usize],
+                    Operand::Const(index) => &caller.oa.as_ref()?.literals[index as usize],
+                    _ => return None,
+                },
             };
-            let site = oa.ops[n + 2 * i].jmp;
-            if site == 0 || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-                return None;
-            }
-            let (slot, accepted) =
-                oa.property_cache
-                    .get_write(site, receiver.ce().id, ctor.scope)?;
-            if receiver.slot_flag(slot) != 0
-                || !accepted.accepts(value)
-                || !super::execute::can_release_slot(&props[slot])
+            if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
                 || param.ty.as_ref().is_some_and(|ty| {
                     !accepts_plain_value_cached(ty, value, oa.param_ce_cache.get(i))
                 })
+            {
+                return None;
+            }
+            values[i] = value;
+        }
+        let mut writes = [(0, &Zval::Undef); crate::opcode::MAX_ADJACENT_ARGS as usize];
+        let writes = &mut writes[..assignments.len()];
+        let mut props = receiver.props.borrow_mut();
+        for (i, [assign, data]) in assignments.iter().enumerate() {
+            let Operand::Cv(cv) = data.op1 else {
+                return None;
+            };
+            let value = *values.get(cv as usize)?;
+            if assign.code != Opcode::AssignObj
+                || !assign.op1.is_unused()
+                || !matches!(assign.op2, Operand::Const(_))
+                || !assign.result.is_unused()
+                || assign.ext != 0
+                || assign.jmp == 0
+                || data.code != Opcode::OpData
+            {
+                return None;
+            }
+            // Only the ordinary writer can populate this class/scope pair.
+            // It excludes readonly, hooked and inaccessible destinations.
+            let (slot, accepted) =
+                oa.property_cache
+                    .get_write(assign.jmp, receiver.ce().id, ctor.scope)?;
+            if receiver.slot_flag(slot) != 0
+                || !accepted.accepts(value)
+                || !super::execute::can_release_slot(&props[slot])
+                || writes[..i].iter().any(|&(prev, _)| prev == slot)
             {
                 return None;
             }
@@ -1741,12 +1822,15 @@ impl Vm<'_> {
             props[slot] = value.clone();
         }
         drop(props);
-        // A real frame releases the argument CVs before the receiver.
-        for &(_, value) in writes.iter() {
-            if let Zval::Obj(o) = value
-                && o.gc_idx.get() == 0
-            {
-                o.note_possible_root();
+        // Prepared arguments retire normally. Adjacent sends borrowed their
+        // CVs, so mirror the missing argument releases in parameter order.
+        if matches!(args, ConstructorArgs::Sends(_)) {
+            for &value in values.iter() {
+                if let Zval::Obj(o) = value
+                    && o.gc_idx.get() == 0
+                {
+                    o.note_possible_root();
+                }
             }
         }
         Some(())
@@ -1771,20 +1855,12 @@ impl Vm<'_> {
         }
         let nargs = sends.len();
         let frame = &self.frames[fi];
-        let recv_ref = match op.op1 {
-            Operand::Unused => match &frame.this {
-                Some(t) => t,
-                None => return false,
-            },
-            Operand::Cv(i) | Operand::Tmp(i) => match &frame.slots[i as usize] {
-                Zval::Obj(o) => o,
-                _ => return false,
-            },
-            _ => return false,
+        let Some(recv_ref) = frame.method_receiver(op.op1) else {
+            return false;
         };
         let ce = recv_ref.ce();
         if ce.has_internal_handlers {
-            return false;
+            return self.try_reflection_method(fi, end, site);
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let caller_oa = frame.oa.as_ref().unwrap();
@@ -1795,77 +1871,9 @@ impl Vm<'_> {
         else {
             return false;
         };
-        let Some((method_lcname, func)) = ce.methods.get_index(index) else {
+        let Some((_, func)) = ce.methods.get_index(index) else {
             return false;
         };
-        if matches!(func.body, FuncBody::Builtin(_))
-            && ce.lcname.as_bytes().starts_with(b"reflection")
-            && nargs <= 2
-            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
-            && self.sandbox.is_none()
-            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        {
-            let mut plain_ok = true;
-            for send in sends {
-                if !matches!(
-                    send.code,
-                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                ) || send.op2 != Operand::Unused
-                {
-                    plain_ok = false;
-                    break;
-                }
-                match send.op1 {
-                    Operand::Cv(i) | Operand::Tmp(i) => {
-                        if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                            plain_ok = false;
-                            break;
-                        }
-                    }
-                    Operand::Const(_) => {}
-                    _ => {
-                        plain_ok = false;
-                        break;
-                    }
-                }
-            }
-            if plain_ok {
-                let obj = recv_ref.clone();
-                let ce_lc = ce.lcname.clone();
-                let m_lc = method_lcname.clone();
-                let mut arg_vals: [Zval; 2] = [Zval::Undef, Zval::Undef];
-                let literals = &caller_oa.literals;
-                for (k, send) in sends.iter().enumerate() {
-                    arg_vals[k] = match send.op1 {
-                        Operand::Cv(i) | Operand::Tmp(i) => frame.slots[i as usize].clone(),
-                        Operand::Const(i) => literals[i as usize].clone(),
-                        _ => unreachable!(),
-                    };
-                }
-                let arg_refs: [&Zval; 2] = [&arg_vals[0], &arg_vals[1]];
-                if let Some(val) = crate::builtins::reflection::fast_method(
-                    self,
-                    &obj,
-                    ce_lc.as_bytes(),
-                    m_lc.as_bytes(),
-                    &arg_refs[..nargs],
-                ) {
-                    obj.drop_borrow();
-                    if let Operand::Tmp(ti) = op.op1 {
-                        self.frames[fi].slots[ti as usize] = Zval::Undef;
-                    }
-                    for send in sends {
-                        if let Operand::Tmp(ti) = send.op1 {
-                            self.frames[fi].slots[ti as usize] = Zval::Undef;
-                        }
-                    }
-                    self.finish_direct_result(fi, end, call, val);
-                    return true;
-                }
-                obj.drop_borrow();
-            }
-            return false;
-        }
         let FuncBody::User(callee_oa) = &func.body else {
             return false;
         };
@@ -2232,6 +2240,101 @@ impl Vm<'_> {
             #[cfg(feature = "vm-profile")]
             crate::vm_profile::count(|c| &c.nonempty_property_resumes);
         }
+        true
+    }
+
+    /// Only internal reflection queries need argument staging. Keep their
+    /// native-data checks and scratch values out of ordinary method calls.
+    #[cold]
+    #[inline(never)]
+    fn try_reflection_method(&mut self, fi: usize, end: usize, site: &[Op]) -> bool {
+        let [op, sends @ .., call] = site else {
+            unreachable!()
+        };
+        if sends.len() > 2 || !self.can_omit_prefix_frame() {
+            return false;
+        }
+        let frame = &self.frames[fi];
+        let Some(receiver) = frame.method_receiver(op.op1) else {
+            return false;
+        };
+        // Internal handlers never populate the ordinary method cache.
+        // Resolve the literal against the native class, leaving overrides
+        // and any receiver without reflection data to normal lookup.
+        if !receiver.ce().is_internal() || !crate::builtins::reflection::is_reflection(receiver) {
+            return false;
+        }
+        let Operand::Const(id) = op.op2 else {
+            return false;
+        };
+        let Zval::Str(literal) = &frame.oa.as_ref().unwrap().literals[id as usize] else {
+            return false;
+        };
+        let mut buffer = [0; 64];
+        let lower = super::lowercase_lookup_name(literal, &mut buffer);
+        let ce = receiver.ce().clone();
+        let Some((name, func)) = ce.methods.get_key_value(lower.as_ref()) else {
+            return false;
+        };
+        if !matches!(func.body, FuncBody::Builtin(_))
+            || func.flags
+                & (acc::PPP_MASK | acc::STATIC | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
+                != acc::PUBLIC
+            || !func.accepts_positional_values(sends.len())
+            || !self.bundled_function_semantics(func)
+        {
+            return false;
+        }
+        let mut values = [Zval::Undef, Zval::Undef];
+        for (dst, send) in values.iter_mut().zip(sends) {
+            if !matches!(
+                send.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            ) || !send.op2.is_unused()
+            {
+                return false;
+            }
+            let value = match send.op1 {
+                Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+                _ => return false,
+            };
+            // The supported queries only take a string, null or flags.
+            // A failed probe must not release a temporary object or array.
+            if !matches!(value, Zval::Str(_) | Zval::Long(_) | Zval::Null) {
+                return false;
+            }
+            *dst = value.clone();
+        }
+        // A nonzero attribute filter can autoload its class even when
+        // there are no attributes. Its handler must run in a real frame.
+        if sends.len() == 2 && !matches!(values[1], Zval::Long(0)) {
+            return false;
+        }
+        let receiver = receiver.clone();
+        let refs = [&values[0], &values[1]];
+        let result = crate::builtins::reflection::fast_method(
+            self,
+            &receiver,
+            ce.lcname.as_bytes(),
+            name.as_bytes(),
+            &refs[..sends.len()],
+        );
+        let Some(value) = result else {
+            receiver.drop_borrow();
+            return false;
+        };
+        if matches!(op.op1, Operand::Cv(_)) {
+            drop(receiver);
+        } else {
+            receiver.drop_borrow();
+        }
+        for operand in std::iter::once(op).chain(sends) {
+            if let Operand::Tmp(i) = operand.op1 {
+                self.frames[fi].slots[i as usize] = Zval::Undef;
+            }
+        }
+        self.finish_direct_result(fi, end, call, value);
         true
     }
 
@@ -2760,8 +2863,7 @@ impl Vm<'_> {
     fn property_builtin_result(&self, fi: usize, ip: usize, site: &[Op]) -> Option<Zval> {
         if !self.can_enter_direct_call()
             || self.sandbox.is_some()
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            || (self.timer.armed() && self.timer.expired())
+            || !self.builtin_events_clear()
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
         {
             return None;
@@ -2925,6 +3027,7 @@ impl Vm<'_> {
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
                 }
+                let scope = func.scope.map(|id| self.resolve_scope_ce(fi, id, None));
                 #[cfg(all(
                     not(target_os = "wasi"),
                     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -2938,15 +3041,13 @@ impl Vm<'_> {
                         self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
                         return true;
                     }
-                    let callee_oa_rc = callee_oa.clone();
-                    let scope = func.scope.map(crate::class::class_by_id);
-                    match callee_oa_rc.jit().try_call_frameless_sends(
+                    match callee_oa.jit().try_call_frameless_sends(
                         self,
                         fi,
                         ip + site.len(),
                         &func,
-                        &callee_oa_rc,
-                        scope,
+                        callee_oa,
+                        scope.clone(),
                         None,
                         false,
                         0,
@@ -2965,7 +3066,6 @@ impl Vm<'_> {
                     }
                 }
                 let callee_oa = callee_oa.clone();
-                let scope = func.scope.map(crate::class::class_by_id);
                 let called_scope = scope.clone();
                 let callee = FusedCallee {
                     func,
@@ -3142,7 +3242,12 @@ impl Vm<'_> {
         let nargs = sends.len();
         let Some(builtin) = func.fast_builtin() else {
             if (3..=6).contains(&nargs)
-                && func.name.as_bytes() == b"preg_replace_callback"
+                && func.builtin_handler().is_some_and(|handler| {
+                    std::ptr::fn_addr_eq(
+                        handler,
+                        crate::builtins::pcre::preg_replace_callback as crate::func::BuiltinFn,
+                    )
+                })
                 && self.bundled_function_semantics(&func)
                 && let Some(value) = self.replacement_without_callback(fi, sends)
             {
@@ -3151,6 +3256,12 @@ impl Vm<'_> {
             }
             return self.try_adjacent_positional_builtin(fi, end, call, func, sends);
         };
+        if self.sandbox.is_some()
+            || !self.builtin_events_clear()
+            || !self.bundled_function_semantics(&func)
+        {
+            return false;
+        }
         // adjacent_call_end checked the argument order and restricted
         // sources to locals and constants. Only SEND_VAR_EX can supply
         // the writable output of this builtin.
@@ -3158,10 +3269,6 @@ impl Vm<'_> {
             && (3..=5).contains(&nargs)
             && sends[2].code == Opcode::SendVarEx
             && let Operand::Cv(matches_cv) = sends[2].op1
-            && self.sandbox.is_none()
-            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            && self.bundled_function_semantics(&func)
-            && (!self.timer.armed() || !self.timer.expired())
         {
             let frame = &self.frames[fi];
             let lits = &frame.oa.as_ref().unwrap().literals;
@@ -3220,46 +3327,15 @@ impl Vm<'_> {
             }
         }
         let frame = &self.frames[fi];
-        if nargs > 5
-            || self.sandbox.is_some()
-            || !func.accepts_positional_values(nargs)
-            || !self.bundled_function_semantics(&func)
-            || (self.timer.armed() && self.timer.expired())
-        {
+        if !func.accepts_positional_values(nargs) {
             return false;
         }
         let literals = &frame.oa.as_ref().unwrap().literals;
-        let argument = |send: &Op| match send.op1 {
-            Operand::Cv(i) => match &frame.slots[i as usize] {
-                Zval::Undef | Zval::Ref(_) => None,
-                value => Some(value),
-            },
-            Operand::Const(i) => Some(&literals[i as usize]),
-            _ => None,
-        };
-        // Pass exact slices for short queries, including strict searches,
-        // without initializing the general scratch array.
-        let value = match sends {
-            [send] => argument(send).and_then(|v| self.eval_fast_fused_builtin(builtin, &[v])),
-            [first, second] => match (argument(first), argument(second)) {
-                (Some(a), Some(b)) => self.eval_fast_fused_builtin(builtin, &[a, b]),
-                _ => None,
-            },
-            [first, second, third] => match (argument(first), argument(second), argument(third)) {
-                (Some(a), Some(b), Some(c)) => self.eval_fast_fused_builtin(builtin, &[a, b, c]),
-                _ => None,
-            },
-            _ => {
-                let mut args = [&Zval::Undef; 5];
-                for (dst, send) in args.iter_mut().zip(sends) {
-                    let Some(value) = argument(send) else {
-                        return false;
-                    };
-                    *dst = value;
-                }
-                self.eval_fast_fused_builtin(builtin, &args[..nargs])
-            }
-        };
+        let value = with_query_args(
+            sends,
+            |send| send_value(send, &frame.slots, literals),
+            |args| self.eval_fast_fused_builtin(builtin, args),
+        );
         let Some(val) = value else { return false };
         if let Some(val) = self.guard_builtin_oom(val) {
             self.finish_direct_result(fi, end, call, val);
@@ -3809,30 +3885,34 @@ impl Vm<'_> {
             init.code == Opcode::InitMethodCall && init.op1.is_unused() && !callee.oa.is_generator;
         self.frames[fi].ip = (ip + site.len()) as u32;
 
-        self.frames.push_with(|| {
-            let mut f =
-                Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);
-            f.ip = entry;
-            f.called_scope = callee.called_scope;
-            f.this = callee.this;
-            if implicit_this {
-                f.flags |= fflags::BORROWED_THIS;
-            }
-            f.num_args = sends.len() as u32;
-            if EXTRA {
-                f.flags |= fflags::EXTRA_SCALAR;
-            }
-            f.ret_op = call.result;
-            f.call_line = call.line;
-            if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
-                f.flags |= fflags::RESULT_UNUSED;
-            }
-            if dynamic {
-                f.flags |= fflags::DYNAMIC;
-            }
-            f.closure = callee.closure;
-            f
-        });
+        let f = self
+            .frames
+            .push_scoped(callee.func, Some(callee.oa), slots, callee.scope);
+        f.ip = entry;
+        f.called_scope = callee.called_scope;
+        f.this = callee.this;
+        if implicit_this {
+            f.flags |= fflags::BORROWED_THIS;
+        }
+        f.num_args = sends.len() as u32;
+        if EXTRA {
+            f.flags |= fflags::EXTRA_SCALAR;
+        }
+        f.ret_op = call.result;
+        f.call_line = call.line;
+        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+            f.flags |= fflags::RESULT_UNUSED;
+        }
+        if dynamic {
+            f.flags |= fflags::DYNAMIC;
+        }
+        f.closure = callee.closure;
+    }
+
+    #[inline]
+    fn builtin_events_clear(&self) -> bool {
+        !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && (!self.timer.armed() || !self.timer.expired())
     }
 
     /// Both callers have excluded named arguments before testing binding
@@ -3841,6 +3921,7 @@ impl Vm<'_> {
     pub(super) fn can_dispatch_unnamed_builtin(&self, call: &Call) -> bool {
         call.closure.is_none()
             && call.this.is_none()
+            && call.called_scope.is_none()
             && !call.is_ctor
             && !self.exc_handler_call
             && !self.error_handler_call
@@ -3866,7 +3947,7 @@ impl Vm<'_> {
             || self.exiting
             || self.delayed_oom.is_some()
             || self.safepoint.get() != 0
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            || !self.builtin_events_clear()
         {
             return None;
         }
@@ -3883,24 +3964,11 @@ impl Vm<'_> {
         args: &[Zval],
     ) -> Option<Zval> {
         if let Some(builtin) = builtin
-            && args.len() <= 5
-            && (!self.timer.armed() || !self.timer.expired())
+            && let Some(value) = with_query_args(args, Some, |args| {
+                self.eval_fast_fused_builtin(builtin, args)
+            })
         {
-            // Validate each operand as its address is collected. A
-            // reference or missing argument still needs normal dispatch.
-            let plain = |v: &Zval| !matches!(v, Zval::Undef | Zval::Ref(_));
-            let refs: &[&Zval] = match args {
-                [] => &[],
-                [a] if plain(a) => &[a],
-                [a, b] if plain(a) && plain(b) => &[a, b],
-                [a, b, c] if plain(a) && plain(b) && plain(c) => &[a, b, c],
-                [a, b, c, d] if args.iter().all(plain) => &[a, b, c, d],
-                [a, b, c, d, e] if args.iter().all(plain) => &[a, b, c, d, e],
-                _ => return None,
-            };
-            if let Some(value) = self.eval_fast_fused_builtin(builtin, refs) {
-                return Some(value);
-            }
+            return Some(value);
         }
         if func.flags & acc::FAST_STRING_QUERY != 0
             && let Some(value) =
@@ -3910,5 +3978,136 @@ impl Vm<'_> {
             return Some(value);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructor_assignments_use_the_source_cv_and_commit_together() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.execute_source(
+            br#"<?php
+            class Pair {
+                public int $left = 1;
+                private int $right = 2;
+                function __construct($a, $b) {
+                    $this->left = $b;
+                    $this->right = $a;
+                }
+            }
+            new Pair(3, 4);
+            "#,
+            b"constructor.php",
+            false,
+            true,
+        );
+        let ce = &vm.classes[b"pair".as_slice()];
+        let ctor = ce.magic.ctor.as_ref().unwrap();
+        let oa = ctor.op_array().unwrap();
+        let receiver = ZObj::from_defaults(ce);
+        let init = |args: &[Zval]| {
+            vm.init_constructor_properties(0, ctor, oa, &receiver, ConstructorArgs::Prepared(args))
+        };
+        // The first write is valid. The second would require coercion.
+        assert!(init(&[Zval::from("7"), Zval::Long(8)]).is_none());
+        assert!(matches!(
+            &*receiver.props.borrow(),
+            [Zval::Long(1), Zval::Long(2)]
+        ));
+        assert!(init(&[Zval::Long(7), Zval::Long(8)]).is_some());
+        assert!(matches!(
+            &*receiver.props.borrow(),
+            [Zval::Long(8), Zval::Long(7)]
+        ));
+    }
+
+    #[test]
+    fn empty_constructor_still_checks_parameters_and_rejects_observable_bodies() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.execute_source(
+            br#"<?php
+            class Blank { function __construct() {} }
+            class Typed { function __construct(int $n) {} }
+            class Effect { function __construct() { echo "body"; } }
+            class Frozen { function __construct(public readonly int $n) {} }
+            new Blank; new Typed(1); new Frozen(1);
+            "#,
+            b"empty.php",
+            false,
+            true,
+        );
+        let accepts = |name: &[u8], args: &[Zval]| {
+            let ce = &vm.classes[name];
+            let ctor = ce.magic.ctor.as_ref().unwrap();
+            vm.init_constructor_properties(
+                0,
+                ctor,
+                ctor.op_array().unwrap(),
+                &ZObj::from_defaults(ce),
+                ConstructorArgs::Prepared(args),
+            )
+            .is_some()
+        };
+        assert!(accepts(b"blank", &[]));
+        assert!(accepts(b"typed", &[Zval::Long(3)]));
+        assert!(!accepts(b"typed", &[]));
+        assert!(!accepts(b"typed", &[Zval::from("3")]));
+        assert!(!accepts(b"effect", &[]));
+        assert!(!accepts(b"frozen", &[Zval::Long(3)]));
+    }
+
+    #[test]
+    fn reflection_literal_dispatch_works_without_a_user_method_cache() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.execute_source(
+            br#"<?php class Target {} $r = new ReflectionClass(Target::class); $r->isInstantiable();"#,
+            b"reflection.php", false, true,
+        );
+        let oa = vm.frame().oa.clone().unwrap();
+        let ip = oa
+            .ops
+            .iter()
+            .position(|op| op.code == Opcode::InitMethodCall)
+            .unwrap();
+        let end = ip + oa.ops[ip].jmp as usize;
+        assert!(end > ip);
+        assert!(vm.try_method_at(0, ip, &oa.ops[ip..=end]));
+        assert_eq!(vm.frames.len(), 1);
+        assert_eq!(vm.frame().ip as usize, end + 1);
+    }
+
+    #[test]
+    fn reflection_queries_keep_user_overrides_and_argument_errors() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let status = vm.run_direct(
+            r#"
+            class Target {}
+            class Custom extends ReflectionClass {
+                public function isInstantiable(): bool { return false; }
+            }
+            function inspectClass($r, $flags) {
+                echo (int) $r->isInstantiable();
+                try { echo count($r->getAttributes(null, $flags)); }
+                catch (ValueError $e) { echo 'E'; }
+            }
+            $r = new ReflectionClass(Target::class);
+            inspectClass($r, 0);
+            inspectClass($r, 0);
+            inspectClass($r, 1);
+            inspectClass(new Custom(Target::class), 0);
+            try { $r->getAttributes('MissingFilter', ReflectionAttribute::IS_INSTANCEOF); }
+            catch (Error $e) { echo 'A'; }
+        "#,
+        );
+        assert_eq!(vm.take_output(), b"10101E00A");
+        assert_eq!(status, 0);
     }
 }
