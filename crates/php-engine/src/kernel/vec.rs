@@ -764,13 +764,12 @@ impl KernelVec<crate::array::Bucket> {
         // outside the live prefix until the corresponding retains succeed.
         unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), self.len) };
         for bucket in self.as_slice() {
-            if let Some(key) = bucket.key.counted_string_key() {
+            // Validate the inline representation once, including integer
+            // and permanent keys that need no retain.
+            if let crate::array::Key::Str(text) = bucket.key.inline_key()
+                && let Some(key) = text.counted()
+            {
                 key.retain();
-            } else {
-                assert!(
-                    bucket.key.is_inline_key(),
-                    "expected an unpromoted array key"
-                );
             }
             out.len += 1;
         }
@@ -935,6 +934,15 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     }
 }
 
+// The slot is already Undef. If freeing its allocation unwinds, clear the
+// unvisited suffix before the stack reservation is returned.
+#[inline(always)]
+fn drop_prefix_owner<T>(owner: T, tail: &mut [Zval]) {
+    let remaining = Remaining(tail.iter_mut());
+    drop(owner);
+    std::mem::forget(remaining);
+}
+
 /// Return the range requiring guarded cleanup. Neither the cleared prefix
 /// nor the untouched suffix can own a value when this returns.
 #[inline(always)]
@@ -954,19 +962,26 @@ fn reset_stack_prefix(slots: &mut [Zval]) -> &mut [Zval] {
         // a payload load, even when interleaved with counted strings.
         if !inert_slot(slot) {
             match slot {
+                Zval::Str(text) if text.rc_count() > 1 => {
+                    // SAFETY: this release only decrements the shared count.
+                    unsafe { ptr::drop_in_place(text) };
+                }
                 Zval::Str(text) => {
-                    // Even the last string cannot reenter PHP. Clear its slot
-                    // first and protect the suffix across allocator cleanup.
                     let owner = take_slot_owner!(slot, text);
                     live = &mut live[1..];
-                    let remaining = Remaining(live.iter_mut());
-                    drop(owner);
-                    std::mem::forget(remaining);
+                    drop_prefix_owner(owner, live);
                     continue;
                 }
                 Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
                     // SAFETY: another owner keeps the array alive.
                     unsafe { ptr::drop_in_place(array) };
+                }
+                Zval::Arr(array) if array.has_only_scalars() => {
+                    // The private table can only retire strings and storage.
+                    let owner = take_slot_owner!(slot, array);
+                    live = &mut live[1..];
+                    drop_prefix_owner(owner, live);
+                    continue;
                 }
                 Zval::Obj(object) if object.is_buffered_and_shared() => {
                     // SAFETY: this consumes only the slot's count. No destructor
@@ -2135,7 +2150,33 @@ mod tests {
             Zval::Str(text.clone()),
             Zval::Long(42),
         ];
-        reset_stack_values(&mut slots);
+        assert!(reset_stack_prefix(&mut slots).is_empty());
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(text.rc_count(), 1);
+    }
+
+    #[test]
+    fn stack_prefix_stops_at_final_complex_table() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        let plain = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let nested = ArrayHandle::new(ZArray::from_list(vec![Zval::Arr(plain.clone())]));
+        let weak = ArrayHandle::downgrade(&plain);
+        let mut slots = [
+            Zval::Arr(plain),
+            Zval::Arr(nested.clone()),
+            Zval::Arr(nested),
+            Zval::Str(text.clone()),
+        ];
+        let owners = reset_stack_prefix(&mut slots);
+        assert!(matches!(owners, [Zval::Arr(_), Zval::Str(_)]));
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(text.rc_count(), 3);
+        reset_stack_values(owners);
         assert!(slots.iter().all(Zval::is_undef));
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(text.rc_count(), 1);

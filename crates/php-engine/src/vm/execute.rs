@@ -2427,12 +2427,7 @@ impl Vm<'_> {
             ))]
             if !PARKED
                 && !oa.is_generator
-                && self.exception.is_none()
-                && !self.exiting
-                && !self.bailout
-                && !self.abandoning
-                && self.delayed_oom.is_none()
-                && self.safepoint.get() == 0
+                && !self.jit_has_local_events()
                 && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
                 && self.frames[fi].flags
                     & (fflags::SHARED_SYMBOLS
@@ -2522,13 +2517,7 @@ impl Vm<'_> {
                                     return;
                                 }
                             }
-                            if self.exception.is_some()
-                                || self.exiting
-                                || self.bailout
-                                || self.abandoning
-                                || self.delayed_oom.is_some()
-                                || self.safepoint.get() != 0
-                            {
+                            if self.jit_has_local_events() {
                                 self.frames[fi].ip = ip as u32;
                                 return;
                             }
@@ -2547,12 +2536,7 @@ impl Vm<'_> {
                     any(target_arch = "aarch64", target_arch = "x86_64")
                 ))]
                 if has_loops
-                    && self.exception.is_none()
-                    && !self.exiting
-                    && !self.bailout
-                    && !self.abandoning
-                    && self.delayed_oom.is_none()
-                    && self.safepoint.get() == 0
+                    && !self.jit_has_local_events()
                     && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
                     && self.frames[fi].flags & (fflags::SHARED_SYMBOLS | fflags::ATTACHED) == 0
                 {
@@ -2598,13 +2582,7 @@ impl Vm<'_> {
                                 }
                                 if self.main_finished
                                     || self.frames.len() != depth
-                                    || self.exception.is_some()
-                                    || self.exiting
-                                    || self.bailout
-                                    || self.abandoning
-                                    || self.delayed_oom.is_some()
-                                    || self.safepoint.get() != 0
-                                    || crate::builtins::pcntl::interrupt_requested()
+                                    || self.jit_has_pending_events()
                                     || ip >= ops.len()
                                 {
                                     self.frames[fi].ip = ip as u32;
@@ -5189,12 +5167,45 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
+    #[inline(always)]
+    fn jit_fusion_enabled(&self, cursor: &DispatchCursor<'_>) -> bool {
+        cursor.can_fuse
+            && self.const_expr_loc.is_none()
+            && !self.main_finished
+            && !self.timer.armed()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     #[inline]
     fn can_fuse_jit_next_op(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
-        !self.timer.armed()
-            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        self.frames.len() == fi + 1
+            && self.frames[fi].ip as usize == cursor.ip + 1
             && self.delayed_oom.is_none()
-            && self.can_fuse_next_op(fi, cursor)
+            && self.safepoint.get() == 0
+            && self.exception.is_none()
+            && !self.exiting
+            && !self.bailout
+            && self.jit_fusion_enabled(cursor)
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    fn jit_has_local_events(&self) -> bool {
+        // Test the local flags together. The caller selects the signal poll
+        // for a single instruction or for a fused sequence.
+        self.exception.is_some()
+            | self.exiting
+            | self.bailout
+            | self.abandoning
+            | self.delayed_oom.is_some()
+            | (self.safepoint.get() != 0)
     }
 
     #[cfg(all(
@@ -5203,13 +5214,7 @@ impl Vm<'_> {
     ))]
     #[inline]
     pub(crate) fn jit_has_pending_events(&self) -> bool {
-        // Test the local flags together. Keep the asynchronous poll last.
-        let stopping = self.exception.is_some()
-            | self.exiting
-            | self.bailout
-            | self.abandoning
-            | self.delayed_oom.is_some();
-        stopping || self.safepoint.get() != 0 || crate::builtins::pcntl::interrupt_requested()
+        self.jit_has_local_events() || crate::builtins::pcntl::interrupt_requested()
     }
 
     /// An isolated positional SEND can fill an existing argument slot without
@@ -5219,7 +5224,7 @@ impl Vm<'_> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     pub(crate) fn try_jit_reserved_send(&mut self, fi: usize, ip: usize) -> bool {
-        if self.jit_has_pending_events()
+        if self.jit_has_local_events()
             || self.timer.armed()
             || crate::builtins::pcntl::asynchronous_interrupts_enabled()
         {
@@ -5293,11 +5298,12 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    fn try_jit_call_tail(
+    fn try_jit_call_tail<'a>(
         &mut self,
         fi: usize,
-        cursor: &mut DispatchCursor<'_>,
+        cursor: &mut DispatchCursor<'a>,
         start: usize,
+        mut op: &'a Op,
     ) -> bool {
         let ops = cursor.ops;
         // A fallthrough tail also consumes the preceding opcode's tick.
@@ -5305,16 +5311,12 @@ impl Vm<'_> {
         debug_assert!(start == cursor.ip || start == cursor.ip + 1);
         let mut countdown = cursor.timeout_countdown - (start - cursor.ip) as u32;
         let mut ip = start;
-        let pure = loop {
-            let Some(op) = ops.get(ip) else { break true };
-            let end = match op.code {
+        loop {
+            match op.code {
                 Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                    if self.try_send_value(fi, op) =>
-                {
-                    ip
-                }
+                    if self.try_send_value(fi, op) => {}
                 Opcode::PathBegin if countdown > 3 => {
-                    if ops
+                    let end = if ops
                         .get(ip + 2)
                         .is_some_and(|send| send.code == Opcode::SendVarEx)
                         && self.try_property_path(fi, ops, ip).is_some()
@@ -5325,8 +5327,10 @@ impl Vm<'_> {
                     {
                         end
                     } else {
-                        break true;
-                    }
+                        break;
+                    };
+                    countdown -= (end - ip) as u32;
+                    ip = end;
                 }
                 Opcode::DoFcall => {
                     cursor.timeout_countdown = countdown;
@@ -5338,30 +5342,50 @@ impl Vm<'_> {
                     }
                     return true;
                 }
-                _ => break true,
-            };
-            // Successful sends cannot reenter PHP. Poll after each one,
-            // but publish the completed site only on exit or before DO_FCALL.
-            countdown -= (end - ip) as u32;
-            ip = end + 1;
-            if countdown == 1
-                || self.safepoint.get() != 0
-                || self.delayed_oom.is_some()
+                _ => break,
+            }
+            // A send cannot reenter PHP. Charge its tick only when we can
+            // advance, otherwise finish_opcode must see the completed SEND.
+            if (countdown == 1) | (self.safepoint.get() != 0) | self.delayed_oom.is_some()
                 || crate::builtins::pcntl::interrupt_requested()
             {
-                break false;
+                self.stop_jit_send(fi, cursor, ip, countdown);
+                return true;
             }
             countdown -= 1;
-        };
+            ip += 1;
+            let Some(next) = ops.get(ip) else { break };
+            op = next;
+        }
         if ip == start {
             return false;
         }
         cursor.op = &ops[ip - 1];
         cursor.ip = ip - 1;
         cursor.timeout_countdown = countdown;
-        cursor.fast_pure = pure;
+        cursor.fast_pure = true;
         self.frames[fi].ip = ip as u32;
         true
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn stop_jit_send(
+        &mut self,
+        fi: usize,
+        cursor: &mut DispatchCursor<'_>,
+        ip: usize,
+        countdown: u32,
+    ) {
+        cursor.op = &cursor.ops[ip];
+        cursor.ip = ip;
+        cursor.timeout_countdown = countdown;
+        cursor.fast_pure = false;
+        self.frames[fi].ip = ip as u32 + 1;
     }
 
     /// Execute a single opcode (or fused call sequence) on behalf of the General
@@ -5449,7 +5473,7 @@ impl Vm<'_> {
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
                 if self.can_fuse_jit_next_op(fi, cursor) =>
             {
-                self.try_jit_call_tail(fi, cursor, ip)
+                self.try_jit_call_tail(fi, cursor, ip, op)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                 if self.try_send_value(fi, op) {
@@ -5606,9 +5630,11 @@ impl Vm<'_> {
             // before a SEND. Only look ahead for a pending call on fallthrough.
             let frame = &self.frames[fi];
             let next_ip = frame.ip as usize;
-            if next_ip == cursor.ip + 1
-                && cursor.timeout_countdown > 1
+            let local_events = self.jit_has_local_events();
+            if !local_events
                 && !frame.calls.is_empty()
+                && next_ip == cursor.ip + 1
+                && cursor.timeout_countdown > 1
                 && let Some(next) = cursor.ops.get(next_ip)
                 && matches!(
                     next.code,
@@ -5618,9 +5644,8 @@ impl Vm<'_> {
                         | Opcode::PathBegin
                         | Opcode::DoFcall
                 )
-                && !self.abandoning
-                && self.can_fuse_jit_next_op(fi, cursor)
-                && self.try_jit_call_tail(fi, cursor, next_ip)
+                && self.jit_fusion_enabled(cursor)
+                && self.try_jit_call_tail(fi, cursor, next_ip, next)
             {
                 if cursor.fast_pure {
                     return (self.frames[fi].ip as usize, 0);
@@ -5630,11 +5655,13 @@ impl Vm<'_> {
 
             // A child has handled its own opcode boundary. Otherwise leave
             // pending events and timer polls to finish_opcode.
-            let pending = self.jit_has_pending_events();
-            if child || (!pending && cursor.timeout_countdown > 1) {
-                return (next_ip, usize::from(pending));
+            // A missed tail has consumed nothing. Poll for signals after
+            // the probe, reusing the local flags checked before it.
+            let pending = local_events || crate::builtins::pcntl::interrupt_requested();
+            if !child && (pending || cursor.timeout_countdown <= 1) {
+                return self.finish_jit_events(fi, oa, cursor);
             }
-            return self.finish_jit_events(fi, oa, cursor);
+            return (next_ip, usize::from(pending));
         }
     }
 
