@@ -377,28 +377,59 @@ enum DimensionCopy {
     Unsupported,
 }
 
-/// Classify the key once. Only an ordinary fetch can retry a reference
-/// key through the VM's query rules. A guarded read must replay its test.
+/// Classify the key once and write directly into `out` without staging an
+/// intermediate owned `Zval`. Keep reference dereferencing cold so the hot
+/// non-reference lookup stays small and free of `ZRef` borrow glue.
+#[inline(always)]
+fn copy_slot<const ISSET: bool>(
+    value: &Zval,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> DimensionCopy {
+    if ISSET && value.is_null() {
+        return DimensionCopy::Missing;
+    }
+    if let Zval::Ref(reference) = value {
+        return copy_ref::<ISSET>(reference, out);
+    }
+    out.write(crate::kernel::vec::clone_slot(value));
+    DimensionCopy::Hit
+}
+
+#[cold]
+#[inline(never)]
+fn copy_ref<const ISSET: bool>(
+    reference: &crate::zval::ZRef,
+    out: &mut std::mem::MaybeUninit<Zval>,
+) -> DimensionCopy {
+    let inner = reference.borrow();
+    if ISSET && inner.is_null() {
+        return DimensionCopy::Missing;
+    }
+    out.write(crate::kernel::vec::clone_slot(&inner));
+    DimensionCopy::Hit
+}
+
 #[inline(always)]
 fn copy_dimension<const ISSET: bool>(
     array: &ZArray,
     key: &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> DimensionCopy {
-    // The single-borrow reader joins both lookup paths before copying
-    // the live bucket, including one dereference for a reference value.
-    match array.read_dimension(key) {
-        Some(Some(value)) => {
-            if ISSET && value.is_null() {
-                return DimensionCopy::Missing;
-            }
-            out.write(value);
-            DimensionCopy::Hit
-        }
-        Some(None) => DimensionCopy::Missing,
-        None if key.is_ref() => DimensionCopy::ReferenceKey,
-        None => DimensionCopy::Unsupported,
+    match key {
+        Zval::Str(name) => array.query_string_offset(
+            name,
+            #[inline(always)]
+            |value| copy_slot::<ISSET>(value, out),
+        ),
+        Zval::Long(index) => array.query_int(
+            *index,
+            #[inline(always)]
+            |value| copy_slot::<ISSET>(value, out),
+        ),
+        Zval::Ref(_) => return DimensionCopy::ReferenceKey,
+        _ => return DimensionCopy::Unsupported,
     }
+    .unwrap_or(DimensionCopy::Missing)
 }
 
 /// Read a dimension without observable side effects. List reads require an array.
