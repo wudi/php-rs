@@ -319,23 +319,16 @@ extern "C" fn replace_and_read<const ISSET: bool>(
     if status != 1 {
         return status;
     }
-    // Project directly into the guarded TMP. Neither lookup can invoke
-    // PHP, and the first array borrow has ended even if both tables alias.
-    let copy = |v: &Zval| {
-        out.write(v.deref());
+    // Reuse the scalar and string copies in read_dimension. The first
+    // borrow has ended, even when both properties share the same array.
+    let Zval::Arr(array) = source else { return 1 };
+    let Some(Some(value)) = array.read_dimension(key) else {
+        return 1;
     };
-    let hit = match (source, key) {
-        (Zval::Arr(array), Zval::Str(name)) => array.query_string_offset(name, copy),
-        (Zval::Arr(array), Zval::Long(index)) => array.query_int(*index, copy),
-        _ => None,
-    };
-    if hit.is_some() {
-        #[cfg(test)]
-        MAPPED_READS.set(MAPPED_READS.get() + 1);
-        MAPPED_HIT
-    } else {
-        1
-    }
+    out.write(value);
+    #[cfg(test)]
+    MAPPED_READS.set(MAPPED_READS.get() + 1);
+    MAPPED_HIT
 }
 
 struct MappedRead {

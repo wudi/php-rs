@@ -20,6 +20,79 @@ enum Container {
     Property(u32, *const crate::zval::ZStr),
 }
 
+impl Container {
+    /// The property table is separate from the caller's key and result slots.
+    fn emit_direct(&self, a: &mut Assembler, slow: super::Label) {
+        match *self {
+            Self::Local(slot) => a.slot_addr(ARG0, MJ_SLOTS, slot),
+            Self::This(slot) => {
+                a.cbz(MJ_THIS_PROPS, slow);
+                emit_guard_obj_slot_writable(a, ZvalAbi::get(), MJ_THIS, slot, slow);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
+            }
+            Self::Property(..) => unreachable!(),
+        }
+    }
+}
+
+/// Name and scope are fixed at this site. Cache only the declaration,
+/// never object state or a pointer into a receiver's property table.
+struct IncDecProperty {
+    scope: Option<super::ClassId>,
+    kind: u32,
+    cached: std::cell::Cell<Option<(super::ClassId, usize)>>,
+}
+
+extern "C" fn incdec_property(
+    receiver: &Zval,
+    key: &Zval,
+    result: Option<&mut Zval>,
+    plan: &IncDecProperty,
+    name: &crate::zval::ZStr,
+    vm: &mut super::Vm<'_>,
+) -> usize {
+    let Zval::Obj(obj) = receiver else { return 0 };
+    let ce = obj.ce();
+    if obj.flags() & super::BLOCKED_OBJ_FLAGS != 0 || ce.has_internal_property_handlers {
+        return 0;
+    }
+    let slot = if let Some((id, slot)) = plan.cached.get()
+        && id == ce.id
+    {
+        slot
+    } else {
+        let scope = plan.scope.map(crate::class::class_by_id);
+        let crate::vm::objects::PropLookup::Slot(slot, info) =
+            vm.prop_lookup_inner(ce, name.as_bytes(), scope.as_ref(), true)
+        else {
+            return 0;
+        };
+        if info.is_readonly()
+            || info.is_virtual()
+            || info.flags & super::acc::DEPRECATED != 0
+            || !super::Vm::has_set_access(&info, scope.as_ref())
+            || info
+                .ty
+                .as_ref()
+                .is_some_and(|ty| ty.mask & crate::types::mask::ARRAY == 0)
+        {
+            return 0;
+        }
+        plan.cached.set(Some((ce.id, slot)));
+        slot
+    };
+    if obj.slot_flag(slot) != 0 {
+        return 0;
+    }
+    let Ok(mut props) = obj.props.try_borrow_mut() else {
+        return 0;
+    };
+    let Some(container) = props.get_mut(slot) else {
+        return 0;
+    };
+    incdec(container, key, result, plan.kind)
+}
+
 #[cfg(test)]
 thread_local! {
     static INCDECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -181,7 +254,10 @@ impl Writes<'_, '_> {
         let dim = oa.ops.get(ip + 2)?;
         if prop.code != Opcode::PathObj
             || dim.op1 != Operand::Path
-            || !matches!(dim.code, Opcode::AssignDim | Opcode::UnsetDim)
+            || !matches!(
+                dim.code,
+                Opcode::AssignDim | Opcode::UnsetDim | Opcode::IncDecDim
+            )
             || self.control.targets[ip + 1]
             || self.control.targets[ip + 2]
         {
@@ -213,6 +289,17 @@ impl Writes<'_, '_> {
                 )?;
                 if tags & (1 << abi.tag_arr) == 0 {
                     return None;
+                }
+                if dim.code == Opcode::IncDecDim
+                    && let Some(scope) = self.scope_id
+                {
+                    let ce = crate::class::class_by_id(scope);
+                    let info = ce.slots.get(slot)?;
+                    if info.flags & super::acc::DEPRECATED != 0
+                        || (info.visibility() == super::acc::PRIVATE && info.ce != scope)
+                    {
+                        return None;
+                    }
                 }
                 Container::This(slot)
             }
@@ -272,12 +359,10 @@ impl Writes<'_, '_> {
         let dim = &oa.ops[at];
         let key = dim.op2;
         if dim.code == Opcode::IncDecDim {
-            let Container::Local(cv) = container else {
-                return None;
-            };
-            // All three ABI borrows must be disjoint, including for $a[$a].
+            // A CV receiver must not double as the key. Results are
+            // temporaries, disjoint from every CV and property table.
             if !is_readable_op(key)
-                || key == dim.op1
+                || key == start.op1
                 || key == dim.result
                 || !matches!(dim.result, Operand::Unused | Operand::Tmp(_))
                 || !matches!(dim.ext, INC_PRE | INC_POST | DEC_PRE | DEC_POST)
@@ -285,15 +370,32 @@ impl Writes<'_, '_> {
                 return None;
             }
             let slow = make_slow(a, slow_sites, ip, at + 1);
-            a.slot_addr(ARG0, MJ_SLOTS, cv);
+            let helper = match container {
+                Container::Property(cv, name) => {
+                    let plan = tables.pin(IncDecProperty {
+                        scope: self.scope_id,
+                        kind: dim.ext,
+                        cached: std::cell::Cell::new(None),
+                    });
+                    a.slot_addr(ARG0, MJ_SLOTS, cv);
+                    a.mov_imm64(ARG3, plan as u64);
+                    a.mov_imm64(ARG4, name as u64);
+                    a.mov(ARG5, MJ_VM);
+                    incdec_property as *const ()
+                }
+                Container::This(_) | Container::Local(_) => {
+                    container.emit_direct(a, slow);
+                    a.mov_imm64(ARG3, dim.ext.into());
+                    incdec as *const ()
+                }
+            };
             emit_operand_ptr(a, key, ARG1);
             if let Operand::Tmp(dst) = dim.result {
                 a.slot_addr(ARG2, MJ_SLOTS, dst);
             } else {
                 a.mov_imm64(ARG2, 0);
             }
-            a.mov_imm64(ARG3, dim.ext.into());
-            a.call_abs(CALL_TMP, incdec as *const () as usize);
+            a.call_abs(CALL_TMP, helper as usize);
             a.cbz(RET0, slow);
             // A hit proves the key was an integer or a string.
             self.consume_key(a, key);
@@ -384,15 +486,7 @@ impl Writes<'_, '_> {
                     }
                 }
                 Container::This(_) | Container::Local(_) => {
-                    match container {
-                        Container::This(slot) => {
-                            a.cbz(MJ_THIS_PROPS, slow);
-                            emit_guard_obj_slot_writable(a, abi, MJ_THIS, slot, slow);
-                            a.slot_addr(ARG0, MJ_THIS_PROPS, slot as u32);
-                        }
-                        Container::Local(slot) => a.slot_addr(ARG0, MJ_SLOTS, slot),
-                        Container::Property(..) => unreachable!(),
-                    }
+                    container.emit_direct(a, slow);
                     key_ptr(a, ARG1);
                     if let Some(value) = rhs {
                         emit_operand_ptr(a, value, ARG2);
@@ -480,6 +574,182 @@ impl Writes<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn property_source(source: &str, framed: bool, this: bool) -> String {
+        source
+            .replace(
+                "/* frame */",
+                if framed {
+                    "static $calls = 0; ++$calls;"
+                } else {
+                    ""
+                },
+            )
+            .replace("$o->items", if this { "$this->items" } else { "$o->items" })
+    }
+
+    #[test]
+    fn property_incdec_hits_both_tiers_and_separates_the_property() {
+        use crate::jit::{FramelessState, MethodState};
+        for (framed, this) in [(false, true), (false, false), (true, true), (true, false)] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let before = INCDECS.get();
+            let source = property_source(
+                r#"
+            class Counters {
+                public array $items;
+                function steps($o, $k, $numeric) {
+                    /* frame */
+                    $p = ++$o->items[$k];
+                    $q = --$o->items[$numeric];
+                    $r = $o->items['02']++;
+                    $s = $o->items[$k . '']--;
+                    ++$o->items[1];
+                    $o->items['02']--;
+                    $o->items[$k]++;
+                    --$o->items[1];
+                    return $p*1000 + $q*100 + $r*10 + $s;
+                }
+            }
+            $a = ['name' => 3, 1 => 7, '02' => 5];
+            $c = new Counters;
+            for ($i = 0; $i < 160; ++$i) {
+                $c->items = $a;
+                $n = $c->steps($c, 'name', '1');
+            }
+            echo $n, ':', implode('', $c->items), ':', implode('', $a);
+            "#,
+                framed,
+                this,
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(vm.take_output(), b"4654:465:375");
+            let hits = INCDECS.get() - before;
+            assert!(hits > 8 * 100, "framed={framed} this={this} hits={hits}");
+            let jit = vm.classes[b"counters".as_slice()].methods[b"steps".as_slice()]
+                .op_array()
+                .unwrap()
+                .jit();
+            if framed {
+                assert!(matches!(
+                    *jit.method_state.borrow(),
+                    MethodState::Compiled(_)
+                ));
+            } else {
+                let state = jit.frameless_state.borrow();
+                let FramelessState::Compiled(f) = &*state else {
+                    panic!()
+                };
+                assert_eq!(f.meta.exit_score.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn property_incdec_misses_resume_before_the_path() {
+        for (framed, this) in [(false, true), (false, false), (true, true), (true, false)] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let source = property_source(
+                r#"
+            class Counters {
+                public array $items = [1];
+                function up($o, $k) { /* frame */ return $o->items[$k]++; }
+                function down($o, $k) { /* frame */ return --$o->items[$k]; }
+            }
+            $c = new Counters;
+            for ($i = 0; $i < 160; ++$i) {
+                $c->up($c, 0);
+                $c->down($c, 0);
+            }
+            set_error_handler(function($n, $s) { echo $s, '|'; return true; });
+            echo (int)is_null($c->up($c, 'missing')), $c->items['missing'], '|';
+            $c->items = [PHP_INT_MAX, PHP_INT_MIN, 1.5, '12', null];
+            echo (int)($c->up($c, 0) === PHP_INT_MAX), (int)is_float($c->items[0]),
+                (int)is_float($c->down($c, 1)), '|';
+            foreach ([2,3,4] as $k) echo $c->up($c, $k), ':', $c->items[$k], '|';
+            $c->items = [8];
+            $alias =& $c->items[0];
+            echo $c->up($c, 0), $alias, $c->down($c, 0), '|';
+            $array =& $c->items;
+            $array = [3];
+            echo $c->up($c, 0), $array[0], '|';
+            unset($c->items);
+            try { $c->up($c, 0); } catch (Error $e) { echo $e->getMessage(); }
+            "#,
+                framed,
+                this,
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            assert_eq!(
+                vm.take_output(),
+                concat!(
+                    r#"Undefined array key "missing"|11|111|1.5:2.5|12:13|:1|898|34|"#,
+                    "Typed property Counters::$items must not be accessed before initialization"
+                )
+                .as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn property_incdec_respects_write_access_and_hooks() {
+        for framed in [false, true] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = super::super::Vm::new();
+            vm.capture_output();
+            let source = property_source(
+                r#"
+            trait Step {
+                function up($o) { /* frame */ return ++$o->items[0]; }
+                function local() { /* frame */ return ++$this->items[0]; }
+            }
+            class Plain { use Step; public array $items = [0]; }
+            class Scalar { use Step; public int $items = 1; }
+            class Locked {
+                use Step;
+                public readonly array $items;
+                function __construct() { $this->items = [0]; }
+            }
+            class Hooked {
+                public static bool $trace = true;
+                use Step;
+                public array $items { get { if (self::$trace) echo 'get-'; return [1]; } }
+            }
+            class Hidden { private array $items = [1]; }
+            $plain = new Plain;
+            for ($i = 0; $i < 120; ++$i) $plain->up($plain);
+            foreach ([new Scalar, new Locked, new Hooked, new Hidden] as $o) {
+                try { echo $plain->up($o); } catch (Throwable $e) { echo $e->getMessage(); }
+                echo '|';
+            }
+            foreach ([new Scalar, new Locked, new Hooked] as $o) {
+                Hooked::$trace = false;
+                for ($i = 0; $i < 80; ++$i) {
+                    try { $o->local(); } catch (Throwable $e) {}
+                }
+                Hooked::$trace = true;
+                try { echo $o->local(); } catch (Throwable $e) { echo $e->getMessage(); }
+                echo '|';
+            }
+            "#,
+                framed,
+                false,
+            );
+            assert_eq!(vm.run_direct(&source), 0);
+            let errors = concat!(
+                "Cannot use a scalar value as an array|",
+                "Cannot indirectly modify readonly property Locked::$items|",
+                "get-Indirect modification of Hooked::$items is not allowed|"
+            );
+            let expected =
+                format!("{errors}Cannot access private property Hidden::$items|{errors}");
+            assert_eq!(vm.take_output(), expected.as_bytes());
+        }
+    }
 
     #[test]
     fn incdec_keeps_both_method_tiers_and_separates_once() {

@@ -796,6 +796,40 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
     }
 }
 
+/// The by-value iterator must be the sole way to reach both the object
+/// and its local cursor. Even an otherwise unreachable subclass can see
+/// current() in its destructor on an early break. Rewind normally roots
+/// the receiver. If collection cleared that root, let the VM restore it.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[inline]
+pub(crate) fn with_exclusive_array<R>(
+    o: &ZObj,
+    read: impl FnOnce(&ArrayHandle, &Cell<usize>) -> Option<R>,
+) -> Option<R> {
+    use crate::object::oflags;
+    if o.refcount() != 1
+        || o.flags()
+            & (oflags::HAS_WEAK | oflags::FREE_CALLED | oflags::LAZY_UNINIT | oflags::LAZY_PROXY)
+            != 0
+        || o.gc_idx.get() == 0
+        || o.ce().magic.dtor.is_some()
+    {
+        return None;
+    }
+    let extra = o.extra.try_borrow().ok()?;
+    let data = array_data(&extra)?;
+    if data.flags & SPL_ARRAY_IS_SELF != 0 || data.sorting != 0 {
+        return None;
+    }
+    let (Backing::Array(array), Cursor::Local(position)) = (&data.backing, &data.cursor) else {
+        return None;
+    };
+    read(array, position)
+}
+
 /// Fetch from a direct array or an already registered view of one.
 /// The outer option rejects cases requiring the general iterator path.
 /// A rejected step must leave both the cursor and first-fetch flag intact.

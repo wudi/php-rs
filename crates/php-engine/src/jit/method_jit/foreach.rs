@@ -10,12 +10,12 @@ use super::{
 use crate::jit::abi::{
     FirstFetch, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_reset_r_framed,
 };
-
+use crate::vm::iter::FeIter;
 use std::mem::{MaybeUninit, offset_of};
 
 /// Framed code has no materialization packet. Borrow those words for a
-/// view of the top VM iterator. Its vector owns the position and its
-/// ArrayHandle keeps the COW snapshot alive. Never retain a frame pointer.
+/// view of the top VM iterator. Its position lives in the iterator vector
+/// or an exclusively owned SPL payload. Both retain the COW snapshot.
 const VIEW: u32 = super::OFF_PARENT_MAT_PKT;
 #[repr(C)]
 struct FramedCursor {
@@ -27,44 +27,94 @@ struct FramedCursor {
 const _: () = assert!(VIEW + size_of::<FramedCursor>() as u32 <= super::ir_loop::MISSED_HEADER);
 
 impl FramedCursor {
-    /// Reacquire both pointers from the current top, even when a nested
-    /// reset moved the entire iterator vector. The caller cleared VIEW
-    /// before the operation, so an absent or live SPL cursor stays uncached.
-    /// FETCH checks the published ID before dereferencing either pointer.
+    /// A nested reset can move the iterator vector. Reacquire both pointers
+    /// after a pop, even if the enclosing iterator's ID is unchanged.
     #[inline]
     fn seed_top(view: &mut MaybeUninit<Self>, vm: &mut Vm<'_>, fi: usize) {
-        if let Some((id, crate::vm::iter::FeIter::Arr { arr, pos })) = vm.frames[fi]
+        let Some((id, cursor)) = vm.frames[fi]
             .cold
             .as_deref_mut()
             .and_then(|cold| cold.iters.last_mut())
-        {
-            Self::seed(view, *id, arr, pos);
+        else {
+            return;
+        };
+        match cursor {
+            FeIter::Arr { arr, pos } => Self::seed(view, *id, arr, pos),
+            FeIter::SplArr {
+                obj,
+                first,
+                by_ref: false,
+                ..
+            } => {
+                Self::seed_spl(view, *id, obj, first, None);
+            }
+            _ => {}
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn seed(
         view: &mut MaybeUninit<Self>,
         iter: u32,
         arr: &crate::array::ArrayHandle,
         pos: &mut usize,
     ) {
-        if let Some((data, len, hash)) = arr.jit_fe_read_slice_ptr() {
-            view.write(Self {
-                position: pos,
-                data,
-                length: len | (usize::from(hash) << 63),
-                iter,
-            });
-            #[cfg(test)]
-            SEEDS.set(SEEDS.get() + 1);
+        if let Some(slice) = arr.jit_fe_read_slice_ptr() {
+            Self::publish(view, iter, pos, slice);
         }
+    }
+
+    #[inline(always)]
+    fn publish(
+        view: &mut MaybeUninit<Self>,
+        iter: u32,
+        position: *mut usize,
+        (data, len, hash): (*const u8, usize, bool),
+    ) {
+        view.write(Self {
+            position,
+            data,
+            length: len | (usize::from(hash) << 63),
+            iter,
+        });
+        #[cfg(test)]
+        SEEDS.set(SEEDS.get() + 1);
+    }
+
+    /// The fused reset or a VM fetch may already have consumed the current
+    /// bucket. Normalize once to the next unread position. With no holes,
+    /// leaving first set makes a VM retry read exactly that bucket or EOF.
+    /// The boxed local cell and its array stay alive until FREE. Other PHP
+    /// array owners must separate, and the slice guard excludes native aliases.
+    fn seed_spl(
+        view: &mut MaybeUninit<Self>,
+        iter: u32,
+        obj: &crate::object::ZObj,
+        first: &mut bool,
+        fetch_key: Option<bool>,
+    ) -> Option<Option<(Zval, Zval)>> {
+        crate::builtins::spl_array::with_exclusive_array(obj, |arr, cell| {
+            let slice = arr.jit_fe_read_slice_ptr()?;
+            if arr.len() != slice.1 {
+                return None;
+            }
+            let mut pos = cell.get().saturating_add(usize::from(!*first)).min(slice.1);
+            let entry = fetch_key.and_then(|keyed| {
+                let (next, key, value) = arr.next_valid_entry(pos, keyed)?;
+                pos = next;
+                Some((key, value))
+            });
+            cell.set(pos);
+            *first = true;
+            Self::publish(view, iter, cell.as_ptr(), slice);
+            Some(entry)
+        })
     }
 }
 
 /// A successful reset owns the snapshot even if the first fetch is
-/// separate or its destination needs a full value write. SPL and failed
-/// resets never publish a view.
+/// separate or its destination needs a full value write. Object resets
+/// run in the VM, so their first bridge publishes the view instead.
 pub(super) struct ResetFetch {
     pub(super) first: Option<FirstFetch>,
     pub(super) iter: u32,
@@ -80,8 +130,16 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
     plan: &ResetFetch,
     view: &mut MaybeUninit<FramedCursor>,
 ) -> usize {
-    // SAFETY: the generated caller supplies the same frame and source slot
-    // as the ordinary reset. Borrow the cursor only after the push and fetch.
+    // Inspect the source before RESET can move the owner or FETCH can
+    // overwrite the source CV. No PHP can run here. Only successful array
+    // resets retain this exact snapshot in the newly pushed iterator.
+    // SAFETY: the generated caller supplies a live, initialized source slot.
+    let Zval::Arr(array) = (unsafe { &*src }) else {
+        return 2;
+    };
+    let slice = array.jit_fe_read_slice_ptr();
+    // SAFETY: the source borrow ended above. The frame and source slot
+    // match the ordinary reset's calling convention.
     let status = unsafe {
         jit_fe_reset_r_framed::<MATCHING_FREE>(
             vm,
@@ -92,15 +150,41 @@ unsafe extern "C" fn reset_and_seed<const MATCHING_FREE: bool>(
             plan.first.as_ref(),
         )
     };
-    // Status 4 skips FREE for an empty array. Restore the enclosing
-    // snapshot here since there will be no pop to restore it later.
-    if matches!(status, 0 | 3 | 4) {
+    if status == 4 {
+        // An empty loop skipped FREE. Restore any enclosing snapshot.
+        // SAFETY: RESET returned with the same frame still active.
+        FramedCursor::seed_top(view, unsafe { &mut *vm }, fi);
+    } else if matches!(status, 0 | 3) {
         #[cfg(test)]
         if status == 3 && plan.pair {
             crate::jit::TEST_PAIR_FETCHES.set(crate::jit::TEST_PAIR_FETCHES.get() + 1);
         }
-        // SAFETY: the array reset and optional first fetch cannot run PHP.
-        FramedCursor::seed_top(view, unsafe { &mut *vm }, fi);
+        let Some(slice) = slice else { return status };
+        if status == 3 && slice.1 == 1 {
+            // A consumed singleton can only take the EOF edge. Point at
+            // the view's own zero length to avoid walking the frame for
+            // a position that FETCH will never advance. The VM already
+            // holds the committed position for any side exit.
+            let exhausted = view.write(FramedCursor {
+                position: std::ptr::null_mut(),
+                data: std::ptr::null(),
+                length: 0,
+                iter: plan.iter,
+            });
+            exhausted.position = &mut exhausted.length;
+            #[cfg(test)]
+            SEEDS.set(SEEDS.get() + 1);
+        } else {
+            // SAFETY: successful RESET just pushed this array iterator.
+            let vm = unsafe { &mut *vm };
+            if let Some((id, FeIter::Arr { pos, .. })) = vm.frames[fi]
+                .cold
+                .as_deref_mut()
+                .and_then(|cold| cold.iters.last_mut())
+            {
+                FramedCursor::publish(view, *id, pos, slice);
+            }
+        }
     }
     status
 }
@@ -224,8 +308,8 @@ extern "C" fn next_value(
 }
 
 /// Only the cold iterator state is accessed through the VM. Neither bridge
-/// can call PHP with live slot pointers. SPL always resolves the live
-/// cursor because the body can replace its store or seek the iterator.
+/// can call PHP with live slot pointers. Observable SPL cursors must
+/// follow seeks and store replacements made by the loop body.
 #[inline(always)]
 fn next_entry(
     vm: &mut Vm<'_>,
@@ -235,7 +319,6 @@ fn next_entry(
     view: Option<&mut MaybeUninit<FramedCursor>>,
 ) -> Step {
     use crate::vm::execute::can_release_slot;
-    use crate::vm::iter::FeIter;
 
     if !can_release_slot(dst) {
         return Step::Retry;
@@ -255,18 +338,28 @@ fn next_entry(
             first,
             by_ref: false,
             ..
-        } => crate::builtins::spl_array::fetch_array_with(
-            obj,
-            first,
-            keys.is_some(),
-            // Specialize the slot writes for keyed and value-only fetches.
-            #[inline(always)]
-            |entry| match entry {
-                Some((key, value)) => install_entry::<true>(dst, keys, key, value),
-                None => Step::End,
-            },
-        )
-        .unwrap_or(Step::Retry),
+        } => {
+            if let Some(view) = view
+                && let Some(entry) =
+                    FramedCursor::seed_spl(view, iter, obj, first, Some(keys.is_some()))
+            {
+                return match entry {
+                    Some((key, value)) => install_entry::<false>(dst, keys, key, value),
+                    None => Step::End,
+                };
+            }
+            crate::builtins::spl_array::fetch_array_with(
+                obj,
+                first,
+                keys.is_some(),
+                #[inline(always)]
+                |entry| match entry {
+                    Some((key, value)) => install_entry::<true>(dst, keys, key, value),
+                    None => Step::End,
+                },
+            )
+            .unwrap_or(Step::Retry)
+        }
         FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, keys.is_some()) else {
                 return Step::End;
@@ -754,6 +847,166 @@ mod tests {
     use crate::jit::arch::{MJ_SAVE_BYTES, align_frame_size};
     use crate::jit::memory::emit_code;
     use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn private_spl_hash_fetches_fifty_object_pairs_with_one_bridge() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let pairs = PAIR_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Rows implements IteratorAggregate {
+                public array $items = [];
+                function getIterator(): Traversable { return new ArrayIterator($this->items); }
+            }
+            function collect($rows) {
+                static $calls = 0;
+                ++$calls;
+                $sum = 0;
+                foreach ($rows as $key => $row) $sum += strlen($key) * $row->n;
+                return $sum;
+            }
+            $rows = new Rows;
+            for ($i = 1; $i <= 50; ++$i) $rows->items['k'.$i] = (object)['n' => $i];
+            for ($i = 0; $i < 100; ++$i) collect([]);
+            echo collect($rows);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"3780");
+        assert_eq!(PAIR_BRIDGES.get() - pairs, 1);
+    }
+
+    #[test]
+    fn private_spl_pairs_reseed_after_nested_free() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        let pairs = PAIR_BRIDGES.get();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Rows implements IteratorAggregate {
+                function __construct(public array $items) {}
+                function getIterator(): Traversable { return new ArrayIterator($this->items); }
+            }
+            function pairs($rows, $nested) {
+                static $calls = 0;
+                ++$calls;
+                $sum = 0;
+                foreach ($rows as $key => $value) {
+                    $sum += ($key + 1) * $value;
+                    if ($nested && $key === 5) {
+                        foreach ([3, 4] as $v) $sum += $v;
+                    }
+                }
+                return $sum;
+            }
+            for ($i = 0; $i < 100; ++$i) pairs([1, 2], false);
+            echo pairs(new Rows(range(1, 50)), true);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"42932");
+        assert_eq!(PAIR_BRIDGES.get() - pairs, 1);
+    }
+
+    #[test]
+    fn spl_snapshots_preserve_fallbacks_live_cursors_and_destructors() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Rows implements IteratorAggregate {
+                function __construct(public array $items, public $weak = false) {}
+                function getIterator(): Traversable {
+                    $it = new ArrayIterator($this->items);
+                    if ($this->weak) $this->weak = WeakReference::create($it);
+                    return $it;
+                }
+            }
+            function visit($rows, $mode) {
+                static $calls = 0;
+                ++$calls;
+                $out = '';
+                try {
+                    foreach ($rows as $k => $v) {
+                        $out .= $k . $v;
+                        if ($k !== 1) continue;
+                        if ($mode === 1) $alias =& $v;
+                        if ($mode === 2) throw new Exception('stop');
+                        if ($mode === 3) $rows->seek(2);
+                        if ($mode === 4) $rows->weak->get()->offsetSet(2, 'X');
+                        if ($mode === 5) $rows->items[2] = 'Y';
+                        if ($mode === 6) break;
+                        if ($mode === 7 && $v === 'b') $rows->exchangeArray(['m','n','o','p']);
+                    }
+                } catch (Exception $e) { $out .= $e->getMessage(); }
+                return $out . ($alias ?? '') . '|';
+            }
+            $a = ['a', 'b', 'c', 'd'];
+            for ($i = 0; $i < 100; ++$i) visit($a, 0);
+            echo visit(new Rows($a), 1), visit(new Rows($a), 2), visit(new Rows([]), 0);
+            $sparse = $a;
+            unset($sparse[1]);
+            echo visit(new Rows($sparse), 0);
+            $it = new ArrayIterator($a);
+            echo visit($it, 3), visit(new Rows($a, true), 4), visit(new Rows($a), 5);
+            echo visit(new ArrayObject($a), 7);
+            class Watch extends ArrayIterator {
+                function __destruct() { echo 'drop', $this->key(), '|'; }
+            }
+            class Watched implements IteratorAggregate {
+                function getIterator(): Traversable { return new Watch(['a','b','c']); }
+            }
+            echo visit(new Watched, 6);
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"0a1b2c3dd|0a1bstop||0a2c3d|0a1b3d|0a1b2X3d|0a1b2c3d|0a1b2o3p|drop1|0a1b|"
+        );
+    }
+
+    #[test]
+    fn private_spl_iteration_preserves_visible_gc_roots() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Rows implements IteratorAggregate {
+                function getIterator(): Traversable { return new ArrayIterator([1, 2, 3, 4]); }
+            }
+            function roots($rows) {
+                static $n = 0;
+                ++$n;
+                $before = gc_status()['roots'];
+                foreach ($rows as $k => $v) echo gc_status()['roots'] - $before;
+                if ($rows) echo ':', gc_status()['roots'] - $before;
+            }
+            for ($i = 0; $i < 80; ++$i) roots([]);
+            $rows = new Rows;
+            gc_collect_cycles();
+            // Register the aggregate separately to measure only its iterator.
+            $owner = $rows;
+            unset($owner);
+            roots($rows);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"1111:0");
+    }
 
     #[test]
     fn a_cursor_miss_preserves_position_and_a_key_alias_commits_once() {
