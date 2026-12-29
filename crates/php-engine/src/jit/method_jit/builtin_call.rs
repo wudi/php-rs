@@ -13,10 +13,10 @@ use super::{
     emit_virtual_inter_ops, emit_virtual_user_call, identity::emit_string_edge, make_dtor_exit,
     make_slow, mask, typecheck_fast_tag_mask,
 };
+use crate::builtins::fast_spec::{MAX_INPUTS, Shape};
 use crate::jit::abi::{
-    self, jit_call_builtin_direct, jit_eval_preg_match_matches, jit_str_starts_with,
-    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
-    jit_substr_compare,
+    self, jit_call_builtin_direct, jit_eval_preg_match_matches, jit_strcspn_memchr,
+    jit_strspn_mask256,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -182,7 +182,10 @@ pub(super) fn emit_virtual_builtin_call(
             a.cbz(RET0, lbl_abort);
         }
         BuiltinDispatch::Direct(func_ref) => {
-            if func_ref.fast_builtin() == Some(FastBuiltin::MbCheckEncoding) {
+            if func_ref
+                .fast_builtin()
+                .is_some_and(|id| id.spec().shape == Shape::Encoding)
+            {
                 emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
                 a.ldrb(MJ_SCR0, MJ_SCR1, 0);
                 a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
@@ -243,7 +246,7 @@ pub(super) fn emit_virtual_builtin_call(
     } else if let Operand::Tmp(dst) = do_op.result
         && !(matches!(
             vcall.dispatch,
-            BuiltinDispatch::Fast(FastBuiltin::ArrayKeyExists | FastBuiltin::KeyExists)
+            BuiltinDispatch::Fast(id) if id.spec().shape == Shape::KeyExists
         ) && super::builtins::key_branch(a, abi, ops, vcall.do_ip, labels, false))
     {
         publish_output(a, abi, dst, assign, labels, slow_sites, lbl_stub_drop);
@@ -287,7 +290,7 @@ unsafe extern "C" fn direct_with_offset(
 ) -> usize {
     let argc = layout & 0xff;
     let index = layout >> 8;
-    debug_assert!(index < argc && argc <= 5);
+    debug_assert!(index < argc && argc <= MAX_INPUTS);
     // SAFETY: the emitter writes one pointer per argument before dispatch.
     let inputs = unsafe { std::slice::from_raw_parts(inputs, argc) };
     let Zval::Arr(array) = inputs[index] else {
@@ -298,7 +301,7 @@ unsafe extern "C" fn direct_with_offset(
     }) else {
         return 0;
     };
-    let mut args = [&value; 5];
+    let mut args = [&value; MAX_INPUTS];
     args[..argc].copy_from_slice(inputs);
     args[index] = &value;
     if !args[..argc]
@@ -342,6 +345,7 @@ fn emit_specialized(
 ) {
     let abi = ZvalAbi::get();
     let args = &vcall.args;
+    let spec = builtin.spec();
     if args.iter().any(|arg| arg.offset().is_some()) {
         emit_fast_builtin(a, vm, literals, builtin, args, miss);
     } else if let Some(table) = vcall.byte_table {
@@ -359,8 +363,7 @@ fn emit_specialized(
         a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, jit_eval_preg_match_matches as *const () as usize);
         a.cbz(RET0, miss);
-    } else if args.len() == 1
-        && builtin == FastBuiltin::Strlen
+    } else if spec.shape == Shape::Length
         && matches!(
             args[0],
             VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_)
@@ -393,38 +396,30 @@ fn emit_specialized(
         a.bind(lbl_true);
         a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
         a.bind(lbl_done_tc);
-    } else if matches!(builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
-        && (2..=4).contains(&args.len())
+    } else if let Shape::Span { accept } = spec.shape
         && let VirtualArg::Op(Operand::Const(index)) = args[1]
         && let Some(Zval::Str(mask)) = literals.get(index as usize)
     {
-        emit_span(a, builtin, args, mask.as_bytes(), pinned_tables, miss);
-    } else if builtin == FastBuiltin::StrStartsWith && args.len() == 2 {
-        emit_varg_ptr(a, args[0], ARG0);
-        emit_varg_ptr(a, args[1], ARG1);
-        let done = emit_string_edge(a, abi, false, literal_needle(args[1], literals), miss);
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
-        a.cbz(RET0, miss);
-        a.bind(done);
-    } else {
-        // Each direct string helper takes a fixed sequence of borrowed
-        // pointers, with nulls for omitted arguments, then its result slot.
-        let (arity, helper) = match (builtin, args.len()) {
-            (FastBuiltin::SubstrCompare, 3..=5) => (5, jit_substr_compare as *const ()),
-            (FastBuiltin::Strpos, 2..=3) => (3, jit_strpos as *const ()),
-            (FastBuiltin::Substr, 2..=3) => (3, jit_substr as *const ()),
-            (FastBuiltin::Strtolower, 1) => (1, jit_strtolower as *const ()),
-            (FastBuiltin::Strtr, 3) => (3, jit_strtr_3arg as *const ()),
-            _ => return emit_fast_builtin(a, vm, literals, builtin, args, miss),
-        };
+        emit_span(a, accept, args, mask.as_bytes(), pinned_tables, miss);
+    } else if let Some((width, helper)) = abi::string_bridge(spec, args.len()) {
         let regs = [ARG0, ARG1, ARG2, ARG3, ARG4, ARG5];
-        for (i, &reg) in regs[..arity].iter().enumerate() {
-            emit_optional_input(a, args.get(i), reg);
+        for (i, &arg) in args.iter().enumerate() {
+            emit_varg_ptr(a, arg, regs[i]);
         }
-        a.add_imm(regs[arity], SP, OFF_SCRATCH_ZVAL as u16);
+        let done = (spec.shape == Shape::StartsWith)
+            .then(|| emit_string_edge(a, abi, false, literal_needle(args[1], literals), miss));
+        // The inline comparison may use the remaining argument registers.
+        for &reg in &regs[args.len()..width] {
+            a.mov_imm64(reg, 0);
+        }
+        a.add_imm(regs[width], SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, helper as usize);
         a.cbz(RET0, miss);
+        if let Some(done) = done {
+            a.bind(done);
+        }
+    } else {
+        emit_fast_builtin(a, vm, literals, builtin, args, miss);
     }
 }
 
@@ -440,7 +435,7 @@ fn emit_optional_input(a: &mut Assembler, arg: Option<&VirtualArg>, reg: Reg) {
 /// constant masks use a 256-bit table owned by the compiled method.
 fn emit_span(
     a: &mut Assembler,
-    builtin: FastBuiltin,
+    accept: bool,
     args: &[VirtualArg],
     mask: &[u8],
     tables: &mut PinnedTables,
@@ -463,13 +458,13 @@ fn emit_span(
     emit_varg_ptr(a, args[0], ARG0);
     emit_optional_input(a, args.get(2), ARG2);
     emit_optional_input(a, args.get(3), ARG3);
-    if builtin == FastBuiltin::Strcspn && (1..=3).contains(&count) {
+    if !accept && (1..=3).contains(&count) {
         a.mov_imm64(ARG1, packed | (count << 24));
         a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, jit_strcspn_memchr as *const () as usize);
     } else {
         a.mov_imm64(ARG1, tables.pin(bits) as u64);
-        a.mov_imm64(ARG4, u64::from(builtin == FastBuiltin::Strspn));
+        a.mov_imm64(ARG4, u64::from(accept));
         a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
         a.call_abs(CALL_TMP, jit_strspn_mask256 as *const () as usize);
     }

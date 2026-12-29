@@ -3,11 +3,12 @@
 use super::projection::Projection;
 use super::{
     BuiltinDispatch, ClassId, FastBuiltin, HashMap, InlinedLeafCall, OpArray, Opcode, Operand,
-    PinnedTables, VirtualArg, VirtualBuiltinCall, VirtualInterOp, Vm, Zval, acc, builtins,
-    byte_table::constant_byte_table, fetch_class, is_direct_jit_safe_builtin,
-    is_inline_literal_copyable, is_readable_op, packed_argument, path_base, positional_cast,
-    resolve_folded_class_const, resolve_folded_global_const, resolve_this_prop_slot,
+    PinnedTables, VirtualArg, VirtualBuiltinCall, VirtualInterOp, Vm, Zval, builtins,
+    byte_table::constant_byte_table, fetch_class, is_inline_literal_copyable, is_readable_op,
+    packed_argument, path_base, positional_cast, resolve_folded_class_const,
+    resolve_folded_global_const, resolve_this_prop_slot,
 };
+use crate::builtins::fast_spec::{FastBuiltinKind, FastBuiltinSpec, Shape};
 
 /// Recognize a by-value argument path without constructing a writable
 /// location. A missing offset, reference or non-array must replay INIT.
@@ -66,11 +67,11 @@ pub(super) fn nested_builtin(
     end: usize,
 ) -> Option<(usize, FastBuiltin, Vec<VirtualArg>)> {
     let func = oa.cached_function(init)?;
-    let builtin = func.fast_builtin()?;
-    if builtin == FastBuiltin::PregMatch
-        || func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
-        || !vm.bundled_function_semantics(&func)
-    {
+    let spec = FastBuiltinSpec::resolve(vm, &func)?;
+    let FastBuiltinKind::Fast(builtin) = spec.kind else {
+        return None;
+    };
+    if !spec.has(FastBuiltinSpec::REPLAYABLE) {
         return None;
     }
     let mut args: Vec<VirtualArg> = Vec::new();
@@ -79,7 +80,7 @@ pub(super) fn nested_builtin(
         let op = &oa.ops[ip];
         match op.code {
             Opcode::DoFcall => {
-                return ((1..=5).contains(&args.len())
+                return (spec.accepts_inputs(args.len())
                     && func.accepts_positional_values(args.len())
                     && args.iter().filter(|a| a.offset().is_some()).count() <= 1)
                     .then_some((ip, builtin, args));
@@ -131,21 +132,13 @@ pub(super) fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         };
-        if func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
-            || !vm.bundled_function_semantics(&func)
-        {
+        let Some(spec) = FastBuiltinSpec::resolve(vm, &func) else {
             i += 1;
             continue;
-        }
-        let dispatch = if let Some(builtin) = func.fast_builtin() {
-            BuiltinDispatch::Fast(builtin)
-        } else if func.builtin_handler().is_some()
-            && is_direct_jit_safe_builtin(func.name.as_bytes())
-        {
-            BuiltinDispatch::Direct(func.clone())
-        } else {
-            i += 1;
-            continue;
+        };
+        let dispatch = match spec.kind {
+            FastBuiltinKind::Fast(builtin) => BuiltinDispatch::Fast(builtin),
+            FastBuiltinKind::Direct => BuiltinDispatch::Direct(func.clone()),
         };
 
         if let BuiltinDispatch::Fast(builtin) = dispatch
@@ -156,11 +149,7 @@ pub(super) fn analyze_virtual_builtin_calls(
             continue;
         }
 
-        if let BuiltinDispatch::Fast(builtin) = dispatch
-            && matches!(
-                builtin,
-                FastBuiltin::Strtr | FastBuiltin::Strpbrk | FastBuiltin::StrReplace
-            )
+        if spec.has(FastBuiltinSpec::BYTE_TABLE)
             && let Some(call) =
                 constant_byte_table(vm, oa, scope_id, &func, i, jump_targets, pinned_tables)
         {
@@ -506,7 +495,7 @@ pub(super) fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         };
-        if !ok || sends.is_empty() || sends.len() > 5 {
+        if !ok || !spec.accepts_inputs(sends.len()) {
             i += 1;
             continue;
         }
@@ -586,10 +575,8 @@ pub(super) fn analyze_virtual_builtin_calls(
         }
 
         let preg_matches_cv = if !derived
-            && matches!(dispatch, BuiltinDispatch::Fast(FastBuiltin::PregMatch))
-            && (3..=5).contains(&sends.len())
-            && sends[2].0 == Opcode::SendVarEx
-            && let VirtualArg::Op(Operand::Cv(mcv)) = sends[2].1
+            && spec.shape == Shape::Captures
+            && let Some(&(Opcode::SendVarEx, VirtualArg::Op(Operand::Cv(mcv)))) = sends.get(2)
         {
             Some(mcv)
         } else {
@@ -608,10 +595,8 @@ pub(super) fn analyze_virtual_builtin_calls(
         // A change of encoding updates the mbstring deprecation cache.
         // Use the actual handler for known non-deprecated codecs, with a
         // string guard below so no recursive array walk or coercion can run.
-        let dispatch = if matches!(
-            dispatch,
-            BuiltinDispatch::Fast(FastBuiltin::MbCheckEncoding)
-        ) && inter_ops.is_empty()
+        let dispatch = if spec.shape == Shape::Encoding
+            && inter_ops.is_empty()
             && let [
                 (_, VirtualArg::Op(Operand::Cv(_))),
                 (_, VirtualArg::Op(Operand::Const(k))),

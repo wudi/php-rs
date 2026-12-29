@@ -2,6 +2,8 @@
 
 use super::{leaf_context_available, overwrite_scalar_slot};
 use crate::array::{ArrayHandle, ZArray};
+use crate::builtins::fast_spec::{FastBuiltinSpec, MAX_INPUTS, Shape};
+use crate::func::FastBuiltin;
 use crate::object::oflags;
 use crate::opcode::OpArray;
 use crate::vm::Vm;
@@ -473,50 +475,66 @@ pub(crate) unsafe extern "C" fn jit_substr(
     1
 }
 
-/// Direct leaf `strtolower` bypassing `jit_eval_fast_builtin` + `eval_other_builtin`.
-pub(crate) unsafe extern "C" fn jit_strtolower(s: *const Zval, out: *mut Zval) -> usize {
-    let Zval::Str(st) = (unsafe { &*s }) else {
-        return 0;
-    };
-    let val = Zval::Str(st.to_ascii_lowercase());
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        drop(val);
-        return 0;
+/// Select the entry address while emitting code. Dedicated helpers keep
+/// their native argument layout. The uniform string probes use three
+/// borrowed inputs, with nulls in unused positions.
+pub(crate) fn string_bridge(spec: &FastBuiltinSpec, argc: usize) -> Option<(usize, *const ())> {
+    if !spec.accepts_inputs(argc) {
+        return None;
     }
-    unsafe { out.write(val) };
-    1
+    let width = spec.max_args as usize;
+    Some(match spec.shape {
+        Shape::Compare => (width, jit_substr_compare as *const ()),
+        Shape::Position => (width, jit_strpos as *const ()),
+        Shape::Substring => (width, jit_substr as *const ()),
+        Shape::Lowercase => (
+            3,
+            string_leaf::<{ FastBuiltin::Strtolower as u8 }> as *const (),
+        ),
+        Shape::StartsWith => (
+            3,
+            string_leaf::<{ FastBuiltin::StrStartsWith as u8 }> as *const (),
+        ),
+        // The two-argument form takes a translation array.
+        Shape::Translate if argc == width => {
+            (3, string_leaf::<{ FastBuiltin::Strtr as u8 }> as *const ())
+        }
+        _ => return None,
+    })
 }
 
-/// Direct leaf `str_starts_with` bypassing `jit_eval_fast_builtin`.
-pub(crate) unsafe extern "C" fn jit_str_starts_with(
-    hay: *const Zval,
-    needle: *const Zval,
-    out: *mut Zval,
+extern "C" fn string_leaf<const ID: u8>(
+    input: &Zval,
+    second: Option<&Zval>,
+    third: Option<&Zval>,
+    out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    let (Zval::Str(h), Zval::Str(n)) = (unsafe { &*hay }, unsafe { &*needle }) else {
-        return 0;
+    let Zval::Str(text) = input else { return 0 };
+    let value = match const { FastBuiltinSpec::by_id(ID).unwrap().shape } {
+        Shape::Lowercase => Zval::Str(text.to_ascii_lowercase()),
+        Shape::StartsWith => {
+            let Some(Zval::Str(needle)) = second else {
+                return 0;
+            };
+            Zval::Bool(text.as_bytes().starts_with(needle.as_bytes()))
+        }
+        Shape::Translate => {
+            let (Some(Zval::Str(from)), Some(Zval::Str(to))) = (second, third) else {
+                return 0;
+            };
+            crate::builtins::string::translate_string(text, from, to)
+        }
+        _ => unreachable!(),
     };
-    unsafe { out.write(Zval::Bool(h.as_bytes().starts_with(n.as_bytes()))) };
-    1
-}
-
-/// Direct leaf 3-arg `strtr($s, $from, $to)` bypassing `jit_eval_fast_builtin`.
-pub(crate) unsafe extern "C" fn jit_strtr_3arg(
-    s: *const Zval,
-    from: *const Zval,
-    to: *const Zval,
-    out: *mut Zval,
-) -> usize {
-    let (Zval::Str(st), Zval::Str(fr), Zval::Str(t)) =
-        (unsafe { &*s }, unsafe { &*from }, unsafe { &*to })
-    else {
-        return 0;
-    };
-    let val = crate::builtins::string::translate_string(st, fr, t);
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+    if const {
+        !FastBuiltinSpec::by_id(ID)
+            .unwrap()
+            .has(FastBuiltinSpec::NO_ALLOC)
+    } && crate::safepoint::test(crate::safepoint::OVERFLOW)
+    {
         return 0;
     }
-    unsafe { out.write(val) };
+    out.write(value);
     1
 }
 
@@ -714,7 +732,7 @@ pub(crate) extern "C" fn jit_append_string(dst: &mut Zval, rhs: &Zval) -> usize 
     1
 }
 
-pub(crate) extern "C" fn jit_append_string_tmp(dst: &mut Zval, rhs: &mut Zval) -> usize {
+pub(crate) fn jit_append_string_tmp(dst: &mut Zval, rhs: &mut Zval) -> usize {
     if jit_append_string(dst, rhs) == 0 {
         return 0;
     }
@@ -755,117 +773,9 @@ pub(crate) unsafe extern "C" fn jit_type_check_slow(slot: *const Zval, mask_bits
     usize::from(ok)
 }
 
-/// Check whether a bundled internal builtin is safe to invoke directly from
-/// the Method JIT without pushing a `Frame` or materializing a frameless caller
-/// (never invokes PHP callbacks, never inspects caller frames, never throws
-/// when argument types already match its arginfo).
+/// Nested-call promotion also considers handlers with a fused evaluator.
 pub(crate) fn is_direct_jit_safe_builtin(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"preg_replace"
-            | b"preg_split"
-            | b"preg_quote"
-            | b"preg_last_error"
-            | b"preg_last_error_msg"
-            | b"array_slice"
-            | b"array_reverse"
-            | b"array_flip"
-            | b"array_diff_key"
-            | b"array_intersect_key"
-            | b"array_sum"
-            | b"array_product"
-            | b"array_replace"
-            | b"array_replace_recursive"
-            | b"array_merge_recursive"
-            | b"array_change_key_case"
-            | b"array_count_values"
-            | b"array_is_list"
-            | b"md5"
-            | b"sha1"
-            | b"crc32"
-            | b"base64_encode"
-            | b"base64_decode"
-            | b"bin2hex"
-            | b"hex2bin"
-            | b"abs"
-            | b"floor"
-            | b"ceil"
-            | b"round"
-            | b"sqrt"
-            | b"pow"
-            | b"min"
-            | b"max"
-            | b"str_pad"
-            | b"substr_replace"
-            | b"rawurlencode"
-            | b"rawurldecode"
-            | b"urlencode"
-            | b"urldecode"
-            | b"htmlspecialchars"
-            | b"strspn"
-            | b"strcspn"
-            | b"mb_strlen"
-            | b"mb_strtolower"
-            | b"mb_strtoupper"
-            | b"json_encode"
-            | b"json_decode"
-            | b"strcasecmp"
-            | b"strncasecmp"
-            | b"strcmp"
-            | b"strncmp"
-            | b"str_ireplace"
-            | b"strrev"
-            | b"microtime"
-            | b"time"
-            | b"chr"
-            | b"ucfirst"
-            | b"lcfirst"
-            | b"ucwords"
-            | b"nl2br"
-            | b"strip_tags"
-            | b"addslashes"
-            | b"stripslashes"
-            | b"addcslashes"
-            | b"stripcslashes"
-            | b"quotemeta"
-            | b"html_entity_decode"
-            | b"htmlentities"
-            | b"http_build_query"
-            | b"parse_url"
-            | b"mb_substr"
-            | b"mb_strpos"
-            | b"mb_strrpos"
-            | b"mb_stripos"
-            | b"mb_strripos"
-            | b"spl_object_id"
-            | b"spl_object_hash"
-            | b"get_debug_type"
-            | b"gettype"
-            | b"intval"
-            | b"floatval"
-            | b"strval"
-            | b"boolval"
-            | b"dirname"
-            | b"basename"
-            | b"pathinfo"
-            | b"ctype_alnum"
-            | b"ctype_alpha"
-            | b"ctype_cntrl"
-            | b"ctype_digit"
-            | b"ctype_graph"
-            | b"ctype_lower"
-            | b"ctype_print"
-            | b"ctype_punct"
-            | b"ctype_space"
-            | b"ctype_upper"
-            | b"ctype_xdigit"
-            | b"dechex"
-            | b"hexdec"
-            | b"decbin"
-            | b"bindec"
-            | b"decoct"
-            | b"octdec"
-    )
+    FastBuiltinSpec::lookup(name).is_some_and(|spec| spec.has(FastBuiltinSpec::FRAMELESS_SAFE))
 }
 
 /// Flag in `jit_call_builtin_direct`'s `argc` (bit 63): caller already ran a
@@ -925,7 +835,7 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
             0
         }
     };
-    if !(1..=5).contains(&argc)
+    if !(1..=MAX_INPUTS).contains(&argc)
         || vm.sandbox.is_some()
         || !vm.error_handlers.is_empty()
         || vm.abandoning
@@ -938,7 +848,7 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
     let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
     // Only inspect the function name for shapes with an exact shortcut.
     match raw_args {
-        [Zval::Bool(true)] if func.name.as_bytes() == b"microtime" => {
+        [Zval::Bool(true)] if func.name.as_bytes() == FastBuiltin::Microtime.spec().name => {
             let d = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
@@ -947,8 +857,8 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         }
         [Zval::Long(a), Zval::Long(b)] => {
             let result = match func.name.as_bytes() {
-                b"min" => Some((*a).min(*b)),
-                b"max" => Some((*a).max(*b)),
+                FastBuiltinSpec::MIN_NAME => Some((*a).min(*b)),
+                FastBuiltinSpec::MAX_NAME => Some((*a).max(*b)),
                 _ => None,
             };
             if let Some(r) = result {
@@ -1063,7 +973,7 @@ pub(crate) unsafe extern "C" fn jit_dimension_builtin(
     key: *const Zval,
     out: *mut Zval,
 ) -> usize {
-    let Some(builtin) = crate::func::FastBuiltin::from_u8(builtin as u8) else {
+    let Some(builtin) = FastBuiltin::from_u8(builtin as u8) else {
         return 0;
     };
     let Zval::Arr(array) = (unsafe { &*container }) else {
@@ -1096,7 +1006,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset(
 ) -> usize {
     let argc = layout & 0xff;
     let index = layout >> 8;
-    debug_assert!(index < argc && argc <= 5);
+    debug_assert!(index < argc && argc <= MAX_INPUTS);
     let inputs = unsafe { std::slice::from_raw_parts(args, argc) };
     let Zval::Arr(array) = inputs[index] else {
         return 0;
@@ -1105,7 +1015,7 @@ pub(in crate::jit) unsafe extern "C" fn jit_builtin_with_offset(
         if matches!(value, Zval::Indirect(_) | Zval::Ref(_) | Zval::Undef) {
             return 0;
         }
-        let mut projected = [value; 5];
+        let mut projected = [value; MAX_INPUTS];
         projected[..argc].copy_from_slice(inputs);
         projected[index] = value;
         eval_borrowed_builtin(vm, builtin, &projected[..argc], out)
@@ -1128,7 +1038,7 @@ pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
     arg_ptrs: *const &Zval,
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    if argc == 0 || argc > 5 {
+    if argc == 0 || argc > MAX_INPUTS {
         return 0;
     }
     let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
@@ -1161,13 +1071,13 @@ fn eval_borrowed_builtin(
     args: &[&Zval],
     out: &mut std::mem::MaybeUninit<Zval>,
 ) -> usize {
-    let Some(builtin) = crate::func::FastBuiltin::from_u8(builtin_u8 as u8) else {
+    let Some(builtin) = FastBuiltin::from_u8(builtin_u8 as u8) else {
         return 0;
     };
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
-    if args.len() >= 2 && builtin == crate::func::FastBuiltin::Explode {
+    if args.len() >= 2 && builtin == FastBuiltin::Explode {
         return split_builtin(vm, args, out);
     }
     if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
@@ -1264,7 +1174,7 @@ pub(crate) unsafe extern "C" fn jit_split_first(
     builtin: u8,
     out: *mut Zval,
 ) -> usize {
-    let Some(consumer) = crate::func::FastBuiltin::from_u8(builtin) else {
+    let Some(consumer) = FastBuiltin::from_u8(builtin) else {
         return 0;
     };
     let Some(value) = crate::vm::calls_fast::split::evaluate(
@@ -1852,7 +1762,7 @@ mod tests {
         use std::mem::MaybeUninit;
         let _request = crate::RequestGuard::begin();
         let vm = Vm::new();
-        let builtin = crate::func::FastBuiltin::Explode as usize;
+        let builtin = FastBuiltin::Explode as usize;
         let sep = Zval::Str(ZStr::one_byte(0));
         for bytes in [
             &b""[..],
