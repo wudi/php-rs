@@ -432,6 +432,14 @@ fn register_reference_constants(vm: &mut Vm) {
             // components are header constants from the reference build.
             // Substitute in place to preserve reflection order.
             ConstVal::Str(_) if *name == "PCRE_VERSION" => Zval::from(super::pcre::pcre_version()),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            ConstVal::Str(_) if *name == "ICONV_VERSION" => {
+                // PHP's get_iconv_version reports the active glibc. Its
+                // LC_CTYPE tables also supply our transliteration rules.
+                // SAFETY: glibc returns a static NUL-terminated version string.
+                let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+                Zval::from(version.to_bytes())
+            }
             ConstVal::Str(s) => Zval::from(s),
             ConstVal::Bool(b) => Zval::Bool(b),
             ConstVal::Null => Zval::Null,

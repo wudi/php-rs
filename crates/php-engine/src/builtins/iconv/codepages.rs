@@ -55,6 +55,33 @@ pub(super) fn for_encoding(enc: Enc) -> Option<&'static Codepage> {
     CODEPAGES.iter().find(|page| std::ptr::eq(enc, &page.info))
 }
 
+/// GNU ASCII and Windows-1258 share the locale's transliteration rules.
+/// ASCII has no strict mappings above U+007F. Other targets go through
+/// the general mbstring encoder in the caller.
+pub(super) fn encode(
+    enc: Enc,
+    cps: &[u32],
+    transliterate: bool,
+    ignore: bool,
+) -> Option<(Vec<u8>, usize)> {
+    let page = for_encoding(enc);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if transliterate
+        && (page.is_some() || enc.kind == Kind::Ascii)
+        && cps.iter().any(|&point| point >= 0x80)
+        && let Some(result) =
+            transliteration_gnu::encode(page.map_or(&[][..], |p| p.strict), cps, ignore)
+    {
+        return Some(result);
+    }
+    Some(page?.encode(cps, transliterate, ignore))
+}
+
+fn strict_bytes(mapping: &[Mapping], point: u32) -> Option<&'static [u8]> {
+    let index = mapping.binary_search_by_key(&point, |&(cp, _)| cp).ok()?;
+    Some(mapping[index].1)
+}
+
 impl Codepage {
     pub(super) fn compose(&self, first: u32, second: u32) -> Option<u32> {
         let index = self
@@ -79,13 +106,6 @@ impl Codepage {
         transliterate: bool,
         ignore: bool,
     ) -> (Vec<u8>, usize) {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if transliterate
-            && cps.iter().any(|&point| point >= 0x80)
-            && let Some(result) = transliteration_gnu::encode(self, cps, ignore)
-        {
-            return result;
-        }
         let mut bytes = Vec::with_capacity(cps.len());
         let mut errors = 0;
         for &point in cps {
@@ -108,8 +128,8 @@ impl Codepage {
         {
             return self.transliteration[index].1;
         }
-        if let Ok(index) = self.strict.binary_search_by_key(&point, |&(cp, _)| cp) {
-            return Some(self.strict[index].1);
+        if let Some(bytes) = strict_bytes(self.strict, point) {
+            return Some(bytes);
         }
         if transliterate && char::from_u32(point).is_some() {
             return self.replacement;

@@ -2,7 +2,7 @@
 //! each replacement using the target code page's strict Rust encoder.
 //! The locale owns the data. A filter can see a different locale on each write.
 
-use super::Codepage;
+use super::{Mapping, strict_bytes};
 use std::sync::MutexGuard;
 
 // GNU <langinfo.h>, LC_CTYPE items _NL_CTYPE_TRANSLIT_*.
@@ -85,7 +85,7 @@ impl<'a> Rules<'a> {
         })
     }
 
-    fn substitute(&self, page: &Codepage, input: &[u32], bytes: &mut Vec<u8>) -> Option<usize> {
+    fn substitute(&self, mapping: &[Mapping], input: &[u32], bytes: &mut Vec<u8>) -> Option<usize> {
         let mut lo = 0;
         let mut hi = self.keys.len();
         while lo < hi {
@@ -106,7 +106,7 @@ impl<'a> Rules<'a> {
                     if i != 0 && candidate.is_empty() {
                         break;
                     }
-                    if append(page, candidate, bytes) {
+                    if append(mapping, candidate, bytes) {
                         return Some(key.len());
                     }
                 }
@@ -129,17 +129,17 @@ impl<'a> Rules<'a> {
             }
         }
         Some(usize::from(
-            !self.missing.is_empty() && append(page, self.missing, bytes),
+            !self.missing.is_empty() && append(mapping, self.missing, bytes),
         ))
     }
 }
 
-fn append(page: &Codepage, points: &[u32], bytes: &mut Vec<u8>) -> bool {
+fn append(mapping: &[Mapping], points: &[u32], bytes: &mut Vec<u8>) -> bool {
     let start = bytes.len();
     for &cp in points {
         if cp < 128 {
             bytes.push(cp as u8);
-        } else if let Some(encoded) = page.encode_point(cp, false) {
+        } else if let Some(encoded) = strict_bytes(mapping, cp) {
             bytes.extend_from_slice(encoded);
         } else {
             bytes.truncate(start);
@@ -149,16 +149,20 @@ fn append(page: &Codepage, points: &[u32], bytes: &mut Vec<u8>) -> bool {
     true
 }
 
-pub(super) fn encode(page: &Codepage, mut input: &[u32], ignore: bool) -> Option<(Vec<u8>, usize)> {
+pub(super) fn encode(
+    mapping: &[Mapping],
+    mut input: &[u32],
+    ignore: bool,
+) -> Option<(Vec<u8>, usize)> {
     let guard = crate::builtins::locale::locale_lock();
     let rules = Rules::current(&guard)?;
     let mut bytes = Vec::with_capacity(input.len());
     while let Some((cp, rest)) = input.split_first() {
-        if append(page, std::slice::from_ref(cp), &mut bytes) {
+        if append(mapping, std::slice::from_ref(cp), &mut bytes) {
             input = rest;
             continue;
         }
-        let consumed = rules.substitute(page, input, &mut bytes)?;
+        let consumed = rules.substitute(mapping, input, &mut bytes)?;
         if consumed == 0 && !ignore {
             return Some((Vec::new(), 1));
         }
@@ -173,7 +177,7 @@ mod tests {
 
     #[test]
     fn replacement_candidates_are_atomic_and_can_consume_multiple_characters() {
-        let page = &super::super::CODEPAGES[0];
+        let mapping = super::super::CODEPAGES[0].strict;
         let rules = Rules {
             keys: &[0, 3],
             from: &[0x300, 0x301, 0, 0x400, 0],
@@ -185,13 +189,16 @@ mod tests {
             missing: &[63],
         };
         let mut bytes = vec![b'!'];
-        assert_eq!(rules.substitute(page, &[0x300, 0x301], &mut bytes), Some(2));
+        assert_eq!(
+            rules.substitute(mapping, &[0x300, 0x301], &mut bytes),
+            Some(2)
+        );
         assert_eq!(bytes, b"!AB");
-        assert_eq!(rules.substitute(page, &[0x300], &mut bytes), None);
-        assert_eq!(rules.substitute(page, &[0x400], &mut bytes), Some(1));
-        assert_eq!(rules.substitute(page, &[0x502], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(mapping, &[0x300], &mut bytes), None);
+        assert_eq!(rules.substitute(mapping, &[0x400], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(mapping, &[0x502], &mut bytes), Some(1));
         assert_eq!(bytes, b"!AB");
-        assert_eq!(rules.substitute(page, &[0x503], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(mapping, &[0x503], &mut bytes), Some(1));
         assert_eq!(bytes, b"!AB?");
     }
 }

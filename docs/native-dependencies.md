@@ -20,13 +20,16 @@ how the distribution built each package.
 | libffi (64-bit little-endian arm64 and x86-64 on macOS and Linux) | [Rust C calling conventions](../crates/php-engine/src/builtins/ffi_bridge/mod.rs) and small register transfer routines in Rust inline assembly | Test scalar and aggregate values, variadics, overflow arguments on the stack, function pointers and reentrant callbacks against a host C compiler. |
 | libiconv (macOS), iconv entry points in glibc | Rust character codecs, generated code page tables and [locale-sensitive transliteration](../crates/php-engine/src/builtins/iconv/transliteration_gnu.rs) | Compare direct mappings, alternate replacements, unmappable characters, embedded NULs and locale changes between stream writes. |
 
-On GNU/Linux the Windows-1258 encoder reads the active locale's
+On GNU/Linux the ASCII and Windows-1258 encoders read the active locale's
 [LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)
-through `nl_langinfo`. It matches the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
-and encodes each replacement in Rust. Run `tests/run.sh tests/cases/iconv
+through `nl_langinfo`. They match the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
+and encode each replacement in Rust. `ICONV_VERSION` follows the running
+glibc, as it does in PHP. Run `tests/run.sh tests/cases/iconv
 tests/cases/strings/iconv*` with additional locales installed to exercise
-language-specific rules. The reference PHP installation still needs its
-own converter to generate the mapping tables.
+language-specific rules. Run both interpreters with the same glibc and
+locale data. For example, in `C.UTF-8` the Windows-1258 transliteration
+of U+1F642 is `?` on glibc 2.36 and `:-)` on glibc 2.43. The reference PHP
+installation still needs its own converter to generate the mapping tables.
 
 On macOS the locked libc crate requests libiconv even when only a constant
 such as `libc::EXIT_SUCCESS` is used. The macOS binaries omit unused dynamic
@@ -36,6 +39,10 @@ The tested Homebrew builds of libcurl, FreeTDS, GD and unixODBC still
 load libiconv into the full CLI and FPM processes. On the same machine
 the minimal runtime links only PCRE2 and libSystem, though dyld also
 lists libiconv among the system's delayed loads.
+The macOS reference can produce different ASCII transliterations for the
+same text depending on previous conversions. For example, after converting
+four copies of `ñ`, `éöß` can end in `~n` instead of `?`. The Rust table
+uses the reproducible single-character mapping of `ß` to `ss`.
 
 The FFI extension uses [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
 with [Apple's platform rules](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
@@ -91,14 +98,15 @@ so check imported symbols as well as library counts.
 
 ## Remaining direct links
 
-This inventory groups the Apple Silicon default build and the Ubuntu arm64
-all-features build by consumer. It omits version suffixes. See the
+This inventory groups the tested macOS and Linux builds by consumer.
+It omits version suffixes. See the
 [extension feature table](extension-architecture.md#optional-builds-and-provider-selection)
 for the feature switches.
 
 | Audited binary | Direct libraries | Notes |
 | --- | ---: | --- |
 | macOS arm64 default CLI and FPM | 22 each | Both use Homebrew PCRE2. Other native clients still load libiconv. |
+| macOS arm64 all-features CLI and FPM | 26 each | Adds libmongoc2, libbson2, Security and CoreFoundation. |
 | macOS arm64 release runtime | 2 | Only libSystem and PCRE2 are direct links. |
 | Ubuntu 26.04 arm64 all-features CLI and FPM | 26 each | Includes MongoDB and the ELF loader. The [release image](../docker/linux-release/Dockerfile) already embeds native libsodium. It still needs a Rust replacement. |
 | Debian 13 amd64 CLI without default features | 6 | Composer still uses libcurl. The five other entries are PCRE2, libc, libm, libgcc_s and the ELF loader. |
@@ -118,6 +126,7 @@ can supply more than one API or be pulled in by a second native client.
 | libcurl | Option handling, redirects, proxies, TLS, multi handles and callback order. Composer uses curl independently of the PHP module. |
 | libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
 | libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
+| Security, CoreFoundation (macOS, all features) | The SQL Server client uses `rustls-native-certs` to load the platform's trusted certificates. |
 | libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
 

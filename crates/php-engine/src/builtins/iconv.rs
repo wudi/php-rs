@@ -188,6 +188,15 @@ fn iconv_rejects(name: &[u8]) -> bool {
 /// `iconv_open`'s lookup: mbstring's tables, minus the names libiconv lacks,
 /// plus the libiconv-only aliases.
 pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
+    // GNU's unsuffixed UCS-2 uses native byte order, without a BOM.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if name.eq_ignore_ascii_case(b"UCS2") || name.eq_ignore_ascii_case(b"UCS-2") {
+        return mbstring::lookup(if cfg!(target_endian = "little") {
+            b"UCS-2LE"
+        } else {
+            b"UCS-2BE"
+        });
+    }
     if iconv_rejects(name) {
         return None;
     }
@@ -203,7 +212,9 @@ pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
         ("KS_C_5601-1987", "EUC-KR"),
         ("KSC_5601", "EUC-KR"),
         ("ISO-IR-149", "EUC-KR"),
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         ("UNICODE-1-1-UTF-7", "UTF-7"),
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         ("csUnicode11UTF7", "UTF-7"),
     ] {
         if s.eq_ignore_ascii_case(alias) {
@@ -328,8 +339,12 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
             break;
         }
     }
-    if let Some(page) = codepages::for_encoding(tenc) {
-        let (bytes, errors) = page.encode(&cps, out.translit, out.ignore);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if tenc.kind == Kind::Ascii {
+        // GNU ASCII discards Unicode tag characters even in strict mode.
+        cps.retain(|cp| !(0xE0000..=0xE007F).contains(cp));
+    }
+    if let Some((bytes, errors)) = codepages::encode(tenc, &cps, out.translit, out.ignore) {
         return if errors == 0 {
             (Some(bytes), IErr::Success)
         } else {
@@ -364,10 +379,8 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
 /// Encode `cps` into `enc` the way iconv's converter does; the second value
 /// is the error count.
 ///
-/// UTF-7 is the one encoding whose iconv codec is not mbstring's: libiconv's
-/// citrus module encodes U+0000, escapes `+` as `+-` and writes the closing
-/// `-` only when the next byte would read back as Base64 data, so it needs its
-/// own encoder (`utf7_word`). Everything else goes through the shared one.
+/// UTF-7 needs its own encoder (`utf7_word`) for the platform-specific
+/// handling of U+0000, literal `+` and the end of a Base64 run.
 fn encode_iconv(enc: Enc, cps: &[u32]) -> (Vec<u8>, usize) {
     if let Some(page) = codepages::for_encoding(enc) {
         return page.encode(cps, false, false);
