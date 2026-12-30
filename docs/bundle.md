@@ -126,6 +126,11 @@ and [engine build script](../crates/php-engine/build.rs).
 - Loading 24 fewer libraries through `dyld` reduced bundled cold start by
   about 10 ms in the reported benchmark.
 
+Those figures describe the benchmark build. A later [dependency audit](native-dependencies.md)
+on Apple Silicon counted 22 direct libraries for the default release CLI
+and two for the release build of `php-rs-runtime` (`libSystem` and PCRE2).
+The startup timings above were measured before these changes.
+
 The optional `web` preset enables OpenSSL, Zlib, Mbstring, PDO SQLite and
 cURL. Build it with `cargo build --profile runtime -p php-runtime --features web`.
 

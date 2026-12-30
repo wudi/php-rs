@@ -26,14 +26,29 @@ linkage_macos() {
 
 linkage_audit() {
     local bin="$1"
+    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv'
+    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_'
+    # Match php-engine/build.rs against the binary, including cross builds.
+    # Other architectures still need the system libffi backend.
+    local register_abi=false
     case "$(uname -s)" in
         Darwin)
             linkage_macos "$bin" | cut -f1 > "$work/libs"
             nm -um "$bin" > "$work/symbols"
+            otool -hv "$bin" > "$work/header"
+            if grep -Eq '^MH_MAGIC_64[[:space:]]+(ARM64|X86_64)[[:space:]]' "$work/header"; then
+                register_abi=true
+            fi
             ;;
         Linux)
             readelf -dW "$bin" | awk -F '[][]' '/\(NEEDED\)/ {print $2}' > "$work/libs"
             nm -uD "$bin" > "$work/symbols"
+            readelf -hW "$bin" > "$work/header"
+            if grep -q 'Class:.*ELF64' "$work/header" &&
+                grep -q 'Data:.*little endian' "$work/header" &&
+                grep -Eq 'Machine:.*(AArch64|X86-64)' "$work/header"; then
+                register_abi=true
+            fi
             ;;
         *)
             echo "Unsupported platform for native dependency audit" >&2
@@ -46,16 +61,19 @@ linkage_audit() {
     fi
     echo "$bin ($(awk 'END { print NR }' "$work/libs") direct libraries)"
     sort "$work/libs" | sed 's/^/  /'
-    if grep -E '^lib(argon2|edit|bz2|intl|z|resolv|lber|sasl2|ffi|iconv)\.' "$work/libs" >&2; then
+    if [[ "$register_abi" == true ]]; then
+        libraries+='|ffi'
+        prefixes+='|ffi_'
+    fi
+    if grep -E "^lib($libraries)\." "$work/libs" >&2; then
         echo "Unexpected direct library in $bin" >&2
         return 1
     fi
     # On glibc several former library calls can resolve through libc itself.
-    local prefixes='ffi_|argon2_|BZ2_bz|libintl_|ber_|sasl_'
     local functions='(lib)?iconv(_open|_close)?|el_init|history_init'
-    functions+='|inflate|deflate|zlibVersion|gzopen|gzread|gzwrite|gzclose'
+    functions+='|(inflate|deflate)(Init2?_|End|Reset|SetDictionary|GetDictionary)?|zlibVersion|gzopen|gzread|gzwrite|gzclose'
     functions+='|dn_expand|res_search|res_nsearch|__res_search|res_9_dn_expand|dns_(open|search|free)'
-    functions+='|gettext|dgettext|dcgettext|ngettext|bindtextdomain|textdomain'
+    functions+='|(d|dc)?n?gettext|bindtextdomain|bind_textdomain_codeset|textdomain'
     if grep -E " _?($prefixes|($functions)(@| |$))" "$work/symbols" >&2; then
         echo "Unexpected native import in $bin" >&2
         return 1

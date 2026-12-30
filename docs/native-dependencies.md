@@ -96,6 +96,17 @@ all-features build by consumer. It omits version suffixes. See the
 [extension feature table](extension-architecture.md#optional-builds-and-provider-selection)
 for the feature switches.
 
+| Audited binary | Direct libraries | Notes |
+| --- | ---: | --- |
+| macOS arm64 default CLI and FPM | 22 each | Both use Homebrew PCRE2. Other native clients still load libiconv. |
+| macOS arm64 release runtime | 2 | Only libSystem and PCRE2 are direct links. |
+| Ubuntu 26.04 arm64 all-features CLI and FPM | 26 each | Includes MongoDB and the ELF loader. The [release image](../docker/linux-release/Dockerfile) already embeds native libsodium. It still needs a Rust replacement. |
+| Debian 13 amd64 CLI without default features | 6 | Composer still uses libcurl. The five other entries are PCRE2, libc, libm, libgcc_s and the ELF loader. |
+
+Counts depend on the target and enabled features. A different count alone
+does not establish that a dependency was replaced. In particular, a library
+can supply more than one API or be pulled in by a second native client.
+
 | Libraries | What a replacement must preserve |
 | --- | --- |
 | libzip | ZipArchive updates, unchange operations, compression and encryption methods, status codes, callbacks during close, procedural resources and zip:// streams. Phar's ZIP writer has its own format requirements and handles a subset of these operations. |
@@ -137,8 +148,10 @@ for the feature switches.
 ## Reproduce the audit
 
 Build the [native binaries](build.md) and check the release targets with
-`scripts/check_linkage.sh --audit`. It lists the direct libraries of
-php-rs and php-fpm and fails on previously removed libraries or imports.
+`scripts/check_linkage.sh --audit`. [Native CI](../.github/scripts/ci.sh)
+runs this check for both php-rs and php-fpm. It lists direct libraries
+and fails on previously removed libraries or imports. The libffi check
+applies to the architectures using the Rust calling conventions.
 Pass explicit paths after `--audit` to inspect other binaries. Without the
 flag, the script compares common dylib paths with `REF_PHP` on macOS.
 

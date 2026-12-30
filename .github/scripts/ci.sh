@@ -34,6 +34,7 @@ case "${1:-}" in
         cargo "${cargo_config[@]}" test --release --locked -p php-lexer -p php-parser
         cargo "${cargo_config[@]}" test --release --locked -p php-cli --test direct_code --test server "$@"
         binaries="${CARGO_TARGET_DIR:-target}/release"
+        scripts/check_linkage.sh --audit "$binaries/php-rs" "$binaries/php-fpm"
         "$binaries/php-rs" -v
         "$binaries/php-fpm" -v
         ;;
