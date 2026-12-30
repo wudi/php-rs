@@ -1,5 +1,4 @@
-// Included by ffi_native.rs. Process ABI symbols, libffi closures, and
-// struct-by-value calls.
+// Included by ffi_native.rs. PHP value conversion, callback lifetimes and process symbols.
 
 pub(super) fn assign_callback(vm: &mut Vm, slot: &Address, function: &Type, value: &Zval) -> bool {
     let Some(code) = create_callback(vm, function, value) else {
@@ -8,7 +7,7 @@ pub(super) fn assign_callback(vm: &mut Vm, slot: &Address, function: &Type, valu
     slot.set_pointer(Some(&code))
 }
 
-fn invoke_aggregate(
+fn invoke(
     vm: &mut Vm,
     name: &str,
     signature: &Signature,
@@ -31,14 +30,12 @@ fn invoke_aggregate(
             ),
         );
     }
-    let mut arena = TypeArena::default();
-    let Some(return_type) = arena.abi_type(&signature.result) else {
+    let Some(mut plan) = bridge::Plan::new(&signature.result) else {
         return error(vm, "Unsupported return type");
     };
     let mut buffers = ArgumentsBuffer::default();
     let mut values = Vec::with_capacity(actual);
-    let mut directs = Vec::with_capacity(actual);
-    let mut types = Vec::with_capacity(actual);
+    let mut records = Vec::new();
     for index in 0..actual {
         let value = &super::arg(args, index);
         if let Some(parameter) = signature.parameters.get(index)
@@ -47,37 +44,45 @@ fn invoke_aggregate(
             let Some(data) = data(value) else {
                 return error(vm, "Unsupported argument type");
             };
-            if data.ty.size() != parameter.size() {
+            if data.ty.size() != parameter.size() || !plan.push(parameter) {
                 return error(vm, "Unsupported argument type");
             }
             let Ok(memory) = data.memory() else {
                 return error(vm, "NULL pointer dereference");
             };
-            let Some(pointer) = memory.native_pointer() else {
-                return error(vm, "C pointer out of bounds");
-            };
-            let Some(abi) = arena.abi_type(parameter) else {
-                return error(vm, "Unsupported argument type");
-            };
+            records.push((index, parameter.size(), buffers.addresses.len()));
             buffers.addresses.push(memory);
-            types.push(abi);
-            directs.push(Some(pointer));
             values.push(Value { opaque: 0 });
             continue;
         }
         match pass(vm, value, signature.parameters.get(index), &mut buffers) {
             Ok((kind, passed)) => {
-                let abi = unsafe { php_rs_ffi_scalar_type(kind) };
-                if abi.is_null() {
+                if !plan.push_scalar(kind) {
                     return error(vm, "Unsupported argument type");
                 }
-                types.push(abi);
-                directs.push(None);
                 values.push(passed);
             }
             Err(message) => {
                 if vm.exception.is_some() {
                     return Zval::Null;
+                }
+                if message == "Incompatible pointer argument"
+                    && let Some(param_ty) = signature.parameters.get(index)
+                {
+                    let arg_val = super::arg(args, index);
+                    let found = if let Some(d) = data(&arg_val) {
+                        format!("'{}'", d.ty.name())
+                    } else {
+                        format!("PHP '{}'", arg_val.deref().type_name())
+                    };
+                    return error(
+                        vm,
+                        format!(
+                            "Passing incompatible argument {} of C function '{name}', expecting '{}', found {found}",
+                            index + 1,
+                            param_ty.name()
+                        ),
+                    );
                 }
                 return error(vm, message);
             }
@@ -86,59 +91,57 @@ fn invoke_aggregate(
             return Zval::Null;
         }
     }
-    let mut locations: Vec<*mut c_void> = values
+    let mut locations: Vec<_> = values
         .iter_mut()
-        .enumerate()
-        .map(|(index, value)| directs[index].unwrap_or_else(|| ptr::from_mut(value).cast()))
+        .map(|value| ptr::from_mut(value).cast())
         .collect();
-    let struct_return = signature.result.record().is_some();
-    let mut scalar = Value { opaque: 0 };
-    let return_size = signature.result.size().max(1);
-    let return_align = signature.result.alignment().max(1);
-    let layout = std::alloc::Layout::from_size_align(return_size, return_align)
-        .unwrap_or(std::alloc::Layout::new::<u64>());
-    let aggregate = if struct_return {
-        unsafe { std::alloc::alloc_zeroed(layout) }
-    } else {
-        ptr::null_mut()
-    };
-    if struct_return && aggregate.is_null() {
-        return error(vm, "Unable to allocate C data");
+    for (index, size, slot) in records {
+        let memory = &buffers.addresses[slot];
+        if memory.remaining().is_some_and(|n| n < size) {
+            return error(vm, "C pointer out of bounds");
+        }
+        let Some(pointer) = memory.native_pointer() else {
+            return error(vm, "C pointer out of bounds");
+        };
+        locations[index] = pointer;
     }
-    let result_ptr = if struct_return {
-        aggregate.cast()
+    let mut scalar = Value { opaque: 0 };
+    let mut aggregate = Vec::<u128>::new();
+    let result_ptr = if signature.result.record().is_some() {
+        // An indirect result needs the natural alignment of a C record.
+        let words = signature.result.size().div_ceil(size_of::<u128>());
+        if aggregate.try_reserve_exact(words).is_err() {
+            return error(vm, "Unable to allocate C data");
+        }
+        aggregate.resize(words, 0);
+        aggregate.as_mut_ptr().cast()
     } else {
         ptr::from_mut(&mut scalar).cast()
     };
-    let status = {
+    let ok = {
         let _guard = FfiGuard::enter(vm);
+        // The argument buffers and return storage outlive the synchronous call.
+        // The declaration supplied by the caller must match the actual symbol.
         unsafe {
-            php_rs_ffi_call_typed(
-                function.as_ptr(),
-                return_type,
-                fixed as c_uint,
-                actual as c_uint,
-                c_int::from(signature.variadic),
-                types.as_mut_ptr(),
-                locations.as_mut_ptr(),
+            plan.call(
+                function,
+                signature.variadic.then_some(fixed),
+                &mut locations,
                 result_ptr,
             )
         }
     };
-    if status != 0 {
-        if struct_return {
-            unsafe { std::alloc::dealloc(aggregate, layout) };
-        }
+    if !ok {
         return error(vm, "Cannot prepare callback CIF");
     }
     for address in &buffers.addresses {
         address.invalidate_changed_pointers();
     }
-    if struct_return {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(aggregate, signature.result.size()) }.to_vec();
-        unsafe { std::alloc::dealloc(aggregate, layout) };
-        return owned_bytes(vm, signature.result.clone(), &bytes);
+    if signature.result.record().is_some() {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(aggregate.as_ptr().cast(), signature.result.size())
+        };
+        return owned_bytes(vm, signature.result.clone(), bytes);
     }
     let return_kind = kind(&signature.result).unwrap_or(0);
     decode_scalar(vm, signature, return_kind, scalar, &buffers)
@@ -231,91 +234,13 @@ fn owned_bytes(vm: &mut Vm, ty: Type, bytes: &[u8]) -> Zval {
     )
 }
 
-#[repr(C)]
-struct FfiType {
-    size: usize,
-    alignment: u16,
-    type_: u16,
-    elements: *mut *mut FfiType,
-}
-
-struct OwnedNode {
-    ty: FfiType,
-    elements: Vec<*mut FfiType>,
-}
-
-#[derive(Default)]
-struct TypeArena {
-    nodes: Vec<*mut OwnedNode>,
-}
-
-impl Drop for TypeArena {
-    fn drop(&mut self) {
-        for node in self.nodes.drain(..) {
-            unsafe { drop(Box::from_raw(node)) };
-        }
-    }
-}
-
-impl TypeArena {
-    fn abi_type(&mut self, ty: &Type) -> Option<*mut FfiType> {
-        if let Some(kind) = kind(ty) {
-            let abi = unsafe { php_rs_ffi_scalar_type(kind) };
-            return (!abi.is_null()).then_some(abi);
-        }
-        let record = ty.record()?;
-        let fields: Vec<_> = if record.union {
-            record.fields.iter().take(1).collect()
-        } else {
-            record.fields.iter().collect()
-        };
-        let mut elements = Vec::with_capacity(fields.len() + 1);
-        for field in fields {
-            elements.push(self.abi_type(&ty.child(&field.ty))?);
-        }
-        elements.push(ptr::null_mut());
-        let node = Box::into_raw(Box::new(OwnedNode {
-            ty: FfiType {
-                size: record.size,
-                alignment: u16::try_from(record.alignment.max(1)).unwrap_or(u16::MAX),
-                type_: struct_kind(),
-                elements: ptr::null_mut(),
-            },
-            elements,
-        }));
-        unsafe {
-            (*node).ty.elements = (*node).elements.as_mut_ptr();
-        }
-        let abi = unsafe { &raw mut (*node).ty };
-        self.nodes.push(node);
-        Some(abi)
-    }
-}
-
-fn struct_kind() -> u16 {
-    static KIND: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *KIND.get_or_init(|| unsafe { php_rs_ffi_struct_kind() })
-}
-
 pub(super) struct Callback {
-    handle: *mut c_void,
-    /// Keeps the closure's code address alive so pointer slots can resolve it.
+    // Release the entry before dropping any data its signature references.
+    entry: Option<bridge::Closure>,
     code: Option<Address>,
     callable: Zval,
     signature: Signature,
-    arena: TypeArena,
-}
-
-impl Drop for Callback {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe { php_rs_ffi_closure_free(self.handle) };
-            self.handle = ptr::null_mut();
-        }
-        // The cif holds pointers into this arena, so it dies only after the closure.
-        drop(self.code.take());
-        drop(std::mem::take(&mut self.arena));
-    }
+    plan: bridge::Plan,
 }
 
 fn create_callback(vm: &mut Vm, function: &Type, value: &Zval) -> Option<Address> {
@@ -360,70 +285,36 @@ fn create_callback(vm: &mut Vm, function: &Type, value: &Zval) -> Option<Address
         );
         return None;
     }
-    let mut arena = TypeArena::default();
-    let Some(ret) = arena.abi_type(&signature.result) else {
+    let Some(mut plan) = bridge::Plan::new(&signature.result) else {
         error(vm, "Unsupported return type");
         return None;
     };
-    let mut arg_types = Vec::with_capacity(signature.parameters.len());
     for parameter in &signature.parameters {
-        let Some(abi) = arena.abi_type(parameter) else {
+        if !plan.push(parameter) {
             error(vm, "Unsupported argument type");
             return None;
-        };
-        arg_types.push(abi);
+        }
     }
-    let callback = Box::into_raw(Box::new(Callback {
-        handle: ptr::null_mut(),
+    let mut callback = Box::new(Callback {
+        entry: None,
         code: None,
         callable: value.clone(),
         signature,
-        arena,
-    }));
-    let mut handle = ptr::null_mut();
-    let mut code = ptr::null_mut();
-    let status = unsafe {
-        php_rs_ffi_closure_new(
-            callback_trampoline,
-            callback.cast(),
-            ret,
-            arg_types.len() as c_uint,
-            arg_types.as_mut_ptr(),
-            &mut handle,
-            &mut code,
-        )
-    };
-    if status != 0 {
-        unsafe { drop(Box::from_raw(callback)) };
-        error(
-            vm,
-            if status == 1 {
-                "Cannot prepare callback CIF"
-            } else if status == 2 {
-                "Cannot prepare callback"
-            } else {
-                "Cannot allocate callback"
-            },
-        );
-        return None;
-    }
-    let Some(code_ptr) = NonNull::new(code) else {
-        unsafe {
-            php_rs_ffi_closure_free(handle);
-            drop(Box::from_raw(callback));
+        plan,
+    });
+    let data = ptr::from_mut(callback.as_mut());
+    // The request keeps the box at a fixed address until callbacks are released.
+    let entry = match unsafe { bridge::Closure::new(data, vm.ext.ffi_mut().callbacks.len()) } {
+        Ok(entry) => entry,
+        Err(message) => {
+            error(vm, message);
+            return None;
         }
-        error(vm, "Cannot allocate callback");
-        return None;
     };
-    let code_addr = Address::function(code_ptr, None);
-    unsafe {
-        (*callback).handle = handle;
-        (*callback).code = Some(code_addr.clone());
-    }
-    vm.ext
-        .ffi_mut()
-        .callbacks
-        .push(unsafe { Box::from_raw(callback) });
+    let code_addr = Address::function(entry.code(), None);
+    callback.entry = Some(entry);
+    callback.code = Some(code_addr.clone());
+    vm.ext.ffi_mut().callbacks.push(callback);
     Some(code_addr)
 }
 
@@ -506,11 +397,9 @@ fn callback_argument(vm: &mut Vm, ty: &Type, pointer: *mut c_void) -> Zval {
         );
     }
     if ty.record().is_some() || matches!(&*ty.0, Kind::Array(..)) {
-        let Some(base) = NonNull::new(pointer.cast::<u8>()) else {
-            return Zval::Null;
-        };
-        let address = unsafe { Address::global(base, ty.size(), false, None) };
-        return object(vm, CData::view(address, ty.clone()));
+        // A PHP callback may retain the value after the native frame returns.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), ty.size()) };
+        return owned_bytes(vm, ty.clone(), bytes);
     }
     Zval::Null
 }
@@ -691,28 +580,6 @@ unsafe extern "C" fn output_bytes(data: *const i8, len: usize) -> usize {
 type WriteCallback = unsafe extern "C" fn(*const i8, usize) -> usize;
 
 unsafe extern "C" {
-    fn php_rs_ffi_scalar_type(kind: u8) -> *mut FfiType;
-    fn php_rs_ffi_struct_kind() -> u16;
-    fn php_rs_ffi_call_typed(
-        function: *mut c_void,
-        returns: *mut FfiType,
-        fixed: c_uint,
-        count: c_uint,
-        variadic: c_int,
-        types: *mut *mut FfiType,
-        arguments: *mut *mut c_void,
-        result: *mut c_void,
-    ) -> c_int;
-    fn php_rs_ffi_closure_new(
-        tramp: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void),
-        data: *mut c_void,
-        returns: *mut FfiType,
-        count: c_uint,
-        types: *mut *mut FfiType,
-        handle: *mut *mut c_void,
-        code: *mut *mut c_void,
-    ) -> c_int;
-    fn php_rs_ffi_closure_free(handle: *mut c_void);
     fn php_rs_ffi_set_output(function: unsafe extern "C" fn(*const i8, usize) -> usize);
     fn php_rs_zend_write_default(data: *const i8, len: usize) -> usize;
     fn get_zend_version() -> *const i8;

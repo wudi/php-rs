@@ -17,7 +17,7 @@ RUN rustup component add clippy rustfmt
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config cmake perl clang python3 \
-    libssl-dev zlib1g-dev libffi-dev \
+    libssl-dev zlib1g-dev \
     libxml2-dev libxslt1-dev libicu-dev \
     libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
     libsodium-dev libgd-dev \

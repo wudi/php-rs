@@ -1,4 +1,4 @@
-//! libffi bridge for declared scalar and pointer functions.
+//! Declared functions and process symbols for FFI.
 use super::{
     CData, data, declarations, error,
     memory::Address,
@@ -13,15 +13,21 @@ use crate::{
 use std::{
     cell::Cell,
     collections::HashMap,
-    ffi::{CStr, CString, c_int, c_uint, c_void},
+    ffi::{CStr, CString, c_void},
     ptr::{self, NonNull},
     rc::Rc,
     sync::Once,
 };
 
+#[cfg(php_rs_register_abi)]
+#[path = "ffi_bridge/mod.rs"]
+mod bridge;
+#[cfg(not(php_rs_register_abi))]
+#[path = "ffi_legacy.rs"]
+mod bridge;
+
 pub(super) fn default_abi() -> i64 {
-    // SAFETY: the shim returns a compile-time libffi constant.
-    i64::from(unsafe { php_rs_ffi_default_abi() })
+    bridge::default_abi()
 }
 
 pub(super) struct Library(NonNull<c_void>);
@@ -268,20 +274,6 @@ union Value {
     pointer: *mut c_void,
 }
 
-unsafe extern "C" {
-    fn php_rs_ffi_default_abi() -> c_int;
-    fn php_rs_ffi_call(
-        function: *mut c_void,
-        returns: u8,
-        fixed: c_uint,
-        count: c_uint,
-        variadic: c_int,
-        kinds: *const u8,
-        arguments: *mut *mut c_void,
-        result: *mut c_void,
-    ) -> c_int;
-}
-
 fn scalar_value(vm: &mut Vm, scalar: Scalar, value: &Zval) -> Value {
     let integer = |vm: &mut Vm| vm.to_long_cast(value);
     match scalar {
@@ -419,166 +411,6 @@ fn pass(
         _ => return Err("Unsupported argument type"),
     };
     Ok((scalar as u8, scalar_value(vm, scalar, input)))
-}
-
-fn invoke(
-    vm: &mut Vm,
-    name: &str,
-    signature: &Signature,
-    function: NonNull<c_void>,
-    args: &Arguments,
-) -> Zval {
-    if signature.result.record().is_some()
-        || signature
-            .parameters
-            .iter()
-            .any(|parameter| parameter.record().is_some())
-    {
-        return invoke_aggregate(vm, name, signature, function, args);
-    }
-    let fixed = signature.parameters.len();
-    let actual = args.len();
-    if actual < fixed || (!signature.variadic && fixed != actual) {
-        let extent = if signature.variadic {
-            "at least"
-        } else {
-            "exactly"
-        };
-        let plural = if fixed == 1 { "" } else { "s" };
-        return error(
-            vm,
-            format!(
-                "Incorrect number of arguments for C function '{name}', expecting {extent} {fixed} parameter{plural}"
-            ),
-        );
-    }
-    let Some(return_kind) = kind(&signature.result) else {
-        return error(vm, "Unsupported return type");
-    };
-    let mut buffers = ArgumentsBuffer::default();
-    let mut values = Vec::with_capacity(actual);
-    let mut kinds = Vec::with_capacity(actual);
-    for index in 0..actual {
-        match pass(
-            vm,
-            &super::arg(args, index),
-            signature.parameters.get(index),
-            &mut buffers,
-        ) {
-            Ok((kind, value)) => {
-                kinds.push(kind);
-                values.push(value);
-            }
-            Err(message) => {
-                if vm.exception.is_some() {
-                    return Zval::Null;
-                }
-                if message == "Incompatible pointer argument"
-                    && let Some(param_ty) = signature.parameters.get(index)
-                {
-                    let arg_val = super::arg(args, index);
-                    let found = if let Some(d) = data(&arg_val) {
-                        format!("'{}'", d.ty.name())
-                    } else {
-                        format!("PHP '{}'", arg_val.deref().type_name())
-                    };
-                    return error(
-                        vm,
-                        format!(
-                            "Passing incompatible argument {} of C function '{name}', expecting '{}', found {found}",
-                            index + 1,
-                            param_ty.name()
-                        ),
-                    );
-                }
-                return error(vm, message);
-            }
-        }
-        if vm.exception.is_some() {
-            return Zval::Null;
-        }
-    }
-    let mut locations: Vec<_> = values
-        .iter_mut()
-        .map(|value| ptr::from_mut(value).cast())
-        .collect();
-    let mut result = Value { opaque: 0 };
-    // SAFETY: backing arguments remain live and aligned. libffi implements the
-    // ABI described by the caller's C declaration. The guard lets a callee
-    // reenter for write or a PHP closure.
-    let status = {
-        let _guard = FfiGuard::enter(vm);
-        unsafe {
-            php_rs_ffi_call(
-                function.as_ptr(),
-                return_kind,
-                fixed as c_uint,
-                actual as c_uint,
-                c_int::from(signature.variadic),
-                kinds.as_ptr(),
-                locations.as_mut_ptr(),
-                ptr::from_mut(&mut result).cast(),
-            )
-        }
-    };
-    if status != 0 {
-        return error(vm, "Cannot prepare callback CIF");
-    }
-    for address in &buffers.addresses {
-        address.invalidate_changed_pointers();
-    }
-    // SAFETY: libffi initialized the return storage according to return_kind.
-    // Integral results smaller than ffi_arg are extended by libffi.
-    unsafe {
-        match return_kind {
-            0 => Zval::Null,
-            1 => Zval::Double(result.float as f64),
-            2 => Zval::Double(result.double),
-            4 => Zval::Long(result.u64 as u8 as i64),
-            5 => Zval::Long(result.u64 as i8 as i64),
-            6 => Zval::Long(result.u64 as u16 as i64),
-            7 => Zval::Long(result.u64 as i16 as i64),
-            8 => Zval::Long(result.u64 as u32 as i64),
-            9 => Zval::Long(result.u64 as i32 as i64),
-            10 | 11 => Zval::Long(result.u64 as i64),
-            13 => Zval::Bool(result.u64 as u8 != 0),
-            14 => Zval::Str(ZStr::from_slice(&[result.u64 as u8])),
-            15 if result.pointer.is_null() => Zval::Null,
-            15 => {
-                let Kind::Pointer(target) = &*signature.result.0 else {
-                    unreachable!()
-                };
-                if matches!(&*target.0, Kind::Function(_)) {
-                    let address = NonNull::new(result.pointer).expect("non-null result arm");
-                    let Some(library) = Library::containing(address) else {
-                        return error(vm, "Unsupported external C function pointer result");
-                    };
-                    let target = Address::function(address, Some(library));
-                    object(vm, CData::pointer(signature.result.clone(), Some(target)))
-                } else if target.1 && target.scalar() == Some(Scalar::Char) {
-                    // The signature promises a NUL-terminated C string.
-                    Zval::Str(ZStr::from_slice(
-                        CStr::from_ptr(result.pointer.cast()).to_bytes(),
-                    ))
-                } else if let Some(address) = buffers
-                    .addresses
-                    .iter()
-                    .find_map(|address| address.locate(result.pointer))
-                {
-                    object(vm, CData::pointer(signature.result.clone(), Some(address)))
-                } else {
-                    let Some(address) = NonNull::new(result.pointer.cast::<u8>()) else {
-                        return Zval::Null;
-                    };
-                    object(
-                        vm,
-                        CData::pointer(signature.result.clone(), Some(Address::external(address))),
-                    )
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
 }
 
 pub(super) fn call_pointer(vm: &mut Vm, args: &mut Arguments) -> Zval {

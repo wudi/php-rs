@@ -17,6 +17,19 @@ how the distribution built each package.
 | libz | [Adapted zlib-historic encoder](../crates/php-engine/third_party/zlib-historic/README.md) and zlib-rs decoder | Compare compressed bytes, flush and reset boundaries, dictionary consumption, gzip file positions, filter errors and Composer archives. |
 | libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
 | liblber | Rust BER reader and writer for LDAP pre/post-read controls, matched values filters and virtual list views | Compare binary values, wildcard and escape handling, malformed input, LDAP result codes and reuse of a server's VLV context. |
+| libffi (64-bit little-endian arm64 and x86-64 on macOS and Linux) | [Rust C calling conventions](../crates/php-engine/src/builtins/ffi_bridge/mod.rs) and small register transfer routines in Rust inline assembly | Test scalar and aggregate values, variadics, overflow arguments on the stack, function pointers and reentrant callbacks against a host C compiler. |
+
+The FFI extension uses [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
+with [Apple's platform rules](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
+on Darwin arm64, and the [System V AMD64 ABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
+on x86-64. Run `tests/run.sh tests/cases/ffi` with `cc` available for the
+native fixture. Compare each platform with its own PHP build, including
+the ABI number and the caller's copy of large structure arguments.
+Other native targets still use the system libffi backend. The reference
+PHP build needs libffi headers as well. User libraries opened by
+`FFI::cdef()` and `FFI::load()` depend on the script being run.
+On the tested Apple Silicon installation, neither CLI nor FPM loads libffi
+at startup. On Ubuntu arm64 the full build still loads it through libp11-kit.
 
 The [LDAP control codecs](../crates/php-engine/src/builtins/ldap/ber.rs)
 operate on byte slices. Test them without a server using
@@ -77,8 +90,7 @@ for the feature switches.
 | libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
 | libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
 | libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
-| libffi | Host calling conventions, variadics, aggregate layout and callbacks. User-selected libraries loaded by FFI are separate from the interpreter's dependencies. |
-| libiconv (macOS) | Trace the linker input before changing the engine. The PHP iconv functions already use Rust character conversion tables. |
+| libiconv (macOS) | The locked libc crate requests this library in its Apple bindings even when only a constant such as `libc::EXIT_SUCCESS` is used. The tested binaries import no iconv symbols. PHP's macOS conversion path already uses Rust tables. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
 
 ## Reproduce the audit
@@ -92,6 +104,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init|_inflate|_deflate|_gz(read|write|open|close)|_zlibVersion'
     nm -um "$bin" | grep -E 'libresolv|_dns_(open|search|free) |_res_9_dn_expand'
     nm -um "$bin" | grep -E ' (_ber_|_sasl_|_ldap_put_vrFilter|_ldap_(create_vlv|parse_vlvresponse))'
+    nm -um "$bin" | grep -E ' _ffi_|from libffi'
     DYLD_PRINT_LIBRARIES=1 "$bin" -v
 done
 ```
@@ -104,6 +117,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init| (inflate|deflate|gz(read|write|open|close)|zlibVersion)'
     nm -u "$bin" | grep -E ' (dn_expand|res_search|res_nsearch|__res_search)(@|$)'
     nm -u "$bin" | grep -E ' (ber_|sasl_|ldap_put_vrFilter|ldap_(create_vlv|parse_vlvresponse))'
+    nm -u "$bin" | grep -E ' ffi_'
     ldd "$bin"
 done
 ```

@@ -470,16 +470,31 @@ fn main() {
     });
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets target OS");
+    println!("cargo:rustc-check-cfg=cfg(php_rs_register_abi)");
     if target_os != "wasi" {
-        println!("cargo:rerun-if-changed=shim/ffi_call.c");
+        // Process symbols are separate from the dynamic C calling convention.
+        println!("cargo:rerun-if-changed=shim/ffi_process.c");
         cc::Build::new()
-            .file("shim/ffi_call.c")
+            .file("shim/ffi_process.c")
             .define(
                 "PHPRS_VERSION",
                 Some(concat!("\"", env!("CARGO_PKG_VERSION"), "\"")),
             )
-            .compile("php_rs_ffi_call");
-        println!("cargo:rustc-link-lib=ffi");
+            .compile("php_rs_ffi_process");
+        let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo sets target arch");
+        if matches!(target_os.as_str(), "linux" | "macos")
+            && matches!(arch.as_str(), "aarch64" | "x86_64")
+            && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
+            && std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").as_deref() == Ok("64")
+        {
+            println!("cargo:rustc-cfg=php_rs_register_abi");
+        } else {
+            println!("cargo:rerun-if-changed=shim/ffi_call.c");
+            cc::Build::new()
+                .file("shim/ffi_call.c")
+                .compile("php_rs_ffi_call");
+            println!("cargo:rustc-link-lib=ffi");
+        }
     }
     build_timelib();
     if std::env::var_os("CARGO_FEATURE_EXT_EV").is_some()

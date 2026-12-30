@@ -44,8 +44,11 @@ Install the dependencies as root, then build from a shell with stable Rust.
 ```sh
 apt-get update
 apt-get install -y --no-install-recommends build-essential pkg-config \
-  libcurl4-openssl-dev libffi-dev libpcre2-dev libssl-dev zlib1g-dev
+  libcurl4-openssl-dev libpcre2-dev libssl-dev zlib1g-dev
 ```
+
+The FFI extension uses a Rust calling convention implementation on amd64
+and arm64. Install `libffi-dev` as well on other Debian architectures.
 
 ```sh
 cargo build --release --locked -p php-cli --no-default-features
