@@ -1,42 +1,111 @@
 #!/bin/bash
-# Compare the dylibs php-rs loads against the ones the reference php loads.
-# Two bug classes this catches, both of which shipped before it existed:
-#   - a hardcoded version string beating the live library (PCRE_VERSION 10.46 vs 10.49)
-#   - a link path flipping a library to a different copy (SDK libcurl 8.7.1 vs
-#     Homebrew libcurl 8.22.0, which silently changed curl_version())
-# The recorded "current version" is the version at link time, so a mismatch there
-# is only a note; a different *path* for the same library name is a failure.
-# ext/odbc and PDO_ODBC link Homebrew unixODBC (`libodbc.2.dylib`), the same
-# path the reference PHP records. A path mismatch for libodbc is a failure.
-set -u
+# Compare the paths of shared macOS dependencies with a reference PHP, or
+# audit the direct dependencies and imports of native release binaries.
+# Path changes have previously selected a different libcurl or PCRE2 build.
+set -euo pipefail
+export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$ROOT/target/release/php-rs}"
-REF="${REF_PHP:-/opt/homebrew/bin/php}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 
-deps() { otool -L "$1" | tail -n +2 | sed 's/^[[:space:]]*//' | awk '{print $1, $5}'; }
+# Tab-separated basename, path and dylib current version at link time. Paths can
+# contain spaces. Match basenames literally, including the periods.
+linkage_macos() {
+    otool -L "$1" | awk '
+        NR > 1 && /\(compatibility version / {
+            sub(/^[[:space:]]+/, "")
+            version = $NF
+            sub(/\)$/, "", version)
+            sub(/ \(compatibility version .*/, "")
+            name = $0
+            sub(/^.*\//, "", name)
+            print name "\t" $0 "\t" version
+        }
+    '
+}
 
+linkage_audit() {
+    local bin="$1"
+    case "$(uname -s)" in
+        Darwin)
+            linkage_macos "$bin" | cut -f1 > "$work/libs"
+            nm -um "$bin" > "$work/symbols"
+            ;;
+        Linux)
+            readelf -dW "$bin" | awk -F '[][]' '/\(NEEDED\)/ {print $2}' > "$work/libs"
+            nm -uD "$bin" > "$work/symbols"
+            ;;
+        *)
+            echo "Unsupported platform for native dependency audit" >&2
+            return 2
+            ;;
+    esac
+    if [[ ! -s "$work/libs" ]]; then
+        echo "No dynamic dependencies found for $bin" >&2
+        return 1
+    fi
+    echo "$bin ($(awk 'END { print NR }' "$work/libs") direct libraries)"
+    sort "$work/libs" | sed 's/^/  /'
+    if grep -E '^lib(argon2|edit|bz2|intl|z|resolv|lber|sasl2|ffi|iconv)\.' "$work/libs" >&2; then
+        echo "Unexpected direct library in $bin" >&2
+        return 1
+    fi
+    # On glibc several former library calls can resolve through libc itself.
+    local prefixes='ffi_|argon2_|BZ2_bz|libintl_|ber_|sasl_'
+    local functions='(lib)?iconv(_open|_close)?|el_init|history_init'
+    functions+='|inflate|deflate|zlibVersion|gzopen|gzread|gzwrite|gzclose'
+    functions+='|dn_expand|res_search|res_nsearch|__res_search|res_9_dn_expand|dns_(open|search|free)'
+    functions+='|gettext|dgettext|dcgettext|ngettext|bindtextdomain|textdomain'
+    if grep -E " _?($prefixes|($functions)(@| |$))" "$work/symbols" >&2; then
+        echo "Unexpected native import in $bin" >&2
+        return 1
+    fi
+}
+
+if [[ ${1:-} == --audit ]]; then
+    shift
+    if [[ $# -eq 0 ]]; then
+        set -- "$ROOT/target/release/php-rs" "$ROOT/target/release/php-fpm"
+    fi
+    for binary in "$@"; do
+        linkage_audit "$binary"
+    done
+    exit 0
+fi
+
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo "The path comparison requires macOS. Use --audit on Linux." >&2
+    exit 2
+fi
+bin="${1:-$ROOT/target/release/php-rs}"
+ref="${REF_PHP:-/opt/homebrew/bin/php}"
+linkage_macos "$ref" > "$work/ref"
+linkage_macos "$bin" > "$work/ours"
+if [[ ! -s "$work/ref" || ! -s "$work/ours" ]]; then
+    echo "Cannot compare empty macOS dependency lists" >&2
+    exit 1
+fi
 fail=0
-# basename -> "path version" per binary
-while read -r name refpath refver; do
-  ours=$(deps "$BIN" | awk -v n="$name" '$1 ~ ("/" n "$") {print $1, $2}')
-  [ -z "$ours" ] && continue
-  ourpath=${ours% *}; ourver=${ours#* }
-  if [ "$ourpath" != "$refpath" ]; then
-    echo "DIFFERS  $name"
-    echo "         ref  $refpath ($refver)"
-    echo "         ours $ourpath ($ourver)"
-    fail=1
-  elif [ "$ourver" != "$refver" ]; then
-    echo "note     $name same path, link-time version ref=$refver ours=$ourver"
-  fi
-done < <(deps "$REF")
-
-echo "--- linked by the reference, not by php-rs (expected: extensions not yet ported) ---"
-T=$(mktemp -d /tmp/php-rs-linkage-XXXXXX)
-deps "$REF" | awk '{n=$1; sub(/.*\//,"",n); print n}' | sort > "$T/ref"
-deps "$BIN" | awk '{n=$1; sub(/.*\//,"",n); print n}' | sort > "$T/ours"
-comm -23 "$T/ref" "$T/ours" | tr '\n' ' '
+while IFS=$'\t' read -r name refpath refver; do
+    ours=$(awk -F '\t' -v n="$name" '$1 == n {print $2 "\t" $3}' "$work/ours")
+    [[ -n "$ours" ]] || continue
+    IFS=$'\t' read -r ourpath ourver <<< "$ours"
+    if [[ "$ourpath" != "$refpath" ]]; then
+        echo "DIFFERS  $name"
+        echo "         ref  $refpath ($refver)"
+        echo "         ours $ourpath ($ourver)"
+        fail=1
+    elif [[ "$ourver" != "$refver" ]]; then
+        echo "note     $name same path, link-time version ref=$refver ours=$ourver"
+    fi
+done < "$work/ref"
+cut -f1 "$work/ref" | sort > "$work/ref-names"
+cut -f1 "$work/ours" | sort > "$work/our-names"
+echo "--- direct libraries unique to the reference ---"
+comm -23 "$work/ref-names" "$work/our-names" | tr '\n' ' '
 echo
-rm -rf "$T"
-[ "$fail" -eq 0 ] && echo "linkage OK"
+echo "--- direct libraries unique to php-rs ---"
+comm -13 "$work/ref-names" "$work/our-names" | tr '\n' ' '
+echo
+if [[ "$fail" == 0 ]]; then echo "linkage OK"; fi
 exit "$fail"

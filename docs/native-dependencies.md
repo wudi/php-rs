@@ -18,6 +18,24 @@ how the distribution built each package.
 | libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
 | liblber | Rust BER reader and writer for LDAP pre/post-read controls, matched values filters and virtual list views | Compare binary values, wildcard and escape handling, malformed input, LDAP result codes and reuse of a server's VLV context. |
 | libffi (64-bit little-endian arm64 and x86-64 on macOS and Linux) | [Rust C calling conventions](../crates/php-engine/src/builtins/ffi_bridge/mod.rs) and small register transfer routines in Rust inline assembly | Test scalar and aggregate values, variadics, overflow arguments on the stack, function pointers and reentrant callbacks against a host C compiler. |
+| libiconv (macOS), iconv entry points in glibc | Rust character codecs, generated code page tables and [locale-sensitive transliteration](../crates/php-engine/src/builtins/iconv/transliteration_gnu.rs) | Compare direct mappings, alternate replacements, unmappable characters, embedded NULs and locale changes between stream writes. |
+
+On GNU/Linux the Windows-1258 encoder reads the active locale's
+[LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)
+through `nl_langinfo`. It matches the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
+and encodes each replacement in Rust. Run `tests/run.sh tests/cases/iconv
+tests/cases/strings/iconv*` with additional locales installed to exercise
+language-specific rules. The reference PHP installation still needs its
+own converter to generate the mapping tables.
+
+On macOS the locked libc crate requests libiconv even when only a constant
+such as `libc::EXIT_SUCCESS` is used. The macOS binaries omit unused dynamic
+libraries at link time. Check the import table as well as the load commands
+to distinguish that cleanup from changes to the conversion code.
+The tested Homebrew builds of libcurl, FreeTDS, GD and unixODBC still
+load libiconv into the full CLI and FPM processes. On the same machine
+the minimal runtime links only PCRE2 and libSystem, though dyld also
+lists libiconv among the system's delayed loads.
 
 The FFI extension uses [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
 with [Apple's platform rules](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
@@ -90,13 +108,41 @@ for the feature switches.
 | libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
 | libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
 | libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
-| libiconv (macOS) | The locked libc crate requests this library in its Apple bindings even when only a constant such as `libc::EXIT_SUCCESS` is used. The tested binaries import no iconv symbols. PHP's macOS conversion path already uses Rust tables. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
+
+## Priorities for further replacements
+
+* **ZIP** already has Rust code for the Phar layout, deflate and bzip2.
+  The next reusable piece is a general central directory reader. Validate it
+  against the existing reader on the same archives before switching stream
+  reads. Removing libzip also requires updates, undo, encryption, deferred
+  sources, progress and cancellation, and Composer's archive writer. Preserve
+  the [Phar signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs)
+  separately.
+* **SNMP** can share BER concepts with LDAP, but the wire format only covers
+  part of the extension. Test MIB lookup, printable values and errors against
+  a local agent as well as authenticated and encrypted v3 requests. Keep
+  Net-SNMP until these paths work together.
+* **Database clients** need tests with live servers. The existing Rust
+  SQL Server client uses TDS 7.x. [PDO_DBLIB](../crates/php-engine/src/builtins/pdo_dblib.rs)
+  also supports older protocol versions, Sybase, row counts across multiple
+  results and DB-Library conversions. Reusing the SQL Server client alone
+  would lose those behaviors. A Rust BSON codec would still leave libmongoc
+  dependent on libbson.
+* **EXSLT** has one registration call, which installs entire function
+  families. Compare stylesheet transformations, extension functions and
+  namespace registration before removing the call. An unchanged
+  `hasExsltSupport()` result alone would miss lost capabilities.
 
 ## Reproduce the audit
 
-Build the [native binaries](build.md) and examine both php-rs and php-fpm.
-On macOS, use the load commands, imported symbols and a startup trace.
+Build the [native binaries](build.md) and check the release targets with
+`scripts/check_linkage.sh --audit`. It lists the direct libraries of
+php-rs and php-fpm and fails on previously removed libraries or imports.
+Pass explicit paths after `--audit` to inspect other binaries. Without the
+flag, the script compares common dylib paths with `REF_PHP` on macOS.
+
+On macOS, also inspect the load commands, imports and startup trace.
 
 ```sh
 for bin in target/release/php-rs target/release/php-fpm; do
@@ -104,7 +150,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init|_inflate|_deflate|_gz(read|write|open|close)|_zlibVersion'
     nm -um "$bin" | grep -E 'libresolv|_dns_(open|search|free) |_res_9_dn_expand'
     nm -um "$bin" | grep -E ' (_ber_|_sasl_|_ldap_put_vrFilter|_ldap_(create_vlv|parse_vlvresponse))'
-    nm -um "$bin" | grep -E ' _ffi_|from libffi'
+    nm -um "$bin" | grep -E ' _ffi_|from libffi| _(lib)?iconv'
     DYLD_PRINT_LIBRARIES=1 "$bin" -v
 done
 ```
@@ -117,7 +163,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init| (inflate|deflate|gz(read|write|open|close)|zlibVersion)'
     nm -u "$bin" | grep -E ' (dn_expand|res_search|res_nsearch|__res_search)(@|$)'
     nm -u "$bin" | grep -E ' (ber_|sasl_|ldap_put_vrFilter|ldap_(create_vlv|parse_vlvresponse))'
-    nm -u "$bin" | grep -E ' ffi_'
+    nm -u "$bin" | grep -E ' ffi_| iconv(_open|_close)?(@|$)'
     ldd "$bin"
 done
 ```

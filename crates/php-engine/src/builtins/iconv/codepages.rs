@@ -82,7 +82,7 @@ impl Codepage {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if transliterate
             && cps.iter().any(|&point| point >= 0x80)
-            && let Some(result) = transliteration_gnu::encode(self.info.name, cps, ignore)
+            && let Some(result) = transliteration_gnu::encode(self, cps, ignore)
         {
             return result;
         }

@@ -1,81 +1,197 @@
-//! Locale-sensitive encoding for iconv's single-byte code pages on glibc.
+//! Match the active GNU LC_CTYPE rules against decoded Unicode, then try
+//! each replacement using the target code page's strict Rust encoder.
+//! The locale owns the data. A filter can see a different locale on each write.
 
-use std::ffi::CString;
-use std::io;
-use std::ptr;
+use super::Codepage;
+use std::sync::MutexGuard;
 
-struct Converter(libc::iconv_t);
+// GNU <langinfo.h>, LC_CTYPE items _NL_CTYPE_TRANSLIT_*.
+// These are word counts, offsets in 32-bit units and terminated UTF-32
+// sequences. The C locale has its own built-in tables.
+const TAB_SIZE: libc::nl_item = 61;
+const FROM_IDX: libc::nl_item = 62;
+const FROM_TBL: libc::nl_item = 63;
+const TO_IDX: libc::nl_item = 64;
+const TO_TBL: libc::nl_item = 65;
+const DEFAULT_MISSING_LEN: libc::nl_item = 66;
+const DEFAULT_MISSING: libc::nl_item = 67;
+const IGNORE_LEN: libc::nl_item = 68;
+const IGNORE: libc::nl_item = 69;
 
-impl Drop for Converter {
-    fn drop(&mut self) {
-        // SAFETY: this descriptor was opened by encode and is owned here.
-        unsafe { libc::iconv_close(self.0) };
+struct Rules<'a> {
+    keys: &'a [u32],
+    values: &'a [u32],
+    from: &'a [u32],
+    to: &'a [u32],
+    ignored: &'a [u32],
+    missing: &'a [u32],
+}
+
+impl<'a> Rules<'a> {
+    fn current(_guard: &'a MutexGuard<'_, ()>) -> Option<Self> {
+        // SAFETY: as with LC_CTYPE classification, glibc supplies the tables
+        // of a valid installed locale. The lock excludes changes by setlocale
+        // while these pointers are borrowed. No VM callbacks run under it.
+        let item = |id| unsafe { libc::nl_langinfo(id) }.cast::<u32>().cast_const();
+        // GNU word items occupy the first four bytes of the returned union.
+        let word = |id| {
+            let bytes = item(id).addr().to_ne_bytes();
+            u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as usize
+        };
+        let table = |id, count| {
+            if count == 0 {
+                return Some(&[][..]);
+            }
+            let ptr = item(id);
+            if ptr.is_null() || !ptr.is_aligned() || count > isize::MAX as usize / size_of::<u32>()
+            {
+                return None;
+            }
+            // SAFETY: each count below comes from the matching locale item.
+            Some(unsafe { std::slice::from_raw_parts(ptr, count) })
+        };
+        // GNU stores strings in index order. Measure only the final entry,
+        // then use bounds-checked slice offsets for every lookup. The built-in
+        // C locale need not store adjacent items in one contiguous allocation.
+        let strings = |id, index: &[u32], alternatives: bool| {
+            let Some(&last) = index.last() else {
+                return Some(&[][..]);
+            };
+            let ptr = item(id);
+            if ptr.is_null() || !ptr.is_aligned() {
+                return None;
+            }
+            let mut end = last as usize;
+            // SAFETY: FROM_IDX and TO_IDX contain word offsets into the
+            // corresponding glibc string table. Keys have a zero terminator.
+            // A list of replacements ends with two consecutive zero words.
+            unsafe {
+                while *ptr.add(end) != 0 || (alternatives && *ptr.add(end + 1) != 0) {
+                    end += 1;
+                }
+            }
+            table(id, end + 1 + usize::from(alternatives))
+        };
+        let count = word(TAB_SIZE);
+        let keys = table(FROM_IDX, count)?;
+        let values = table(TO_IDX, count)?;
+        Some(Self {
+            keys,
+            values,
+            from: strings(FROM_TBL, keys, false)?,
+            to: strings(TO_TBL, values, true)?,
+            ignored: table(IGNORE, word(IGNORE_LEN).checked_mul(3)?)?,
+            missing: table(DEFAULT_MISSING, word(DEFAULT_MISSING_LEN))?,
+        })
+    }
+
+    fn substitute(&self, page: &Codepage, input: &[u32], bytes: &mut Vec<u8>) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = self.keys.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let key = self
+                .from
+                .get(self.keys[mid] as usize..)?
+                .split(|&cp| cp == 0)
+                .next()?;
+            if key.is_empty() {
+                return None;
+            }
+            if input.starts_with(key) {
+                let list = self.to.get(self.values[mid] as usize..)?;
+                for (i, candidate) in list.split(|&cp| cp == 0).enumerate() {
+                    // A first empty replacement deletes the input. A later
+                    // empty sequence terminates the list of alternatives.
+                    if i != 0 && candidate.is_empty() {
+                        break;
+                    }
+                    if append(page, candidate, bytes) {
+                        return Some(key.len());
+                    }
+                }
+                break;
+            }
+            if input[0] == key[0] {
+                // A partial match makes the converter request more input.
+                return None;
+            }
+            if key < input {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let cp = input[0];
+        for &[start, end, step] in self.ignored.as_chunks::<3>().0 {
+            if step != 0 && (start..=end).contains(&cp) && (cp - start).is_multiple_of(step) {
+                return Some(1);
+            }
+        }
+        Some(usize::from(
+            !self.missing.is_empty() && append(page, self.missing, bytes),
+        ))
     }
 }
 
-/// The portable decoder has already processed the source encoding and any
-/// illegal source bytes. Use glibc only for the locale-sensitive output step.
-pub(super) fn encode(target: &str, cps: &[u32], ignore: bool) -> Option<(Vec<u8>, usize)> {
-    let target = CString::new(format!("{target}//TRANSLIT")).ok()?;
-    // Keep the input aligned for a converter reading four-byte code points.
-    let input: Vec<u32> = cps.iter().map(|&point| point.to_le()).collect();
-    let mut input_left = std::mem::size_of_val(input.as_slice());
-    let mut output = vec![0; cps.len().max(16)];
-    let mut written = 0;
-
-    // Both opening and running the converter can read the process locale.
-    let _locale = crate::builtins::locale::locale_lock();
-    // SAFETY: both names are live NUL-terminated strings.
-    let descriptor = unsafe { libc::iconv_open(target.as_ptr(), c"UTF-32LE".as_ptr()) };
-    if descriptor as usize == usize::MAX {
-        return None;
+fn append(page: &Codepage, points: &[u32], bytes: &mut Vec<u8>) -> bool {
+    let start = bytes.len();
+    for &cp in points {
+        if cp < 128 {
+            bytes.push(cp as u8);
+        } else if let Some(encoded) = page.encode_point(cp, false) {
+            bytes.extend_from_slice(encoded);
+        } else {
+            bytes.truncate(start);
+            return false;
+        }
     }
-    let converter = Converter(descriptor);
-    loop {
-        let flushing = input_left == 0;
-        let mut incoming = input[input.len() - input_left / size_of::<u32>()..]
-            .as_ptr()
-            .cast_mut()
-            .cast();
-        let available = output.len() - written;
-        let mut outgoing = output[written..].as_mut_ptr().cast();
-        let mut output_left = available;
-        // SAFETY: the descriptor is live and private to this call. The input
-        // and output buffers are disjoint and valid for their remaining byte
-        // counts. iconv reads the input and advances the local cursors.
-        let converted = unsafe {
-            libc::iconv(
-                converter.0,
-                if flushing {
-                    ptr::null_mut()
-                } else {
-                    &mut incoming
-                },
-                if flushing {
-                    ptr::null_mut()
-                } else {
-                    &mut input_left
-                },
-                &mut outgoing,
-                &mut output_left,
-            )
-        };
-        written += available - output_left;
-        if converted != usize::MAX {
-            if flushing {
-                output.truncate(written);
-                return Some((output, 0));
-            }
+    true
+}
+
+pub(super) fn encode(page: &Codepage, mut input: &[u32], ignore: bool) -> Option<(Vec<u8>, usize)> {
+    let guard = crate::builtins::locale::locale_lock();
+    let rules = Rules::current(&guard)?;
+    let mut bytes = Vec::with_capacity(input.len());
+    while let Some((cp, rest)) = input.split_first() {
+        if append(page, std::slice::from_ref(cp), &mut bytes) {
+            input = rest;
             continue;
         }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(libc::E2BIG) => output.resize(output.len().checked_mul(2)?, 0),
-            Some(libc::EILSEQ) if ignore && input_left >= size_of::<u32>() => {
-                // UTF-32LE represents each input unit with four bytes.
-                input_left -= size_of::<u32>();
-            }
-            Some(libc::EILSEQ) => return Some((Vec::new(), 1)),
-            _ => return None,
+        let consumed = rules.substitute(page, input, &mut bytes)?;
+        if consumed == 0 && !ignore {
+            return Some((Vec::new(), 1));
         }
+        input = &input[consumed.max(1)..];
+    }
+    Some((bytes, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_candidates_are_atomic_and_can_consume_multiple_characters() {
+        let page = &super::super::CODEPAGES[0];
+        let rules = Rules {
+            keys: &[0, 3],
+            from: &[0x300, 0x301, 0, 0x400, 0],
+            values: &[0, 7],
+            // 'x' is representable but the following snowman is not.
+            // Try the second candidate without retaining a partial prefix.
+            to: &[120, 0x2603, 0, 65, 66, 0, 0, 0, 0],
+            ignored: &[0x500, 0x510, 2],
+            missing: &[63],
+        };
+        let mut bytes = vec![b'!'];
+        assert_eq!(rules.substitute(page, &[0x300, 0x301], &mut bytes), Some(2));
+        assert_eq!(bytes, b"!AB");
+        assert_eq!(rules.substitute(page, &[0x300], &mut bytes), None);
+        assert_eq!(rules.substitute(page, &[0x400], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(page, &[0x502], &mut bytes), Some(1));
+        assert_eq!(bytes, b"!AB");
+        assert_eq!(rules.substitute(page, &[0x503], &mut bytes), Some(1));
+        assert_eq!(bytes, b"!AB?");
     }
 }

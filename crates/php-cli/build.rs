@@ -58,6 +58,11 @@ fn git_commit() -> Option<String> {
 }
 
 fn main() {
+    // libc's Apple bindings request libiconv even when no iconv function is
+    // used. Keep only the dylibs that supply symbols to the native binaries.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+    }
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
