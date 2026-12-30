@@ -1,7 +1,7 @@
 //! `php -a`: the interactive shell, byte-for-byte against `/opt/homebrew/bin/php -n`.
 //!
-//! stdin is a pipe, so no prompt reaches stdout: libedit only draws prompts on
-//! a terminal. Every expected string below was measured from the reference with
+//! Most tests pipe stdin. The terminal case uses a pseudo-terminal to exercise
+//! prompts and editing. Each expected string was measured from the reference with
 //! `-n`, so the tests need no reference binary; each run gets its own `$HOME`
 //! so the shell's `~/.php_history` never touches the real one.
 
@@ -413,6 +413,141 @@ fn interactive_conflicts_with_direct_code() {
            [1]=>\n  \
            string(1) \"a\"\n\
          }\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn pipe_readline_preserves_the_terminator_in_the_info_buffer() {
+    let code = r#"for ($i=0; $i<4; $i++) echo json_encode([readline("prompt"), readline_info("line_buffer")]), "\n";"#;
+    check(
+        run_in(&scratch("line-buffer"), &["-n", "-r", code], b"a\r\nlast"),
+        r#"["a\r","a\r"]
+["","\n"]
+["last","last"]
+[false,"last"]
+"#,
+        "",
+        0,
+    );
+}
+
+#[test]
+fn pipe_callback_switches_to_full_lines_and_can_remove_itself() {
+    let code = r#"
+        readline_callback_handler_install('x', function ($line) {
+            echo 'cb=', json_encode($line), "\n";
+            if ($line === null) var_dump(readline_callback_handler_remove());
+        });
+        for ($i = 0; $i < 7; $i++) {
+            readline_callback_read_char();
+            echo json_encode(readline_info('line_buffer')), "\n";
+        }
+        var_dump(readline_callback_handler_remove());
+    "#;
+    check(
+        run_in(
+            &scratch("callback"),
+            &["-n", "-r", code],
+            "aé\nxyz\n".as_bytes(),
+        ),
+        r#""a"
+"\u00e9"
+cb=""
+"\n"
+cb="xyz"
+"xyz\n"
+cb=null
+bool(true)
+"xyz\n"
+"xyz\n"
+"xyz\n"
+bool(false)
+"#,
+        "",
+        0,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_edits_history_and_completion_share_the_same_line() {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::ptr::null_mut;
+
+    // Wait for each prompt before sending keys so the kernel's canonical
+    // line discipline cannot process the keystrokes before the editor starts.
+    fn expect(pty: &mut File, expected: &[u8]) {
+        let mut got = vec![0; expected.len()];
+        let mut count = 0;
+        while count < expected.len() {
+            let mut poll = libc::pollfd {
+                fd: pty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll points to one initialized descriptor.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1, "{got:?}");
+            let n = pty.read(&mut got[count..]).unwrap();
+            assert!(n > 0, "{got:?}");
+            count += n;
+        }
+        assert_eq!(got, expected);
+    }
+
+    let dir = scratch("terminal");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both fds on success. The files below
+    // take ownership exactly once, and the remaining arguments are optional.
+    let (mut pty, tty) = unsafe {
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let mut child = Command::new(BIN)
+        .args(["-n", "-a"])
+        .env("HOME", &dir)
+        .env_remove("PHP_HISTFILE")
+        .env("TERM", "xterm")
+        .current_dir(dir)
+        .stdin(tty.try_clone().unwrap())
+        .stdout(tty)
+        .spawn()
+        .unwrap();
+    expect(&mut pty, b"Interactive shell\r\n\r\nphp > ");
+    pty.write_all(b"echo 46;\x1b[D\x7f\r").unwrap();
+    expect(&mut pty, b"echo 46;\x08\x08;\x1b[K\x08\r\n4\r\nphp > ");
+    pty.write_all(b"\x1b[A\r").unwrap();
+    expect(&mut pty, b"echo 4;\r\n4\r\nphp > ");
+    pty.write_all(b"echo strtoup\t'abc');\r").unwrap();
+    expect(&mut pty, b"echo strtoupper('abc');\r\nABC\r\nphp > ");
+    pty.write_all(b"\x04").unwrap();
+    expect(&mut pty, b"^D");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn malformed_multibyte_input_preserves_the_next_read_boundary() {
+    let code = r#"for ($i=0; $i<3; $i++) echo json_encode(readline()), "\n";"#;
+    let expected = if cfg!(target_os = "macos") {
+        "\"a\"\n\"56789\"\n\"next\"\n"
+    } else {
+        "\"a0123456789\"\n\"next\"\nfalse\n"
+    };
+    check(
+        run_in(
+            &scratch("malformed"),
+            &["-n", "-r", code],
+            b"a\xc20123456789\nnext\n",
+        ),
+        expected,
         "",
         0,
     );

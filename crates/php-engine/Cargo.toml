@@ -83,7 +83,7 @@ ext-sodium = []
 ext-gettext = []
 ext-ldap = []
 ext-snmp = []
-ext-readline = []
+ext-readline = ["dep:unicode-width"]
 ext-pdo-dblib = []
 ext-pdo-odbc = []
 ext-odbc = []
@@ -108,6 +108,7 @@ bincode = { version = "2.0.1", default-features = false, features = ["serde", "s
 hashbrown = "0.17"
 smallvec = "1"
 libc = "0.2"
+unicode-width = { version = "0.2", optional = true }
 errno = "0.3"
 glob = "0.3.4"
 fluent-uri = "0.4.1"

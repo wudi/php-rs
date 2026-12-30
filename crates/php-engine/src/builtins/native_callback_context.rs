@@ -7,7 +7,6 @@
     feature = "ext-pdo-sqlite",
     feature = "ext-pdo-pgsql",
     feature = "ext-pgsql",
-    feature = "ext-readline",
     feature = "ext-libxml",
     feature = "ext-intl",
 ))]
@@ -18,7 +17,6 @@ pub(super) use guard::Restore;
     feature = "ext-pdo-sqlite",
     feature = "ext-pdo-pgsql",
     feature = "ext-pgsql",
-    feature = "ext-readline",
     feature = "ext-libxml",
     feature = "ext-intl",
 ))]
@@ -57,8 +55,6 @@ pub(super) fn without_callbacks<T>(switch: impl FnOnce() -> T) -> T {
     let _pdo_pgsql = Restore::replace(&super::pdo_pgsql::CB_VM, std::ptr::null_mut());
     #[cfg(feature = "ext-pgsql")]
     let _pgsql = Restore::replace(&super::pgsql::CB_VM, std::ptr::null_mut());
-    #[cfg(feature = "ext-readline")]
-    let _readline = Restore::replace(&super::readline::CUR_VM, std::ptr::null_mut());
     #[cfg(feature = "ext-libxml")]
     let _xml = Restore::replace(&super::xmlrw::CB_VM, std::ptr::null_mut());
     #[cfg(feature = "ext-xsl")]

@@ -342,12 +342,19 @@ include:
 | `ext-sodium` | libsodium |
 | `ext-gettext` | libintl (macOS) |
 | `ext-ldap` | OpenLDAP, LBER and SASL |
-| `ext-readline` | libedit |
+| `ext-readline` | Rust line editor using the OS terminal interface |
 | `ext-pdo-dblib` | FreeTDS DB-lib |
 | `ext-pgsql`, `ext-pdo-pgsql` | shared libpq |
 | `ext-sqlite3`, `ext-pdo-sqlite` | shared optional libsqlite3-sys/system SQLite |
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
 | `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
+
+The readline extension keeps its callbacks, line buffer and history in the
+request. It retains PHP's `READLINE_LIB` and `library_version` compatibility
+strings and reads and writes EditLine V2 history. The interactive shell uses
+`PHP_HISTFILE` or `$HOME/.php_history`. With no filename, the history functions
+use `.history` in the account's home directory. Use explicit temporary filenames
+in tests. Overriding `HOME` alone does not isolate those functions.
 
 The TLS backend is selected by `native-openssl`. The public OpenSSL extension,
 FTP-SSL and MySQL interfaces select it independently; compiling a backend consumer
