@@ -45,7 +45,7 @@ impl TreeCache {
         }
         let mut fingerprint = Sha256::new();
         // Bump when ZIP extraction or metadata restoration changes.
-        fingerprint.update(b"php-rs:zip-extract-v1");
+        fingerprint.update(b"php-rs:zip-extract-v2");
         // Capture the directory creation mode without changing the process umask.
         let probe = tempfile::tempdir_in(work).ok()?;
         let path = probe.path().join("mode");

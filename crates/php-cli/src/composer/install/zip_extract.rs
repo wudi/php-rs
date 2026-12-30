@@ -31,6 +31,44 @@ struct Metadata {
     mode: Option<u32>,
 }
 
+// Info-ZIP skips an internal ".." component without removing the preceding
+// directory. Normalize only these unusual archives, copying compressed bytes
+// unchanged so the same extractor still validates links, sizes and CRCs.
+fn normalize_parents(
+    mut archive: ZipArchive<BufReader<File>>,
+    payload: &Path,
+) -> io::Result<ZipArchive<BufReader<File>>> {
+    let has_parent = |name: &str| name.split(['/', '\\']).any(|part| part == "..");
+    if !archive
+        .file_names()
+        .any(|name| name.is_ok_and(|n| has_parent(&n)))
+    {
+        return Ok(archive);
+    }
+    let mut output = zip::ZipWriter::new(tempfile::tempfile_in(payload)?);
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index)?;
+        if !has_parent(&entry.name()?) {
+            output.raw_copy_file(entry)?;
+            continue;
+        }
+        // Reject names which would climb above the archive root even before
+        // applying the compatibility rule.
+        if entry.enclosed_name().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid ZIP entry path",
+            ));
+        }
+        let mut name = entry.mangled_name()?.to_string_lossy().into_owned();
+        if entry.is_dir() {
+            name.push('/');
+        }
+        output.raw_copy_file_rename(entry, name)?;
+    }
+    Ok(ZipArchive::new(BufReader::new(output.finish()?))?)
+}
+
 pub(super) fn extract(path: &Path, payload: &Path) -> io::Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
     if archive.is_empty() || archive.has_duplicate_names() || archive.has_overlapping_entries()? {
@@ -39,6 +77,7 @@ pub(super) fn extract(path: &Path, payload: &Path) -> io::Result<()> {
             "Empty, duplicate or overlapping ZIP entries",
         ));
     }
+    let mut archive = normalize_parents(archive, payload)?;
     // Include every entry, even dotfiles, when detecting a single wrapper.
     // Unwrap during extraction so zip checks relative symlinks against the
     // final package boundary and can still preserve dangling internal links.

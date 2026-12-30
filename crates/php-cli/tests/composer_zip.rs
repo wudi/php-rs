@@ -194,6 +194,18 @@ fn install_zip_without_external_tools_and_reject_broken_packages() {
     let pkg = install("nested", &nested.finish().unwrap().into_inner(), true);
     assert_eq!(fs::read(pkg.join("two/a")).unwrap(), b"x");
 
+    let mut internal = ZipWriter::new(Cursor::new(Vec::new()));
+    internal.start_file("pkg/sub/../a", options).unwrap();
+    internal.write_all(b"kept").unwrap();
+    internal.add_symlink("pkg/link", "sub/a", options).unwrap();
+    let pkg = install("internal", &internal.finish().unwrap().into_inner(), true);
+    assert_eq!(
+        fs::read_link(pkg.join("link")).unwrap(),
+        std::path::Path::new("sub/a")
+    );
+    assert_eq!(fs::read(pkg.join("sub/a")).unwrap(), b"kept");
+    assert!(!pkg.join("a").exists());
+
     let empty = ZipWriter::new(Cursor::new(Vec::new()));
     install("empty", &empty.finish().unwrap().into_inner(), false);
     let mut shared = ZipWriter::new(Cursor::new(Vec::new()));
