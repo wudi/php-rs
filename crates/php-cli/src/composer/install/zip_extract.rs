@@ -139,15 +139,9 @@ pub(super) fn extract(path: &Path, payload: &Path) -> io::Result<()> {
         });
     }
     archive.extract_unwrapped_root_dir(payload, |_| true)?;
-    // macOS treats link permissions separately. O_SYMLINK opens the link
-    // itself even when the target does not exist.
     #[cfg(target_os = "macos")]
     for (path, mode) in links {
-        let link = File::options()
-            .read(true)
-            .custom_flags(libc::O_SYMLINK)
-            .open(path)?;
-        link.set_permissions(fs::Permissions::from_mode(mode))?;
+        super::set_link_mode(&path, mode)?;
     }
     // Restore children before read-only or non-searchable directories.
     metadata.sort_unstable_by(|a, b| b.path.cmp(&a.path));

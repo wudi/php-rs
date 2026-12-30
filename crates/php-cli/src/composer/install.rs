@@ -1548,7 +1548,11 @@ pub(super) fn extract_package(
         "zip" => zip_extract::extract(archive, &payload)
             .map_err(|error| format!("{}: ZIP extraction failed: {error}", package.name))?,
         "tar" => extract_tar(package, archive, &payload)?,
-        "xz" => extract_xz(package, archive, &payload)?,
+        "xz" => extract_xz(
+            package,
+            std::io::BufReader::new(File::open(archive)?),
+            &payload,
+        )?,
         "gzip" => extract_gzip(package, archive, &payload)?,
         "phar" => extract_phar(package, archive, &payload)?,
         "rar" => extract_rar(package, archive, &payload)?,
@@ -1899,7 +1903,7 @@ fn extract_tar(package: &Package, archive: &Path, payload: &Path) -> Result<()> 
             .and_then(|()| io::copy(&mut decoder, &mut io::sink()).map(|_| ()));
         ("tar.bz2", result)
     } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
-        return extract_xz(package, archive, payload);
+        return extract_xz(package, file, payload);
     } else {
         ("tar", unpack(&mut file, payload))
     };
@@ -1907,22 +1911,68 @@ fn extract_tar(package: &Package, archive: &Path, payload: &Path) -> Result<()> 
     Ok(())
 }
 
-fn extract_xz(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
-    let output = Command::new("tar")
-        .args(["-xJf"])
-        .arg(archive)
-        .arg("-C")
-        .arg(payload)
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "{}: tar -xJf failed: {}",
-            package.name,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+// macOS treats link permissions separately. O_SYMLINK opens the link
+// itself even when the target does not exist.
+#[cfg(target_os = "macos")]
+fn set_link_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let link = File::options()
+        .read(true)
+        .custom_flags(libc::O_SYMLINK)
+        .open(path)?;
+    link.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+fn unpack_xz(input: impl std::io::Read, payload: &Path) -> std::io::Result<()> {
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Accept concatenated streams. Bound each active decoder's dictionary
+    // and overhead, leaving room for the 64 MiB dictionary of preset 9.
+    let mut decoder = lzma_rust2::XzReader::new_mem_limit(input, true, 128 * 1024);
+    let mut tar = tar::Archive::new(&mut decoder);
+    // System tar masks permissions and drops setuid and setgid. The staging
+    // directory was just created under the process umask.
+    let allowed = payload.metadata()?.permissions().mode() & 0o777;
+    tar.set_mask(!allowed & 0o777);
+    #[cfg(not(target_os = "macos"))]
+    tar.unpack(payload)?;
+    #[cfg(target_os = "macos")]
+    {
+        // tar::Archive::unpack skips link modes. Apply each one immediately
+        // after unpack_in validates the parent and creates the link, before
+        // a later archive member can replace it or any ancestor.
+        let root = payload.canonicalize()?;
+        let mut directories = Vec::new();
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let kind = entry.header().entry_type();
+            if kind.is_dir() {
+                directories.push(entry);
+            } else if entry.unpack_in(&root)? && kind.is_symlink() {
+                let path = entry.path()?;
+                let relative = path.strip_prefix("/").unwrap_or(&path);
+                if relative.file_name().is_some() {
+                    set_link_mode(&root.join(relative), entry.header().mode()? & allowed)?;
+                }
+            }
+        }
+        // As in Archive::unpack, apply directory modes after their children.
+        directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+        for mut entry in directories {
+            entry.unpack_in(&root)?;
+        }
     }
+    // TAR ends before the XZ footer. Drain the stream to check the block
+    // checksum, index and trailer before publishing the staged directory.
+    io::copy(tar.into_inner(), &mut io::sink())?;
+    Ok(())
+}
+
+fn extract_xz(package: &Package, input: impl std::io::Read, payload: &Path) -> Result<()> {
+    unpack_xz(input, payload)
+        .map_err(|error| format!("{}: tar.xz extraction failed: {error}", package.name))?;
     Ok(())
 }
 

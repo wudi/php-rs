@@ -1845,6 +1845,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c034ef7ca69017088f8522e6f74301232f13ba43b5640941abc4dce26f530521"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "malva"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2314,6 +2323,7 @@ dependencies = [
  "indicatif",
  "jsonschema",
  "libc",
+ "lzma-rust2",
  "md-5 0.11.0",
  "pcre2-sys",
  "php-ast",

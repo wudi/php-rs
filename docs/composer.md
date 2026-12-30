@@ -24,6 +24,9 @@ Composer metadata and extension points.
   without PHP's zip extension or a system `unzip` command. The installer reads
   stored, deflate, Deflate64 and bzip2 entries and checks symlink targets
   against the package directory after removing a single wrapper directory.
+  For `xz` and XZ-compressed `tar` distributions, the Rust reader handles
+  concatenated streams and checks the trailer without launching `tar` or
+  `xz`. Each XZ decoder has a 128 MiB memory limit. RAR still uses `unrar`.
   Native install retains unchanged packages
   and publishes the staged vendor tree atomically on supported filesystems
   (with cross-platform swap fallback for Windows). Downloads and extraction run

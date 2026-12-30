@@ -127,6 +127,7 @@ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] 
 bzip2 = "0.6.1"
 # Keep the reader on the same Rust codecs as tar.gz and tar.bz2.
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2", "deflate64"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 tar = { version = "0.4.46", default-features = false }
 base64 = "0.23"
 url = "2"

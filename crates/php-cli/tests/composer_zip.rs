@@ -1,6 +1,9 @@
 //! Composer ZIP creation and installation must also work with neither ext-zip nor external tools.
 #![cfg(unix)]
 
+#[path = "support/composer_dist.rs"]
+mod composer_dist;
+
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
@@ -79,56 +82,20 @@ fn failed_source_does_not_replace_an_existing_archive() {
 
 #[test]
 fn install_zip_without_external_tools_and_reject_broken_packages() {
-    use serde_json::json;
     use std::io::{Cursor, Write};
     use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let archive = root.join("dist.zip");
-    let project = json!({
-        "name":"test/project", "version":"1.0.0",
-        "repositories":[{"type":"package","package":{
-            "name":"test/library","version":"1.0.0",
-            "dist":{"type":"zip","url":url::Url::from_file_path(&archive).unwrap().as_str()}
-        }},{"packagist.org":false}],
-        "require":{"test/library":"1.0.0"}
-    });
     let install = |name: &str, bytes: &[u8], success: bool| {
-        let cwd = root.join(name);
-        fs::create_dir(&cwd).unwrap();
-        fs::write(cwd.join("composer.json"), project.to_string()).unwrap();
-        fs::write(&archive, bytes).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_php-rs"))
-            .current_dir(&cwd)
-            .env("HOME", root)
-            .env("COMPOSER_HOME", root.join("home"))
-            .env("COMPOSER_DISABLE_NETWORK", "1")
-            .env_remove("COMPOSER")
-            .env_remove("COMPOSER_VENDOR_DIR")
-            .env("PATH", root.join("no-tools"))
-            .env("TZ", "UTC")
-            .args([
-                "composer",
-                "install",
-                "--no-progress",
-                "--no-cache",
-                "--no-plugins",
-                "--no-scripts",
-                "--no-interaction",
-            ])
-            .output()
-            .unwrap();
-        let package = cwd.join("vendor/test/library");
-        assert_eq!(result.status.success(), success, "{name}: {result:?}");
-        assert_eq!(package.exists(), success, "{name}: {result:?}");
-        if !success {
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("ZIP extraction failed"),
-                "{name}: {result:?}"
-            );
-        }
-        package
+        composer_dist::install(
+            root,
+            name,
+            "zip",
+            "zip",
+            bytes,
+            (!success).then_some("ZIP extraction failed"),
+        )
     };
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()

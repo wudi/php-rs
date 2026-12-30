@@ -96,6 +96,16 @@ dependencies. Removing a direct link does not make those packages safe to
 uninstall. On glibc systems the original gettext functions came from libc,
 so check imported symbols as well as library counts.
 
+Composer also reads XZ-compressed TAR archives with `lzma-rust2` and
+`tar`. The old extraction subprocess used the system tar reader, which
+links libarchive on macOS. This change removes that subprocess from package
+installation. The CLI and FPM direct library counts stay the same. Both
+the Homebrew and Ubuntu builds of libzip still load liblzma and libzstd.
+Compare the non-ZIP installation fixtures in
+[`composer_full_parity.py`](../tests/bench/composer_full_parity.py) with
+Composer 2.11.2. Check concatenation and truncated trailers with
+`cargo test --locked -p php-cli --no-default-features --test composer_xz`.
+
 ## Remaining direct links
 
 This inventory groups the tested macOS and Linux builds by consumer.
@@ -129,6 +139,22 @@ can supply more than one API or be pulled in by a second native client.
 | Security, CoreFoundation (macOS, all features) | The SQL Server client uses `rustls-native-certs` to load the platform's trusted certificates. |
 | libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
+
+## Native code outside the direct library list
+
+* [Multibyte regex](../crates/php-engine/src/builtins/mbregex.rs) uses
+  `onig_sys`. Its build script can compile Oniguruma or use a system
+  installation. A Rust replacement needs the same encoding-specific syntax,
+  match positions, retry limits and stack limits.
+* [Redis compression](../crates/php-engine/src/builtins/redis/compression.rs)
+  uses native codecs through the optional `lz4-sys` and `zstd-sys` crates.
+  Check high-compression levels, the phpredis length and CRC prefix on LZ4
+  blocks and Zstandard frame sizes before switching encoders. Verify both
+  directions against data written by the PHP extension.
+
+Inspect each path with `cargo tree --locked -p php-engine --all-features -i`
+followed by the crate name. These implementations still contain native code
+when the binary has no corresponding load command.
 
 ## Priorities for further replacements
 
