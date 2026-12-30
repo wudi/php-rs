@@ -1884,7 +1884,7 @@ fn preg_last_error_msg(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     })
 }
 
-fn pcre_version() -> String {
+pub(super) fn pcre_version() -> String {
     let mut buf = [0u8; 64];
     let n = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, buf.as_mut_ptr() as *mut libc::c_void) };
     let n = (n.max(1) as usize - 1).min(buf.len());
@@ -1912,20 +1912,6 @@ pub fn register(vm: &mut Vm) {
     for (n, v) in ints {
         vm.define_constant(ZStr::from(*n), Zval::Long(*v), true);
     }
-    let ver = pcre_version();
-    let num = ver.split(' ').next().unwrap_or("");
-    let mut parts = num.split('.').map(|x| x.parse::<i64>().unwrap_or(0));
-    vm.define_constant(
-        ZStr::from("PCRE_VERSION_MAJOR"),
-        Zval::Long(parts.next().unwrap_or(0)),
-        true,
-    );
-    vm.define_constant(
-        ZStr::from("PCRE_VERSION_MINOR"),
-        Zval::Long(parts.next().unwrap_or(0)),
-        true,
-    );
-    vm.define_constant(ZStr::from("PCRE_VERSION"), Zval::from(ver), true);
     vm.define_constant(
         ZStr::from("PCRE_JIT_SUPPORT"),
         Zval::Bool(!cfg!(target_os = "wasi")),

@@ -385,10 +385,6 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
         ("DEFAULT_INCLUDE_PATH", ".:"),
-        // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
-        // runs after this table (constants are first-wins). ICONV_IMPL and
-        // ICONV_VERSION likewise come from the platform constant table (libiconv
-        // on macOS, glibc on Linux).
     ];
     for (n, v) in strs {
         def(vm, n, Zval::from(*v));
@@ -432,6 +428,10 @@ fn register_reference_constants(vm: &mut Vm) {
         let z = match *v {
             ConstVal::Int(i) => Zval::Long(i),
             ConstVal::Float(f) => Zval::Double(f),
+            // PHP queries the linked library for the string. The two numeric
+            // components are header constants from the reference build.
+            // Substitute in place to preserve reflection order.
+            ConstVal::Str(_) if *name == "PCRE_VERSION" => Zval::from(super::pcre::pcre_version()),
             ConstVal::Str(s) => Zval::from(s),
             ConstVal::Bool(b) => Zval::Bool(b),
             ConstVal::Null => Zval::Null,

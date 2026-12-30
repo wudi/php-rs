@@ -113,7 +113,7 @@ can supply more than one API or be pulled in by a second native client.
 | libgd | Pixel blending, palette and alpha rules, image formats, font rendering and warnings. This path also brings in compression and font libraries. |
 | libxml2, libxslt, libexslt, libtidy | Document ownership, encoding, recovery, namespaces, XPath, transformations and parser diagnostics across the XML and HTML APIs. |
 | libicui18n, libicuuc | Locale data versions, formatting, collation, segmentation, normalization and error reporting. |
-| libpcre2-8 | Pattern syntax, capture offsets, backtracking controls, error codes and the behavior of preg functions used internally. |
+| libpcre2-8 | Pattern syntax, capture offsets, backtracking controls, error codes and the behavior of preg functions used internally. PHP obtains `PCRE_VERSION` from the loaded library and the numeric constants from its build headers. |
 | libssl, libcrypto, libsodium | TLS configuration, certificates, supported algorithms, key formats and byte-level interoperability. Other native clients also use TLS. |
 | libcurl | Option handling, redirects, proxies, TLS, multi handles and callback order. Composer uses curl independently of the PHP module. |
 | libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
