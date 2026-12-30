@@ -58,9 +58,8 @@ pub enum StreamData {
     User(Box<crate::builtins::userstream::UserStream>),
     /// `dir_opendir()`: a user-space directory handle (userspace.c:1475).
     UserDir(Box<crate::builtins::userstream::UserStream>),
-    /// `php_stream_gzio_ops` (zlib_fopen_wrapper.c): a libz gzFile over a dup
-    /// of the inner stream's descriptor. `direct` is gzdirect()'s answer:
-    /// non-gzip input is copied through unchanged.
+    /// The gzip codec uses a duplicate of the inner stream's descriptor.
+    /// Readers copy non-gzip input through unchanged.
     #[cfg(feature = "ext-zlib")]
     Gz(Box<crate::builtins::zlib::GzHandle>),
     /// zip:// and ZipArchive::getStream (ext/zip/zip_stream.c)

@@ -8,10 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use fancy_regex::Regex;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+use zlib_historic::{Container, EncoderWriter, GzHeader, Level, Params};
 
 use super::{
     Result, advisory::Policy, auth::Auth, binary, cache::Cache, constraint::Constraint, download,
@@ -256,7 +255,12 @@ fn archive(root: &Path, options: Options) -> Result<ExitCode> {
         )?,
         "tar" => write_tar(output.as_file_mut(), &entries)?,
         "tar.gz" => {
-            let mut encoder = GzEncoder::new(output.as_file_mut(), Compression::default());
+            // Composer archives use the platform-independent gzip OS byte.
+            let params = Params::new(
+                Container::Gzip(GzHeader::ZlibDefaultOs(255)),
+                Level::DEFAULT,
+            );
+            let mut encoder = EncoderWriter::new(output.as_file_mut(), params)?;
             write_tar(&mut encoder, &entries)?;
             encoder.finish()?;
         }

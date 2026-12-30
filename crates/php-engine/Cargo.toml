@@ -11,7 +11,7 @@ ext-xdebug = []
 ext-yaml = ["dep:libyaml-rs"]
 ext-ev = []
 ext-parallel = []
-ext-memcached = ["dep:fastlz-rs", "dep:flate2", "dep:rmp", "dep:socket2"]
+ext-memcached = ["dep:fastlz-rs", "dep:flate2", "dep:zlib-historic", "dep:rmp", "dep:socket2"]
 ext-redis = ["dep:crc", "dep:redis", "dep:socket2"]
 ext-redis-igbinary = ["ext-redis"]
 ext-redis-msgpack = ["ext-redis", "dep:rmp"]
@@ -63,7 +63,7 @@ password-argon2 = ["dep:argon2", "dep:subtle", "dep:zeroize"]
 native-openssl = ["dep:openssl", "dep:openssl-sys"]
 ext-openssl = ["native-openssl"]
 ftp-tls = ["native-openssl"]
-ext-zlib = ["dep:flate2", "dep:libz-sys"]
+ext-zlib = ["dep:flate2", "dep:libz-rs-sys", "dep:zlib-historic"]
 ext-bz2 = ["dep:libbz2-rs-sys"]
 ext-mbstring = ["dep:onig_sys"]
 ext-soap = ["ext-libxml"]
@@ -138,8 +138,10 @@ xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
 onig_sys = { version = "69.9.3", default-features = false, features = ["generate"], optional = true }
 # UTC calendar arithmetic for the recurring task scheduler.
 time = { version = "0.3.55", default-features = false }
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib"], optional = true }
-libz-sys = { version = "1.1.30", optional = true }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }
+# Keep stock deflate block choices observable through PHP strings and streams.
+zlib-historic = { path = "third_party/zlib-historic", optional = true }
+libz-rs-sys = { version = "0.6.10", features = ["gz"], optional = true }
 getrandom = "0.4"
 rand_pcg = "0.10.2"
 rand_xoshiro = "0.8.1"
@@ -169,7 +171,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-
 
 [dev-dependencies]
 # Creates compressed fixtures even when the engine codec is compiled out.
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 # cross-checks the in-repo Mt19937 against a reference implementation
 rand_mt = "6.1.0"
 

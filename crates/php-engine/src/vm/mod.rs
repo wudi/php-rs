@@ -2970,6 +2970,10 @@ impl Vm<'_> {
         } else {
             Zval::new_arr()
         };
+        #[cfg(feature = "ext-zlib")]
+        {
+            self.ext.request_coding = crate::builtins::zlib_ob::request_coding(&server);
+        }
         drop(self.var_replace(0, b"_SERVER", server));
     }
 
@@ -3315,6 +3319,10 @@ impl Vm<'_> {
         } else {
             Zval::new_arr()
         };
+        #[cfg(feature = "ext-zlib")]
+        {
+            self.ext.request_coding = crate::builtins::zlib_ob::request_coding(&server);
+        }
         drop(self.var_replace(0, b"_SERVER", server));
     }
 

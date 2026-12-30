@@ -6,86 +6,59 @@
 //! handler, exactly as `ZLIBG(ob_gzhandler)` is separate from the handler the
 //! stack allocated.
 
-use libz_sys as z;
+use zlib_historic::{Encoder, Flush};
 
 use crate::vm::Vm;
 use crate::vm::output::{OB_CLEAN, OB_FINAL, OB_FLUSH, OB_START};
 use crate::zval::{ZStr, Zval};
 
-use super::zlib::{ENC_DEFLATE, ENC_GZIP, ZStream, buffer_size_guess};
+use super::zlib::{ENC_DEFLATE, ENC_GZIP, MAX_MEM_LEVEL, deflate_params};
 
-/// The buffered input a `php_zlib_context` keeps between calls plus its
-/// `z_stream` and `status`.
+#[derive(Default)]
 pub struct ObCtx {
-    pub st: ZStream,
-    /// `ctx->buffer.data/used`: input the deflate call could not consume
-    pub buf: Vec<u8>,
-    /// the handler is initialised (`deflateInit2` ran)
-    pub init: bool,
-}
-
-impl Default for ObCtx {
-    fn default() -> Self {
-        Self::new()
-    }
+    encoder: Option<Encoder>,
 }
 
 impl ObCtx {
-    pub fn new() -> ObCtx {
-        ObCtx {
-            st: ZStream::new(false),
-            buf: Vec::new(),
-            init: false,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn init_deflate(&mut self, level: i64, encoding: i64) -> bool {
-        self.init = true;
-        self.st
-            .init_deflate(level as i32, encoding as i32, 8, z::Z_DEFAULT_STRATEGY)
-            == z::Z_OK
-    }
-
-    fn end(&mut self) {
-        if self.init {
-            self.st.end_deflate();
-            self.init = false;
-        }
+    fn start(&mut self, level: i64, encoding: i64) -> Option<()> {
+        self.encoder = Encoder::new(deflate_params(level, encoding, MAX_MEM_LEVEL.into(), 0)?).ok();
+        self.encoder.as_ref().map(|_| ())
     }
 }
 
-/// `php_zlib_output_encoding()`: pick gzip/deflate from
-/// `$_SERVER['HTTP_ACCEPT_ENCODING']` the first time it is asked.
-pub fn coding(vm: &mut Vm) -> i64 {
-    if vm.ext.compression_coding == 0
-        && let Some(enc) = server_var(vm, b"HTTP_ACCEPT_ENCODING")
-    {
-        let enc = vm.zval_to_bytes_silent(&enc);
-        if find(&enc, b"gzip") {
-            vm.ext.compression_coding = ENC_GZIP;
-        } else if find(&enc, b"deflate") {
-            vm.ext.compression_coding = ENC_DEFLATE;
-        }
-    }
-    vm.ext.compression_coding
+/// PHP checks the SAPI server array, which is separate from a script's
+/// subsequent writes to $_SERVER. The public coding stays unset until use.
+pub(crate) fn request_coding(server: &Zval) -> i64 {
+    let Zval::Arr(server) = server else { return 0 };
+    server
+        .query_str(b"HTTP_ACCEPT_ENCODING", |value| {
+            let Zval::Str(value) = value else { return 0 };
+            let enc = value
+                .as_bytes()
+                .split(|b| *b == 0)
+                .next()
+                .unwrap_or_default();
+            if enc.windows(4).any(|w| w == b"gzip") {
+                ENC_GZIP
+            } else if enc.windows(7).any(|w| w == b"deflate") {
+                ENC_DEFLATE
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-fn server_var(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
-    vm.var_update(0, b"_SERVER", |slot| {
-        let Zval::Arr(a) = slot else { return None };
-        a.query_str(name, Zval::clone)
-    })
-}
-
-/// `php_zlib_output_encoding()`, for the handler path: it must also create
-/// `$_SERVER` if the auto-global has not been touched yet.
 pub fn encoding(vm: &mut Vm) -> Option<i64> {
-    let e = coding(vm);
-    if e == 0 { None } else { Some(e) }
+    if vm.ext.compression_coding == 0 {
+        vm.ext.compression_coding = vm.ext.request_coding;
+    }
+    let coding = vm.ext.compression_coding;
+    (coding != 0).then_some(coding)
 }
 
 /// `sapi_add_header_ex(..., 1, ...)` + "Vary: Accept-Encoding".
@@ -108,55 +81,36 @@ pub fn handler_ex(
     level: i64,
     encoding: i64,
 ) -> Option<Vec<u8>> {
-    if op & OB_START != 0 && !ctx.init_deflate(level, encoding) {
-        return None;
-    }
     if op & OB_CLEAN != 0 {
-        ctx.end();
-        if op & OB_FINAL != 0 {
-            return Some(Vec::new());
+        ctx.encoder = None;
+        if op & OB_FINAL == 0 {
+            ctx.start(level, encoding)?;
         }
-        if !ctx.init_deflate(level, encoding) {
-            return None;
-        }
-        ctx.buf.clear();
         return Some(Vec::new());
     }
-    if !data.is_empty() {
-        ctx.buf.extend_from_slice(data);
+    if op & OB_START != 0 {
+        ctx.start(level, encoding)?;
     }
-    let mut out = vec![0u8; buffer_size_guess(data.len())];
-    let flags = if op & OB_FINAL != 0 {
-        z::Z_FINISH
+    let flush = if op & OB_FINAL != 0 {
+        Flush::Finish
     } else if op & OB_FLUSH != 0 {
-        z::Z_FULL_FLUSH
+        Flush::Full
     } else {
-        z::Z_SYNC_FLUSH
+        Flush::Sync
     };
-    ctx.st.z.avail_in = ctx.buf.len() as u32;
-    ctx.st.z.next_in = ctx.buf.as_mut_ptr();
-    ctx.st.z.avail_out = out.len() as u32;
-    ctx.st.z.next_out = out.as_mut_ptr();
-    let status = unsafe { z::deflate(&mut ctx.st.z, flags) };
-    let used = out.len() - ctx.st.z.avail_out as usize;
-    match status {
-        z::Z_OK if flags == z::Z_FINISH => {
-            ctx.end();
-            return None;
-        }
-        z::Z_OK | z::Z_STREAM_END => {
-            let left = ctx.st.z.avail_in as usize;
-            let keep = ctx.buf[ctx.buf.len() - left..].to_vec();
-            ctx.buf = keep;
-            out.truncate(used);
-        }
-        _ => {
-            ctx.end();
-            return None;
-        }
+    let encoder = ctx.encoder.as_mut()?;
+    encoder.deflate(data, flush).ok()?;
+    let out = encoder.take_output();
+    // An empty repeated flush reports Z_BUF_ERROR. The output handler
+    // treats it as a failure and the next pass must start a new stream.
+    if out.is_empty()
+        || (flush == Flush::Finish && out.len() > super::zlib::buffer_size_guess(data.len()))
+    {
+        ctx.encoder = None;
+        return None;
     }
-    if op & OB_FINAL != 0 {
-        ctx.end();
+    if flush == Flush::Finish {
+        ctx.encoder = None;
     }
     Some(out)
 }
@@ -214,7 +168,7 @@ pub fn stack_handler(vm: &mut Vm, level: usize, data: &[u8], op: i64) -> Vec<u8>
         let in_ini = vm.ob[level].name.as_bytes() == b"zlib output compression";
         if vm.headers_sent || (in_ini && vm.ext.output_compression == 0) {
             if let Some(c) = vm.ob[level].gz_ctx.as_mut() {
-                c.end();
+                c.encoder = None;
             }
             return data.to_vec();
         }

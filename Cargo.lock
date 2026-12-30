@@ -1034,8 +1034,7 @@ version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
 dependencies = [
- "crc32fast",
- "libz-sys",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1669,6 +1668,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
+name = "libz-rs-sys"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae1ae09f984d016f5437f7520c3b3f74347b5999396fd4aac1f6a64924b4eaea"
+dependencies = [
+ "libc",
+ "zlib-rs",
+]
+
+[[package]]
 name = "libz-sys"
 version = "1.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2292,6 +2301,7 @@ dependencies = [
  "tempfile",
  "unicode-width 0.2.2",
  "url",
+ "zlib-historic",
 ]
 
 [[package]]
@@ -2323,7 +2333,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "libyaml-rs",
- "libz-sys",
+ "libz-rs-sys",
  "lz4",
  "lzf",
  "md-5 0.11.0",
@@ -2363,6 +2373,7 @@ dependencies = [
  "xmlparser",
  "xxhash-rust",
  "zeroize",
+ "zlib-historic",
  "zstd",
 ]
 
@@ -4086,6 +4097,16 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "zlib-historic"
+version = "0.1.0"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

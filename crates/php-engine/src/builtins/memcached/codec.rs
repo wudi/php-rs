@@ -2,11 +2,10 @@
 //! and serializers (PHP, JSON, JSON_ARRAY, MsgPack via `rmp`, igbinary v2).
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 
-use flate2::Compression;
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use zlib_historic::{Level, Params};
 
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::builtins::{json, serialize};
@@ -164,9 +163,7 @@ fn compress_payload(raw: &[u8], opts: &Options) -> Option<(Vec<u8>, u32)> {
             (c, MEMC_VAL_COMPRESSION_FASTLZ)
         }
         CompressionType::Zlib => {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(raw).ok()?;
-            let c = enc.finish().ok()?;
+            let c = zlib_historic::deflate(raw, &Params::zlib(Level::DEFAULT)).ok()?;
             (c, MEMC_VAL_COMPRESSION_ZLIB)
         }
     };

@@ -1,10 +1,11 @@
 //! ext/zlib: one-shot codecs, `InflateContext`/`DeflateContext`, the gz*
 //! handle functions, `ob_gzhandler` and the `compress.zlib://` stream wrapper.
 //!
-//! The z_stream code comes from `libz-sys` (the same system libz the reference
-//! build links) so compressed bytes match ext/zlib byte for byte. A gz* handle
-//! is a real `gzFile` from `gzdopen()` on a dup of the inner stream's
-//! descriptor, mirroring `php_stream_gzopen` (zlib_fopen_wrapper.c).
+//! Stock deflate block boundaries and gzip headers are observable from PHP.
+//! Use the Rust port of the stock encoder and zlib-rs for incremental inflate.
+
+mod gzip;
+pub use gzip::GzHandle;
 
 use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
@@ -17,7 +18,8 @@ use crate::resource::{ResourceKind, make_resource};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-use libz_sys as z;
+use libz_rs_sys as z;
+use zlib_historic::{Container, Encoder, Flush, GzHeader, Level, Params, Strategy};
 
 // PHP_ZLIB_ENCODING_* / the windowBits values zlib takes
 pub const ENC_RAW: i64 = -15;
@@ -48,7 +50,7 @@ fn zs(v: Vec<u8>) -> Zval {
     Zval::Str(ZStr::new(v))
 }
 
-/// `zError()` (zutil.c): libz-sys does not bind it.
+/// The status strings used by the PHP extension (zutil.c).
 pub(crate) fn z_error(status: i32) -> &'static str {
     match status {
         2 => "need dictionary",
@@ -69,69 +71,24 @@ pub fn buffer_size_guess(in_len: usize) -> usize {
     (in_len as f64 * 1.015) as usize + 23
 }
 
-// ---------------------------------------------------------------- z_stream
-
-/// One `z_stream` plus its preset dictionary. `deflateEnd`/`inflateEnd` run
-/// on drop, like the context destructors.
-pub struct ZStream {
-    pub z: z::z_stream,
-    inflate: bool,
+/// The decoder owns the state created by inflateInit2. The input and output
+/// buffers belong to the caller and are borrowed only during inflate calls.
+#[derive(Default)]
+pub(super) struct InflateStream {
+    pub(super) z: z::z_stream,
 }
 
-impl Drop for ZStream {
+impl Drop for InflateStream {
     fn drop(&mut self) {
         if !self.z.state.is_null() {
-            unsafe {
-                if self.inflate {
-                    z::inflateEnd(&mut self.z);
-                } else {
-                    z::deflateEnd(&mut self.z);
-                }
-            }
-            self.z.state = std::ptr::null_mut();
+            // SAFETY: the initialized decoder has a single owner.
+            unsafe { z::inflateEnd(&mut self.z) };
         }
     }
 }
 
-/// libz-sys types `zalloc`/`zfree` as non-nullable fn pointers, so the struct
-/// cannot be zero-initialized: hand zlib its default allocator explicitly
-/// (zcalloc/zcfree in zutil.c).
-unsafe extern "C" fn z_alloc(_opaque: z::voidpf, items: z::uInt, size: z::uInt) -> z::voidpf {
-    unsafe { libc::calloc(items as usize, size as usize) }
-}
-
-unsafe extern "C" fn z_free(_opaque: z::voidpf, addr: z::voidpf) {
-    unsafe { libc::free(addr) }
-}
-
-fn empty_stream() -> z::z_stream {
-    z::z_stream {
-        next_in: std::ptr::null_mut(),
-        avail_in: 0,
-        total_in: 0,
-        next_out: std::ptr::null_mut(),
-        avail_out: 0,
-        total_out: 0,
-        msg: std::ptr::null_mut(),
-        state: std::ptr::null_mut(),
-        zalloc: z_alloc,
-        zfree: z_free,
-        opaque: std::ptr::null_mut(),
-        data_type: 0,
-        adler: 0,
-        reserved: 0,
-    }
-}
-
-impl ZStream {
-    pub fn new(inflate: bool) -> ZStream {
-        ZStream {
-            z: empty_stream(),
-            inflate,
-        }
-    }
-
-    pub(crate) fn init_inflate(&mut self, bits: i32) -> i32 {
+impl InflateStream {
+    pub(super) fn init_inflate(&mut self, bits: i32) -> i32 {
         unsafe {
             z::inflateInit2_(
                 &mut self.z,
@@ -141,60 +98,40 @@ impl ZStream {
             )
         }
     }
-
-    /// `deflateEnd` before a re-init, leaving the struct reusable
-    pub fn end_deflate(&mut self) {
-        if !self.z.state.is_null() {
-            unsafe { z::deflateEnd(&mut self.z) };
-            self.z.state = std::ptr::null_mut();
-        }
-    }
-
-    pub fn init_deflate(&mut self, level: i32, bits: i32, mem: i32, strategy: i32) -> i32 {
-        unsafe {
-            z::deflateInit2_(
-                &mut self.z,
-                level,
-                z::Z_DEFLATED,
-                bits,
-                mem,
-                strategy,
-                z::zlibVersion(),
-                std::mem::size_of::<z::z_stream>() as i32,
-            )
-        }
-    }
 }
 
-/// `php_zlib_encode` (zlib.c:384): deflateInit2 with MAX_MEM_LEVEL, one
-/// Z_FINISH round into a guessed buffer.
+/// PHP passes a negative window for raw streams and adds 16 for gzip.
+/// Darwin's gzip OS byte is 19. The Unix default on Linux is 3.
+pub(super) fn deflate_params(level: i64, bits: i64, memory: i64, strategy: i64) -> Option<Params> {
+    let level = if level == -1 {
+        Level::DEFAULT
+    } else {
+        Level::new(level.try_into().ok()?)?
+    };
+    let (container, window) = match bits {
+        -15..=-9 => (Container::Raw, -bits),
+        8..=15 => (Container::Zlib, bits),
+        25..=31 => {
+            let os = if cfg!(target_os = "macos") { 19 } else { 3 };
+            (Container::Gzip(GzHeader::ZlibDefaultOs(os)), bits - 16)
+        }
+        _ => return None,
+    };
+    Some(
+        Params::new(container, level)
+            .window(window as u8)
+            .mem_level(memory.try_into().ok()?)
+            .strategy(Strategy::from_zlib(strategy.try_into().ok()?)?),
+    )
+}
+
 fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'static str> {
-    let mut st = ZStream::new(false);
-    let status = st.init_deflate(
-        level as i32,
-        encoding as i32,
-        MAX_MEM_LEVEL,
-        z::Z_DEFAULT_STRATEGY,
-    );
-    if status != z::Z_OK {
-        return Err(z_error(status));
-    }
+    let params = deflate_params(level, encoding, MAX_MEM_LEVEL as i64, 0).ok_or("stream error")?;
     let size = buffer_size_guess(input.len());
     if crate::mem::demand(size.saturating_add(25).next_multiple_of(8)) {
         return Err(z_error(z::Z_MEM_ERROR));
     }
-    let mut out = vec![0u8; size];
-    st.z.next_in = input.as_ptr() as *mut u8;
-    st.z.avail_in = input.len() as u32;
-    st.z.next_out = out.as_mut_ptr();
-    st.z.avail_out = out.len() as u32;
-    let status = unsafe { z::deflate(&mut st.z, z::Z_FINISH) };
-    if status == z::Z_STREAM_END {
-        out.truncate(st.z.total_out as usize);
-        Ok(out)
-    } else {
-        Err(z_error(status))
-    }
+    zlib_historic::deflate(input, &params).map_err(|_| z_error(z::Z_STREAM_ERROR))
 }
 
 /// `php_zlib_inflate_rounds` + `php_zlib_decode` (zlib.c:421): one round
@@ -207,13 +144,13 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
     let mut inbuf = input.to_vec();
     inbuf.push(0);
     loop {
-        let mut st = ZStream::new(true);
+        let mut st = InflateStream::default();
         let status = st.init_inflate(encoding as i32);
         if status != z::Z_OK {
             return Err(z_error(status));
         }
         // zlib.c:461: the input must be zero terminated and counts one extra byte
-        st.z.next_in = inbuf.as_ptr() as *mut u8;
+        st.z.next_in = inbuf.as_ptr();
         st.z.avail_in = inbuf.len() as u32;
         let mut size = if max_len != 0 && max_len < input.len() {
             max_len
@@ -390,7 +327,7 @@ fn gzuncompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 // --------------------------------------------------------- Inflate/DeflateContext
 
 pub struct Ctx {
-    pub st: ZStream,
+    st: InflateStream,
     pub status: i32,
     /// `ctx->inflateDict`, consumed by the first Z_NEED_DICT
     pending_dict: Option<Vec<u8>>,
@@ -398,18 +335,22 @@ pub struct Ctx {
 
 fn ctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(RefCell::new(Ctx {
-        st: ZStream::new(true),
+        st: InflateStream::default(),
         status: z::Z_OK,
         pending_dict: None,
     })))
 }
 
+#[derive(Default)]
+struct DeflateCtx {
+    encoder: Option<Encoder>,
+    // Z_FINISH resets the stream with the same parameters, without reapplying
+    // the initial dictionary.
+    reset: Option<Params>,
+}
+
 fn dctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(RefCell::new(Ctx {
-        st: ZStream::new(false),
-        status: z::Z_OK,
-        pending_dict: None,
-    })))
+    Extra::Native(Box::new(RefCell::new(DeflateCtx::default())))
 }
 
 fn with_ctx<R>(o: &ZObj, f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
@@ -572,19 +513,26 @@ fn deflate_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         encoding - (15 - window)
     };
-    let ctx = vm.instantiate_raw(&ce);
-    let ok = with_ctx(&ctx, |c| {
-        c.st.init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
-    });
-    if ok != Some(z::Z_OK) {
+    let Some(params) = deflate_params(level, bits, memory, strategy) else {
         vm.warn("deflate_init(): Failed allocating zlib.deflate context");
         return Zval::Bool(false);
-    }
-    if let Some(d) = dict {
-        with_ctx(&ctx, |c| unsafe {
-            z::deflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
-        });
-    }
+    };
+    // deflateSetDictionary rejects gzip and PHP ignores that return code.
+    let initial = match dict {
+        Some(dict) if encoding != ENC_GZIP => params.clone().dictionary(&dict),
+        _ => params.clone(),
+    };
+    let Ok(encoder) = incremental_encoder(initial) else {
+        vm.warn("deflate_init(): Failed allocating zlib.deflate context");
+        return Zval::Bool(false);
+    };
+    let ctx = vm.instantiate_raw(&ce);
+    ctx.native::<RefCell<DeflateCtx>, _>(|c| {
+        *c.borrow_mut() = DeflateCtx {
+            encoder: Some(encoder),
+            reset: Some(params),
+        };
+    });
     Zval::Obj(ctx)
 }
 
@@ -592,7 +540,14 @@ const FLUSH_NAMES: &str = "must be one of ZLIB_NO_FLUSH, ZLIB_PARTIAL_FLUSH, ZLI
 
 fn ctx_arg(vm: &mut Vm, args: &CallArgs, class: &str) -> Option<ZObj> {
     match arg(args, 0).deref() {
-        Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => Some(o),
+        Zval::Obj(o)
+            if match class {
+                "DeflateContext" => o.native::<RefCell<DeflateCtx>, _>(|_| ()).is_some(),
+                _ => with_ctx(&o, |_| ()).is_some(),
+            } =>
+        {
+            Some(o)
+        }
         v => {
             vm.arg_type_error(
                 1,
@@ -636,7 +591,7 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut out = vec![0u8; initial];
     let mut used = 0usize;
     with_ctx(&o, |c| {
-        c.st.z.next_in = input.as_ptr() as *mut u8;
+        c.st.z.next_in = input.as_ptr();
         c.st.z.avail_in = input.len() as u32;
     });
     loop {
@@ -644,7 +599,13 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let r = with_ctx(&o, |c| {
             c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
             c.st.z.avail_out = avail_out as u32;
+            let before = c.st.z.total_in;
             let status = unsafe { z::inflate(&mut c.st.z, flush) };
+            // PHP's decoder returns early on NEED_DICT before accounting for
+            // this call's input. Bytes from earlier calls still count.
+            if status == z::Z_NEED_DICT {
+                c.st.z.total_in = before;
+            }
             c.status = status;
             (status, c.st.z.avail_out as usize)
         });
@@ -708,6 +669,12 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(out)
 }
 
+fn incremental_encoder(params: Params) -> Result<Encoder, zlib_historic::Error> {
+    Encoder::with_engine_from(params, false, |cfg| {
+        zlib_historic::engine::buffered_engine(cfg, |len| buffer_size_guess(len).max(64))
+    })
+}
+
 fn deflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_arg(vm, args, "DeflateContext") else {
         return Zval::Null;
@@ -731,44 +698,32 @@ fn deflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if crate::mem::demand(size.saturating_add(25).next_multiple_of(8)) {
         return Zval::Null;
     }
-    let mut out = vec![0u8; size];
-    let mut used = 0usize;
-    with_ctx(&o, |c| {
-        c.st.z.next_in = input.as_ptr() as *mut u8;
-        c.st.z.avail_in = input.len() as u32;
-    });
-    loop {
-        if used == out.len() {
-            out.resize(out.len() + 64, 0);
+    let result = o.native::<RefCell<DeflateCtx>, _>(|cell| {
+        let mut ctx = cell.borrow_mut();
+        if ctx.encoder.is_none() {
+            ctx.encoder = Some(incremental_encoder(ctx.reset.clone()?).ok()?);
         }
-        let avail_out = out.len() - used;
-        let r = with_ctx(&o, |c| {
-            c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
-            c.st.z.avail_out = avail_out as u32;
-            let status = unsafe { z::deflate(&mut c.st.z, flush) };
-            (status, c.st.z.avail_out as usize)
-        });
-        let Some((status, avail_out)) = r else {
-            return Zval::Null;
-        };
-        used = out.len() - avail_out;
-        match status {
-            z::Z_OK => {
-                if avail_out == 0 {
-                    continue;
-                }
-                out.truncate(used);
-                return zs(out);
-            }
-            z::Z_STREAM_END => {
-                with_ctx(&o, |c| unsafe { z::deflateReset(&mut c.st.z) });
-                out.truncate(used);
-                return zs(out);
-            }
-            _ => {
-                vm.warn(format!("deflate_add(): zlib error ({})", z_error(status)));
-                return Zval::Bool(false);
-            }
+        let encoder = ctx.encoder.as_mut()?;
+        encoder.deflate(input, Flush::from_zlib(flush)?).ok()?;
+        let mut out = encoder.take_output();
+        // deflate_add grows its buffer by 64 bytes. When the sync marker
+        // fills that buffer, retrying the flush emits another empty block.
+        if matches!(flush, z::Z_SYNC_FLUSH | z::Z_FULL_FLUSH)
+            && out.len() >= size
+            && (out.len() - size) % 64 < 5
+        {
+            out.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+        }
+        if encoder.is_finished() {
+            ctx.encoder = None;
+        }
+        Some(out)
+    });
+    match result.flatten() {
+        Some(out) => zs(out),
+        None => {
+            vm.warn("deflate_add(): zlib error (stream error)");
+            Zval::Bool(false)
         }
     }
 }
@@ -790,148 +745,6 @@ fn inflate_get_read_len(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match with_ctx(&o, |c| c.st.z.total_in) {
         Some(n) => Zval::Long(n as i64),
         None => Zval::Null,
-    }
-}
-
-// ------------------------------------------------------------------ gz files
-
-/// `php_gz_stream_data_t`: the gzFile plus the inner stream it reads/writes
-/// through (`gzdopen` owns its own dup of the descriptor).
-pub struct GzHandle {
-    gz: z::gzFile,
-    /// the php_stream the gzFile was opened over (zlib_fopen_wrapper.c:196)
-    pub inner: crate::resource::Stream,
-    /// a read/write error happened: `gzerror` says Z_ERRNO and the notice
-    /// carries the errno (php_gziop_report_errors)
-    err: Option<(String, i32, i32)>,
-    /// `PHP_STREAM_FLAG_WAS_WRITTEN`: closing such a stream flushes it first
-    /// (streams.c:469), and php_gziop_flush is gzflush(Z_SYNC_FLUSH)
-    pub written: bool,
-}
-
-impl Drop for GzHandle {
-    fn drop(&mut self) {
-        if !self.gz.is_null() {
-            unsafe { z::gzclose(self.gz) };
-            self.gz = std::ptr::null_mut();
-        }
-    }
-}
-
-impl GzHandle {
-    pub fn new(gz: z::gzFile, inner: crate::resource::Stream) -> GzHandle {
-        GzHandle {
-            gz,
-            inner,
-            err: None,
-            written: false,
-        }
-    }
-
-    /// php_gziop_read: loop over INT_MAX-sized `gzread` calls until the
-    /// requested count is filled or the file ends.
-    pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; n.max(1)];
-        let mut total = 0usize;
-        let mut left = n;
-        let mut eof = false;
-        while left > 0 {
-            let chunk = left.min(i32::MAX as usize);
-            let got = unsafe {
-                z::gzread(
-                    self.gz,
-                    buf[total..].as_mut_ptr() as *mut std::ffi::c_void,
-                    chunk as u32,
-                )
-            };
-            if unsafe { z::gzeof(self.gz) } != 0 {
-                eof = true;
-            }
-            if got < 0 {
-                self.report(vm, "Read", chunk);
-                return None;
-            }
-            total += got as usize;
-            left -= chunk;
-            if eof {
-                break;
-            }
-        }
-        let _ = eof;
-        buf.truncate(total);
-        Some(buf)
-    }
-
-    /// php_gziop_write: `gzwrite` the whole buffer.
-    pub fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.written = true;
-        let mut total = 0usize;
-        let mut left = data.len();
-        while left > 0 {
-            let chunk = left.min(i32::MAX as usize);
-            let n = unsafe {
-                z::gzwrite(
-                    self.gz,
-                    data[total..].as_ptr() as *const std::ffi::c_void,
-                    chunk as u32,
-                )
-            };
-            if n <= 0 {
-                let mut errnum: std::ffi::c_int = 0;
-                unsafe { z::gzerror(self.gz, &mut errnum) };
-                let err = if errnum == z::Z_ERRNO {
-                    std::io::Error::last_os_error()
-                } else {
-                    std::io::Error::from_raw_os_error(libc::EIO)
-                };
-                return Err(err);
-            }
-            total += n as usize;
-            left -= chunk;
-        }
-        Ok(total)
-    }
-
-    pub fn flush(&mut self) -> bool {
-        unsafe { z::gzflush(self.gz, z::Z_SYNC_FLUSH) == z::Z_OK }
-    }
-
-    /// `php_gziop_seek`: SEEK_END warns and fails, otherwise `gzseek`.
-    pub fn seek(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> Option<i64> {
-        if whence == 2 {
-            vm.warn("gzseek(): SEEK_END is not supported");
-            return None;
-        }
-        let r = unsafe { z::gzseek(self.gz, offset as z::z_off_t, whence as i32) };
-        if r < 0 { None } else { Some(r as i64) }
-    }
-
-    pub fn tell(&self) -> i64 {
-        unsafe { z::gztell(self.gz) as i64 }
-    }
-
-    pub fn eof(&self) -> bool {
-        unsafe { z::gzeof(self.gz) != 0 }
-    }
-
-    pub fn rewind(&mut self) -> bool {
-        unsafe { z::gzrewind(self.gz) == 0 }
-    }
-
-    /// `gzerror` + the errno the libz call left behind.
-    fn report(&mut self, vm: &mut Vm, verb: &str, count: usize) {
-        let mut errnum = 0;
-        unsafe { z::gzerror(self.gz, &mut errnum) };
-        if errnum == z::Z_ERRNO {
-            let e = std::io::Error::last_os_error();
-            let code = e.raw_os_error().unwrap_or(0);
-            let fname = vm.current_function_name();
-            vm.notice(format!(
-                "{fname}(): {verb} of {count} bytes failed with errno={code} {}",
-                super::streams::os_error_text(code)
-            ));
-            self.err = Some((verb.to_string(), count as i32, code));
-        }
     }
 }
 
@@ -1550,5 +1363,14 @@ crate::native_leaf!(
         st: _,
         status: _,
         pending_dict: _
+    }
+);
+
+// The encoder and its reset parameters own only Rust codec data.
+crate::native_leaf!(
+    DeflateCtx,
+    DeflateCtx {
+        encoder: _,
+        reset: _
     }
 );

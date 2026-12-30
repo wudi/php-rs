@@ -851,8 +851,8 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["ZLib Support", "enabled"],
             ["Stream Wrapper", "compress.zlib://"],
             ["Stream Filter", "zlib.inflate, zlib.deflate"],
-            ["Compiled Version", zlib_version()],
-            ["Linked Version", zlib_version()]
+            ["Deflate", "zlib-historic"],
+            ["Inflate", "zlib-rs"]
         ]
     );
 
@@ -1041,7 +1041,7 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
                 .into_owned(),
         ),
         #[cfg(feature = "ext-zlib")]
-        ("lib-zlib", zlib_version()),
+        ("lib-zlib", reference_constant_string("ZLIB_VERSION")),
     ];
     #[cfg(feature = "ext-intl")]
     libraries.extend(icu_platform_versions());
@@ -1161,13 +1161,6 @@ fn sodium_version() -> String {
     } else {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
-}
-
-#[cfg(feature = "ext-zlib")]
-fn zlib_version() -> String {
-    unsafe { CStr::from_ptr(libz_sys::zlibVersion()) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// `onig_version()`, from the Oniguruma php-rs links for mbregex.

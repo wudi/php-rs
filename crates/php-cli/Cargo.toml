@@ -120,7 +120,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2"
 curl = "=0.4.51"
 curl-sys = "0.4"
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
+zlib-historic = { path = "../php-engine/third_party/zlib-historic" }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 # Composer handles tar.bz2 independently of the PHP extension. The default
 # backend shares the engine's Rust codec.
 bzip2 = "0.6.1"

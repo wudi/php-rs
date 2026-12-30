@@ -15,9 +15,6 @@ use crate::resource::{
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-#[cfg(feature = "ext-zlib")]
-use libz_sys as z;
-
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
 /// Uses the thread-safe `strerror_r`: `strerror` returns a shared static
 /// buffer, so two worker threads formatting a warning could tear it.
@@ -815,7 +812,7 @@ pub(crate) fn burn_stream_id(vm: &mut Vm, s: &Stream) {
 
 /// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
 /// under the wrapper machinery with STREAM_MUST_SEEK|STREAM_WILL_CAST, cast it
-/// to a descriptor and hand that to `gzdopen`.
+/// to a descriptor and duplicate it for the gzip codec.
 #[cfg(feature = "ext-zlib")]
 #[allow(
     clippy::too_many_arguments,
@@ -907,22 +904,14 @@ pub(crate) fn open_gz(
         ));
         return None;
     };
-    let gz = unsafe { z::gzdopen(libc::dup(fd), cstring(mode).as_ptr()) };
-    if gz.is_null() {
-        vm.warn(format!("{fname}(): gzopen failed"));
-        return None;
-    }
-    // the context's ["zlib"]["level"] option (zlib_fopen_wrapper.c:204)
-    if let Some(lvl) = ctx
+    let level = ctx
         .as_ref()
         .and_then(|c| super::context::get_option_deref(c, "zlib", "level"))
-    {
-        let level = crate::vm::ops::to_long(&lvl.deref()) as i32;
-        if unsafe { z::gzsetparams(gz, level, z::Z_DEFAULT_STRATEGY) } != z::Z_OK {
-            vm.warn("failed setting compression level");
-        }
-    }
-    let handle = super::zlib::GzHandle::new(gz, s);
+        .map(|v| crate::vm::ops::to_long(&v.deref()) as i32);
+    let Some(handle) = super::zlib::GzHandle::open(s, fd, mode, level, vm) else {
+        vm.warn(format!("{fname}(): gzopen failed"));
+        return None;
+    };
     // only php_stream_gzopen through the wrapper sets stream->wrapper; gzopen()
     // calls it with a NULL wrapper, so no wrapper_type in the meta array
     let mut o = Opened::new(StreamData::Gz(Box::new(handle)), None, "ZLIB", mode);
@@ -938,17 +927,6 @@ fn is_plain_path(path: &[u8]) -> bool {
         return true;
     }
     path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://")
-}
-
-#[cfg(feature = "ext-zlib")]
-fn cstring(b: &[u8]) -> std::ffi::CString {
-    std::ffi::CString::new(
-        b.iter()
-            .copied()
-            .take_while(|&c| c != 0)
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap_or_default()
 }
 
 /// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried

@@ -418,6 +418,9 @@ pub struct ExtState {
     pub browscap: Option<Rc<browscap::Database>>,
     /// the same entries with the class each name instantiates
     pub filter_classes: Vec<(ZStr, ZStr)>,
+    /// Encoding offered in the original SAPI server variables.
+    #[cfg(feature = "ext-zlib")]
+    pub request_coding: i64,
     /// ZLIBG(compression_coding): the encoding ob_gzhandler picked, 0 = none
     #[cfg(feature = "ext-zlib")]
     pub compression_coding: i64,
@@ -575,6 +578,8 @@ impl Default for ExtState {
             registered_filters: Vec::new(),
             browscap: None,
             filter_classes: Vec::new(),
+            #[cfg(feature = "ext-zlib")]
+            request_coding: 0,
             #[cfg(feature = "ext-zlib")]
             compression_coding: 0,
             #[cfg(feature = "ext-zlib")]

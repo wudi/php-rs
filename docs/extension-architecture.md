@@ -323,14 +323,14 @@ allocation, native cloning, startup rollback and concurrent/reusable workers.
 ## Optional builds and provider selection
 
 The default feature set retains the pinned reference modules. The CLI forwards
-extension features to its engine dependency. Optional native features currently
-include:
+extension features to its engine dependency. The following table lists selected
+optional providers and their backends.
 
-| Cargo features | Native dependency |
+| Cargo features | Backend |
 | --- | --- |
 | `ext-openssl` | OpenSSL PHP functions, certificates and stream transports |
 | `ftp-tls` | independent OpenSSL backend for FTP-SSL |
-| `ext-zlib` | optional libz-sys/flate2 backend |
+| `ext-zlib` | Rust deflate encoder and zlib-rs decoder |
 | `ext-bz2` | Rust codec shared with Phar and Composer |
 | `ext-curl` | libcurl (engine); Composer also needs libcurl independently |
 | `ext-intl` | ICU and the ICU C++ shim |
@@ -399,13 +399,14 @@ mbstring provider is disabled. Its PHP functions, INI settings and Oniguruma
 backend follow `ext-mbstring`; disabling it removes the native regex dependency.
 
 Compression providers gate their stream payloads, filter state, classes, INI
-handlers and output buffers as well as their native dependencies. Phar retains
+handlers and output buffers as well as their codecs. Phar retains
 its provider checks before decoding or changing compression flags. Its codec
 dispatcher reports unavailable or failed decoders; archive reads propagate that
 failure instead of treating compressed bytes as the decoded image. Without zlib,
 compressed SWF image probing emits PHP's static-zlib notice and returns false;
-uncompressed SWF remains available. Composer and libcurl independently require
-zlib in the CLI, even when the engine's zlib provider is compiled out.
+uncompressed SWF remains available. Composer's archive support uses Rust
+codecs independently of the engine's zlib provider. The CLI's curl dependency
+still brings in native zlib on some platforms.
 
 For example:
 
