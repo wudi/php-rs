@@ -10,7 +10,7 @@ COPY --from=rust /usr/local/cargo/ /usr/local/cargo/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential ca-certificates curl git pkg-config libclang-dev libcurl4-openssl-dev \
     libffi-dev libpcre2-dev libssl-dev zlib1g-dev libbz2-dev libxml2-dev \
-    libxslt1-dev libicu-dev libzip-dev libtidy-dev libsqlite3-dev libargon2-dev \
+    libxslt1-dev libicu-dev libzip-dev libtidy-dev libsqlite3-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libsasl2-dev libmysqlclient-dev \
     libonig-dev libedit-dev libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*

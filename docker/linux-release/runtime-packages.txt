@@ -1,5 +1,4 @@
 ca-certificates
-libargon2-1
 libbson2-2
 libbz2-1.0
 libcurl4t64

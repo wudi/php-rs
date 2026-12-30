@@ -116,8 +116,8 @@ Composer, `clap`, FPM and the builtin HTTP server. The standalone
 `php-rs-runtime` uses `php-engine` with `default-features = false`.
 Its `runtime` profile uses `opt-level = "z"`, fat LTO,
 `strip = "symbols"` and `panic = "abort"`. Cargo features gate the Rust
-declarations for optional extensions. Argon2 linking is controlled by the optional
-`password-argon2` feature. [Runtime manifest](../crates/php-runtime/Cargo.toml)
+declarations for optional extensions. The optional `password-argon2` feature enables
+Argon2 password hashing in Rust. [Runtime manifest](../crates/php-runtime/Cargo.toml)
 and [engine build script](../crates/php-engine/build.rs).
 
 - The measured runtime shrank from about 47 MiB to 18 MiB, a 62% reduction.

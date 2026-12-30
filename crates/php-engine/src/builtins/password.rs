@@ -1,8 +1,7 @@
 //! ext/standard/password.c: `password_hash()` and friends.
 //!
-//! bcrypt reuses the in-repo Blowfish crypt (`builtins/crypt`), Argon2 goes
-//! through the linked libargon2 — the dylib the reference PHP links. No
-//! primitive is hand-written here.
+//! bcrypt uses the shared Blowfish crypt implementation. The Argon2
+//! adapter keeps PHP's salt generation, parameter checks and hash format.
 
 use super::arg;
 use crate::args::Arguments as CallArgs;
@@ -11,58 +10,19 @@ use crate::array::Key;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+#[cfg(feature = "password-argon2")]
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+#[cfg(feature = "password-argon2")]
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+#[cfg(feature = "password-argon2")]
+use zeroize::Zeroizing;
+
 /// `PHP_PASSWORD_BCRYPT_COST`
 const BCRYPT_COST: i64 = 12;
 /// `PHP_PASSWORD_ARGON2_{MEMORY_COST,TIME_COST,THREADS}`
 const ARGON2_MEMORY_COST: i64 = 64 << 10;
 const ARGON2_TIME_COST: i64 = 4;
 const ARGON2_THREADS: i64 = 1;
-
-/// `Argon2_i` / `Argon2_id`
-#[cfg(feature = "password-argon2")]
-const ARGON2_I: u32 = 1;
-#[cfg(feature = "password-argon2")]
-const ARGON2_ID: u32 = 2;
-/// `ARGON2_VERSION_NUMBER`
-#[cfg(feature = "password-argon2")]
-const ARGON2_VERSION: u32 = 0x13;
-
-#[cfg(feature = "password-argon2")]
-#[link(name = "argon2")]
-unsafe extern "C" {
-    #[link_name = "argon2_hash"]
-    fn c_argon2_hash(
-        t_cost: u32,
-        m_cost: u32,
-        parallelism: u32,
-        pwd: *const std::ffi::c_void,
-        pwdlen: usize,
-        salt: *const std::ffi::c_void,
-        saltlen: usize,
-        hash: *mut std::ffi::c_void,
-        hashlen: usize,
-        encoded: *mut std::ffi::c_char,
-        encodedlen: usize,
-        kind: u32,
-        version: u32,
-    ) -> std::ffi::c_int;
-    #[link_name = "argon2_verify"]
-    fn c_argon2_verify(
-        encoded: *const std::ffi::c_char,
-        pwd: *const std::ffi::c_void,
-        pwdlen: usize,
-        kind: u32,
-    ) -> std::ffi::c_int;
-    fn argon2_error_message(code: std::ffi::c_int) -> *const std::ffi::c_char;
-    fn argon2_encodedlen(
-        t_cost: u32,
-        m_cost: u32,
-        parallelism: u32,
-        saltlen: u32,
-        hashlen: u32,
-        kind: u32,
-    ) -> usize;
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Algo {
@@ -221,12 +181,34 @@ fn bcrypt_verify(password: &[u8], hash: &[u8]) -> bool {
 }
 
 #[cfg(feature = "password-argon2")]
-fn argon2_kind(a: Algo) -> u32 {
-    if a == Algo::Argon2i {
-        ARGON2_I
-    } else {
-        ARGON2_ID
-    }
+fn argon2_derive(
+    algo: Algo,
+    version: Version,
+    params: Params,
+    password: &[u8],
+    salt: &[u8],
+    output: &mut [u8],
+) -> argon2::Result<()> {
+    let algorithm = match algo {
+        Algo::Argon2i => Algorithm::Argon2i,
+        Algo::Argon2id => Algorithm::Argon2id,
+        Algo::Bcrypt => unreachable!(),
+    };
+    // PHP allocates the Argon2 workspace outside the request heap. Release
+    // and wipe it before resuming accounting or raising a PHP exception.
+    let _pause = crate::mem::pause();
+    let mut blocks = Zeroizing::new(Vec::new());
+    let count = params.block_count();
+    blocks
+        .try_reserve_exact(count)
+        .map_err(|_| argon2::Error::OutOfMemory)?;
+    blocks.resize(count, Block::new());
+    Argon2::new(algorithm, version, params).hash_password_into_with_memory(
+        password,
+        salt,
+        output,
+        blocks.as_mut_slice(),
+    )
 }
 
 #[cfg(feature = "password-argon2")]
@@ -248,52 +230,47 @@ fn argon2_hash(
         return None;
     }
     let threads = opt_long(opts, b"threads", ARGON2_THREADS);
-    if threads > 0xFFFFFF || threads == 0 {
+    if !(1..=0xFFFFFF).contains(&threads) {
         vm.value_error("Invalid number of threads");
         return None;
     }
     warn_salt_option(vm, opts);
     let salt = make_salt(vm, 16)?;
-    let kind = argon2_kind(algo);
-    let mut out = vec![0u8; 32];
-    // argon2_encodedlen includes the NUL
-    let enc_len = unsafe {
-        argon2_encodedlen(
-            time as u32,
-            memory as u32,
-            threads as u32,
-            salt.len() as u32,
-            out.len() as u32,
-            kind,
+    let mut output = Zeroizing::new([0u8; 32]);
+    let result = Params::new(
+        memory as u32,
+        time as u32,
+        threads as u32,
+        Some(output.len()),
+    )
+    .and_then(|params| {
+        argon2_derive(
+            algo,
+            Version::V0x13,
+            params,
+            password,
+            &salt,
+            output.as_mut_slice(),
         )
-    };
-    let mut encoded = vec![0 as std::ffi::c_char; enc_len];
-    let status = unsafe {
-        c_argon2_hash(
-            time as u32,
-            memory as u32,
-            threads as u32,
-            password.as_ptr().cast(),
-            password.len(),
-            salt.as_ptr().cast(),
-            salt.len(),
-            out.as_mut_ptr().cast(),
-            out.len(),
-            encoded.as_mut_ptr(),
-            enc_len,
-            kind,
-            ARGON2_VERSION,
-        )
-    };
-    if status != 0 {
-        let msg = unsafe { std::ffi::CStr::from_ptr(argon2_error_message(status)) }
-            .to_string_lossy()
-            .into_owned();
-        vm.value_error(msg);
+    });
+    if let Err(error) = result {
+        vm.value_error(match error {
+            argon2::Error::MemoryTooLittle => "Memory cost is too small",
+            argon2::Error::OutOfMemory => "Memory allocation error",
+            argon2::Error::PwdTooLong => "Password is too long",
+            _ => "Argon2 hashing failed",
+        });
         return None;
     }
-    let len = encoded.iter().position(|&c| c == 0).unwrap_or(enc_len);
-    Some(encoded[..len].iter().map(|&c| c.to_ne_bytes()[0]).collect())
+    Some(
+        format!(
+            "${}$v=19$m={memory},t={time},p={threads}${}${}",
+            algo.name(),
+            STANDARD_NO_PAD.encode(salt),
+            STANDARD_NO_PAD.encode(output.as_slice()),
+        )
+        .into_bytes(),
+    )
 }
 
 #[cfg(not(feature = "password-argon2"))]
@@ -309,17 +286,56 @@ fn argon2_hash(
 
 #[cfg(feature = "password-argon2")]
 fn argon2_verify(password: &[u8], hash: &[u8], algo: Algo) -> bool {
-    let Ok(c_hash) = std::ffi::CString::new(hash) else {
+    use subtle::ConstantTimeEq;
+
+    // The encoded string is NUL-terminated in PHP. Passwords are binary.
+    let hash = hash.split(|&b| b == 0).next().unwrap_or_default();
+    let Some((version, params, salt, expected)) = decode_argon2(hash, algo) else {
         return false;
     };
-    unsafe {
-        c_argon2_verify(
-            c_hash.as_ptr(),
-            password.as_ptr().cast(),
-            password.len(),
-            argon2_kind(algo),
-        ) == 0
+    let mut output = Zeroizing::new(vec![0u8; expected.len()]);
+    argon2_derive(algo, version, params, password, &salt, &mut output).is_ok()
+        && bool::from(output.ct_eq(&expected))
+}
+
+#[cfg(feature = "password-argon2")]
+fn decode_argon2(hash: &[u8], algo: Algo) -> Option<(Version, Params, Vec<u8>, Vec<u8>)> {
+    // Verification requires ordered, canonical decimal fields. Only hashes
+    // written before the version field was introduced default to version 16.
+    fn number(s: &str) -> Option<u32> {
+        if s.starts_with('0') || !s.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        s.parse().ok()
     }
+    let rest = std::str::from_utf8(hash)
+        .ok()?
+        .strip_prefix('$')?
+        .strip_prefix(algo.name())?
+        .strip_prefix('$')?;
+    let (version, rest) = if let Some(rest) = rest.strip_prefix("v=") {
+        let (v, rest) = rest.split_once('$')?;
+        (Version::try_from(number(v)?).ok()?, rest)
+    } else {
+        (Version::V0x10, rest)
+    };
+    let (costs, encoded) = rest.strip_prefix("m=")?.split_once('$')?;
+    let (memory, rest) = costs.split_once(",t=")?;
+    let (time, threads) = rest.split_once(",p=")?;
+    let (salt, digest) = encoded.split_once('$')?;
+    let salt = STANDARD_NO_PAD.decode(salt).ok()?;
+    if salt.len() < argon2::MIN_SALT_LEN {
+        return None;
+    }
+    let digest = STANDARD_NO_PAD.decode(digest).ok()?;
+    let params = Params::new(
+        number(memory)?,
+        number(time)?,
+        number(threads)?,
+        Some(digest.len()),
+    )
+    .ok()?;
+    Some((version, params, salt, digest))
 }
 
 #[cfg(not(feature = "password-argon2"))]
@@ -327,20 +343,38 @@ fn argon2_verify(_password: &[u8], _hash: &[u8], _algo: Algo) -> bool {
     false
 }
 
-/// `extract_argon2_parameters`: v=..$m=..,t=..,p=..
-fn argon2_params(hash: &[u8]) -> Option<(i64, i64, i64, i64)> {
-    let rest = hash
+/// `extract_argon2_parameters` uses sscanf. Each caller supplies the initial
+/// values for fields that have not been assigned when scanning stops.
+fn argon2_params(hash: &[u8], mut costs: [i64; 3]) -> [i64; 3] {
+    let mut rest = hash
         .strip_prefix(b"$argon2i$")
-        .or_else(|| hash.strip_prefix(b"$argon2id$"))?;
-    let s = std::str::from_utf8(rest).ok()?;
-    let mut it = s.split('$');
-    let ver = it.next()?;
-    let v: i64 = ver.strip_prefix("v=")?.parse().ok()?;
-    let mut p = it.next()?.split(',');
-    let m: i64 = p.next()?.strip_prefix("m=")?.parse().ok()?;
-    let t: i64 = p.next()?.strip_prefix("t=")?.parse().ok()?;
-    let th: i64 = p.next()?.strip_prefix("p=")?.parse().ok()?;
-    Some((v, m, t, th))
+        .or_else(|| hash.strip_prefix(b"$argon2id$"))
+        .unwrap_or_default();
+    let mut version = 0;
+    for (prefix, value) in [b"v=".as_slice(), b"$m=", b",t=", b",p="]
+        .into_iter()
+        .zip(std::iter::once(&mut version).chain(&mut costs))
+    {
+        let Some(field) = rest.strip_prefix(prefix) else {
+            break;
+        };
+        // C isspace also accepts a vertical tab.
+        let field = &field[field
+            .iter()
+            .take_while(|&&b| b == 0x0b || b.is_ascii_whitespace())
+            .count()..];
+        let sign = usize::from(matches!(field.first(), Some(b'+' | b'-')));
+        let digits = field[sign..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            break;
+        }
+        *value = super::math::strtol_base(&field[..sign + digits], 10);
+        rest = &field[sign + digits..];
+    }
+    costs
 }
 
 // ---- the PHP functions -------------------------------------------------------------------
@@ -419,12 +453,10 @@ fn password_get_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             }
         }
         _ => {
-            let (_, m, t, th) = argon2_params(&hash).unwrap_or((
-                0,
-                ARGON2_MEMORY_COST,
-                ARGON2_TIME_COST,
-                ARGON2_THREADS,
-            ));
+            let [m, t, th] = argon2_params(
+                &hash,
+                [ARGON2_MEMORY_COST, ARGON2_TIME_COST, ARGON2_THREADS],
+            );
             o.set(Key::from("memory_cost"), Zval::Long(m));
             o.set(Key::from("time_cost"), Zval::Long(t));
             o.set(Key::from("threads"), Zval::Long(th));
@@ -459,12 +491,7 @@ fn password_needs_rehash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             bcrypt_cost(&hash) != Some(new_cost)
         }
         _ => {
-            let (_, m, t, th) = argon2_params(&hash).unwrap_or((
-                0,
-                ARGON2_MEMORY_COST,
-                ARGON2_TIME_COST,
-                ARGON2_THREADS,
-            ));
+            let [m, t, th] = argon2_params(&hash, [0; 3]);
             opt_long(opts.as_deref(), b"memory_cost", ARGON2_MEMORY_COST) != m
                 || opt_long(opts.as_deref(), b"time_cost", ARGON2_TIME_COST) != t
                 || opt_long(opts.as_deref(), b"threads", ARGON2_THREADS) != th

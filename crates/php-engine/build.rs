@@ -657,13 +657,6 @@ fn main() {
         link_sodium(linux);
     }
 
-    // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
-    // reference PHP links (`otool -L /opt/homebrew/bin/php | grep argon2`).
-    if std::env::var_os("CARGO_FEATURE_PASSWORD_ARGON2").is_some() {
-        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
-        println!("cargo:rustc-link-lib=argon2");
-    }
-
     if std::env::var_os("CARGO_FEATURE_EXT_GD").is_some() {
         println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
         println!("cargo:rustc-link-lib=gd");

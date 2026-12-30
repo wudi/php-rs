@@ -10,7 +10,7 @@ Install the Xcode Command Line Tools and the native dependencies with Homebrew,
 then build the default interpreter.
 
 ```sh
-brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
+brew install pkgconf curl freetds gd gettext icu4c@79 libpq libsodium \
   libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
 cargo build --release --locked -p php-cli
 ```

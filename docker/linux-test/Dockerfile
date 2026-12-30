@@ -20,7 +20,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libssl-dev zlib1g-dev libbz2-dev libffi-dev \
     libxml2-dev libxslt1-dev libicu-dev \
     libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
-    libsodium-dev libargon2-dev libgd-dev \
+    libsodium-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev libsasl2-dev \
     default-libmysqlclient-dev libonig-dev libedit-dev libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*
