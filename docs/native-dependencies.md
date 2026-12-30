@@ -132,13 +132,15 @@ can supply more than one API or be pulled in by a second native client.
 
 ## Priorities for further replacements
 
-* **ZIP** already has Rust code for the Phar layout, deflate and bzip2.
-  The next reusable piece is a general central directory reader. Validate it
-  against the existing reader on the same archives before switching stream
-  reads. Removing libzip also requires updates, undo, encryption, deferred
-  sources, progress and cancellation, and Composer's archive writer. Preserve
-  the [Phar signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs)
-  separately.
+* **ZIP** creation in Composer uses a [Rust writer](../crates/php-engine/src/zip_writer.rs).
+  It streams raw deflate, computes CRCs and writes local headers and the
+  central directory, including ZIP64 sizes and offsets. Compare its
+  [compression choices](https://github.com/nih-at/libzip/blob/v1.12.1/lib/zip_source_compress.c)
+  and output with Composer 2.11.2 using
+  `cargo test --locked -p php-cli --no-default-features --test composer_zip`.
+  To remove libzip from PHP, validate stream reads, updates, undo, encryption,
+  deferred sources, progress and cancellation. Preserve the separate
+  [Phar signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs).
 * **SNMP** can share BER concepts with LDAP, but the wire format only covers
   part of the extension. Test MIB lookup, printable values and errors against
   a local agent as well as authenticated and encrypted v3 requests. Keep

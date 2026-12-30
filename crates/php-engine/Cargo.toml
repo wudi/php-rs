@@ -75,7 +75,9 @@ ext-xmlreader = ["ext-dom"]
 ext-xmlwriter = ["ext-libxml"]
 ext-xsl = ["ext-dom"]
 ext-curl = ["dep:curl", "dep:curl-sys"]
-ext-zip = []
+# Composer can write ZIPs independently of PHP's ZipArchive provider.
+zip-writer = ["dep:zlib-historic"]
+ext-zip = ["zip-writer", "dep:tempfile"]
 ext-tidy = []
 ext-intl = []
 ext-gd = []
@@ -131,6 +133,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.1"
 base64 = "0.23.1"
 crc32fast = "1.5.3"
+tempfile = { version = "3", optional = true }
 md2 = "0.11.0"
 allthehashes = "0.1.3"
 murmur3 = "0.5.2"

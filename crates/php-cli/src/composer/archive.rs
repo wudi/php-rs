@@ -241,11 +241,8 @@ fn archive(root: &Path, options: Options) -> Result<ExitCode> {
     builder.permissions(fs::Permissions::from_mode(0o666));
     let mut output = builder.tempfile_in(parent)?;
     match format {
-        #[cfg(not(feature = "ext-zip"))]
-        "zip" => return Err("ZIP archive creation requires the zip extension".into()),
-        #[cfg(feature = "ext-zip")]
-        "zip" => php_engine::builtins::zip::write_archive(
-            output.path(),
+        "zip" => php_engine::zip_writer::write_to(
+            output.as_file_mut(),
             entries.iter().map(|entry| {
                 (
                     entry.relative.as_path(),

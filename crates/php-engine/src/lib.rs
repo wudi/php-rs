@@ -54,6 +54,8 @@ pub mod value_buffer;
 pub mod vm;
 #[cfg(feature = "vm-profile")]
 mod vm_profile;
+#[cfg(feature = "zip-writer")]
+pub mod zip_writer;
 pub mod zval;
 
 pub use vm::{ServerRequest, Vm};

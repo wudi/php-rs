@@ -381,9 +381,10 @@ codec version in `phpinfo()`. On Ubuntu 26.04 the full build still loads
 libbz2 indirectly through libzip and FreeType (via GD). The package manager
 installs that runtime library as a dependency of those packages.
 
-Without `ext-zip`, Composer still installs ZIP distributions through the external
-`unzip` tool. Its ZIP archive creation command requires `ext-zip`; TAR formats
-remain available. Phar's independent ZIP parser does not require libzip.
+Composer creates ZIP archives with the engine's Rust `zip-writer` feature.
+It uses the external `unzip` tool to install ZIP distributions. Both work
+without `ext-zip`. The PHP ZipArchive API and `zip://` streams still require
+libzip. Phar has its own parser and signature layout.
 
 XML providers retain the reference dependency graph. XMLReader and XSL require
 DOM; the other XML providers require libxml. Their implementation modules share
