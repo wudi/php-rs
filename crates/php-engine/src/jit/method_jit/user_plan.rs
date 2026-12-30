@@ -170,7 +170,7 @@ pub(super) fn analyze_virtual_user_calls(
                 if (recv != UserCallReceiver::This || count >= 2 || resolved.is_empty())
                     && let Some(name) = method_name(oa, op)
                 {
-                    megamorphic_method = Some(MethodMiss {
+                    megamorphic_method = Some(MethodMiss::Lookup {
                         name,
                         scope: scope_id,
                         cold_cache: (targets.cold && site != 0).then_some((&oa.method_cache, site)),
@@ -440,6 +440,191 @@ pub(super) fn analyze_virtual_user_calls(
         i = end + 1;
     }
     out
+}
+
+/// Complete the framed plan from the inside out. A cache miss must run
+/// the original INIT before any argument is evaluated. Already lowered
+/// spans keep their original guards and call bodies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn link_framed_calls(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    targets: &[bool],
+    builtins: &HashMap<usize, VirtualBuiltinCall>,
+    leaves: &HashMap<usize, InlinedLeafCall>,
+    calls: &mut HashMap<usize, VirtualUserCall>,
+    tables: &mut PinnedTables,
+) {
+    let ops = &oa.ops;
+    let mut candidates = Vec::new();
+    let mut ip = 0;
+    while ip < ops.len() {
+        if let Some(end) = calls
+            .get(&ip)
+            .map(|c| c.do_ip)
+            .or_else(|| builtins.get(&ip).map(|c| c.do_ip))
+            .or_else(|| leaves.get(&ip).map(|c| c.do_ip))
+        {
+            ip = end + 1;
+            continue;
+        }
+        let op = &ops[ip];
+        let receiver = match op.code {
+            Opcode::InitMethodCall
+                if op.ext & !METHOD_NAME_LOWERCASE != 0 && matches!(op.op2, Operand::Const(_)) =>
+            {
+                match op.op1 {
+                    Operand::Cv(slot) => Some(UserCallReceiver::Cv(slot)),
+                    Operand::Tmp(slot) => Some(UserCallReceiver::Tmp(slot)),
+                    Operand::Unused => Some(UserCallReceiver::This),
+                    _ => None,
+                }
+            }
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                if let Operand::Const(index) = op.op2
+                    && let Some(Zval::Str(name)) = oa.literals.get(index as usize)
+                    && !vm
+                        .builtin_fns
+                        .contains_key(name.to_ascii_lowercase().as_bytes())
+                    && oa
+                        .cached_function(ip)
+                        .is_none_or(|f| f.op_array().is_some()) =>
+            {
+                Some(UserCallReceiver::None)
+            }
+            Opcode::New
+                if matches!(op.op1, Operand::Const(_))
+                    && let Operand::Tmp(dst_tmp) = op.result
+                    && oa.cached_class(ip).is_none() =>
+            {
+                Some(UserCallReceiver::CachedNew { dst_tmp })
+            }
+            _ => None,
+        };
+        if let Some(receiver) = receiver {
+            candidates.push((ip, receiver));
+        }
+        ip += 1;
+    }
+    let planner = ArgumentPlanner {
+        vm,
+        oa,
+        scope_id,
+        expected_this_ce: None,
+        virtual_builtins: builtins,
+        inlined_leaf_calls: leaves,
+        jump_targets: targets,
+    };
+    for (ip, receiver) in candidates.into_iter().rev() {
+        let mut inner = None;
+        let arguments = if let Some(args) = planner.scan(ip, receiver) {
+            args
+        } else if matches!(
+            receiver,
+            UserCallReceiver::None
+                | UserCallReceiver::This
+                | UserCallReceiver::Cv(_)
+                | UserCallReceiver::CachedNew { .. }
+        ) && let Some((args, at)) = nested_sends(ops, ip, targets, calls)
+            && !matches!(receiver, UserCallReceiver::CachedNew { dst_tmp } if args.produced_tmps.contains(&dst_tmp))
+        {
+            inner = calls.remove(&at).map(Box::new);
+            args
+        } else {
+            continue;
+        };
+        let Arguments {
+            end,
+            args,
+            produced_tmps,
+            inter_ops,
+        } = arguments;
+        let site = tables.pin(super::pic::CachedCall::new(ip, args.len(), inner.is_some()));
+        calls.insert(
+            ip,
+            VirtualUserCall {
+                init_ip: ip,
+                do_ip: end,
+                receiver,
+                relative_scope: None,
+                arms: Vec::new(),
+                array_predicate: None,
+                property_query: None,
+                builtin_leaf: None,
+                megamorphic_method: Some(MethodMiss::Cached(site)),
+                args,
+                produced_tmps,
+                inter_ops,
+                nested_user_call: inner,
+            },
+        );
+    }
+}
+
+/// The inner result is consumed by the very next SEND. Only literals can
+/// straddle arbitrary PHP code without snapshotting a mutable local.
+fn nested_sends(
+    ops: &[Op],
+    init: usize,
+    targets: &[bool],
+    calls: &HashMap<usize, VirtualUserCall>,
+) -> Option<(Arguments, usize)> {
+    let mut p = init + 1;
+    let mut args = Vec::new();
+    let mut nested = None;
+    let mut produced_tmps = Vec::new();
+    while !*targets.get(p)? {
+        let op = &ops[p];
+        if op.code == Opcode::DoFcall {
+            return Some((
+                Arguments {
+                    end: p,
+                    args,
+                    produced_tmps,
+                    inter_ops: Vec::new(),
+                },
+                nested?,
+            ));
+        }
+        if args.len() == crate::opcode::MAX_ADJACENT_ARGS as usize {
+            return None;
+        }
+        if nested.is_none()
+            && let Some(inner) = calls.get(&p)
+        {
+            let result = &ops[inner.do_ip];
+            let Operand::Tmp(slot) = result.result else {
+                return None;
+            };
+            if inner.nested_user_call.is_some()
+                || !inner.can_promote_into_argument()
+                || result.ext & crate::compile::stmt::RESULT_UNUSED != 0
+            {
+                return None;
+            }
+            nested = Some(p);
+            produced_tmps.push(slot);
+            p = inner.do_ip + 1;
+            if *targets.get(p)? || ops[p].op1 != result.result {
+                return None;
+            }
+        } else if !matches!(op.op1, Operand::Const(_)) {
+            return None;
+        }
+        let send = &ops[p];
+        if !matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        ) || !send.op2.is_unused()
+            || send.ext & crate::compile::expr::SEND_ARGS != args.len() as u32 + 1
+        {
+            return None;
+        }
+        args.push(VirtualArg::Op(send.op1));
+        p += 1;
+    }
+    None
 }
 
 struct Arguments {

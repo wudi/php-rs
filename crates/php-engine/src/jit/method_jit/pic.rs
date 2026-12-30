@@ -367,7 +367,14 @@ struct CallPic {
 
 impl CallPic {
     fn new(call: &super::VirtualUserCall, framed: bool) -> Self {
-        let miss = call.megamorphic_method.as_ref().unwrap();
+        let Some(super::MethodMiss::Lookup {
+            name,
+            scope,
+            cold_cache,
+        }) = &call.megamorphic_method
+        else {
+            unreachable!()
+        };
         let rows = [const { Cell::new(CallEntry::EMPTY) }; WAYS];
         // Include the first guard even when emitted separately. A fifth
         // receiver always takes the secondary lookup, without evicting a row.
@@ -384,9 +391,9 @@ impl CallPic {
         Self {
             rows,
             resolver: abi::MethodSite {
-                name: miss.name.clone(),
-                scope: miss.scope,
-                cold_cache: miss.cold_cache,
+                name: name.clone(),
+                scope: *scope,
+                cold_cache: *cold_cache,
                 nargs: call.args.len(),
                 framed: framed.then(Box::default),
                 entries: Default::default(),
@@ -395,16 +402,255 @@ impl CallPic {
     }
 }
 
+/// A framed INIT can run before the VM has resolved its declaration. Link
+/// only the VM's answer, then follow the two live publication cells. Keep
+/// the declaration in the pinned site so the plan also survives retirement.
+#[repr(C)]
+pub(super) struct CachedCall {
+    link: Cell<CachedLink>,
+    owner: std::cell::OnceCell<super::FuncRef>,
+    ip: usize,
+    argc: usize,
+    nested: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CachedLink {
+    frameless_slot: usize,
+    framed_slot: usize,
+    // Class ID for a method guard, ClassEntry address for NEW.
+    class: usize,
+    slots: u32,
+    plan: super::framed::Plan,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl CachedCall {
+    pub(super) fn new(ip: usize, argc: usize, nested: bool) -> Self {
+        Self {
+            link: Cell::new(CachedLink {
+                frameless_slot: 0,
+                framed_slot: 0,
+                class: 0,
+                slots: 0,
+                plan: super::framed::Plan::EMPTY,
+                #[cfg(test)]
+                hits: 0,
+            }),
+            owner: Default::default(),
+            ip,
+            argc,
+            nested,
+        }
+    }
+
+    fn fill(&self, vm: &Vm<'_>, obj: Option<&ZObject>) -> Option<()> {
+        use super::{Opcode, Rc, cflags};
+        let frame = vm.frames.last()?;
+        let oa = frame.oa()?;
+        let op = oa.ops.get(self.ip)?;
+        let mut class = 0;
+        let func = match op.code {
+            Opcode::InitMethodCall => {
+                let ce = &obj?.ce;
+                let slot = op.ext & !super::METHOD_NAME_LOWERCASE;
+                let index = oa.method_cache.get_scoped(slot, ce.id, frame.scope())?;
+                let (_, method) = ce.methods.get_index(index)?;
+                if ce.has_internal_handlers
+                    || !dispatch::direct_instance(method)
+                    || method.flags & acc::CHANGED != 0
+                {
+                    return None;
+                }
+                class = ce.id as usize;
+                method.clone()
+            }
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName => oa.cached_function(self.ip)?,
+            Opcode::New => {
+                let ce = oa.cached_class(self.ip)?;
+                let ctor = ce.magic.ctor.as_ref()?;
+                if !ce.plain_instantiation
+                    || !ce.defaults_ready.get()
+                    || !ce.statics_ready.get()
+                    || ce.flags & cflags::DEPRECATED != 0
+                    // An inner guard may discard the speculative allocation
+                    // before replaying NEW. No destructor may observe it.
+                    || (self.nested && ce.magic.dtor.is_some())
+                    || (ctor.visibility() != acc::PUBLIC && ctor.scope != frame.scope())
+                {
+                    return None;
+                }
+                class = Rc::as_ptr(&ce) as usize;
+                ctor.clone()
+            }
+            _ => return None,
+        };
+        let body = func.op_array()?;
+        if self.argc < func.required as usize
+            || self.argc > func.num_params()
+            || func.num_params() > body.num_slots as usize
+            || !func.accepts_positional_values(self.argc)
+            || func.hook.is_some()
+            || !super::is_framed_direct_eligible(&func, body)
+            || !body.jit().check_or_bind_scope(func.scope)
+        {
+            return None;
+        }
+        self.owner.set(func).ok()?;
+        let func = self.owner.get()?;
+        let body = func.op_array()?;
+        let jit = body.jit();
+        // SAFETY: the site is pinned and its OnceCell owns both handles.
+        let plan = unsafe {
+            super::framed::Plan::from_link(
+                [
+                    std::ptr::from_ref(func) as usize,
+                    std::ptr::from_ref(body) as usize,
+                ],
+                self.argc,
+            )
+        };
+        self.link.set(CachedLink {
+            frameless_slot: jit.frameless_entry_ptr() as usize,
+            framed_slot: jit.method_entry.as_ptr() as usize,
+            class,
+            slots: body.num_slots,
+            plan,
+            #[cfg(test)]
+            hits: 0,
+        });
+        Some(())
+    }
+}
+
+/// Resolve before the first send. On a hit SCR1 holds the live entry,
+/// SCR2 the fixed slot count. A nested call restores the plan only after
+/// its child returns, since they share an outgoing packet.
+pub(super) fn emit_cached_call(
+    a: &mut Assembler,
+    site: *const CachedCall,
+    receiver: super::UserCallReceiver,
+    slow: Label,
+    direct: Option<Label>,
+) {
+    use super::UserCallReceiver as Receiver;
+    let abi = ZvalAbi::get();
+    let instance = matches!(
+        receiver,
+        Receiver::Cv(_) | Receiver::Tmp(_) | Receiver::This
+    );
+    if instance {
+        if let Receiver::Cv(slot) | Receiver::Tmp(slot) = receiver {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj.into());
+            a.b_cond(Cond::Ne, slow);
+            a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+            a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+        } else {
+            a.cbz(super::MJ_THIS, slow);
+            a.mov(MJ_SCR0, super::MJ_THIS);
+        }
+        a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+        a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
+        a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
+        a.tst_w(MJ_SCR1, MJ_SCR2);
+        a.b_cond(Cond::Ne, slow);
+    }
+    let linked = a.label();
+    a.mov_imm64(MJ_SCR5, site as u64);
+    a.ldr(
+        MJ_SCR1,
+        MJ_SCR5,
+        offset_of!(CachedLink, frameless_slot) as u32,
+    );
+    a.cbnz(MJ_SCR1, linked);
+    a.mov(ARG0, MJ_VM);
+    if instance {
+        a.ldr(ARG1, SP, OFF_CALLEE_THIS);
+    } else {
+        a.mov_imm64(ARG1, 0);
+    }
+    a.mov_imm64(ARG2, site as u64);
+    a.mov_imm64(ARG3, 0);
+    a.call_abs(CALL_TMP, fill_call_pic as *const () as usize);
+    a.cbz(RET0, slow);
+    a.mov_imm64(MJ_SCR5, site as u64);
+    a.ldr(
+        MJ_SCR1,
+        MJ_SCR5,
+        offset_of!(CachedLink, frameless_slot) as u32,
+    );
+    a.bind(linked);
+    if instance {
+        a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
+        a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+        a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+        a.ldr(MJ_SCR2, MJ_SCR5, offset_of!(CachedLink, class) as u32);
+        a.cmp(MJ_SCR0, MJ_SCR2);
+        a.b_cond(Cond::Ne, slow);
+    }
+    a.ldr(MJ_SCR1, MJ_SCR1, 0);
+    let ready = a.label();
+    a.cbnz(MJ_SCR1, ready);
+    a.ldr(MJ_SCR2, MJ_SCR5, offset_of!(CachedLink, framed_slot) as u32);
+    a.ldr(MJ_SCR2, MJ_SCR2, 0);
+    a.cbz(MJ_SCR2, slow);
+    if let Some(framed) = direct {
+        a.add_imm(MJ_SCR2, MJ_SCR5, offset_of!(CachedLink, plan) as u16);
+        a.str(MJ_SCR2, SP, super::OFF_FRAME_PLAN);
+        a.b(framed);
+    }
+    a.bind(ready);
+    if direct.is_some() {
+        a.ldr_w(MJ_SCR2, MJ_SCR5, offset_of!(CachedLink, slots) as u32);
+    }
+}
+
+pub(super) fn restore_plan(a: &mut Assembler, site: *const CachedCall) {
+    let plan = site as usize + offset_of!(CachedLink, plan);
+    a.mov_imm64(ARG1, plan as u64);
+    a.str(ARG1, SP, super::OFF_FRAME_PLAN);
+    a.ldr(ARG1, ARG1, 0);
+}
+
+pub(super) fn load_slots(a: &mut Assembler, site: *const CachedCall) {
+    a.mov_imm64(MJ_SCR2, site as u64);
+    a.ldr_w(MJ_SCR2, MJ_SCR2, offset_of!(CachedLink, slots) as u32);
+}
+
+#[cfg(test)]
+pub(super) fn count_return(a: &mut Assembler, site: *const CachedCall) {
+    a.mov_imm64(MJ_SCR5, site as u64);
+    count_hit(a, offset_of!(CachedLink, hits));
+}
+
+pub(super) fn load_class(a: &mut Assembler, site: *const CachedCall) {
+    a.mov_imm64(ARG1, site as u64);
+    a.ldr(ARG1, ARG1, offset_of!(CachedLink, class) as u32);
+}
+
 /// Resolve and compile through the shared ABI before publishing a row.
 /// A private ancestor substitution can be called once, but has no stable
 /// receiver-table link. Never copy a colliding or unresolved link.
 #[cold]
 unsafe extern "C" fn fill_call_pic(
     vm: &mut Vm<'_>,
-    obj: &ZObject,
-    pic: &CallPic,
+    obj: *const ZObject,
+    site: *const (),
     out: *mut [usize; 2],
 ) -> usize {
+    // Cached framed sites publish directly into their pinned link. The
+    // polymorphic resolver instead returns a target in two scratch words.
+    if out.is_null() {
+        // SAFETY: emit_cached_call supplies a pinned site and either a
+        // guarded live receiver or null for a function or constructor.
+        let pic = unsafe { &*site.cast::<CachedCall>() };
+        return usize::from(pic.fill(vm, unsafe { obj.as_ref() }).is_some());
+    }
+    // SAFETY: emit_call_pic supplies a live object and its pinned PIC.
+    let (obj, pic) = unsafe { (&*obj, &*site.cast::<CallPic>()) };
     let site = &pic.resolver;
     let ce = &obj.ce;
     if obj.flags.get() & BLOCKED_OBJ_FLAGS != 0
@@ -532,6 +778,189 @@ pub(super) fn emit_call_pic(
 mod tests {
     use super::*;
     use crate::jit::{FramelessState, MethodState};
+
+    fn publish_frame(vm: &Vm<'_>, func: &crate::func::FuncRef) {
+        let oa = func.op_array().unwrap();
+        let jit = oa.jit();
+        assert!(jit.check_or_bind_scope(func.scope));
+        jit.replace_frameless_state(FramelessState::Unsupported);
+        let method = super::super::compile_method(vm, func, oa, func.scope, None, true).unwrap();
+        jit.replace_method_state(MethodState::Compiled(method));
+    }
+
+    #[test]
+    fn cold_spans_link_during_one_framed_activation() {
+        for framed in [false, true] {
+            let _request = crate::RequestGuard::begin();
+            let mut vm = Vm::new();
+            assert_eq!(
+                vm.run_direct(
+                    r#"
+                class NumberBox {
+                    public $n;
+                    function __construct($n) { $this->n = $n + 1; }
+                    function add($x, $y) { return $x + $y; }
+                }
+                function increment($x) { return $x + 1; }
+                function once() {
+                    $sum = 0;
+                    for ($i = 0; $i < 12; ++$i) {
+                        $box = new NumberBox($i);
+                        $a = $box->add($i, 3);
+                        $b = increment($a);
+                        $c = $box->add(increment($b), 2);
+                        $d = increment($box->add($c, 1));
+                        $other = new NumberBox(increment($i));
+                        $sum += $d + $box->n + $other->n;
+                    }
+                    return $sum;
+                }
+            "#
+                ),
+                0
+            );
+            let caller = vm.find_function(b"once").unwrap();
+            let increment = vm.find_function(b"increment").unwrap();
+            let ce = &vm.classes[b"numberbox".as_slice()];
+            for f in [
+                &increment,
+                &ce.methods[b"add".as_slice()],
+                ce.magic.ctor.as_ref().unwrap(),
+            ] {
+                if framed {
+                    publish_frame(&vm, f);
+                } else {
+                    let body = f.op_array().unwrap();
+                    assert_ne!(
+                        body.jit().compile_frameless_now(
+                            &vm,
+                            f,
+                            body,
+                            f.scope.map(crate::class::class_by_id),
+                            None
+                        ),
+                        0
+                    );
+                }
+            }
+            publish_frame(&vm, &caller);
+            let oa = caller.op_array().unwrap();
+            let jit = oa.jit();
+            let entry = jit.method_entry.get();
+            let value = vm.invoke_call(crate::vm::Call::new(caller.clone()), vec![]);
+            assert!(matches!(value, Some(Zval::Long(342))), "{value:?}");
+            assert_eq!(jit.method_entry.get(), entry);
+            assert_eq!(jit.method_recompiles.get(), 0);
+            let counts = || {
+                let state = jit.method_state.borrow();
+                let MethodState::Compiled(code) = &*state else {
+                    panic!("missing caller")
+                };
+                code._pinned_tables
+                    .0
+                    .iter()
+                    .filter_map(|t| t.downcast_ref::<CachedCall>())
+                    .map(|site| (site.ip, oa.ops[site.ip].code, site.link.get().hits))
+                    .collect::<Vec<_>>()
+            };
+            let hits = counts();
+            assert_eq!(hits.len(), 9, "{hits:?}");
+            assert!(
+                hits.iter().all(|&(_, _, n)| n == 11),
+                "framed={framed} {hits:?}"
+            );
+
+            // Retired code stays mapped. A cached code address would still
+            // produce the right value, but the native counters would advance.
+            let ce = &vm.classes[b"numberbox".as_slice()];
+            for f in [
+                &increment,
+                &ce.methods[b"add".as_slice()],
+                ce.magic.ctor.as_ref().unwrap(),
+            ] {
+                let target = f.op_array().unwrap().jit();
+                target.replace_method_state(MethodState::Unsupported);
+                target.replace_frameless_state(FramelessState::Unsupported);
+            }
+            let value = vm.invoke_call(crate::vm::Call::new(caller.clone()), vec![]);
+            assert!(matches!(value, Some(Zval::Long(342))), "{value:?}");
+            assert_eq!(jit.method_entry.get(), entry);
+            assert_eq!(counts(), hits);
+        }
+    }
+
+    #[test]
+    fn linked_calls_miss_before_sends_and_unwind_once() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert!(vm.repl_start());
+        vm.repl_eval(
+            br#"
+            class Target {
+                function read($v) { return $v + 10; }
+                function __destruct() { echo 'drop,'; }
+            }
+            class Reference { function read(&$v) { return ++$v; } }
+            class Hidden { private function read($v) {} }
+            function input($n) {
+                echo 'in', $n, ',';
+                if ($n == 4) throw new Exception('fail');
+                return $n;
+            }
+            function runOnce($hide) {
+                $t = new Target;
+                $r = new Reference;
+                $n = 2;
+                for ($i = 0; $i < 5; ++$i) {
+                    $o = $i === 2 ? $r : $t;
+                    if ($i === 3) $alias =& $n;
+                    echo $o->read($n), '/', $n, ',';
+                }
+                unset($o);
+                for ($i = 0; $i < 5; ++$i) {
+                    $o = $hide && $i === 4 ? new Hidden : $t;
+                    try { echo $o->read(input($i)), ','; }
+                    catch (Error $e) { echo 'hidden,'; }
+                    catch (Exception $e) { echo $e->getMessage(), ','; }
+                }
+                unset($t, $o);
+                echo 'done';
+            }
+        "#,
+        );
+        let caller = vm.find_function(b"runonce").unwrap();
+        let input = vm.find_function(b"input").unwrap();
+        publish_frame(&vm, &input);
+        publish_frame(
+            &vm,
+            &vm.classes[b"target".as_slice()].methods[b"read".as_slice()],
+        );
+        publish_frame(&vm, &caller);
+        for (hide, end) in [(false, "in4,fail"), (true, "hidden")] {
+            vm.capture_output();
+            vm.invoke_call(crate::vm::Call::new(caller.clone()), vec![Zval::Bool(hide)]);
+            assert_eq!(
+                vm.take_output(),
+                format!("12/2,12/2,3/3,13/3,13/3,in0,10,in1,11,in2,12,in3,13,{end},drop,done")
+                    .as_bytes()
+            );
+        }
+        let state = caller.op_array().unwrap().jit().method_state.borrow();
+        let MethodState::Compiled(code) = &*state else {
+            panic!()
+        };
+        let mut hits: Vec<_> = code
+            ._pinned_tables
+            .0
+            .iter()
+            .filter_map(|t| t.downcast_ref::<CachedCall>())
+            .filter(|site| site.owner.get().is_some())
+            .map(|site| site.link.get().hits)
+            .collect();
+        hits.sort_unstable();
+        assert_eq!(hits, [3, 7, 7]);
+    }
 
     fn check_rows(rows: [(ClassId, usize); WAYS]) {
         for (i, (id, hits)) in rows.iter().enumerate() {

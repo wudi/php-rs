@@ -78,7 +78,7 @@ pub(super) fn link_cold_methods(
                 array_predicate: None,
                 property_query: None,
                 builtin_leaf: None,
-                megamorphic_method: Some(super::MethodMiss {
+                megamorphic_method: Some(super::MethodMiss::Lookup {
                     name,
                     scope,
                     cold_cache: Some((&oa.method_cache, site)),
@@ -159,11 +159,15 @@ fn emit_nested_entry(
     miss: Label,
     ready: Label,
 ) {
-    let arm = call.arms[0];
-    debug_assert_eq!(call.arms.len(), 1);
-    debug_assert!(call.args.len() <= arm.callee_num_params as usize);
     a.mov(ARG0, MJ_VM);
-    a.mov_imm64(ARG1, arm.func_ptr as u64);
+    if let Some(site) = call.cached_site() {
+        super::pic::restore_plan(a, site);
+    } else {
+        let arm = call.arms[0];
+        debug_assert_eq!(call.arms.len(), 1);
+        debug_assert!(call.args.len() <= arm.callee_num_params as usize);
+        a.mov_imm64(ARG1, arm.func_ptr as u64);
+    }
     a.mov_imm64(ARG2, 0);
     a.call_abs(
         CALL_TMP,
@@ -171,6 +175,12 @@ fn emit_nested_entry(
     );
     a.cbz(RET0, miss);
     a.str(RET0, SP, OFF_CALLEE_ENTRY);
+    if let Some(site) = call.cached_site() {
+        // The receiver was already restored for the committed fallback.
+        super::pic::load_slots(a, site);
+        a.b(ready);
+        return;
+    }
     match call.receiver {
         UserCallReceiver::This | UserCallReceiver::None => {}
         UserCallReceiver::NewObject { dst_tmp, .. } | UserCallReceiver::Cv(dst_tmp) => {
@@ -182,7 +192,7 @@ fn emit_nested_entry(
         }
         _ => unreachable!(),
     }
-    a.mov_imm64(MJ_SCR2, arm.callee_num_slots as u64);
+    a.mov_imm64(MJ_SCR2, call.arms[0].callee_num_slots as u64);
     a.b(ready);
 }
 
@@ -197,11 +207,47 @@ pub(super) fn temporary_send_mask(args: &[VirtualArg]) -> u8 {
 }
 
 pub(super) fn emit_new(a: &mut Assembler, ce: usize, dst: u32) {
-    a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, ce as u64);
+    allocate_object(a, dst);
+}
+
+fn allocate_object(a: &mut Assembler, dst: u32) {
+    a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG2, 0);
     a.slot_addr(ARG3, MJ_SLOTS, dst);
     a.call_abs(CALL_TMP, jit_new_object::<false> as *const () as usize);
+}
+
+impl VirtualUserCall {
+    fn cached_site(&self) -> Option<*const super::pic::CachedCall> {
+        match self.megamorphic_method {
+            Some(super::MethodMiss::Cached(site)) => Some(site),
+            _ => None,
+        }
+    }
+
+    fn saves_receiver(&self) -> bool {
+        self.cached_site().is_some()
+            && self.nested_user_call.is_some()
+            && matches!(self.receiver, UserCallReceiver::Cv(_))
+    }
+
+    fn allocation(&self) -> Option<u32> {
+        match self.receiver {
+            UserCallReceiver::NewObject { dst_tmp, .. }
+            | UserCallReceiver::CachedNew { dst_tmp } => Some(dst_tmp),
+            _ => None,
+        }
+    }
+
+    fn allocate(&self, a: &mut Assembler, dst: u32) {
+        if let UserCallReceiver::NewObject { ce_ptr, .. } = self.receiver {
+            emit_new(a, ce_ptr, dst);
+        } else {
+            super::pic::load_class(a, self.cached_site().unwrap());
+            allocate_object(a, dst);
+        }
+    }
 }
 
 fn framed_output(a: &mut Assembler, reg: Reg, destination: Option<u32>) {
@@ -236,12 +282,16 @@ fn emit_framed_call(
     } else {
         0
     };
-    if let UserCallReceiver::Tmp(slot) = ucall.receiver {
+    if ucall.saves_receiver() {
+        // Transfer the pending owner into the child, just like a TMP.
+        a.add_imm(MJ_SCR0, SP, OFF_FL_LINK as u16);
+        flags_bits |= abi::FRAMED_CALL_MOVE_THIS as u64;
+    } else if let UserCallReceiver::Tmp(slot) = ucall.receiver {
         a.slot_addr(MJ_SCR0, MJ_SLOTS, slot);
         flags_bits |= abi::FRAMED_CALL_MOVE_THIS as u64;
     } else {
         ucall.receiver.load(a, MJ_SCR0);
-        if matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) {
+        if ucall.allocation().is_some() {
             flags_bits |= abi::FRAMED_CALL_IS_CTOR as u64;
         } else if matches!(ucall.receiver, UserCallReceiver::This) {
             flags_bits |= abi::FRAMED_CALL_IMPLICIT_THIS as u64;
@@ -458,6 +508,7 @@ pub(super) fn emit_virtual_user_call(
 
     // Guard destination slot is scalar/undef before running
     if let UserCallReceiver::NewObject { dst_tmp, .. }
+    | UserCallReceiver::CachedNew { dst_tmp }
     | UserCallReceiver::InitProps { dst_tmp, .. } = ucall.receiver
     {
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst_tmp, slow_init);
@@ -547,6 +598,7 @@ pub(super) fn emit_virtual_user_call(
                 | UserCallReceiver::Cv(_)
                 | UserCallReceiver::Tmp(_)
                 | UserCallReceiver::NewObject { .. }
+                | UserCallReceiver::CachedNew { .. }
         )
         && (!ucall.arms.is_empty() || ucall.megamorphic_method.is_some());
     let lbl_framed_direct = if allow_framed_direct {
@@ -571,7 +623,7 @@ pub(super) fn emit_virtual_user_call(
     // Only inline copies can carry the target across the subsequent sends.
     let register_call = !may_have_extra
         && !is_dynamic_closure
-        && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. })
+        && ucall.allocation().is_none()
         && ucall.nested_user_call.is_none()
         && (ucall.inter_ops.is_empty() || shared_sends)
         && ucall.array_predicate.is_none()
@@ -586,7 +638,9 @@ pub(super) fn emit_virtual_user_call(
         MJ_SCR1
     };
 
+    let cached = ucall.cached_site();
     let live_receiver = register_call
+        && cached.is_none()
         && ucall.inter_ops.is_empty()
         && matches!(
             ucall.receiver,
@@ -679,6 +733,18 @@ pub(super) fn emit_virtual_user_call(
     // A miss before the child runs can replay INIT. Once it returns,
     // resume a frameless caller at SEND or use the framed committed packet.
     let mut committed_miss = None;
+    let saved_receiver = ucall.saves_receiver();
+    if let Some(site) = cached {
+        let direct = lbl_framed_direct.filter(|_| ucall.nested_user_call.is_none());
+        super::pic::emit_cached_call(a, site, ucall.receiver, slow_init, direct);
+        if direct.is_some() {
+            if register_call {
+                a.mov(entry, MJ_SCR1);
+            } else {
+                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+            }
+        }
+    }
     if let Some(ref inner) = ucall.nested_user_call {
         if mode.is_frameless() {
             debug_assert!(!may_have_extra && ucall.inter_ops.is_empty());
@@ -686,10 +752,12 @@ pub(super) fn emit_virtual_user_call(
             a.ldr(MJ_SCR1, MJ_SCR1, 0);
             a.cbz(MJ_SCR1, slow_init);
         }
-        if matches!(
-            ucall.receiver,
-            UserCallReceiver::This | UserCallReceiver::Cv(_)
-        ) {
+        if cached.is_none()
+            && matches!(
+                ucall.receiver,
+                UserCallReceiver::This | UserCallReceiver::Cv(_)
+            )
+        {
             if let UserCallReceiver::Cv(slot) = ucall.receiver {
                 debug_assert!(mode.is_frameless());
                 a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
@@ -725,12 +793,23 @@ pub(super) fn emit_virtual_user_call(
         // Once NEW succeeds, even a receiver guard miss must preserve the
         // allocated object and the pending call instead of replaying NEW.
         let mut inner_miss = lbl_abort;
-        if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
-            emit_new(a, ce_ptr, dst_tmp);
+        if let Some(dst_tmp) = ucall.allocation() {
+            ucall.allocate(a, dst_tmp);
             a.cbz(RET0, lbl_abort);
             if mode.is_frameless() {
                 inner_miss = make_slow(a, slow_sites, ucall.init_ip + 1, ucall.do_ip + 1);
             }
+        }
+        // A framed CV can be replaced by the inner call. The unused
+        // frameless link holds the original pending receiver until the
+        // outer call retires, including both pre-commit exit edges.
+        let mut inner_exit = lbl_exit_interp;
+        if saved_receiver && let UserCallReceiver::Cv(slot) = ucall.receiver {
+            a.ldp_slot(RET0, RET1, MJ_SLOTS, slot, MJ_SCR3);
+            emit_retain_plain(a, abi, 1 << abi.tag_obj);
+            a.stp(RET0, RET1, SP, OFF_FL_LINK as i32);
+            inner_miss = a.label();
+            inner_exit = a.label();
         }
         emit_virtual_user_call(
             a,
@@ -746,12 +825,38 @@ pub(super) fn emit_virtual_user_call(
             pinned_tables,
             lbl_stub_clone,
             lbl_stub_drop,
-            lbl_exit_interp,
+            inner_exit,
             lbl_exit_frame_done,
             lbl_resume_parent,
             Some(inner_miss),
         );
-        if mode.is_frameless() {
+        if cached.is_some() {
+            let framed = lbl_framed_direct.unwrap();
+            committed_miss = Some(framed);
+            if saved_receiver {
+                let restore = a.label();
+                a.b(restore);
+                a.bind(inner_exit);
+                a.ldp(ARG0, ARG1, SP, OFF_FL_LINK as i32);
+                a.bl(lbl_stub_drop);
+                a.mov_imm64(RET0, (inner.do_ip + 1) as u64);
+                a.b(lbl_exit_interp);
+                a.bind(inner_miss);
+                a.ldp(ARG0, ARG1, SP, OFF_FL_LINK as i32);
+                a.bl(lbl_stub_drop);
+                a.b(lbl_abort);
+                a.bind(restore);
+                a.ldr(MJ_SCR0, SP, OFF_FL_LINK + 8);
+                a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            }
+            if let Some(dst_tmp) = ucall.allocation() {
+                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
+                a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            }
+            emit_nested_entry(a, abi, ucall, framed, lbl_arm_ready);
+        } else if mode.is_frameless() {
             let resume = make_slow(a, slow_sites, inner.do_ip + 1, ucall.do_ip + 1);
             committed_miss = Some(resume);
             emit_nested_entry(a, abi, ucall, resume, lbl_arm_ready);
@@ -760,8 +865,7 @@ pub(super) fn emit_virtual_user_call(
             && (matches!(
                 ucall.receiver,
                 UserCallReceiver::This | UserCallReceiver::None
-            ) || (ucall.inter_ops.is_empty()
-                && matches!(ucall.receiver, UserCallReceiver::NewObject { .. })))
+            ) || (ucall.inter_ops.is_empty() && ucall.allocation().is_some()))
         {
             let miss = a.label();
             committed_miss = Some(miss);
@@ -773,6 +877,7 @@ pub(super) fn emit_virtual_user_call(
         }
     }
     if let Some(lbl_fd) = lbl_framed_direct
+        && cached.is_none()
         && ucall.nested_user_call.is_some()
     {
         // The inner call reused the outgoing packet. Recover the NEW
@@ -813,7 +918,8 @@ pub(super) fn emit_virtual_user_call(
 
     match ucall.receiver {
         // Nested calls already branched to the native sends or committed fallback.
-        _ if ucall.nested_user_call.is_some() => {}
+        _ if cached.is_some() || ucall.nested_user_call.is_some() => {}
+        UserCallReceiver::CachedNew { .. } => unreachable!(),
         UserCallReceiver::None
         | UserCallReceiver::InheritedStatic(_)
         | UserCallReceiver::Forwarded { .. } => {
@@ -1114,11 +1220,11 @@ pub(super) fn emit_virtual_user_call(
     } else {
         None
     };
-    if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver
+    if let Some(dst_tmp) = ucall.allocation()
         && ucall.nested_user_call.is_none()
     {
         // Allocate the new object BEFORE committing `hdr.sp` so OOM aborts cleanly!
-        emit_new(a, ce_ptr, dst_tmp);
+        ucall.allocate(a, dst_tmp);
         a.cbz(RET0, lbl_abort_post_closure);
         a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
         a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
@@ -1199,7 +1305,7 @@ pub(super) fn emit_virtual_user_call(
     );
     if let UserCallReceiver::InheritedStatic(called) = ucall.receiver {
         info |= abi::INHERITED_STATIC | ((called as usize) << 48);
-    } else if matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) {
+    } else if ucall.allocation().is_some() {
         info |= abi::NEW_RECEIVER << 48;
     }
     a.mov_imm64(ARG4, info as u64);
@@ -1216,7 +1322,8 @@ pub(super) fn emit_virtual_user_call(
         .iter()
         .copied()
         .filter(|&t| !ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))));
-    let live_status = !may_have_extra
+    let live_status = !saved_receiver
+        && !may_have_extra
         && (mode.is_frameless() || receiver_tmp.is_none())
         && cleanup_tmps.clone().next().is_none();
     a.mov(MJ_TIMEOUT, RET1);
@@ -1272,18 +1379,22 @@ pub(super) fn emit_virtual_user_call(
     let saved = saved_position(a);
     a.str(saved, hdr, 0);
     a.bind(lbl_post_call);
-    // A framed caller can reenter PHP while releasing the receiver. Clear
-    // the slot first and propagate a throwing destructor like a failed call.
-    if !mode.is_frameless()
-        && let UserCallReceiver::Tmp(slot) | UserCallReceiver::DynamicClosureTmp(slot) =
-            ucall.receiver
-    {
+    // A framed caller can reenter PHP while releasing the receiver. The
+    // child may already have taken the saved owner or temporary.
+    if !mode.is_frameless() && (saved_receiver || receiver_tmp.is_some()) {
         let done = a.label();
-        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
-        a.b_cond(Cond::Ne, done);
-        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot, MJ_SCR3);
-        emit_store_undef(a, abi, MJ_SLOTS, slot);
+        if let Some(slot) = receiver_tmp {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, done);
+            a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot, MJ_SCR3);
+            emit_store_undef(a, abi, MJ_SLOTS, slot);
+        } else {
+            a.ldrb(MJ_SCR0, SP, OFF_FL_LINK);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, done);
+            a.ldp(ARG0, ARG1, SP, OFF_FL_LINK as i32);
+        }
         a.bl(lbl_stub_drop);
         a.cbz(RET0, done);
         a.mov_imm64(MJ_SCR0, METHOD_EXIT_FRAME_DONE as u64);
@@ -1304,6 +1415,10 @@ pub(super) fn emit_virtual_user_call(
     let unwind = a.label();
     a.b_cond(Cond::Ne, unwind);
     a.bind(lbl_call_ok);
+    #[cfg(test)]
+    if let Some(site) = cached {
+        super::pic::count_return(a, site);
+    }
     let deferred_receiver = receiver_tmp.filter(|_| mode.is_frameless());
     if result_unused {
         a.load_scratch(ARG0, ARG1);
@@ -1398,8 +1513,8 @@ pub(super) fn emit_virtual_user_call(
                 if !shared_sends {
                     prepare_sends(a, pinned_consts, pinned_tables);
                 }
-                if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
-                    emit_new(a, ce_ptr, dst_tmp);
+                if let Some(dst_tmp) = ucall.allocation() {
+                    ucall.allocate(a, dst_tmp);
                     a.cbz(RET0, lbl_abort);
                     a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
                     a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
@@ -1429,7 +1544,7 @@ pub(super) fn emit_virtual_user_call(
                         && assign.is_none()
                         && !result_unused
                         && !ucall.args.contains(&VirtualArg::Op(do_op.result))
-                        && !matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) =>
+                        && ucall.allocation().is_none() =>
                 {
                     Some(dst)
                 }
@@ -1449,7 +1564,7 @@ pub(super) fn emit_virtual_user_call(
                 a.bind(restored);
             }
             if ucall.nested_user_call.is_none() {
-                if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
+                if let Some(dst_tmp) = ucall.allocation() {
                     let lbl_fd_new_ok = a.label();
                     a.cbnz(RET0, lbl_fd_new_ok);
                     emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, dst_tmp, lbl_stub_drop);
@@ -1477,6 +1592,17 @@ pub(super) fn emit_virtual_user_call(
                 a.bind(taken);
             }
             if direct_return {
+                #[cfg(test)]
+                if destination.is_some()
+                    && let Some(site) = cached
+                {
+                    // A direct destination bypasses lbl_call_ok.
+                    let failed = a.label();
+                    a.adds_imm(MJ_SCR3, RET0, 1);
+                    a.b_cond(Cond::Ne, failed);
+                    super::pic::count_return(a, site);
+                    a.bind(failed);
+                }
                 // A miss has already branched to replay. On unwind the
                 // bridge owns any discarded result, so skip scratch cleanup.
                 a.adds_imm(RET0, RET0, 1);
@@ -1506,12 +1632,11 @@ pub(super) fn emit_virtual_user_call(
             a.str(MJ_SCR0, hdr, VM_STACK_ACTIVE_CLOSURE_OFFSET);
         }
         if !ucall.produced_tmps.is_empty()
-            || (ucall.nested_user_call.is_some()
-                && matches!(ucall.receiver, UserCallReceiver::NewObject { .. }))
+            || (ucall.nested_user_call.is_some() && ucall.allocation().is_some())
         {
             a.bind(lbl_abort);
             if ucall.nested_user_call.is_some()
-                && let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver
+                && let Some(dst_tmp) = ucall.allocation()
             {
                 emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, dst_tmp, lbl_stub_drop);
                 emit_store_undef(a, abi, MJ_SLOTS, dst_tmp);

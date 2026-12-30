@@ -418,6 +418,9 @@ enum UserCallReceiver {
         plan: InitPropsPlan,
         dst_tmp: u32,
     },
+    CachedNew {
+        dst_tmp: u32,
+    },
     /// `New` + frameless `__construct(...)` writing the new object into `Tmp(dst_tmp)`.
     NewObject {
         ce_ptr: usize,
@@ -438,10 +441,14 @@ impl UserCallReceiver {
     }
 }
 
-struct MethodMiss {
-    name: crate::zval::ZStr,
-    scope: Option<ClassId>,
-    cold_cache: Option<(*const crate::opcode::ClassMemberCache, u32)>,
+enum MethodMiss {
+    Lookup {
+        name: crate::zval::ZStr,
+        scope: Option<ClassId>,
+        cold_cache: Option<(*const crate::opcode::ClassMemberCache, u32)>,
+    },
+    /// A framed call whose declaration is known only after INIT runs.
+    Cached(*const pic::CachedCall),
 }
 
 /// Pre-analyzed direct frameless JIT-to-JIT user call span (`InitMethodCall` /
@@ -457,7 +464,7 @@ struct VirtualUserCall {
     array_predicate: Option<array_predicate::ArrayPredicate>,
     property_query: Option<array_predicate::PropertyQuery>,
     builtin_leaf: Option<BuiltinLeaf>,
-    /// Runtime lookup for receiver classes missing from the compiled arms.
+    /// Runtime lookup for calls without a matching compiled arm.
     megamorphic_method: Option<MethodMiss>,
     args: Vec<VirtualArg>,
     produced_tmps: Vec<u32>,
@@ -809,13 +816,24 @@ fn emit_method_code(
             &cold_sites,
             &mut virtual_user_calls,
         );
+    } else {
+        user_plan::link_framed_calls(
+            vm,
+            oa,
+            scope_id,
+            &jump_targets,
+            &virtual_builtins,
+            &inlined_leaf_calls,
+            &mut virtual_user_calls,
+            &mut pinned_tables,
+        );
     }
     // A linked method site learns new receivers in place. A failed leaf
     // analysis or an initially empty method cache no longer needs a rebuild.
     cold_sites.retain(|ip| {
         !virtual_user_calls
             .get(&(*ip as usize))
-            .is_some_and(|call| call.megamorphic_method.is_some())
+            .is_some_and(|call| matches!(call.megamorphic_method, Some(MethodMiss::Lookup { .. })))
     });
     let mut pinned_consts: Vec<Zval> = Vec::new();
     let mut a = Assembler::new();
