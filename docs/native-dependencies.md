@@ -16,6 +16,22 @@ how the distribution built each package.
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
 | libz | [Adapted zlib-historic encoder](../crates/php-engine/third_party/zlib-historic/README.md) and zlib-rs decoder | Compare compressed bytes, flush and reset boundaries, dictionary consumption, gzip file positions, filter errors and Composer archives. |
 | libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
+| liblber | Rust BER reader and writer for LDAP pre/post-read controls, matched values filters and virtual list views | Compare binary values, wildcard and escape handling, malformed input, LDAP result codes and reuse of a server's VLV context. |
+
+The [LDAP control codecs](../crates/php-engine/src/builtins/ldap/ber.rs)
+operate on byte slices. Test them without a server using
+`tests/run.sh tests/cases/ldap/control_ber.php`. For the server tests, run
+the upstream LDAP suite serially against a disposable directory. Compare the
+entries and result codes when reusing a virtual list view context. Each
+session can receive a different opaque identifier.
+
+The LDAP extension links libldap. It uses OpenLDAP's default client allocator
+for the shallow [attribute cursor](https://github.com/openldap/openldap/blob/master/libraries/libldap/getattr.c),
+which borrows the result buffer. Recheck the [cursor cleanup](https://github.com/openldap/openldap/blob/master/libraries/liblber/io.c)
+when changing client libraries. SASL authentication still goes through
+OpenLDAP. The executable no longer requests a separate libsasl2 link.
+Both tested libldap builds load liblber and libsasl2 themselves, and Ubuntu's
+libmongoc-dev also pulls in libsasl2-dev.
 
 The record APIs share a [Rust DNS implementation](../crates/php-engine/src/builtins/netfuncs/dns.rs).
 On macOS it reads the primary resolver's search list and submits individual
@@ -60,7 +76,7 @@ for the feature switches.
 | libcurl | Option handling, redirects, proxies, TLS, multi handles and callback order. Composer uses curl independently of the PHP module. |
 | libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
 | libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
-| libldap, liblber, libsasl2, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
+| libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
 | libffi | Host calling conventions, variadics, aggregate layout and callbacks. User-selected libraries loaded by FFI are separate from the interpreter's dependencies. |
 | libiconv (macOS) | Trace the linker input before changing the engine. The PHP iconv functions already use Rust character conversion tables. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
@@ -75,6 +91,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     otool -L "$bin"
     nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init|_inflate|_deflate|_gz(read|write|open|close)|_zlibVersion'
     nm -um "$bin" | grep -E 'libresolv|_dns_(open|search|free) |_res_9_dn_expand'
+    nm -um "$bin" | grep -E ' (_ber_|_sasl_|_ldap_put_vrFilter|_ldap_(create_vlv|parse_vlvresponse))'
     DYLD_PRINT_LIBRARIES=1 "$bin" -v
 done
 ```
@@ -86,6 +103,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     readelf -d "$bin" | grep NEEDED
     nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init| (inflate|deflate|gz(read|write|open|close)|zlibVersion)'
     nm -u "$bin" | grep -E ' (dn_expand|res_search|res_nsearch|__res_search)(@|$)'
+    nm -u "$bin" | grep -E ' (ber_|sasl_|ldap_put_vrFilter|ldap_(create_vlv|parse_vlvresponse))'
     ldd "$bin"
 done
 ```

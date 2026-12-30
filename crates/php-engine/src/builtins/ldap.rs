@@ -1,7 +1,5 @@
-//! ext/ldap (`ext/ldap/ldap.c`): a thin layer over the same OpenLDAP the
-//! reference PHP links. `build.rs` points the linker at Homebrew's
-//! libldap/liblber, so every error string, option value and result shape comes
-//! from the library itself rather than from a reimplementation.
+//! ext/ldap uses OpenLDAP for directory operations and session options.
+//! Rust handles the BER for matched values, pre/post-read and VLV controls.
 //!
 //! Object lifetimes mirror the C object handlers: `LDAP\Connection` owns an
 //! `LDAP *` freed with `ldap_destroy`, `LDAP\Result` owns an `LDAPMessage *`
@@ -10,6 +8,9 @@
 //! `ZVAL_COPY(&resultentry->res, result)` in ldap.c:1866.
 
 #![allow(non_camel_case_types, non_snake_case)]
+
+mod ber;
+mod values_filter;
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
@@ -32,13 +33,12 @@ pub const VERSION: &str = crate::builtins::constants::PHP_VERSION;
 
 type BerElement = c_void;
 type LDAPControl = c_void;
-/// `typedef BerValue *BerVarray` (lber.h:217): an array of structs, not of pointers.
-type BerVarray = *mut Berval;
-
 /// `LDAP_PORT` (ldap.h:99).
 const LDAP_PORT: i64 = 389;
 
 const LDAP_SUCCESS: c_int = 0;
+const LDAP_DECODING_ERROR: c_int = -4;
+const LDAP_PARAM_ERROR: c_int = -9;
 const LDAP_SIZELIMIT_EXCEEDED: c_int = 4;
 const LDAP_COMPARE_FALSE: c_int = 5;
 const LDAP_COMPARE_TRUE: c_int = 6;
@@ -206,8 +206,6 @@ unsafe extern "C" {
     fn ldapc_memfree(p: *mut c_void);
     #[link_name = "ldap_memvfree"]
     fn ldapc_memvfree(v: *mut *mut c_void);
-    fn ber_free(ber: *mut BerElement, freebuf: c_int);
-    fn ber_memfree(p: *mut c_void);
     #[link_name = "ldap_err2string"]
     fn ldapc_err2string(err: c_int) -> *mut c_char;
     #[link_name = "ldap_get_option"]
@@ -405,30 +403,6 @@ unsafe extern "C" {
         keylist: *mut *mut SortKey,
         value: *mut Berval,
     ) -> c_int;
-    #[link_name = "ldap_create_vlv_control_value"]
-    fn ldapc_create_vlv_control_value(
-        ld: *mut c_void,
-        info: *mut VlvInfo,
-        value: *mut Berval,
-    ) -> c_int;
-    #[link_name = "ldap_put_vrFilter"]
-    fn ldapc_put_vrFilter(ber: *mut BerElement, vrf: *const c_char) -> c_int;
-    fn ber_alloc_t(beroptions: c_int) -> *mut BerElement;
-    fn ber_init2(ber: *mut BerElement, bv: *mut Berval, options: c_int);
-    fn ber_flatten2(ber: *mut BerElement, bv: *mut Berval, alloc: c_int) -> c_int;
-    fn ber_printf(ber: *mut BerElement, fmt: *const c_char, ...) -> c_int;
-    fn ber_scanf(ber: *mut BerElement, fmt: *const c_char, ...) -> c_int;
-    fn ber_init(bv: *mut Berval) -> *mut BerElement;
-    fn ber_bvarray_free(v: BerVarray);
-    #[link_name = "ldap_parse_vlvresponse_control"]
-    fn ldapc_parse_vlvresponse_control(
-        ld: *mut c_void,
-        ctrl: *mut LDAPControl,
-        target_posp: *mut c_int,
-        list_countp: *mut c_int,
-        contextp: *mut *mut Berval,
-        errcodep: *mut c_int,
-    ) -> c_int;
     #[link_name = "ldap_parse_passwordpolicy_control"]
     fn ldapc_parse_passwordpolicy_control(
         ld: *mut c_void,
@@ -439,7 +413,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// `struct berval` (lber.h:212). `ber_len_t` is `unsigned int` on this build.
+/// `struct berval` (lber.h:212).
 #[repr(C)]
 struct Berval {
     bv_len: c_ulong,
@@ -577,19 +551,6 @@ fn to_c(v: &Option<Vec<u8>>, keep: &mut Vec<CString>) -> *const c_char {
     }
 }
 
-/// `LDAPVLVInfo` (ldap.h:2227).
-#[repr(C)]
-struct VlvInfo {
-    version: c_int,
-    before_count: c_int,
-    after_count: c_int,
-    offset: c_int,
-    count: c_int,
-    attrvalue: *mut Berval,
-    context: *mut Berval,
-    extradata: *mut c_void,
-}
-
 // ---- module globals -------------------------------------------------------------------------
 
 /// `BEGIN_MODULE_GLOBALS(ldap)` (php_ldap.h:39). `max_links` is not
@@ -654,21 +615,29 @@ impl Drop for ResultData {
     }
 }
 
+/// Only for the shallow cursor returned by OpenLDAP's ldap_first_attribute.
+/// It borrows the message buffer and never owns the entry's bytes.
+#[derive(Default)]
+struct AttributeCursor(*mut BerElement);
+
+impl Drop for AttributeCursor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // OpenLDAP libldap/getattr.c allocates a single cursor through
+            // ldap_alloc_ber_with_options. With the client's default allocator,
+            // ber_free(cursor, 0) and ldap_memfree both release just this block
+            // via ber_memfree_x(ptr, NULL). Never use this for an owning BER.
+            unsafe { ldapc_memfree(self.0) };
+        }
+    }
+}
+
 /// `ldap_result_entry`.
 pub struct EntryData {
     data: Cell<*mut c_void>,
-    ber: Cell<*mut BerElement>,
+    cursor: AttributeCursor,
     /// the result object this entry iterates (`ZVAL_COPY(&res, result)`)
     pub res: Option<Zval>,
-}
-
-impl Drop for EntryData {
-    fn drop(&mut self) {
-        let b = self.ber.get();
-        if !b.is_null() {
-            unsafe { ber_free(b, 0) };
-        }
-    }
 }
 
 // ---- argument helpers ----------------------------------------------------------------------
@@ -723,7 +692,7 @@ fn result_ptr(vm: &mut Vm, o: &ZObj) -> Option<*mut c_void> {
 }
 
 fn entry_parts(o: &ZObj) -> Option<(*mut c_void, *mut BerElement)> {
-    o.native(|d: &mut EntryData| (d.data.get(), d.ber.get()))
+    o.native(|d: &mut EntryData| (d.data.get(), d.cursor.0))
 }
 
 fn new_link(vm: &mut Vm, link: *mut c_void) -> Zval {
@@ -751,7 +720,6 @@ fn new_entry(vm: &mut Vm, msg: *mut c_void, res: Zval) -> Zval {
     let o = vm.instantiate_raw(&ce);
     o.native(|d: &mut EntryData| {
         d.data.set(msg);
-        d.ber.set(ptr::null_mut());
         d.res = Some(res);
     });
     Zval::Obj(o)
@@ -840,13 +808,17 @@ unsafe fn berval_str(bv: *const Berval) -> ZStr {
     if bv.is_null() {
         return ZStr::empty();
     }
-    let b = unsafe { &*bv };
+    ZStr::from(unsafe { berval_bytes(&*bv) })
+}
+
+/// The berval's owner must keep the backing buffer live and unchanged for
+/// the duration of the borrow.
+unsafe fn berval_bytes(b: &Berval) -> &[u8] {
     if b.bv_val.is_null() {
-        return ZStr::empty();
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(b.bv_val.cast(), b.bv_len as usize) }
     }
-    ZStr::from(unsafe {
-        std::slice::from_raw_parts(b.bv_val as *const u8, b.bv_len as usize).to_vec()
-    })
 }
 
 /// The `?string` argument at `i`: absent and null are both None.
@@ -1728,8 +1700,8 @@ fn ldap_get_entries(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn entry_to_array(ld: *mut c_void, entry: *mut c_void, lower_keys: bool) -> (Zval, i64) {
     let mut e = ZArray::new();
     let mut num_attrib = 0i64;
-    let mut ber: *mut BerElement = ptr::null_mut();
-    let mut attribute = unsafe { ldapc_first_attribute(ld, entry, &mut ber) };
+    let mut cursor = AttributeCursor::default();
+    let mut attribute = unsafe { ldapc_first_attribute(ld, entry, &mut cursor.0) };
     while !attribute.is_null() {
         let vals = unsafe { ldapc_get_values_len(ld, entry, attribute) };
         let count = if vals.is_null() {
@@ -1758,10 +1730,7 @@ fn entry_to_array(ld: *mut c_void, entry: *mut c_void, lower_keys: bool) -> (Zva
         e.set(Key::Int(num_attrib), Zval::Str(ZStr::from(key)));
         num_attrib += 1;
         unsafe { ldapc_memfree(attribute as *mut c_void) };
-        attribute = unsafe { ldapc_next_attribute(ld, entry, ber) };
-    }
-    if !ber.is_null() {
-        unsafe { ber_free(ber, 0) };
+        attribute = unsafe { ldapc_next_attribute(ld, entry, cursor.0) };
     }
     e.set(Key::Str(ZStr::from("count")), Zval::Long(num_attrib));
     if lower_keys {
@@ -1803,9 +1772,9 @@ fn ldap_first_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((e, _)) = entry_parts(&eo) else {
         return Zval::Null;
     };
-    let mut ber: *mut BerElement = ptr::null_mut();
-    let a = unsafe { ldapc_first_attribute(ld, e, &mut ber) };
-    eo.native(|d: &mut EntryData| d.ber.set(ber));
+    let mut cursor = AttributeCursor::default();
+    let a = unsafe { ldapc_first_attribute(ld, e, &mut cursor.0) };
+    eo.native(|d: &mut EntryData| d.cursor = cursor);
     match unsafe { take_string(a) } {
         Some(s) => Zval::Str(s),
         None => Zval::Bool(false),
@@ -1834,8 +1803,7 @@ fn ldap_next_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let a = unsafe { ldapc_next_attribute(ld, e, ber) };
     if a.is_null() {
-        unsafe { ber_free(ber, 0) };
-        eo.native(|d: &mut EntryData| d.ber.set(ptr::null_mut()));
+        eo.native(|d: &mut EntryData| d.cursor = AttributeCursor::default());
         return Zval::Bool(false);
     }
     match unsafe { take_string(a) } {
@@ -2662,37 +2630,28 @@ fn controls_from_array(vm: &mut Vm, a: &ZArray, ld: *mut c_void, argno: usize) -
     Some(out)
 }
 
-/// An array-valued control's encoded value. `ber_flatten2(.., alloc=0)` points
-/// the value at the builder's own buffer, so the builder must outlive
-/// `ldap_control_create`; the C code keeps `ber` until its cleanup label.
-struct Encoded {
-    value: *mut Berval,
-    ber: *mut BerElement,
-    /// value bytes the library did not allocate (the `{v}` form)
-    owned_value: bool,
-}
-
-impl Encoded {
-    /// Read the value bytes for `ldap_control_create` before any drop.
-    fn berval(&self) -> *mut Berval {
-        self.value
-    }
+/// Keep the source alive until ldap_control_create duplicates its bytes.
+enum Encoded {
+    Bytes(Vec<u8>),
+    OpenLdap(Berval),
 }
 
 impl Drop for Encoded {
     fn drop(&mut self) {
-        unsafe {
-            if self.owned_value && !self.value.is_null() && !(*self.value).bv_val.is_null() {
-                ber_memfree((*self.value).bv_val as *mut c_void);
-            }
-            if !self.value.is_null() {
-                drop(Box::from_raw(self.value));
-            }
-            if !self.ber.is_null() {
-                ber_free(self.ber, 1);
-            }
+        if let Self::OpenLdap(bv) = self
+            && !bv.bv_val.is_null()
+        {
+            unsafe { ldapc_memfree(bv.bv_val.cast()) };
         }
     }
+}
+
+fn set_result_code(ld: *mut c_void, code: c_int) {
+    unsafe { ldapc_set_option(ld, OPT_ERROR_NUMBER, ptr::from_ref(&code).cast()) };
+}
+
+fn c_prefix(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap()
 }
 
 /// One control: "oid" (required), "iscritical", "value".
@@ -2708,40 +2667,22 @@ fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut L
     let iscritical = c
         .query(&Key::Str(ZStr::from("iscritical")), truthy)
         .unwrap_or(false);
-    // The raw value bytes must outlive ldap_control_create, which only copies
-    // them with dupval; `keep` owning them is what the C code's string is.
-    // `keep` owns the bytes the berval points at until ldap_control_create
-    // has copied them
-    let (_keep, encoded, value): (Vec<u8>, Option<Encoded>, *mut Berval) =
-        match c.get(&Key::Str(ZStr::from("value"))) {
-            Some(v) => {
-                let dv = v.deref();
-                match &dv {
-                    Zval::Arr(arr) => (
-                        Vec::new(),
-                        Some(encode_control_value(vm, &oid, arr, ld)?),
-                        ptr::null_mut(),
-                    ),
-                    _ => {
-                        let mut keep = vm.zval_to_bytes_silent(&dv);
-                        let value = if keep.is_empty() {
-                            ptr::null_mut()
-                        } else {
-                            let bv = Box::new(Berval {
-                                bv_len: keep.len() as c_ulong,
-                                bv_val: keep.as_mut_ptr() as *mut c_char,
-                            });
-                            Box::into_raw(bv)
-                        };
-                        (keep, None, value)
-                    }
-                }
-            }
-            None => (Vec::new(), None, ptr::null_mut()),
-        };
-    let value_ptr = match &encoded {
-        Some(e) => e.berval(),
-        None => value,
+    let mut encoded = match c.get(&Key::Str(ZStr::from("value"))).map(|v| v.deref()) {
+        Some(Zval::Arr(arr)) => Some(encode_control_value(vm, &oid, &arr, ld)?),
+        Some(v) => Some(Encoded::Bytes(vm.zval_to_bytes_silent(&v))),
+        None => None,
+    };
+    let mut raw;
+    let value_ptr = match &mut encoded {
+        Some(Encoded::OpenLdap(value)) => value as *mut Berval,
+        Some(Encoded::Bytes(bytes)) => {
+            raw = Berval {
+                bv_len: bytes.len() as c_ulong,
+                bv_val: bytes.as_mut_ptr().cast(),
+            };
+            &mut raw
+        }
+        None => ptr::null_mut(),
     };
     let Some(oid_c) = CString::new(oid.clone()).ok() else {
         let f = vm.current_function_name();
@@ -2758,10 +2699,6 @@ fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut L
             &mut ctrl,
         )
     };
-    drop(encoded);
-    if !value.is_null() {
-        drop(unsafe { Box::from_raw(value) });
-    }
     if rc != LDAP_SUCCESS {
         let f = vm.current_function_name();
         vm.value_error(format!("{f}(): Failed to create control"));
@@ -2802,11 +2739,7 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 warn(vm, &msg);
                 return None;
             }
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber: ptr::null_mut(),
-                owned_value: true,
-            })
+            Some(Encoded::OpenLdap(out))
         }
         // LDAP_CONTROL_ASSERT: { filter }
         b"1.3.6.1.1.12" => {
@@ -2822,14 +2755,7 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 bv_val: ptr::null_mut(),
             };
             // the library does not reset ld_errno here (openldap ITS#8674)
-            let success: c_int = LDAP_SUCCESS;
-            unsafe {
-                ldapc_set_option(
-                    ld,
-                    OPT_ERROR_NUMBER,
-                    &success as *const c_int as *const c_void,
-                )
-            };
+            set_result_code(ld, LDAP_SUCCESS);
             let rc = unsafe { ldapc_create_assertion_control_value(ld, fc.as_ptr(), &mut out) };
             if rc != LDAP_SUCCESS {
                 let msg = format!(
@@ -2840,11 +2766,7 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 warn(vm, &msg);
                 return None;
             }
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber: ptr::null_mut(),
-                owned_value: true,
-            })
+            Some(Encoded::OpenLdap(out))
         }
         // LDAP_CONTROL_SORTREQUEST: a list of { attr, oid?, reverse? }
         b"1.2.840.113556.1.4.473" => {
@@ -2903,11 +2825,7 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 return None;
             }
             // the library allocated the value bytes
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber: ptr::null_mut(),
-                owned_value: true,
-            })
+            Some(Encoded::OpenLdap(out))
         }
         // LDAP_CONTROL_VLVREQUEST: { before, after, attrvalue|offset, count?, context? }
         b"2.16.840.1.113730.3.4.9" => {
@@ -2931,78 +2849,44 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                     return None;
                 }
             };
-            let mut info = VlvInfo {
-                version: 0,
-                before_count: before,
-                after_count: after,
-                offset: 0,
-                count: 0,
-                attrvalue: ptr::null_mut(),
-                context: ptr::null_mut(),
-                extradata: ptr::null_mut(),
-            };
-            #[allow(unused_assignments)]
-            let mut attr_keep: Vec<u8> = Vec::new();
-            #[allow(unused_assignments)]
-            let mut ctx_keep: Vec<u8> = Vec::new();
-            if let Some(v) = get("attrvalue") {
-                attr_keep = vm.zval_to_bytes_silent(&v);
-                info.attrvalue = Box::into_raw(Box::new(Berval {
-                    bv_len: attr_keep.len() as c_ulong,
-                    bv_val: attr_keep.as_mut_ptr() as *mut c_char,
-                }));
+            let target = if let Some(v) = get("attrvalue") {
+                ber::Target::Value(vm.zval_to_bytes_silent(&v))
             } else if let Some(v) = get("offset") {
-                info.offset = to_long(&v) as c_int;
-                match get("count") {
-                    Some(c) => info.count = to_long(&c) as c_int,
-                    None => {
-                        let name = vm.current_function_name();
-                        vm.value_error(format!(
-                            "{name}(): Array value for VLV control must have a \"count\" key"
-                        ));
-                        return None;
-                    }
-                }
+                let Some(count) = get("count") else {
+                    let name = vm.current_function_name();
+                    vm.value_error(format!(
+                        "{name}(): Array value for VLV control must have a \"count\" key"
+                    ));
+                    return None;
+                };
+                ber::Target::Offset(to_long(&v) as c_int, to_long(&count) as c_int)
             } else {
                 let name = vm.current_function_name();
                 vm.value_error(format!(
                     "{name}(): Array value for VLV control must have either an \"attrvalue\" or an \"offset\" key"
                 ));
                 return None;
-            }
-            if let Some(v) = get("context") {
-                ctx_keep = vm.zval_to_bytes_silent(&v);
-                info.context = Box::into_raw(Box::new(Berval {
-                    bv_len: ctx_keep.len() as c_ulong,
-                    bv_val: ctx_keep.as_mut_ptr() as *mut c_char,
-                }));
-            }
-            let mut out = Berval {
-                bv_len: 0,
-                bv_val: ptr::null_mut(),
             };
-            let rc = unsafe { ldapc_create_vlv_control_value(ld, &mut info, &mut out) };
-            if !info.attrvalue.is_null() {
-                drop(unsafe { Box::from_raw(info.attrvalue) });
-            }
-            if !info.context.is_null() {
-                drop(unsafe { Box::from_raw(info.context) });
-            }
-            if rc != LDAP_SUCCESS {
-                let msg = format!(
-                    "Failed to create VLV control value: {} ({})",
-                    err_string(rc),
-                    rc
+            let context = get("context").map(|v| vm.zval_to_bytes_silent(&v));
+            // OpenLDAP rejects VLV creation for global options, after PHP
+            // has validated the request fields.
+            if ld.is_null() {
+                warn(
+                    vm,
+                    &format!(
+                        "Failed to create VLV control value: {} ({LDAP_PARAM_ERROR})",
+                        err_string(LDAP_PARAM_ERROR)
+                    ),
                 );
-                warn(vm, &msg);
                 return None;
             }
-            // ldap_create_vlv_control_value allocates the value itself
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber: ptr::null_mut(),
-                owned_value: true,
-            })
+            set_result_code(ld, LDAP_SUCCESS);
+            Some(Encoded::Bytes(ber::vlv_request(
+                before,
+                after,
+                target,
+                context.as_deref(),
+            )))
         }
         // LDAP_CONTROL_VALUESRETURNFILTER: { filter }, BER-encoded here
         b"1.2.826.0.1.3344810.2.3" => {
@@ -3012,38 +2896,14 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 return None;
             };
             let filter = vm.zval_to_bytes_silent(&f);
-            let fc = CString::new(filter.clone()).ok()?;
-            let ber = unsafe { ber_alloc_t(0x01) }; // LBER_USE_DER
-            if ber.is_null() {
-                warn(vm, "Failed to allocate control value");
+            let filter = c_prefix(&filter);
+            let Some(bytes) = values_filter::encode(filter) else {
+                let mut msg = b"Failed to create control value: Bad ValuesReturnFilter: ".to_vec();
+                msg.extend_from_slice(filter);
+                vm.docref_warning(&vm.current_function_name(), &msg);
                 return None;
-            }
-            let mut out = Berval {
-                bv_len: 0,
-                bv_val: ptr::null_mut(),
             };
-            if unsafe { ldapc_put_vrFilter(ber, fc.as_ptr()) } == -1 {
-                warn(
-                    vm,
-                    &format!(
-                        "Failed to create control value: Bad ValuesReturnFilter: {}",
-                        String::from_utf8_lossy(&filter)
-                    ),
-                );
-                unsafe { ber_free(ber, 1) };
-                return None;
-            }
-            // alloc=0: `out` points into the builder, which must stay alive
-            let rc = unsafe { ber_flatten2(ber, &mut out, 0) };
-            if rc == -1 {
-                unsafe { ber_free(ber, 1) };
-                return None;
-            }
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber,
-                owned_value: false,
-            })
+            Some(Encoded::Bytes(bytes))
         }
         // LDAP_CONTROL_PRE_READ / POST_READ: { attrs }
         b"1.3.6.1.1.13.1" | b"1.3.6.1.1.13.2" => {
@@ -3057,50 +2917,16 @@ fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) 
                 vm.value_error(format!("{name}(): Control must have an \"attrs\" key"));
                 return None;
             };
-            let mut names: Vec<CString> = Vec::new();
+            let mut body = Vec::new();
             for i in 0..attrs.len() {
                 let Some(v) = attrs.get(&Key::Int(i as i64)) else {
                     warn(vm, "Failed to encode attribute list");
                     return None;
                 };
-                match CString::new(vm.zval_to_bytes_silent(&v.deref())) {
-                    Ok(c) => names.push(c),
-                    Err(_) => {
-                        warn(vm, "Failed to encode attribute list");
-                        return None;
-                    }
-                }
+                let name = vm.zval_to_bytes_silent(&v.deref());
+                ber::element(&mut body, 0x04, c_prefix(&name));
             }
-            let ber = unsafe { ber_alloc_t(0x01) };
-            if ber.is_null() {
-                warn(vm, "Failed to allocate control value");
-                return None;
-            }
-            let mut list: Vec<*const c_char> = names.iter().map(|c| c.as_ptr()).collect();
-            list.push(ptr::null());
-            unsafe { ber_init2(ber, ptr::null_mut(), 0x01) };
-            // "{v}": a sequence of the NULL-terminated attribute names
-            let rc = unsafe { ber_printf(ber, c"{v}".as_ptr(), list.as_ptr()) };
-            let mut out = Berval {
-                bv_len: 0,
-                bv_val: ptr::null_mut(),
-            };
-            if rc == -1 {
-                warn(vm, "Failed to encode attribute list");
-                unsafe { ber_free(ber, 1) };
-                return None;
-            }
-            let err = unsafe { ber_flatten2(ber, &mut out, 0) };
-            if err < 0 {
-                unsafe { ber_free(ber, 1) };
-                warn(vm, &format!("Failed to encode control value ({err})"));
-                return None;
-            }
-            Some(Encoded {
-                value: Box::into_raw(Box::new(out)),
-                ber,
-                owned_value: false,
-            })
+            Some(Encoded::Bytes(ber::sequence(&body)))
         }
         _ => {
             let name = vm.current_function_name();
@@ -3131,14 +2957,7 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
     let value = match oid.as_slice() {
         // pre-read / post-read response: { "dn", attr => [values] }
         b"1.3.6.1.1.13.1" | b"1.3.6.1.1.13.2" => {
-            let b = unsafe { ber_init(ctl_value_mut(ctrl)) };
-            if b.is_null() {
-                Zval::Null
-            } else {
-                let v = unsafe { read_attr_sequence(b) };
-                unsafe { ber_free(b, 1) };
-                v
-            }
+            read_attr_sequence(unsafe { berval_bytes(&c.ldctl_value) })
         }
         // password policy response: { expire, grace, error? }
         b"1.3.6.1.4.1.42.2.27.8.5.1" => {
@@ -3194,39 +3013,32 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
             if c.ldctl_value.bv_len == 0 {
                 Zval::Null
             } else {
-                let mut target: c_int = 0;
-                let mut count: c_int = 0;
-                let mut errcode: c_int = 0;
-                let mut context: *mut Berval = ptr::null_mut();
-                let rc = unsafe {
-                    ldapc_parse_vlvresponse_control(
-                        ld,
-                        ctrl,
-                        &mut target,
-                        &mut count,
-                        &mut context,
-                        &mut errcode,
-                    )
-                };
-                let v = if rc == LDAP_SUCCESS {
-                    let mut v = ZArray::new();
-                    v.set(Key::Str(ZStr::from("target")), Zval::Long(target as i64));
-                    v.set(Key::Str(ZStr::from("count")), Zval::Long(count as i64));
-                    v.set(Key::Str(ZStr::from("errcode")), Zval::Long(errcode as i64));
-                    if !context.is_null() {
+                match ber::vlv_response(unsafe { berval_bytes(&c.ldctl_value) }) {
+                    Some(response) => {
+                        set_result_code(ld, LDAP_SUCCESS);
+                        let mut v = ZArray::new();
                         v.set(
-                            Key::Str(ZStr::from("context")),
-                            Zval::Str(unsafe { berval_str(context) }),
+                            Key::Str(ZStr::from("target")),
+                            Zval::Long(response.target as i64),
                         );
+                        v.set(
+                            Key::Str(ZStr::from("count")),
+                            Zval::Long(response.count as i64),
+                        );
+                        v.set(
+                            Key::Str(ZStr::from("errcode")),
+                            Zval::Long(response.errcode as i64),
+                        );
+                        if let Some(ctx) = response.context {
+                            v.set(Key::Str(ZStr::from("context")), Zval::Str(ZStr::from(ctx)));
+                        }
+                        Zval::arr(v)
                     }
-                    Zval::arr(v)
-                } else {
-                    Zval::Null
-                };
-                if !context.is_null() {
-                    unsafe { ber_memfree(context as *mut c_void) };
+                    None => {
+                        set_result_code(ld, LDAP_DECODING_ERROR);
+                        Zval::Null
+                    }
                 }
-                v
             }
         }
         // sort response: { errcode, attribute? }
@@ -3267,55 +3079,20 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
     Zval::arr(out)
 }
 
-/// `ctrl->ldctl_value` as a mutable berval (`ber_init` reads it in place).
-unsafe fn ctl_value_mut(ctrl: *mut LDAPControl) -> *mut Berval {
-    unsafe { ptr::addr_of_mut!((*(ctrl as *mut Control)).ldctl_value) }
-}
-
-/// The pre-read/post-read control's `{m{ {m [W]} }}` walk (ldap.c:349): the
-/// DN, then one `attribute => [values]` entry per attribute.
-unsafe fn read_attr_sequence(ber: *mut BerElement) -> Zval {
-    // "m" fills a `struct berval` the caller owns and allocates bv_val itself
-    let mut dn = Berval {
-        bv_len: 0,
-        bv_val: ptr::null_mut(),
-    };
-    if unsafe { ber_scanf(ber, c"{m{".as_ptr(), &mut dn) } == -1 {
+/// Pre/post-read response (ldap.c:349). Preserve the binary DN and values.
+/// PHP uses the attribute name as a NUL-terminated associative key.
+fn read_attr_sequence(bytes: &[u8]) -> Zval {
+    let Some((dn, mut attrs)) = ber::read_entry(bytes) else {
         return Zval::Null;
-    }
+    };
     let mut value = ZArray::new();
-    value.set(
-        Key::Str(ZStr::from("dn")),
-        Zval::Str(unsafe { berval_str(&dn) }),
-    );
-    loop {
-        let mut name = Berval {
-            bv_len: 0,
-            bv_val: ptr::null_mut(),
-        };
-        if unsafe { ber_scanf(ber, c"{m".as_ptr(), &mut name) } == -1 {
-            break;
-        }
-        let mut vals: BerVarray = ptr::null_mut();
-        if unsafe { ber_scanf(ber, c"[W]".as_ptr(), &mut vals) } == -1 || vals.is_null() {
-            break;
-        }
+    value.set(Key::Str(ZStr::from("dn")), Zval::Str(ZStr::from(dn)));
+    while let Some((name, values)) = attrs.next_attribute() {
         let mut tmp = ZArray::new();
-        let mut i = 0;
-        loop {
-            // `vals[i].bv_val != NULL` terminates the array (ldap.c:358)
-            let bv = unsafe { vals.add(i) };
-            if unsafe { (*bv).bv_val.is_null() } {
-                break;
-            }
-            tmp.push(Zval::Str(unsafe { berval_str(bv) }));
-            i += 1;
+        for bytes in values {
+            tmp.push(Zval::Str(ZStr::from(bytes)));
         }
-        if !name.bv_val.is_null() {
-            let key = unsafe { CStr::from_ptr(name.bv_val).to_bytes().to_vec() };
-            value.set(Key::Str(ZStr::from(key)), Zval::arr(tmp));
-        }
-        unsafe { ber_bvarray_free(vals) };
+        value.set(Key::Str(ZStr::from(c_prefix(name))), Zval::arr(tmp));
     }
     Zval::arr(value)
 }
@@ -4284,7 +4061,7 @@ pub static RESULT_ENTRY: BuiltinClass = BuiltinClass {
     create: Some(|_, _| {
         Extra::Native(Box::new(EntryData {
             data: Cell::new(ptr::null_mut()),
-            ber: Cell::new(ptr::null_mut()),
+            cursor: AttributeCursor::default(),
             res: None,
         }))
     }),

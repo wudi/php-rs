@@ -341,7 +341,7 @@ optional providers and their backends.
 | `ext-gd` | libgd |
 | `ext-sodium` | libsodium |
 | `ext-gettext` | Rust MO catalog reader and plural rules, using shared character codecs |
-| `ext-ldap` | OpenLDAP, LBER and SASL |
+| `ext-ldap` | OpenLDAP with SASL support, Rust BER codecs for matched values, pre/post-read and VLV controls |
 | `ext-readline` | Rust line editor using the OS terminal interface |
 | `ext-pdo-dblib` | FreeTDS DB-lib |
 | `ext-pgsql`, `ext-pdo-pgsql` | shared libpq |
