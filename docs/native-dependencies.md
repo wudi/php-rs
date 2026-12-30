@@ -15,6 +15,18 @@ how the distribution built each package.
 | libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
 | libz | [Adapted zlib-historic encoder](../crates/php-engine/third_party/zlib-historic/README.md) and zlib-rs decoder | Compare compressed bytes, flush and reset boundaries, dictionary consumption, gzip file positions, filter errors and Composer archives. |
+| libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
+
+The record APIs share a [Rust DNS implementation](../crates/php-engine/src/builtins/netfuncs/dns.rs).
+On macOS it reads the primary resolver's search list and submits individual
+questions to mDNSResponder through libSystem, retaining per-domain routing.
+The compatibility references are Apple's [search logic](https://github.com/apple-oss-distributions/libresolv/blob/main/dns.c)
+and [record handling](https://github.com/apple-oss-distributions/libresolv/blob/main/res_query.c).
+On Linux it reads the nameservers and search options from
+[`resolv.conf`](https://man7.org/linux/man-pages/man5/resolv.conf.5.html).
+Ordinary host lookups such as `gethostbyname()` still use the system host
+database. The tested MySQL client loads libresolv on both platforms, and
+the tested Homebrew builds of OpenLDAP and libcurl also load it.
 
 The zlib extension can be built without native zlib. The complete CLI still
 uses libcurl for Composer, and `curl-sys` depends on `libz-sys`. Keep the
@@ -50,7 +62,6 @@ for the feature switches.
 | libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
 | libldap, liblber, libsasl2, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
 | libffi | Host calling conventions, variadics, aggregate layout and callbacks. User-selected libraries loaded by FFI are separate from the interpreter's dependencies. |
-| libresolv (macOS) | DNS search domains, resolver settings, response parsing and error mapping. Linux can provide resolver functions in libc. |
 | libiconv (macOS) | Trace the linker input before changing the engine. The PHP iconv functions already use Rust character conversion tables. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
 
@@ -63,6 +74,7 @@ On macOS, use the load commands, imported symbols and a startup trace.
 for bin in target/release/php-rs target/release/php-fpm; do
     otool -L "$bin"
     nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init|_inflate|_deflate|_gz(read|write|open|close)|_zlibVersion'
+    nm -um "$bin" | grep -E 'libresolv|_dns_(open|search|free) |_res_9_dn_expand'
     DYLD_PRINT_LIBRARIES=1 "$bin" -v
 done
 ```
@@ -73,6 +85,7 @@ On Linux, run the corresponding checks inside the build distribution.
 for bin in target/release/php-rs target/release/php-fpm; do
     readelf -d "$bin" | grep NEEDED
     nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init| (inflate|deflate|gz(read|write|open|close)|zlibVersion)'
+    nm -u "$bin" | grep -E ' (dn_expand|res_search|res_nsearch|__res_search)(@|$)'
     ldd "$bin"
 done
 ```

@@ -3,8 +3,11 @@
 //! (ext/standard/head.c) and the user stream-wrapper registry
 //! (main/streams/userspace.c).
 //!
-//! DNS uses the system resolver: `dns_search` on macOS and `res_search` on
-//! Linux. Both paths share the wire-format parser.
+//! DNS questions and record names share a checked wire codec. The transport
+//! preserves the platform's search order and DNS error categories.
+
+mod dns;
+use dns::query;
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
@@ -42,41 +45,8 @@ unsafe extern "C" {
     #[cfg(target_os = "macos")]
     static h_errno: libc::c_int;
 
-    // The DNS client API dns.c uses when HAVE_DNS_SEARCH is set (macOS):
-    // dns_open/dns_search/dns_free from libresolv.
-    #[cfg(target_os = "macos")]
-    fn dns_open(name: *const libc::c_char) -> *const libc::c_void;
-    #[cfg(target_os = "macos")]
-    fn dns_free(handle: *const libc::c_void);
-    #[cfg(target_os = "macos")]
-    fn dns_search(
-        handle: *const libc::c_void,
-        name: *const libc::c_char,
-        class: u32,
-        ty: u32,
-        buf: *mut libc::c_char,
-        len: u32,
-        from: *mut libc::sockaddr,
-        fromlen: *mut u32,
-    ) -> i32;
     #[cfg(target_os = "linux")]
     fn __h_errno_location() -> *mut libc::c_int;
-    #[cfg(target_os = "linux")]
-    fn res_search(
-        name: *const libc::c_char,
-        class: libc::c_int,
-        ty: libc::c_int,
-        buf: *mut u8,
-        len: libc::c_int,
-    ) -> libc::c_int;
-    #[cfg_attr(target_os = "macos", link_name = "res_9_dn_expand")]
-    fn dn_expand(
-        msg: *const u8,
-        eom: *const u8,
-        comp_dn: *const u8,
-        exp_dn: *mut libc::c_char,
-        length: libc::c_int,
-    ) -> libc::c_int;
 }
 
 pub(super) fn resolver_error() -> libc::c_int {
@@ -97,9 +67,6 @@ const NO_RECOVERY: libc::c_int = 3;
 const NO_DATA: libc::c_int = 4;
 
 const MAXFQDNLEN: usize = 255;
-const MAXHOSTNAMELEN: usize = 1024;
-/// `ns_c_in`
-const C_IN: libc::c_int = 1;
 const T_A: libc::c_int = 1;
 const T_NS: libc::c_int = 2;
 const T_CNAME: libc::c_int = 5;
@@ -713,7 +680,6 @@ fn long2ip(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 struct Answer {
     buf: Vec<u8>,
-    len: usize,
 }
 
 impl Answer {
@@ -748,73 +714,9 @@ impl Answer {
             }
         }
     }
-    /// `dn_expand(answer, end, cp, name, sizeof(name) - 2)`
     fn expand(&self, cp: usize, end: usize) -> Option<(Vec<u8>, usize)> {
-        let mut name = [0 as libc::c_char; MAXHOSTNAMELEN];
-        let n = unsafe {
-            dn_expand(
-                self.buf.as_ptr(),
-                self.buf[end..].as_ptr(),
-                self.buf[cp..].as_ptr(),
-                name.as_mut_ptr(),
-                (name.len() - 2) as libc::c_int,
-            )
-        };
-        if n < 0 {
-            return None;
-        }
-        Some((
-            unsafe { CStr::from_ptr(name.as_ptr()) }.to_bytes().to_vec(),
-            n as usize,
-        ))
+        dns::expand(&self.buf[..end], cp)
     }
-}
-
-/// `php_dns_search`; `None` leaves h_errno for the caller.
-#[cfg(target_os = "macos")]
-fn query(name: &[u8], ty: libc::c_int) -> Option<Answer> {
-    let handle = unsafe { dns_open(std::ptr::null()) };
-    if handle.is_null() {
-        return None;
-    }
-    let mut buf = vec![0u8; 65536];
-    let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut fromsize = std::mem::size_of_val(&from) as u32;
-    let n = unsafe {
-        dns_search(
-            handle,
-            cstr(name).as_ptr(),
-            C_IN as u32,
-            ty as u32,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
-            &mut from as *mut _ as *mut libc::sockaddr,
-            &mut fromsize,
-        )
-    };
-    unsafe { dns_free(handle) };
-    (n >= 0).then_some(Answer {
-        buf,
-        len: n as usize,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn query(name: &[u8], ty: libc::c_int) -> Option<Answer> {
-    let mut buf = vec![0u8; 65536];
-    let n = unsafe {
-        res_search(
-            cstr(name).as_ptr(),
-            C_IN,
-            ty,
-            buf.as_mut_ptr(),
-            buf.len() as libc::c_int,
-        )
-    };
-    (n >= 0 && n as usize <= buf.len()).then_some(Answer {
-        buf,
-        len: n as usize,
-    })
 }
 
 fn set_str(r: &mut ZArray, k: &str, v: &[u8]) {
@@ -992,7 +894,12 @@ fn parserr(
                 return None;
             }
             set_str(&mut r, "type", b"AAAA");
-            set_str(&mut r, "ipv6", format_ipv6(&a.buf[cp..cp + 16]).as_bytes());
+            set_str(
+                &mut r,
+                "ipv6",
+                format_ipv6(&a.buf[cp..cp + 16], 0).as_bytes(),
+            );
+            cp += 16;
         }
         t if t == T_SRV => {
             if cp + 6 > end {
@@ -1029,10 +936,20 @@ fn parserr(
             set_str(&mut r, "replacement", &repl);
         }
         t if t == T_A6 => {
-            // A6 is deprecated and no test exercises it; keep the type field
-            // so the record shape matches, and skip the payload.
+            let stop = cp + dlen;
+            let mask = usize::from(a.buf[cp]);
+            cp += 1;
             set_str(&mut r, "type", b"A6");
-            cp += dlen;
+            r.set(Key::from("masklen"), Zval::Long(mask as i64));
+            let len = 2 * 8usize.saturating_sub((mask + 8) / 16) + usize::from(mask % 16 > 8);
+            let suffix = a.buf.get(cp..cp + len)?;
+            set_str(&mut r, "ipv6", format_ipv6(suffix, mask).as_bytes());
+            cp += len;
+            if cp < stop {
+                let (chain, n) = a.expand(cp, end)?;
+                cp += n;
+                set_str(&mut r, "chain", &chain);
+            }
         }
         _ => return Some((cp + dlen, None)),
     }
@@ -1040,12 +957,29 @@ fn parserr(
 }
 
 /// The `%x`-per-short IPv6 formatting of dns.c:628, including its `::` break.
-fn format_ipv6(b: &[u8]) -> String {
-    let mut out = String::new();
-    let mut have_break = false;
-    let mut in_break = false;
-    for i in 0..8 {
-        let s = u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]);
+fn format_ipv6(mut bytes: &[u8], mask: usize) -> String {
+    let mut have_break = mask >= 16;
+    let mut in_break = have_break;
+    let mut out = if have_break {
+        String::from(":")
+    } else {
+        String::new()
+    };
+    // For an A6 partial short PHP advances past the separator but leaves
+    // the digits to be overwritten by the next short (dns.c:682).
+    if let Some((&partial, rest)) = bytes.split_first().filter(|_| mask % 16 > 8) {
+        if partial == 0 && !have_break {
+            have_break = true;
+            in_break = true;
+            out.push(':');
+        } else if partial != 0 && have_break {
+            in_break = false;
+            out.push(':');
+        }
+        bytes = rest;
+    }
+    for &pair in bytes.as_chunks::<2>().0 {
+        let s = u16::from_be_bytes(pair);
         if s != 0 {
             if !out.is_empty() {
                 in_break = false;
@@ -1082,8 +1016,11 @@ fn dns_get_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             r.set(Zval::arr(ZArray::new()));
         }
     }
-    let has_authns = args.get(2).is_some_and(|v| !v.is_undef());
-    let has_addtl = args.get(3).is_some_and(|v| !v.is_undef());
+    // Default null slots are already filled. Only a supplied fourth
+    // argument (or a later named argument) requests the extra ANY lookup.
+    let supplied = vm.frames.last().map_or(0, |frame| frame.num_args);
+    let has_authns = supplied >= 3;
+    let has_addtl = supplied >= 4;
 
     if !raw {
         if (type_param & !DNS_ALL) != 0 && type_param != DNS_ANY {
@@ -1144,17 +1081,20 @@ fn dns_get_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             continue;
         }
 
-        let Some(a) = query(&hostname, type_to_fetch) else {
-            match resolver_error() {
-                NO_DATA | HOST_NOT_FOUND => continue,
-                NO_RECOVERY => vm.warn("dns_get_record(): An unexpected server failure occurred."),
-                TRY_AGAIN => vm.warn("dns_get_record(): A temporary server error occurred."),
-                _ => vm.warn("dns_get_record(): DNS Query failed"),
+        let a = match query(vm, &hostname, type_to_fetch) {
+            Ok(answer) => answer,
+            Err(NO_DATA | HOST_NOT_FOUND) => continue,
+            Err(error) => {
+                vm.warn(match error {
+                    NO_RECOVERY => "dns_get_record(): An unexpected server failure occurred.",
+                    TRY_AGAIN => "dns_get_record(): A temporary server error occurred.",
+                    _ => "dns_get_record(): DNS Query failed",
+                });
+                return Zval::Bool(false);
             }
-            return Zval::Bool(false);
         };
 
-        let end = a.len;
+        let end = a.buf.len();
         let mut cp = HFIXEDSZ;
         let qd = a.hdr(4);
         let mut an = a.hdr(6);
@@ -1256,10 +1196,7 @@ fn dns_check_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         };
     }
-    match query(&hostname, ty) {
-        Some(a) => Zval::Bool(a.hdr(6) != 0),
-        None => Zval::Bool(false),
-    }
+    Zval::Bool(query(vm, &hostname, ty).is_ok_and(|a| a.hdr(6) != 0))
 }
 
 fn dns_get_mx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1272,11 +1209,11 @@ fn dns_get_mx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             r.set(Zval::arr(ZArray::new()));
         }
     }
-    let has_weights = args.get(2).is_some_and(|v| !v.is_undef());
-    let Some(a) = query(&hostname, T_MX) else {
+    let has_weights = vm.frames.last().is_some_and(|frame| frame.num_args >= 3);
+    let Ok(a) = query(vm, &hostname, T_MX) else {
         return Zval::Bool(false);
     };
-    let end = a.len;
+    let end = a.buf.len();
     let mut cp = HFIXEDSZ;
     for _ in 0..a.hdr(4) {
         let Some(n) = a.skip_name(cp, end) else {
@@ -1874,5 +1811,40 @@ mod tests {
         vm.header_op(b"Set-Cookie: x=1");
         vm.header_op(b"Set-Cookie: y=2");
         assert_eq!(vm.headers.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod dns_record_tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_records_advance_to_the_following_owner() {
+        let _guard = crate::RequestGuard::begin();
+        let mut buf = vec![0; HFIXEDSZ];
+        buf.extend_from_slice(b"\x03www\x04test\x00\x00\x1c\x00\x01\x00\x00\x00\x03\x00\x10");
+        buf.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        let second = buf.len();
+        buf.extend_from_slice(b"\xc0\x0c\x00\x26\x00\x01\x00\x00\x00\x02\x00\x0b");
+        buf.extend_from_slice(b"\x40\x00\x00\x00\x00\x00\x00\x00\x01\xc0\x0c");
+        let end = buf.len();
+        let answer = Answer { buf };
+        let (next, rr) = parserr(&answer, HFIXEDSZ, end, T_ANY, true, false).unwrap();
+        assert_eq!(next, second);
+        let check = |record: &ZArray, key: &[u8], expected: &[u8]| {
+            assert!(
+                matches!(record.get_str(key).as_deref(), Some(Zval::Str(value)) if value.as_bytes() == expected)
+            );
+        };
+        check(&rr.unwrap(), b"ipv6", b"::1");
+        let (next, rr) = parserr(&answer, next, end, T_ANY, true, false).unwrap();
+        assert_eq!(next, end);
+        let rr = rr.unwrap();
+        check(&rr, b"chain", b"www.test");
+        check(&rr, b"ipv6", b"::1");
+        assert!(matches!(
+            rr.get_str(b"masklen").as_deref(),
+            Some(Zval::Long(64))
+        ));
     }
 }

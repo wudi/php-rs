@@ -513,10 +513,6 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_EXT_SNMP").is_some() {
         build_snmp();
     }
-    // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
-    if matches!(target_os.as_str(), "macos" | "linux") {
-        println!("cargo:rustc-link-lib=resolv");
-    }
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
     if std::env::var_os("CARGO_FEATURE_EXT_INTL").is_some() {
         // Use the reference's ICU release on macOS and the distro ICU on Linux.

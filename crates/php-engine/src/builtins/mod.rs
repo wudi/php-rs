@@ -410,6 +410,9 @@ pub struct ExtState {
     /// `BG(syslog_device)`: openlog()'s ident. libc keeps the pointer, so the
     /// C string must outlive the call.
     pub syslog_device: Option<std::ffi::CString>,
+    /// Darwin leaves the last resolver error intact for an invalid query.
+    #[cfg(target_os = "macos")]
+    pub dns_last_error: Option<i32>,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled
     pub last_http_headers: Option<Zval>,
     /// `BG(user_filter_map)`: the filter names stream_filter_register() added,
@@ -574,6 +577,8 @@ impl Default for ExtState {
             in_user_include: false,
             have_called_openlog: false,
             syslog_device: None,
+            #[cfg(target_os = "macos")]
+            dns_last_error: None,
             last_http_headers: None,
             registered_filters: Vec::new(),
             browscap: None,
