@@ -1,3 +1,5 @@
+mod zip_extract;
+
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
@@ -1543,7 +1545,8 @@ pub(super) fn extract_package(
     let payload = extracted.path().join("contents");
     fs::create_dir(&payload)?;
     match dist_type {
-        "zip" => extract_zip(package, archive, &payload, trees)?,
+        "zip" => zip_extract::extract(archive, &payload)
+            .map_err(|error| format!("{}: ZIP extraction failed: {error}", package.name))?,
         "tar" => extract_tar(package, archive, &payload)?,
         "xz" => extract_xz(package, archive, &payload)?,
         "gzip" => extract_gzip(package, archive, &payload)?,
@@ -1553,13 +1556,17 @@ pub(super) fn extract_package(
             return Err(format!("{}: unsupported distribution type {other}", package.name).into());
         }
     }
-    let mut entries = payload.read_dir()?;
-    match (entries.next().transpose()?, entries.next().transpose()?) {
-        (Some(entry), None) if entry.file_type()?.is_dir() => {
-            fs::rename(entry.path(), destination)?
+    // ZIP already stripped a single wrapper while validating symlinks.
+    let source = if dist_type == "zip" {
+        payload
+    } else {
+        let mut entries = payload.read_dir()?;
+        match (entries.next().transpose()?, entries.next().transpose()?) {
+            (Some(entry), None) if entry.file_type()?.is_dir() => entry.path(),
+            _ => payload,
         }
-        _ => fs::rename(payload, destination)?,
-    }
+    };
+    fs::rename(source, destination)?;
     if let (Some(cache), Some(key)) = (trees, &key) {
         cache.store(key, destination);
     }
@@ -1866,32 +1873,6 @@ fn dist_url_filename_stem(url: &str) -> String {
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or(&base)
         .to_owned()
-}
-
-fn extract_zip(
-    package: &Package,
-    archive: &Path,
-    payload: &Path,
-    trees: Option<&super::tree_cache::TreeCache>,
-) -> Result<()> {
-    let output = Command::new(trees.map_or(Path::new("unzip"), |cache| cache.unzip()))
-        .arg("-qq")
-        .arg(archive)
-        .arg("-d")
-        .arg(payload)
-        .env_remove("UNZIP")
-        .env_remove("UNZIPOPT")
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "{}: unzip failed: {}",
-            package.name,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn extract_tar(package: &Package, archive: &Path, payload: &Path) -> Result<()> {

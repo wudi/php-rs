@@ -138,6 +138,11 @@ can supply more than one API or be pulled in by a second native client.
   [compression choices](https://github.com/nih-at/libzip/blob/v1.12.1/lib/zip_source_compress.c)
   and output with Composer 2.11.2 using
   `cargo test --locked -p php-cli --no-default-features --test composer_zip`.
+  [Composer installation](../crates/php-cli/src/composer/install/zip_extract.rs)
+  reads ZIPs in Rust, including ZIP64, Deflate64 and bzip2, without the
+  `unzip` executable. Check the selected codecs with
+  `cargo tree --locked -p zip`. Preserve executable bits, relative symlinks,
+  local timestamps and the extracted-tree cache across installations.
   To remove libzip from PHP, validate stream reads, updates, undo, encryption,
   deferred sources, progress and cancellation. Preserve the separate
   [Phar signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs).

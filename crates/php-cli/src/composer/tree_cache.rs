@@ -23,8 +23,6 @@ pub(super) struct TreeCache {
     #[cfg(target_os = "macos")]
     root: PathBuf,
     #[cfg(target_os = "macos")]
-    extractor: PathBuf,
-    #[cfg(target_os = "macos")]
     fingerprint: Sha256,
     #[cfg(target_os = "macos")]
     has_entries: bool,
@@ -46,16 +44,8 @@ impl TreeCache {
             return None;
         }
         let mut fingerprint = Sha256::new();
-        let extractor = env::split_paths(&env::var_os("PATH")?)
-            .map(|directory| directory.join("unzip"))
-            .find(|tool| {
-                fs::metadata(tool).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })?;
-        let mut tool_digest = Sha256::new();
-        hash_file(&extractor, &mut tool_digest).ok()?;
-        fingerprint.update(tool_digest.finalize());
+        // Bump when ZIP extraction or metadata restoration changes.
+        fingerprint.update(b"php-rs:zip-extract-v1");
         // Capture the directory creation mode without changing the process umask.
         let probe = tempfile::tempdir_in(work).ok()?;
         let path = probe.path().join("mode");
@@ -72,7 +62,6 @@ impl TreeCache {
         Some(Self {
             has_entries: root.is_dir(),
             root,
-            extractor,
             fingerprint,
             ttl,
             read_only,
@@ -82,13 +71,6 @@ impl TreeCache {
     #[cfg(not(target_os = "macos"))]
     pub(super) fn new(_cache: &Cache, _work: &Path) -> Option<Self> {
         None
-    }
-
-    pub(super) fn unzip(&self) -> &Path {
-        #[cfg(target_os = "macos")]
-        return &self.extractor;
-        #[cfg(not(target_os = "macos"))]
-        Path::new("unzip")
     }
 
     #[cfg(target_os = "macos")]
@@ -184,11 +166,6 @@ fn age(metadata: &fs::Metadata) -> Duration {
         .ok()
         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
         .unwrap_or_default()
-}
-
-#[cfg(target_os = "macos")]
-fn hash_file(path: &Path, digest: &mut Sha256) -> io::Result<()> {
-    read_chunks(fs::File::open(path)?, |bytes| digest.update(bytes))
 }
 
 #[cfg(target_os = "macos")]

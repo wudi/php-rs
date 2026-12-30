@@ -382,9 +382,9 @@ libbz2 indirectly through libzip and FreeType (via GD). The package manager
 installs that runtime library as a dependency of those packages.
 
 Composer creates ZIP archives with the engine's Rust `zip-writer` feature.
-It uses the external `unzip` tool to install ZIP distributions. Both work
-without `ext-zip`. The PHP ZipArchive API and `zip://` streams still require
-libzip. Phar has its own parser and signature layout.
+It installs ZIP distributions with the Rust `zip` crate. Both paths work
+without `ext-zip` or external ZIP tools. The PHP ZipArchive API and `zip://`
+streams still require libzip. Phar has its own parser and signature layout.
 
 XML providers retain the reference dependency graph. XMLReader and XSL require
 DOM; the other XML providers require libxml. Their implementation modules share

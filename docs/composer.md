@@ -20,7 +20,11 @@ Composer metadata and extension points.
 - **Install, distributions, and cache.** Native extraction supports `zip`,
   `tar` (plain, `.tar.gz`, `.tar.bz2`, `.tar.xz`), `xz`, `gzip`, `phar`
   (via built-in `php-engine` `Phar`), `file`, and `rar` distributions, locked
-  Git sources, and path repositories. Native install retains unchanged packages
+  Git sources, and path repositories. ZIP creation and installation work
+  without PHP's zip extension or a system `unzip` command. The installer reads
+  stored, deflate, Deflate64 and bzip2 entries and checks symlink targets
+  against the package directory after removing a single wrapper directory.
+  Native install retains unchanged packages
   and publishes the staged vendor tree atomically on supported filesystems
   (with cross-platform swap fallback for Windows). Downloads and extraction run
   concurrently, cache entries are reusable across implementations, and normal
