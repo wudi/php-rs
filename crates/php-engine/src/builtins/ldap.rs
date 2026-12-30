@@ -2296,13 +2296,12 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         let modtype = match m.get(&modtype_key).map(|v| v.deref()) {
             Some(Zval::Long(n)) => n,
-            Some(other) => {
+            Some(_) => {
+                // ldap.c reports the already validated attribute's type for
+                // both the modtype and values errors.
                 vm.arg_type_error(
                     3,
-                    &format!(
-                        "the value for option \"modtype\" must be of type int, {} given",
-                        other.value_name()
-                    ),
+                    "the value for option \"modtype\" must be of type int, string given",
                 );
                 return Zval::Null;
             }
@@ -2351,10 +2350,7 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 let Zval::Arr(arr) = &dv else {
                     vm.arg_type_error(
                         3,
-                        &format!(
-                            "the value for option \"values\" must be of type array, {} given",
-                            dv.value_name()
-                        ),
+                        "the value for option \"values\" must be of type array, string given",
                     );
                     return Zval::Null;
                 };
@@ -3265,15 +3261,11 @@ fn ldap_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else if option == 18 || option == 19 {
         let dv = newval.deref();
         let Zval::Arr(a) = &dv else {
-            let opt_name = if option == 18 {
-                "LDAP_OPT_SERVER_CONTROLS"
-            } else {
-                "LDAP_OPT_CLIENT_CONTROLS"
-            };
+            // PHP names the client option for both control lists (ldap.c:3347).
             vm.arg_type_error(
                 3,
                 &format!(
-                    "must be of type array for the {opt_name} option, {} given",
+                    "must be of type array for the LDAP_OPT_CLIENT_CONTROLS option, {} given",
                     dv.value_name()
                 ),
             );
