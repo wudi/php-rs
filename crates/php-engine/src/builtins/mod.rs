@@ -284,6 +284,8 @@ impl BuiltinClass {
 
 /// Per-extension mutable state.
 pub struct ExtState {
+    #[cfg(feature = "ext-gettext")]
+    pub(crate) gettext: Box<gettext::State>,
     #[cfg(feature = "ext-readline")]
     pub(crate) readline: Box<readline::State>,
     #[cfg(feature = "ext-pcov")]
@@ -486,6 +488,8 @@ pub struct ExtState {
 impl Default for ExtState {
     fn default() -> Self {
         ExtState {
+            #[cfg(feature = "ext-gettext")]
+            gettext: Box::default(),
             #[cfg(feature = "ext-readline")]
             readline: Box::default(),
             #[cfg(feature = "ext-pcov")]

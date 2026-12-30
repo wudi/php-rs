@@ -1,0 +1,78 @@
+# Native libraries in php-rs
+
+A Rust replacement must cover the PHP API and its other callers. Changing a
+linker flag, bundling a C implementation or turning off an extension does not
+meet this goal. Check both the executable's direct links and the libraries
+loaded through its dependencies. The latter vary by operating system and by
+how the distribution built each package.
+
+## Replacements
+
+| Former dependency | Rust implementation | Checks to keep |
+| --- | --- | --- |
+| libargon2 | RustCrypto Argon2 | Verify existing PHP password hashes, including legacy encodings, and cross-verify newly generated hashes. |
+| libedit | Request-local line editor and EditLine V2 history codec | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
+| libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
+| libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
+
+On the tested Homebrew installation, GD loads Fontconfig, which loads
+libintl. GD also loads FreeType. Both FreeType and libzip load libbz2 on the
+tested macOS and Ubuntu installations. System frameworks can introduce more
+dependencies. Removing a direct link does not make those packages safe to
+uninstall. On glibc systems the original gettext functions came from libc,
+so check imported symbols as well as library counts.
+
+## Remaining direct links
+
+This inventory groups the Apple Silicon default build and the Ubuntu arm64
+all-features build by consumer. It omits version suffixes. See the
+[extension feature table](extension-architecture.md#optional-builds-and-provider-selection)
+for the feature switches.
+
+| Libraries | What a replacement must preserve |
+| --- | --- |
+| libzip | ZipArchive updates, unchange operations, compression and encryption methods, status codes, callbacks during close, procedural resources and zip:// streams. Phar's ZIP writer has its own format requirements and handles a subset of these operations. |
+| libz | Streaming flush modes, dictionaries, input consumption, error codes and compressed bytes. Check both the engine and Composer. curl-sys also depends on libz-sys. |
+| libgd | Pixel blending, palette and alpha rules, image formats, font rendering and warnings. This path also brings in compression and font libraries. |
+| libxml2, libxslt, libexslt, libtidy | Document ownership, encoding, recovery, namespaces, XPath, transformations and parser diagnostics across the XML and HTML APIs. |
+| libicui18n, libicuuc | Locale data versions, formatting, collation, segmentation, normalization and error reporting. |
+| libpcre2-8 | Pattern syntax, capture offsets, backtracking controls, error codes and the behavior of preg functions used internally. |
+| libssl, libcrypto, libsodium | TLS configuration, certificates, supported algorithms, key formats and byte-level interoperability. Other native clients also use TLS. |
+| libcurl | Option handling, redirects, proxies, TLS, multi handles and callback order. Composer uses curl independently of the PHP module. |
+| libmysqlclient, libpq, libsybdb, libodbc, libsqlite3 | Driver-specific type conversion, transactions, metadata and errors. SQLite also supplies the SQL engine and invokes PHP callbacks. |
+| libmongoc2, libbson2 (all features) | BSON representation, driver behavior and wire protocol support. |
+| libldap, liblber, libsasl2, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
+| libffi | Host calling conventions, variadics, aggregate layout and callbacks. User-selected libraries loaded by FFI are separate from the interpreter's dependencies. |
+| libresolv (macOS) | DNS search domains, resolver settings, response parsing and error mapping. Linux can provide resolver functions in libc. |
+| libiconv (macOS) | Trace the linker input before changing the engine. The PHP iconv functions already use Rust character conversion tables. |
+| libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
+
+## Reproduce the audit
+
+Build the [native binaries](build.md) and examine both php-rs and php-fpm.
+On macOS, use the load commands, imported symbols and a startup trace.
+
+```sh
+for bin in target/release/php-rs target/release/php-fpm; do
+    otool -L "$bin"
+    nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init'
+    DYLD_PRINT_LIBRARIES=1 "$bin" -v
+done
+```
+
+On Linux, run the corresponding checks inside the build distribution.
+
+```sh
+for bin in target/release/php-rs target/release/php-fpm; do
+    readelf -d "$bin" | grep NEEDED
+    nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init'
+    ldd "$bin"
+done
+```
+
+An empty symbol search is expected for the migrated entry points. Check the
+Cargo feature graph and build scripts too, since symbols alone cannot rule
+out a bundled native implementation. To isolate a caller, repeat with
+`--no-default-features --features ext-gettext` or `--no-default-features
+--features ext-bz2` and exercise the corresponding PHP cases. Always test
+the full build as well.

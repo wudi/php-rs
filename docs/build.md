@@ -3,6 +3,8 @@
 Run the build commands from the repository root with a stable Rust toolchain.
 For prebuilt binaries and the Linux container, see [Use a release](releases.md).
 For WebAssembly, see [Run php-rs on WASI](wasi.md).
+See [Native libraries](native-dependencies.md) for the dependency inventory
+and commands to inspect direct links and runtime loading.
 
 ## macOS on Apple Silicon
 
@@ -10,7 +12,7 @@ Install the Xcode Command Line Tools and the native dependencies with Homebrew,
 then build the default interpreter.
 
 ```sh
-brew install pkgconf curl freetds gd gettext icu4c@79 libpq libsodium \
+brew install pkgconf curl freetds gd icu4c@79 libpq libsodium \
   libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
 cargo build --release --locked -p php-cli
 ```

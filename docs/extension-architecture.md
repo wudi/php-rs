@@ -340,7 +340,7 @@ include:
 | `ext-mbstring` | Oniguruma for multibyte regular expressions |
 | `ext-gd` | libgd |
 | `ext-sodium` | libsodium |
-| `ext-gettext` | libintl (macOS) |
+| `ext-gettext` | Rust MO catalog reader and plural rules, using shared character codecs |
 | `ext-ldap` | OpenLDAP, LBER and SASL |
 | `ext-readline` | Rust line editor using the OS terminal interface |
 | `ext-pdo-dblib` | FreeTDS DB-lib |
@@ -348,6 +348,11 @@ include:
 | `ext-sqlite3`, `ext-pdo-sqlite` | shared optional libsqlite3-sys/system SQLite |
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
 | `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
+
+The gettext extension stores domain bindings and parsed catalogs in the request.
+It checks the active locale and the language search list on each lookup.
+On macOS it uses the locale environment variables and recognizes existing
+Homebrew catalog directories. Linux uses the current locale category.
 
 The readline extension keeps its callbacks, line buffer and history in the
 request. It retains PHP's `READLINE_LIB` and `library_version` compatibility

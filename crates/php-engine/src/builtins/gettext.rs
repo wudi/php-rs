@@ -1,56 +1,35 @@
-//! ext/gettext: `gettext.c`, over the same libintl the reference PHP links
-//! (`libintl.8.dylib`). This module only reproduces PHP's argument checks and
-//! the `realpath`/`getcwd` handling around the libintl calls; catalog lookup,
-//! plural forms, domain binding and codeset conversion are libintl's.
+//! ext/gettext argument validation, domain bindings and catalog dispatch.
 
-use crate::args::Arguments as CallArgs;
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong};
+mod catalog;
+mod lookup;
+mod plural;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use super::arg;
+use crate::args::Arguments as CallArgs;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
-use crate::zval::{ZStr, Zval};
+use crate::zval::Zval;
 
-// libintl.h redirects these names to the `libintl_`-prefixed symbols, which is
-// what the reference PHP imports too.
-#[cfg_attr(not(target_os = "linux"), link(name = "intl"))]
-unsafe extern "C" {
-    #[cfg_attr(target_os = "linux", link_name = "textdomain")]
-    fn libintl_textdomain(domain: *const c_char) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "gettext")]
-    fn libintl_gettext(msgid: *const c_char) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "dgettext")]
-    fn libintl_dgettext(domain: *const c_char, msgid: *const c_char) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "dcgettext")]
-    fn libintl_dcgettext(
-        domain: *const c_char,
-        msgid: *const c_char,
-        category: c_int,
-    ) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "bindtextdomain")]
-    fn libintl_bindtextdomain(domain: *const c_char, dir: *const c_char) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "ngettext")]
-    fn libintl_ngettext(m1: *const c_char, m2: *const c_char, n: c_ulong) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "dngettext")]
-    fn libintl_dngettext(
-        domain: *const c_char,
-        m1: *const c_char,
-        m2: *const c_char,
-        n: c_ulong,
-    ) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "dcngettext")]
-    fn libintl_dcngettext(
-        domain: *const c_char,
-        m1: *const c_char,
-        m2: *const c_char,
-        n: c_ulong,
-        category: c_int,
-    ) -> *mut c_char;
-    #[cfg_attr(target_os = "linux", link_name = "bind_textdomain_codeset")]
-    fn libintl_bind_textdomain_codeset(
-        domain: *const c_char,
-        codeset: *const c_char,
-    ) -> *mut c_char;
+#[derive(Default)]
+struct Binding {
+    dir: Option<PathBuf>,
+    codeset: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    domain: Option<Vec<u8>>,
+    bindings: HashMap<Vec<u8>, Binding>,
+    catalogs: HashMap<PathBuf, catalog::Catalog>,
+}
+
+impl State {
+    fn domain(&self) -> &[u8] {
+        self.domain.as_deref().unwrap_or(b"messages")
+    }
 }
 
 /// PHP_GETTEXT_MAX_DOMAIN_LENGTH / PHP_GETTEXT_MAX_MSGID_LENGTH (gettext.c:50).
@@ -88,9 +67,8 @@ fn len_error(vm: &mut Vm, argno: usize, e: LenErr) -> bool {
 }
 
 /// `ZSTR_VAL` as a C string: the C code stops reading at the first NUL byte.
-fn cstr(b: &[u8]) -> CString {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    CString::new(&b[..end]).unwrap_or_default()
+fn cstr(bytes: &[u8]) -> &[u8] {
+    &bytes[..memchr::memchr(0, bytes).unwrap_or(bytes.len())]
 }
 
 fn bytes_arg(vm: &Vm, v: &Zval) -> Vec<u8> {
@@ -100,48 +78,35 @@ fn bytes_arg(vm: &Vm, v: &Zval) -> Vec<u8> {
     }
 }
 
-/// Copy a libintl result; `None` when it returned NULL.
-fn taken(p: *mut c_char) -> Option<Zval> {
-    if p.is_null() {
-        None
-    } else {
-        Some(Zval::Str(ZStr::new(
-            unsafe { CStr::from_ptr(p) }.to_bytes().to_vec(),
-        )))
-    }
-}
-
-/// `gettext`/`dgettext`/`dcgettext`: when libintl hands back its own input
-/// pointer the message was not translated, and PHP returns the whole original
-/// string (`RETURN_STR_COPY(msgid)`) rather than the truncated C prefix.
-fn translated(p: *mut c_char, input: &CString, full: &[u8]) -> Zval {
-    if !p.is_null() && std::ptr::eq(p, input.as_ptr()) {
-        return Zval::Str(ZStr::new(full.to_vec()));
-    }
-    taken(p).unwrap_or_else(|| Zval::Str(ZStr::new(full.to_vec())))
-}
-
 fn textdomain(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let domain = match arg(a, 0) {
-        Zval::Str(s) => Some(s.to_vec()),
-        _ => None,
-    };
-    let c = match &domain {
-        Some(d) => {
-            if let Some(e) = check_domain_len(d.len()) {
-                len_error(vm, 1, e);
-                return Zval::Null;
-            }
-            if d == b"0" {
-                vm.arg_value_error(1, "cannot be zero");
-                return Zval::Null;
-            }
-            Some(cstr(d))
+    if let Zval::Str(domain) = arg(a, 0) {
+        if let Some(e) = check_domain_len(domain.len()) {
+            len_error(vm, 1, e);
+            return Zval::Null;
         }
-        None => None,
-    };
-    let r = unsafe { libintl_textdomain(c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())) };
-    taken(r).unwrap_or_else(|| Zval::Str(ZStr::empty()))
+        if domain.as_bytes() == b"0" {
+            vm.arg_value_error(1, "cannot be zero");
+            return Zval::Null;
+        }
+        let name = cstr(domain.as_bytes());
+        vm.ext.gettext.domain = (!name.is_empty()).then(|| name.to_vec());
+    }
+    Zval::str(vm.ext.gettext.domain().to_vec())
+}
+
+fn singular(vm: &mut Vm, domain: &[u8], message: Vec<u8>, category: i32) -> Zval {
+    // A miss returns the entire original PHP string, including embedded NULs.
+    Zval::str(
+        lookup::translate(vm, cstr(domain), category, cstr(&message), None).unwrap_or(message),
+    )
+}
+
+fn plural(vm: &mut Vm, domain: &[u8], one: &[u8], many: &[u8], n: u64, category: i32) -> Zval {
+    // The plural APIs always return a C string, including on a miss.
+    Zval::str(
+        lookup::translate(vm, cstr(domain), category, cstr(one), Some(n))
+            .unwrap_or_else(|| cstr(if n == 1 { one } else { many }).to_vec()),
+    )
 }
 
 fn gettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -150,8 +115,8 @@ fn gettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 1, e);
         return Zval::Null;
     }
-    let c = cstr(&msgid);
-    translated(unsafe { libintl_gettext(c.as_ptr()) }, &c, &msgid)
+    let domain = vm.ext.gettext.domain().to_vec();
+    singular(vm, &domain, msgid, libc::LC_MESSAGES)
 }
 
 fn dgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -165,12 +130,7 @@ fn dgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 2, e);
         return Zval::Null;
     }
-    let (d, m) = (cstr(&domain), cstr(&msgid));
-    translated(
-        unsafe { libintl_dgettext(d.as_ptr(), m.as_ptr()) },
-        &m,
-        &msgid,
-    )
+    singular(vm, &domain, msgid, libc::LC_MESSAGES)
 }
 
 fn dcgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -189,12 +149,7 @@ fn dcgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.arg_value_error(3, "cannot be LC_ALL");
         return Zval::Null;
     }
-    let (d, m) = (cstr(&domain), cstr(&msgid));
-    translated(
-        unsafe { libintl_dcgettext(d.as_ptr(), m.as_ptr(), category as c_int) },
-        &m,
-        &msgid,
-    )
+    singular(vm, &domain, msgid, category as i32)
 }
 
 /// `VCWD_REALPATH`: canonicalize against the VM's cwd, not the process's (php-rs
@@ -218,18 +173,26 @@ fn bindtextdomain(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 1, e);
         return Zval::Null;
     }
-    let cd = cstr(&domain);
     let dir = match arg(a, 1) {
         Zval::Str(s) => Some(s.to_vec()),
         _ => None,
     };
     let target = match dir {
         None => {
-            // a POSIX implementation may return NULL for an unbound domain
-            return match taken(unsafe { libintl_bindtextdomain(cd.as_ptr(), std::ptr::null()) }) {
-                Some(v) => v,
-                None => Zval::Bool(false),
-            };
+            let dir = vm
+                .ext
+                .gettext
+                .bindings
+                .get(&domain)
+                .and_then(|b| b.dir.clone());
+            if cfg!(target_env = "musl") && dir.is_none() {
+                return Zval::Bool(false);
+            }
+            return Zval::str(
+                dir.unwrap_or_else(lookup::default_dir)
+                    .into_os_string()
+                    .into_encoded_bytes(),
+            );
         }
         // "" and "0" mean the current directory
         Some(d) if !d.is_empty() && d != b"0" => match realpath(vm, &d) {
@@ -241,8 +204,9 @@ fn bindtextdomain(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             None => return Zval::Bool(false),
         },
     };
-    let ct = cstr(&target);
-    taken(unsafe { libintl_bindtextdomain(cd.as_ptr(), ct.as_ptr()) }).unwrap_or(Zval::Bool(false))
+    vm.ext.gettext.bindings.entry(domain).or_default().dir =
+        Some(super::fs::os_path(&target).into());
+    Zval::str(target)
 }
 
 fn ngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -256,10 +220,9 @@ fn ngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 2, e);
         return Zval::Null;
     }
-    let n = to_long(&arg(a, 2)) as c_ulong;
-    let (c1, c2) = (cstr(&m1), cstr(&m2));
-    taken(unsafe { libintl_ngettext(c1.as_ptr(), c2.as_ptr(), n) })
-        .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
+    let n = to_long(&arg(a, 2)) as u64;
+    let domain = vm.ext.gettext.domain().to_vec();
+    plural(vm, &domain, &m1, &m2, n, libc::LC_MESSAGES)
 }
 
 fn dngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -278,10 +241,8 @@ fn dngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 3, e);
         return Zval::Null;
     }
-    let n = to_long(&arg(a, 3)) as c_ulong;
-    let (d, c1, c2) = (cstr(&domain), cstr(&m1), cstr(&m2));
-    taken(unsafe { libintl_dngettext(d.as_ptr(), c1.as_ptr(), c2.as_ptr(), n) })
-        .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
+    let n = to_long(&arg(a, 3)) as u64;
+    plural(vm, &domain, &m1, &m2, n, libc::LC_MESSAGES)
 }
 
 fn dcngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -300,15 +261,13 @@ fn dcngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 3, e);
         return Zval::Null;
     }
-    let n = to_long(&arg(a, 3)) as c_ulong;
+    let n = to_long(&arg(a, 3)) as u64;
     let category = to_long(&arg(a, 4));
     if category == libc::LC_ALL as i64 {
         vm.arg_value_error(5, "cannot be LC_ALL");
         return Zval::Null;
     }
-    let (d, c1, c2) = (cstr(&domain), cstr(&m1), cstr(&m2));
-    taken(unsafe { libintl_dcngettext(d.as_ptr(), c1.as_ptr(), c2.as_ptr(), n, category as c_int) })
-        .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
+    plural(vm, &domain, &m1, &m2, n, category as i32)
 }
 
 fn bind_textdomain_codeset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -317,18 +276,20 @@ fn bind_textdomain_codeset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         len_error(vm, 1, e);
         return Zval::Null;
     }
-    let codeset = match arg(a, 1) {
-        Zval::Str(s) => Some(cstr(s.as_bytes())),
-        _ => None,
-    };
-    let cd = cstr(&domain);
-    let r = unsafe {
-        libintl_bind_textdomain_codeset(
-            cd.as_ptr(),
-            codeset.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        )
-    };
-    taken(r).unwrap_or(Zval::Bool(false))
+    let domain = cstr(&domain);
+    if domain.is_empty() {
+        return Zval::Bool(false);
+    }
+    let bindings = &mut vm.ext.gettext.bindings;
+    if let Zval::Str(s) = arg(a, 1) {
+        let name = cstr(s.as_bytes()).to_vec();
+        bindings.entry(domain.to_vec()).or_default().codeset = Some(name.clone());
+        return Zval::str(name);
+    }
+    bindings
+        .get(domain)
+        .and_then(|b| b.codeset.clone())
+        .map_or(Zval::Bool(false), Zval::str)
 }
 
 // registration order is the reference's `ext_functions` table
@@ -390,7 +351,7 @@ mod tests {
 
     #[test]
     fn cstr_stops_at_embedded_nul() {
-        assert_eq!(cstr(b"ab\0cd").to_bytes(), b"ab");
-        assert_eq!(cstr(b"abc").to_bytes(), b"abc");
+        assert_eq!(cstr(b"ab\0cd"), b"ab");
+        assert_eq!(cstr(b"abc"), b"abc");
     }
 }

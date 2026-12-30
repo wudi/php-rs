@@ -517,14 +517,7 @@ fn main() {
     if matches!(target_os.as_str(), "macos" | "linux") {
         println!("cargo:rustc-link-lib=resolv");
     }
-    // ext/gettext is libintl itself, the same dylib the reference PHP links
-    // (`otool -L /opt/homebrew/bin/php | grep intl`). macOS has no system
-    // libintl, so Homebrew's copy is the only one that can match.
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    if !linux && std::env::var_os("CARGO_FEATURE_EXT_GETTEXT").is_some() {
-        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
-        println!("cargo:rustc-link-lib=intl");
-    }
     if std::env::var_os("CARGO_FEATURE_EXT_INTL").is_some() {
         // Use the reference's ICU release on macOS and the distro ICU on Linux.
         // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
