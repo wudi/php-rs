@@ -66,7 +66,7 @@ pub enum StreamData {
     /// zip:// and ZipArchive::getStream (ext/zip/zip_stream.c)
     #[cfg(feature = "ext-zip")]
     Zip(Box<crate::builtins::zip::ZipStream>),
-    /// `php_stream_bz2io_ops` (ext/bz2/bz2.c): a libbz2 BZFILE over a dup of
+    /// `php_stream_bz2io_ops` (ext/bz2/bz2.c): a BZFILE over a dup of
     /// the descriptor it was opened on.
     #[cfg(feature = "ext-bz2")]
     Bz(Box<crate::builtins::bz2::BzHandle>),

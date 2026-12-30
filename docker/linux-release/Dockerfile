@@ -9,18 +9,11 @@ COPY --from=rust /usr/local/cargo/ /usr/local/cargo/
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential ca-certificates curl git pkg-config libclang-dev libcurl4-openssl-dev \
-    libffi-dev libpcre2-dev libssl-dev zlib1g-dev libbz2-dev libxml2-dev \
+    libffi-dev libpcre2-dev libssl-dev zlib1g-dev libxml2-dev \
     libxslt1-dev libicu-dev libzip-dev libtidy-dev libsqlite3-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libsasl2-dev libmysqlclient-dev \
     libonig-dev libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*
-
-# libbz2-dev does not ship pkg-config metadata. Use its stdio-enabled library.
-RUN set -eu; \
-    multiarch="$(gcc -dumpmachine)"; \
-    mkdir -p "/usr/lib/${multiarch}/pkgconfig"; \
-    printf 'prefix=/usr\nlibdir=/usr/lib/%s\nincludedir=/usr/include\n\nName: bzip2\nDescription: bzip2 compression library\nVersion: 1.0.8\nLibs: -L${libdir} -lbz2\nCflags: -I${includedir}\n' \
-        "${multiarch}" > "/usr/lib/${multiarch}/pkgconfig/bzip2.pc"
 
 # Ubuntu's libsodium 1.0.18 predates the AEGIS API used by the engine.
 # Link the real implementation statically so the archives need no extra .so.

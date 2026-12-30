@@ -4,7 +4,7 @@
 //! stores its signature, alias and metadata in fixed places in the zip
 //! (`.phar/signature.bin`, `.phar/alias.txt`, the EOCD comment) and hashes
 //! them in a specific order, which libzip's writer does not reproduce.
-//! DEFLATE/bzip2 payloads still come from libz/libbz2.
+//! The zlib and bz2 modules handle compressed payloads.
 
 use std::cell::RefCell;
 use std::rc::Rc;

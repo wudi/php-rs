@@ -17,22 +17,13 @@ RUN rustup component add clippy rustfmt
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config cmake perl clang python3 \
-    libssl-dev zlib1g-dev libbz2-dev libffi-dev \
+    libssl-dev zlib1g-dev libffi-dev \
     libxml2-dev libxslt1-dev libicu-dev \
     libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
     libsodium-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev libsasl2-dev \
     default-libmysqlclient-dev libonig-dev libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*
-
-# libbz2-dev ships no bzip2.pc, so bzip2-sys would compile its vendored
-# libbz2 with BZ_NO_STDIO and the link would miss BZ2_bzread. A .pc file makes
-# it use the system library, which has the stdio API.
-RUN set -eux; \
-    multiarch="$(gcc -dumpmachine)"; \
-    mkdir -p "/usr/lib/${multiarch}/pkgconfig"; \
-    printf 'prefix=/usr\nlibdir=/usr/lib/%s\nincludedir=/usr/include\n\nName: bzip2\nDescription: bzip2 compression library\nVersion: 1.0.8\nLibs: -L${libdir} -lbz2\nCflags: -I${includedir}\n' \
-        "${multiarch}" > "/usr/lib/${multiarch}/pkgconfig/bzip2.pc"
 
 # Symbols the engine references that bookworm's system libraries predate. The
 # cc shim appends them to link commands only; compiles pass straight through.

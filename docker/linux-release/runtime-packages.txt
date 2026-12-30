@@ -1,6 +1,5 @@
 ca-certificates
 libbson2-2
-libbz2-1.0
 libcurl4t64
 libffi8
 libgd3

@@ -1112,7 +1112,7 @@ fn icu_platform_versions() -> Vec<(&'static str, String)> {
 
 #[cfg(feature = "ext-bz2")]
 fn bzlib_version() -> String {
-    unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }
+    unsafe { CStr::from_ptr(libbz2_rs_sys::BZ2_bzlibVersion()) }
         .to_string_lossy()
         .into_owned()
 }
@@ -2670,13 +2670,6 @@ static CREDITS_MODULES: &[(&str, &str)] = &[
 ];
 
 // ---- library bindings ---------------------------------------------------------------------
-
-#[cfg(feature = "ext-bz2")]
-#[link(name = "bz2")]
-unsafe extern "C" {
-    /// `BZ2_bzlibVersion` (ext/bz2 links `-lbz2`).
-    fn BZ2_bzlibVersion() -> *const libc::c_char;
-}
 
 unsafe extern "C" {
     #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]

@@ -1,62 +1,23 @@
 //! ext/bz2: `bz2.c` (the BZ2 stream, bzopen/bzread and the string helpers) and
 //! `bz2_filter.c` (the `bzip2.compress`/`bzip2.decompress` stream filters).
 //!
-//! The codec is libbz2 itself, linked the way ext/bz2 links it (`-lbz2`): the
-//! same calls in the same order give the same bytes and the same error codes.
+//! The Rust codec exposes the same streaming operations and error codes as
+//! the reference. Keep the PHP buffer sizes and flush boundaries here.
 
 use crate::args::Arguments as CallArgs;
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint};
 
 use super::{arg, has_arg};
 use crate::resource::{ResourceKind, Stream, StreamData};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
-use bzip2_sys as bz_sys;
-
-// ------------------------------------------------------------------- libbz2
-
-pub use bz_sys::bz_stream;
-
-/// Opaque `BZFILE` (bzlib.h keeps its layout private).
-pub enum BzFile {}
-
-const BZ_RUN: c_int = bz_sys::BZ_RUN as c_int;
-const BZ_FLUSH: c_int = bz_sys::BZ_FLUSH as c_int;
-const BZ_FINISH: c_int = bz_sys::BZ_FINISH as c_int;
-
-const BZ_OK: c_int = bz_sys::BZ_OK as c_int;
-const BZ_RUN_OK: c_int = bz_sys::BZ_RUN_OK as c_int;
-const BZ_FLUSH_OK: c_int = bz_sys::BZ_FLUSH_OK as c_int;
-const BZ_FINISH_OK: c_int = bz_sys::BZ_FINISH_OK as c_int;
-const BZ_STREAM_END: c_int = bz_sys::BZ_STREAM_END as c_int;
-const BZ_MEM_ERROR: c_int = bz_sys::BZ_MEM_ERROR as c_int;
-
-// bzip2-sys only ships the stream-level API; the stdio layer php's ops are
-// built on comes from the system libbz2, which bzip2-sys links anyway
-// (build.rs probes pkg-config first, so BZ_NO_STDIO is not in play here).
-#[link(name = "bz2")]
-unsafe extern "C" {
-    fn BZ2_bzdopen(fd: c_int, mode: *const c_char) -> *mut BzFile;
-    fn BZ2_bzread(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
-    fn BZ2_bzwrite(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
-    fn BZ2_bzclose(b: *mut BzFile);
-    /// reads bzFile->lastErr, which bzread/bzwrite keep current themselves
-    fn BZ2_bzerror(b: *mut BzFile, errnum: *mut c_int) -> *const c_char;
-    fn BZ2_bzBuffToBuffCompress(
-        dest: *mut c_char,
-        dest_len: *mut c_uint,
-        source: *const c_char,
-        source_len: c_uint,
-        block_size_100k: c_int,
-        verbosity: c_int,
-        work_factor: c_int,
-    ) -> c_int;
-}
-
-use bz_sys::{
-    BZ2_bzCompress, BZ2_bzCompressEnd, BZ2_bzCompressInit, BZ2_bzDecompress, BZ2_bzDecompressEnd,
-    BZ2_bzDecompressInit,
+use libbz2_rs_sys::{
+    BZ_FINISH, BZ_FINISH_OK, BZ_FLUSH, BZ_FLUSH_OK, BZ_MEM_ERROR, BZ_OK, BZ_RUN, BZ_RUN_OK,
+    BZ_STREAM_END, BZ2_bzBuffToBuffCompress, BZ2_bzCompress, BZ2_bzCompressEnd, BZ2_bzCompressInit,
+    BZ2_bzDecompress, BZ2_bzDecompressEnd, BZ2_bzDecompressInit, BZ2_bzReadOpen, BZ2_bzWriteOpen,
+    BZ2_bzclose, BZ2_bzerror, BZ2_bzread, BZ2_bzwrite,
 };
+pub use libbz2_rs_sys::{BZFILE as BzFile, bz_stream};
 
 /// The bz_stream totals are a 64-bit counter split in two halves.
 fn total_out(strm: &bz_stream) -> usize {
@@ -96,7 +57,7 @@ impl Drop for BzHandle {
 }
 
 impl BzHandle {
-    pub fn new(bz: *mut BzFile) -> BzHandle {
+    fn new(bz: *mut BzFile) -> BzHandle {
         BzHandle {
             bz,
             eof: false,
@@ -112,13 +73,8 @@ impl BzHandle {
         let mut total = 0usize;
         while total < n {
             let chunk = (n - total).min(c_int::MAX as usize);
-            let got = unsafe {
-                BZ2_bzread(
-                    self.bz,
-                    buf[total..].as_mut_ptr() as *mut c_void,
-                    chunk as c_int,
-                )
-            };
+            let got =
+                unsafe { BZ2_bzread(self.bz, buf[total..].as_mut_ptr().cast(), chunk as c_int) };
             if got < 1 {
                 // it is not safe to keep reading after an error, see #72613
                 self.eof = true;
@@ -139,13 +95,7 @@ impl BzHandle {
         let mut wrote = 0usize;
         while wrote < data.len() {
             let chunk = (data.len() - wrote).min(c_int::MAX as usize);
-            let n = unsafe {
-                BZ2_bzwrite(
-                    self.bz,
-                    data[wrote..].as_ptr() as *mut c_void,
-                    chunk as c_int,
-                )
-            };
+            let n = unsafe { BZ2_bzwrite(self.bz, data[wrote..].as_ptr().cast(), chunk as c_int) };
             if n < 0 {
                 // BZ2_bzwrite set SEQUENCE_ERROR in the bzFile (visible to
                 // BZ2_bzerror); a failed write reports nothing itself
@@ -175,25 +125,52 @@ impl BzHandle {
 /// `php_bz2_bzdopen` (bz2.c:170): bzlib closes the descriptor it is given, so
 /// it gets a duplicate and the closed original stays with the inner stream.
 fn bz_dopen(fd: std::os::fd::RawFd, mode: &[u8]) -> *mut BzFile {
-    let dup_fd = unsafe { libc::dup(fd) };
-    if dup_fd == -1 {
-        return std::ptr::null_mut();
+    // Open the FILE separately so each failure has one unambiguous owner.
+    // bzdopen can fail either before or after it takes ownership of the fd.
+    let mut writing = false;
+    let mut small = false;
+    let mut blocks = 9;
+    for &c in mode {
+        match c {
+            0 => break,
+            b'w' => writing = true,
+            b'r' => writing = false,
+            b's' => small = true,
+            b'0'..=b'9' => blocks = i32::from(c - b'0').max(1),
+            _ => {}
+        }
     }
-    let bz = unsafe { BZ2_bzdopen(dup_fd, cstring(mode).as_ptr()) };
-    if bz.is_null() {
-        unsafe { libc::close(dup_fd) };
+    let access = if writing { c"wb" } else { c"rb" };
+    // SAFETY: only the duplicate is transferred to stdio. A successful
+    // BZFILE owns the FILE until BZ2_bzclose. A failed open leaves it here.
+    unsafe {
+        let dup_fd = libc::dup(fd);
+        if dup_fd == -1 {
+            return std::ptr::null_mut();
+        }
+        let file = libc::fdopen(dup_fd, access.as_ptr());
+        if file.is_null() {
+            libc::close(dup_fd);
+            return std::ptr::null_mut();
+        }
+        let mut error = 0;
+        let bz = if writing {
+            BZ2_bzWriteOpen(&mut error, file, blocks, 0, 30)
+        } else {
+            BZ2_bzReadOpen(
+                &mut error,
+                file,
+                0,
+                i32::from(small),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if bz.is_null() {
+            libc::fclose(file);
+        }
+        bz
     }
-    bz
-}
-
-fn cstring(b: &[u8]) -> std::ffi::CString {
-    std::ffi::CString::new(
-        b.iter()
-            .copied()
-            .take_while(|&c| c != 0)
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap_or_default()
 }
 
 /// The mode check `_php_stream_bz2open` does before anything (bz2.c:216): an
@@ -493,7 +470,7 @@ fn bzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(3, "must be between 0 and 250");
         return Zval::Null;
     }
-    // the destination is sized for the worst case the libbz2 docs promise
+    // the destination is sized for the worst case the codec promises
     let chunk_len = source.len() + source.len() / 100 + 600;
     // MIN(ZSTR_MAX_LEN, UINT_MAX) (string.h:108)
     let min = u32::MAX as u64;
@@ -556,11 +533,11 @@ pub fn bzip_bytes(data: &[u8]) -> Vec<u8> {
 
 pub fn bunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
     let src_len = data.len();
-    let mut bzs: bz_stream = unsafe { std::mem::zeroed() };
+    let mut bzs = bz_stream::zeroed();
     if unsafe { BZ2_bzDecompressInit(&mut bzs, 0, 0) } != BZ_OK {
         return None;
     }
-    bzs.next_in = data.as_ptr() as *mut c_char;
+    bzs.next_in = data.as_ptr().cast();
     bzs.avail_in = src_len as c_uint;
     let mut dest = vec![0u8; src_len * 2 + 1];
     bzs.next_out = dest.as_mut_ptr() as *mut c_char;
@@ -589,11 +566,11 @@ fn bzdecompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(args, 0));
     let small = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let src_len = source.len();
-    let mut bzs: bz_stream = unsafe { std::mem::zeroed() };
+    let mut bzs = bz_stream::zeroed();
     if unsafe { BZ2_bzDecompressInit(&mut bzs, 0, small as c_int) } != BZ_OK {
         return Zval::Bool(false);
     }
-    bzs.next_in = source.as_ptr() as *mut c_char;
+    bzs.next_in = source.as_ptr().cast();
     bzs.avail_in = src_len as c_uint;
     // bzip2 usually offers at least 2:1, so that is the first guess
     let initial = src_len.saturating_mul(2).saturating_add(1);
@@ -671,9 +648,14 @@ pub struct Bz2Filter {
 
 impl Drop for Bz2Filter {
     fn drop(&mut self) {
+        // Lazy initialization may never have run. End also clears state
+        // between members of a concatenated input.
+        if self.strm.state.is_null() {
+            return;
+        }
         if self.compress {
             unsafe { BZ2_bzCompressEnd(&mut self.strm) };
-        } else if self.status == RUNNING {
+        } else {
             unsafe { BZ2_bzDecompressEnd(&mut self.strm) };
         }
     }
@@ -681,7 +663,7 @@ impl Drop for Bz2Filter {
 
 impl Bz2Filter {
     fn base(compress: bool) -> Bz2Filter {
-        let mut strm: bz_stream = unsafe { std::mem::zeroed() };
+        let mut strm = bz_stream::zeroed();
         let mut inbuf = vec![0u8; FILTER_BUF];
         let mut outbuf = vec![0u8; FILTER_BUF];
         strm.next_in = inbuf.as_mut_ptr() as *mut c_char;
@@ -704,7 +686,7 @@ impl Bz2Filter {
     }
 
     /// Init lazily in run_compress, not at factory time like bz2_filter.c:391:
-    /// CompressInit stores &strm inside libbz2's state, so it must not move
+    /// CompressInit stores &strm inside the codec state, so it must not move
     /// afterwards (the filter is boxed after the factory returns).
     fn compress_filter(blocks: c_int, work: c_int) -> Option<Bz2Filter> {
         let mut f = Bz2Filter::base(true);
@@ -737,6 +719,11 @@ impl Bz2Filter {
         while bin < input.len() {
             if self.status == UNINITIALIZED {
                 let strm = &mut self.strm;
+                // End leaves the Rust allocator markers in the stream. A new
+                // Init would treat those markers as custom callbacks. Start
+                // each member with fresh state and an empty output buffer.
+                *strm = bz_stream::zeroed();
+                strm.avail_out = FILTER_BUF as c_uint;
                 if unsafe { BZ2_bzDecompressInit(strm, 0, self.small as c_int) } != BZ_OK {
                     return (super::filters::PSFS_ERR_FATAL, out);
                 }
@@ -862,7 +849,7 @@ impl Bz2Filter {
     }
 }
 
-/// Take whatever the last libbz2 call produced out of the 2048-byte outbuf.
+/// Take whatever the last codec call produced out of the 2048-byte outbuf.
 fn spit(out: &mut Vec<u8>, outbuf: &[u8], strm: &mut bz_stream) -> bool {
     let avail = strm.avail_out as usize;
     if avail < outbuf.len() {

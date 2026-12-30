@@ -21,7 +21,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libtidy-dev libgmp-dev libsnmp-dev unixodbc-dev libffi-dev \
     libgdbm-dev liblmdb-dev \
     libpng-dev libjpeg62-turbo-dev libfreetype-dev libwebp-dev \
-    libreadline-dev \
+    libreadline-dev libbz2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git init -q /opt/php-src \

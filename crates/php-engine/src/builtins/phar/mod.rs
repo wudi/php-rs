@@ -2,7 +2,7 @@
 //! `util.c`, `dirstream.c`).
 //!
 //! The phar container is written and parsed here; DEFLATE and bzip2 payloads
-//! go through libz/libbz2 (`zlib.rs`, `bz2.rs`), and zip-based phars through
+//! go through the zlib and bz2 modules, and zip-based phars through
 //! the independent Phar ZIP container reader/writer, so no compression codec
 //! is reimplemented.
 //!

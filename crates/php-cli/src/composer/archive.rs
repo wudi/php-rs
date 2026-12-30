@@ -5,7 +5,7 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 
 use fancy_regex::Regex;
 use flate2::Compression;
@@ -260,7 +260,12 @@ fn archive(root: &Path, options: Options) -> Result<ExitCode> {
             write_tar(&mut encoder, &entries)?;
             encoder.finish()?;
         }
-        "tar.bz2" => write_bzip(output.reopen()?, &entries)?,
+        "tar.bz2" => {
+            let mut encoder =
+                bzip2::write::BzEncoder::new(output.as_file_mut(), bzip2::Compression::best());
+            write_tar(&mut encoder, &entries)?;
+            encoder.finish()?;
+        }
         _ => unreachable!(),
     }
     output.persist(&destination)?;
@@ -690,21 +695,4 @@ fn write_tar(output: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
         }
     }
     tar.finish()
-}
-
-fn write_bzip(file: File, entries: &[Entry]) -> Result<()> {
-    let mut child = Command::new("bzip2")
-        .arg("-c")
-        .env_remove("BZIP2")
-        .env_remove("BZIP")
-        .stdin(Stdio::piped())
-        .stdout(file)
-        .spawn()?;
-    let result = write_tar(&mut child.stdin.take().expect("piped bzip2 input"), entries);
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err(format!("bzip2 failed ({status})").into());
-    }
-    Ok(())
 }

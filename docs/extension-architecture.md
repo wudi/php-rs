@@ -331,7 +331,7 @@ include:
 | `ext-openssl` | OpenSSL PHP functions, certificates and stream transports |
 | `ftp-tls` | independent OpenSSL backend for FTP-SSL |
 | `ext-zlib` | optional libz-sys/flate2 backend |
-| `ext-bz2` | optional bzip2-sys/libbz2 backend |
+| `ext-bz2` | Rust codec shared with Phar and Composer |
 | `ext-curl` | libcurl (engine); Composer also needs libcurl independently |
 | `ext-intl` | ICU and the ICU C++ shim |
 | `ext-zip` | libzip |
@@ -369,6 +369,12 @@ one interface needs it. Shared implementation files do not register the other
 interface's PHP functions or classes. PDO's legacy driver constants and dynamic
 methods follow the selected driver, and mysqlnd's info table lists only enabled
 interfaces. Module numbers and default enumeration order remain unchanged.
+
+Composer reads and writes tar.bz2 archives with the Rust bzip2 codec even
+when the PHP bz2 extension is disabled. The PHP extension reports the Rust
+codec version in `phpinfo()`. On Ubuntu 26.04 the full build still loads
+libbz2 indirectly through libzip and FreeType (via GD). The package manager
+installs that runtime library as a dependency of those packages.
 
 Without `ext-zip`, Composer still installs ZIP distributions through the external
 `unzip` tool. Its ZIP archive creation command requires `ext-zip`; TAR formats

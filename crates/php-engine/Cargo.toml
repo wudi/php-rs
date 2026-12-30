@@ -64,7 +64,7 @@ native-openssl = ["dep:openssl", "dep:openssl-sys"]
 ext-openssl = ["native-openssl"]
 ftp-tls = ["native-openssl"]
 ext-zlib = ["dep:flate2", "dep:libz-sys"]
-ext-bz2 = ["dep:bzip2-sys"]
+ext-bz2 = ["dep:libbz2-rs-sys"]
 ext-mbstring = ["dep:onig_sys"]
 ext-soap = ["ext-libxml"]
 ext-libxml = []
@@ -146,7 +146,7 @@ rand_xoshiro = "0.8.1"
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
-bzip2-sys = { version = "0.1.13", optional = true }
+libbz2-rs-sys = { version = "0.2.8", optional = true }
 openssl = { version = "0.10.81", optional = true }
 openssl-sys = { version = "0.9.117", optional = true }
 # raw SQLite bindings only (the prebuilt 3.14 bindings, no bundled build); the

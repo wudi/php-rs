@@ -135,8 +135,5 @@ commands from `AGENTS.md` on the host.
   the API `third_party/pdo_mysql/mysql_shim.c` compiles against, so `build.rs`
   compiles a no-op stand-in instead. pdo_mysql/mysqli do not work in this
   image, and the binary is for tests, not a Linux product target.
-- **`bzip2.pc`**: `libbz2-dev` ships no pkg-config file, so `bzip2-sys` would
-  build its vendored libbz2 with `BZ_NO_STDIO` and the link would miss
-  `BZ2_bzread`. The image writes the `.pc` file so the system library is used.
 - **ICU 72**: `TimeZone::getIanaID` exists only from ICU 74; `intl_shim.cpp`
   falls back to the CLDR id.

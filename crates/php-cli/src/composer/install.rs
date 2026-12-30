@@ -1895,43 +1895,34 @@ fn extract_zip(
 }
 
 fn extract_tar(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
-    use std::io::Read;
-    let mut header = [0u8; 6];
-    let n = File::open(archive)?.read(&mut header)?;
-    let magic = &header[..n];
-    if magic.starts_with(&[0x1f, 0x8b]) {
-        let decoder = flate2::read::GzDecoder::new(File::open(archive)?);
-        let mut tar = tar::Archive::new(decoder);
+    use std::io::{self, BufRead, BufReader, Read};
+
+    fn unpack(input: &mut dyn Read, payload: &Path) -> io::Result<()> {
+        let mut tar = tar::Archive::new(input);
         tar.set_preserve_permissions(true);
         tar.unpack(payload)
-            .map_err(|error| format!("{}: tar.gz extraction failed: {error}", package.name))?;
-        return Ok(());
     }
-    if magic.starts_with(b"BZh") {
-        let output = Command::new("tar")
-            .args(["-xjf"])
-            .arg(archive)
-            .arg("-C")
-            .arg(payload)
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "{}: tar.bz2 extraction failed: {}",
-                package.name,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-            .into());
-        }
-        return Ok(());
-    }
-    if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+
+    let mut file = BufReader::new(File::open(archive)?);
+    let magic = file.fill_buf()?;
+    let (format, result) = if magic.starts_with(&[0x1f, 0x8b]) {
+        (
+            "tar.gz",
+            unpack(&mut flate2::bufread::GzDecoder::new(file), payload),
+        )
+    } else if magic.starts_with(b"BZh") {
+        let mut decoder = bzip2::bufread::MultiBzDecoder::new(file);
+        // TAR stops at the first zero header. Finish the compressed stream
+        // so a truncated trailer or failed checksum also rejects the install.
+        let result = unpack(&mut decoder, payload)
+            .and_then(|()| io::copy(&mut decoder, &mut io::sink()).map(|_| ()));
+        ("tar.bz2", result)
+    } else if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
         return extract_xz(package, archive, payload);
-    }
-    let mut tar = tar::Archive::new(File::open(archive)?);
-    tar.set_preserve_permissions(true);
-    tar.unpack(payload)
-        .map_err(|error| format!("{}: tar extraction failed: {error}", package.name))?;
+    } else {
+        ("tar", unpack(&mut file, payload))
+    };
+    result.map_err(|error| format!("{}: {format} extraction failed: {error}", package.name))?;
     Ok(())
 }
 
