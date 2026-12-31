@@ -13,7 +13,7 @@ pub(super) fn imagickdraw_annotation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             wand,
             float_arg(args, 0, 0.0),
             float_arg(args, 1, 0.0),
-            c.as_ptr() as *const u8,
+            c.as_ptr().cast(),
         );
     }
     Zval::Bool(true)
