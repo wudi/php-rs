@@ -26,7 +26,7 @@ ext-apcu = []
 # Internal: a compression extension offers an APCu serializer.
 apcu-codec = []
 ext-zstd = ["dep:zstd", "apcu-codec"]
-ext-lz4 = ["dep:lz4", "apcu-codec"]
+ext-lz4 = ["dep:rs-lz4", "apcu-codec"]
 ext-lzf = []
 ext-brotli = ["apcu-codec"]
 ext-uuid = []

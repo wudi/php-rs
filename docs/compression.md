@@ -3,8 +3,8 @@
 The optional compression extensions target PECL `zstd` 0.20.0, `lz4` 0.8.2,
 `lzf` 1.7.1 and `brotli` 0.21.1, and `snappy` 0.2.3 from php-ext-snappy.
 Each codec is a separate Cargo feature: `ext-zstd`, `ext-lz4`, `ext-lzf`,
-`ext-brotli` and `ext-snappy`. Zstd and LZ4 use the
-`zstd` and `lz4` crates. LZF uses a safe Rust port of liblzf that produces
+`ext-brotli` and `ext-snappy`. Zstd uses the `zstd` crate. LZ4 uses the
+`rs-lz4` port. LZF uses a safe Rust port of liblzf that produces
 the same compressed bytes as the library bundled with PECL LZF. Brotli uses a
 vendored copy of the C library for one-shot, incremental, dictionary and
 stream paths. Snappy uses a safe Rust implementation of the raw block format.
@@ -84,7 +84,7 @@ started from user code.
 - Snappy output interoperates with the upstream library, but the compressed
   bytes can differ. A declared length that the input cannot possibly encode is
   rejected with a data error before any allocation.
-- LZ4 reports library version `1.10.0` from the `lz4` crate; the reference
+- LZ4 reports library version `1.9.4` from the `rs-lz4` port; the reference
   build used `1.11.1`. Compressed sizes can differ by a few bytes when the
   libraries disagree.
 - Differential PHPT cases that print `filesize(PHP_BINARY)` cannot match,

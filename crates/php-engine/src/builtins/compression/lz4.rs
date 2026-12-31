@@ -7,8 +7,6 @@ use crate::extension::{
 use crate::func::ParamInfo;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
-use std::io::{Read, Write};
-
 use super::super::{arg, has_arg};
 use super::common::{FALSE, allow_bytes, long_arg, zs};
 
@@ -27,11 +25,11 @@ const CONSTANTS: &[ConstantDefinition] = &[
     },
     ConstantDefinition {
         name: "LZ4_VERSION_TEXT",
-        value: ConstantValue::Bytes(b"1.10.0"),
+        value: ConstantValue::Bytes(b"1.9.4"),
     },
     ConstantDefinition {
         name: "LZ4_VERSION_NUMBER",
-        value: ConstantValue::Integer(11000),
+        value: ConstantValue::Integer(10904),
     },
     ConstantDefinition {
         name: "LZ4_CHECKSUM_FRAME",
@@ -84,7 +82,7 @@ pub(super) const LZ4: ExtensionDefinition = ExtensionDefinition::new("lz4")
             &[
                 ("Extension version", "0.8.2"),
                 ("LZ4 library", "external"),
-                ("LZ4 library version", "1.10.0"),
+                ("LZ4 library version", "1.9.4"),
                 ("APCu serializer support", "not built"),
             ],
         )
@@ -113,30 +111,62 @@ fn data_string(vm: &mut Vm, args: &CallArgs, fname: &str) -> Option<ZStr> {
     }
 }
 
-fn mode(level: i64) -> Option<lz4::block::CompressionMode> {
-    if level == 0 {
-        Some(lz4::block::CompressionMode::DEFAULT)
-    } else if (1..=CLEVEL_MAX).contains(&level) {
-        Some(lz4::block::CompressionMode::HIGHCOMPRESSION(level as i32))
-    } else {
-        None
+fn valid_level(level: i64) -> bool {
+    level == 0 || (1..=CLEVEL_MAX).contains(&level)
+}
+
+fn compress_into(input: &[u8], level: i64, dst: &mut [u8]) -> Option<usize> {
+    let src_len = i32::try_from(input.len()).ok()?;
+    if src_len > rs_lz4::MAX_INPUT_SIZE {
+        return None;
     }
+    let written = if level == 0 {
+        rs_lz4::block::compress_default(input, dst)
+    } else {
+        rs_lz4::hc::compress_hc(input, dst, level as i32)
+    };
+    (written > 0).then_some(written as usize)
 }
 
 fn compress_block(input: &[u8], level: i64) -> Option<Vec<u8>> {
-    let mode = mode(level)?;
-    lz4::block::compress(input, Some(mode), false).ok()
+    if !valid_level(level) {
+        return None;
+    }
+    let src_len = i32::try_from(input.len()).ok()?;
+    let bound = rs_lz4::compress_bound(src_len);
+    if bound <= 0 {
+        return None;
+    }
+    let mut out = vec![0u8; bound as usize];
+    let written = compress_into(input, level, &mut out)?;
+    out.truncate(written);
+    Some(out)
 }
 
 /// Compress `input` into one buffer that starts with `header`.
 fn compress_prefixed(header: &[u8], input: &[u8], level: i64) -> Option<Vec<u8>> {
-    let mode = mode(level)?;
-    let bound = lz4::block::compress_bound(input.len()).ok()?;
-    let mut out = vec![0u8; header.len() + bound];
+    if !valid_level(level) {
+        return None;
+    }
+    let src_len = i32::try_from(input.len()).ok()?;
+    let bound = rs_lz4::compress_bound(src_len);
+    if bound <= 0 {
+        return None;
+    }
+    let mut out = vec![0u8; header.len() + bound as usize];
     out[..header.len()].copy_from_slice(header);
-    let written =
-        lz4::block::compress_to_buffer(input, Some(mode), false, &mut out[header.len()..]).ok()?;
+    let written = compress_into(input, level, &mut out[header.len()..])?;
     out.truncate(header.len() + written);
+    Some(out)
+}
+
+fn decompress_block(input: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; size];
+    let written = rs_lz4::decode::decompress_safe(input, &mut out);
+    if written <= 0 {
+        return None;
+    }
+    out.truncate(written as usize);
     Some(out)
 }
 
@@ -145,7 +175,7 @@ fn lz4_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return FALSE;
     };
     let level = long_arg(args, 1, 0);
-    if mode(level).is_none() {
+    if !valid_level(level) {
         vm.warn(format!(
             "lz4_compress: compression level ({level}) must be within 1..{CLEVEL_MAX}"
         ));
@@ -215,8 +245,8 @@ fn lz4_uncompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.warn("lz4_uncompress : memory error");
         return FALSE;
     }
-    match lz4::block::decompress(&input[offset..], Some(size as i32)) {
-        Ok(out) if !out.is_empty() => zs(out),
+    match decompress_block(&input[offset..], size) {
+        Some(out) if !out.is_empty() => zs(out),
         _ => {
             vm.warn("lz4_uncompress : data error");
             FALSE
@@ -229,7 +259,7 @@ fn lz4_compress_raw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return FALSE;
     };
     let level = long_arg(args, 1, 0);
-    if mode(level).is_none() {
+    if !valid_level(level) {
         vm.warn(format!(
             "lz4_compress_raw: compression level ({level}) must be within 1..{CLEVEL_MAX}"
         ));
@@ -257,8 +287,8 @@ fn lz4_uncompress_raw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.warn("lz4_uncompress_raw : memory error");
         return FALSE;
     }
-    match lz4::block::decompress(&input, Some(max_size as i32)) {
-        Ok(out) if !out.is_empty() => zs(out),
+    match decompress_block(&input, max_size as usize) {
+        Some(out) if !out.is_empty() => zs(out),
         _ => {
             vm.warn("lz4_uncompress_raw : decompression failed (corrupted data or wrong max_size)");
             FALSE
@@ -293,15 +323,6 @@ fn optimal_block_id(requested: i64, src_size: usize) -> i64 {
     requested
 }
 
-fn block_size(id: i64) -> lz4::BlockSize {
-    match id {
-        5 => lz4::BlockSize::Max256KB,
-        6 => lz4::BlockSize::Max1MB,
-        7 => lz4::BlockSize::Max4MB,
-        _ => lz4::BlockSize::Max64KB,
-    }
-}
-
 pub(super) fn compress_frame(
     input: &[u8],
     level: i64,
@@ -309,76 +330,40 @@ pub(super) fn compress_frame(
     checksums: i64,
 ) -> Option<Vec<u8>> {
     let block_id = optimal_block_id(max_block_size, input.len());
-    let mut builder = lz4::EncoderBuilder::new();
-    builder.block_size(block_size(block_id));
+    let mut prefs = rs_lz4::frame::Preferences::init();
+    prefs.frame_info.block_size_id = block_id as u32;
     // compressFrame marks a single-block payload independent.
-    builder.block_mode(if input.len() <= block_bytes(block_id) {
-        lz4::BlockMode::Independent
+    prefs.frame_info.block_mode = if input.len() <= block_bytes(block_id) {
+        rs_lz4::frame::BLOCK_INDEPENDENT
     } else {
-        lz4::BlockMode::Linked
-    });
-    builder.checksum(if checksums & CHECKSUM_FRAME != 0 {
-        lz4::ContentChecksum::ChecksumEnabled
-    } else {
-        lz4::ContentChecksum::NoChecksum
-    });
-    builder.block_checksum(if checksums & CHECKSUM_BLOCK != 0 {
-        lz4::liblz4::BlockChecksum::BlockChecksumEnabled
-    } else {
-        lz4::liblz4::BlockChecksum::NoBlockChecksum
-    });
-    builder.level(level.max(0) as u32);
-    builder.content_size(input.len() as u64);
-    let mut encoder = builder.build(Vec::new()).ok()?;
-    encoder.write_all(input).ok()?;
-    let (buf, result) = encoder.finish();
-    result.ok()?;
-    Some(buf)
-}
-
-fn lz4f_error(code: lz4::liblz4::LZ4FErrorCode) -> String {
-    let name = unsafe { lz4::liblz4::LZ4F_getErrorName(code) };
-    if name.is_null() {
-        "data error".into()
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned()
-    }
+        rs_lz4::frame::BLOCK_LINKED
+    };
+    prefs.frame_info.content_checksum_flag = u32::from(checksums & CHECKSUM_FRAME != 0);
+    prefs.frame_info.block_checksum_flag = u32::from(checksums & CHECKSUM_BLOCK != 0);
+    prefs.frame_info.content_size = input.len() as u64;
+    prefs.compression_level = level.max(0) as i32;
+    let mut out = vec![0u8; rs_lz4::frame::compress_frame_bound(input.len(), Some(&prefs))];
+    let written = rs_lz4::frame::compress_frame(&mut out, input, Some(&prefs)).ok()?;
+    out.truncate(written);
+    Some(out)
 }
 
 pub(super) fn decompress_frame(input: &[u8]) -> Result<Vec<u8>, String> {
-    unsafe {
-        let mut ctx = lz4::liblz4::LZ4FDecompressionContext(std::ptr::null_mut());
-        let created =
-            lz4::liblz4::LZ4F_createDecompressionContext(&mut ctx, lz4::liblz4::LZ4F_VERSION);
-        if lz4::liblz4::LZ4F_isError(created) != 0 {
-            return Err(lz4f_error(created));
-        }
-        let mut info = std::mem::zeroed();
-        let mut src_size = input.len();
-        let hint = lz4::liblz4::LZ4F_getFrameInfo(ctx, &mut info, input.as_ptr(), &mut src_size);
-        if lz4::liblz4::LZ4F_isError(hint) != 0 {
-            let err = lz4f_error(hint);
-            lz4::liblz4::LZ4F_freeDecompressionContext(ctx);
-            return Err(format!("get frame info ({err})"));
-        }
-        lz4::liblz4::LZ4F_freeDecompressionContext(ctx);
+    let mut ctx = rs_lz4::frame::Dctx::new(rs_lz4::frame::VERSION);
+    let (_, info, _) = ctx.get_frame_info(input);
+    if let Err(err) = info {
+        return Err(format!("get frame info ({})", err.name()));
     }
-    let mut decoder = lz4::Decoder::new(input).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        let n = decoder.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if !allow_bytes(out.len() + n) {
-            return Err("memory error".into());
-        }
-        out.extend_from_slice(&buf[..n]);
+    let limit = remaining_frame_limit();
+    let out = rs_lz4::frame::decompress_all(input, limit).map_err(|err| err.name().to_string())?;
+    if !allow_bytes(out.len()) {
+        return Err("memory error".into());
     }
     Ok(out)
+}
+
+fn remaining_frame_limit() -> usize {
+    super::common::remaining_memory()
 }
 
 fn lz4_compress_frame(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -415,7 +400,7 @@ fn lz4_uncompress_frame(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 #[cfg(feature = "ext-apcu")]
 fn apcu_encode(vm: &mut Vm, plain: &[u8]) -> Option<Vec<u8>> {
     let mut level = crate::builtins::ext_kit::ini_int(vm, "lz4.apcu_compression_level");
-    if mode(level).is_none() {
+    if !valid_level(level) {
         level = 0;
     }
     compress_prefixed(&(plain.len() as i32).to_ne_bytes(), plain, level)
@@ -428,5 +413,5 @@ fn apcu_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     if size < 0 || !allow_bytes(size as usize) {
         return None;
     }
-    lz4::block::decompress(block, Some(size)).ok()
+    decompress_block(block, size as usize)
 }
