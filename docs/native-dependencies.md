@@ -11,7 +11,7 @@ how the distribution built each package.
 | Former dependency | Rust implementation | Checks to keep |
 | --- | --- | --- |
 | libargon2 | RustCrypto Argon2 | Verify existing PHP password hashes, including legacy encodings, and cross-verify newly generated hashes. |
-| libedit | Request-local line editor and EditLine V2 history codec | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
+| libedit, GNU Readline and History | [Request-local Rust editor](../crates/php-engine/src/builtins/readline.rs) with platform-specific history formats | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
 | libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
 | libonig, onig_sys | [Ferroni with Rust encoding adapters](../crates/php-engine/src/builtins/mbregex.rs) | Check byte offsets, character classes, case folding, named captures, replacements, retry and stack limits. |
@@ -21,6 +21,14 @@ how the distribution built each package.
 | liblber | Rust BER reader and writer for LDAP pre/post-read controls, matched values filters and virtual list views | Compare binary values, wildcard and escape handling, malformed input, LDAP result codes and reuse of a server's VLV context. |
 | libffi (64-bit little-endian arm64 and x86-64 on macOS and Linux) | [Rust C calling conventions](../crates/php-engine/src/builtins/ffi_bridge/mod.rs) and small register transfer routines in Rust inline assembly | Test scalar and aggregate values, variadics, overflow arguments on the stack, function pointers and reentrant callbacks against a host C compiler. |
 | libiconv (macOS), iconv entry points in glibc | Rust character codecs, generated code page tables and [locale-sensitive transliteration](../crates/php-engine/src/builtins/iconv/transliteration_gnu.rs) | Compare direct mappings, alternate replacements, unmappable characters, embedded NULs and locale changes between stream writes. |
+
+The Linux CLI follows GNU Readline 8.2 from the Debian PHP reference. It
+exposes `readline_list_history()`, reports GNU-specific fields in
+`readline_info()`, and echoes prompts and input on pipes. History files
+contain plain lines. The macOS CLI keeps the EditLine V2 header and escaped
+records. Compare each platform with a matching PHP build. Run
+`cargo test --release --locked -p php-cli --test compat -- readline::`
+and the upstream `ext/readline/tests` suite.
 
 On GNU/Linux the ASCII and Windows-1258 encoders read the active locale's
 [LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)

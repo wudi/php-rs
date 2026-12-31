@@ -26,8 +26,8 @@ linkage_macos() {
 
 linkage_audit() {
     local bin="$1"
-    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd|onig'
-    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_|onig_|OnigEncoding|OnigSyntax'
+    local libraries='argon2|edit|readline|history|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd|onig'
+    local prefixes='rl_|argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_|onig_|OnigEncoding|OnigSyntax'
     # Match php-engine/build.rs against the binary, including cross builds.
     # Other architectures still need the system libffi backend.
     local register_abi=false
@@ -71,14 +71,14 @@ linkage_audit() {
         echo "Unexpected direct library in $bin" >&2
         return 1
     fi
-    # libzip and Oniguruma can also be compiled into an executable.
+    # These libraries can also be compiled into an executable.
     # Check before stripping. Cargo feature checks still run for stripped builds.
-    if grep -Em 1 ' _?(zip_|onig_|OnigEncoding|OnigSyntax)' "$work/defined" >&2; then
-        echo "Unexpected bundled ZIP or regex symbol in $bin" >&2
+    if grep -Em 1 ' _?(zip_|onig_|OnigEncoding|OnigSyntax|rl_initialize$|readline$|el_init$)' "$work/defined" >&2; then
+        echo "Unexpected bundled ZIP, regex or line editor symbol in $bin" >&2
         return 1
     fi
     # On glibc several former library calls can resolve through libc itself.
-    local functions='(lib)?iconv(_open|_close)?|el_init|history_init'
+    local functions='(lib)?iconv(_open|_close)?|el_init|history_init|readline|add_history|read_history|write_history|history_list'
     functions+='|(inflate|deflate)(Init2?_|End|Reset|SetDictionary|GetDictionary)?|zlibVersion|gzopen|gzread|gzwrite|gzclose'
     functions+='|dn_expand|res_search|res_nsearch|__res_search|res_9_dn_expand|dns_(open|search|free)'
     functions+='|(d|dc)?n?gettext|bindtextdomain|bind_textdomain_codeset|textdomain'
