@@ -10,7 +10,6 @@ use ferroni::regenc::OnigEncoding;
 use ferroni::{regcomp, regerror, regexec, regsyntax};
 
 mod encoding;
-mod limits;
 mod tables;
 use encoding::{Encoding, SingleByte};
 use std::borrow::Cow;
@@ -233,7 +232,6 @@ fn option_string(opts: u32, syntax: usize) -> String {
 struct Regex {
     inner: RegexType,
     wide: Option<Enc>,
-    run: Option<limits::Run>,
     cjk: bool,
 }
 
@@ -313,7 +311,7 @@ fn limits(vm: &Vm) -> (i64, i64) {
     )
 }
 
-fn match_params(vm: &Vm, re: &Regex, anchored: bool) -> (regexec::OnigMatchParam, u32) {
+fn match_params(vm: &Vm, anchored: bool) -> regexec::OnigMatchParam {
     let (stack, retry) = limits(vm);
     let mut params = regexec::onig_new_match_param();
     // mb_ereg_match only applies positive limits. Searches also accept
@@ -331,11 +329,7 @@ fn match_params(vm: &Vm, re: &Regex, anchored: bool) -> (regexec::OnigMatchParam
     if fits(retry) {
         params.retry_limit_in_match = retry as u64;
     }
-    let limit = params.match_stack_limit;
-    if let Some(run) = re.run {
-        params.match_stack_limit = run.engine_limit(limit);
-    }
-    (params, limit)
+    params
 }
 
 fn search(
@@ -349,7 +343,7 @@ fn search(
     };
     let s = &subject.bytes;
     let enc = regexec::onig_get_encoding(&re.inner);
-    let (params, limit) = match_params(vm, re, false);
+    let params = match_params(vm, false);
     let mut from = start;
     loop {
         let (result, region) = regexec::onig_search_with_param(
@@ -376,15 +370,6 @@ fn search(
                 from = head + enc.mbc_enc_len(&s[head..]);
                 continue;
             }
-        }
-        if let (Some(run), Some(region)) = (re.run, &region)
-            && let Some(bytes) = s.get(pos..region.end[0] as usize)
-            && run.exceeds(limit, enc, bytes)
-        {
-            return Err(regerror::onig_error_code_to_str(
-                ferroni::oniguruma::ONIGERR_MATCH_STACK_LIMIT_OVER,
-                None,
-            ));
         }
         return Ok(region.map(|region| subject.remap(region)));
     }
@@ -415,15 +400,12 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         pat
     };
     let enc = ENC_MAP[ei].1;
-    let compile = |bytes: &[u8]| {
-        regcomp::onig_new(
-            bytes,
-            Options::from_bits_retain(opts),
-            enc,
-            SYNTAXES[syntax].1,
-        )
-    };
-    let mut reg = match compile(pattern) {
+    let reg = match regcomp::onig_new(
+        pattern,
+        Options::from_bits_retain(opts),
+        enc,
+        SYNTAXES[syntax].1,
+    ) {
         Ok(reg) => reg,
         Err(err) => {
             let message = match err {
@@ -446,25 +428,10 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         vm.ext.mb_regex.search_re_key = None;
         vm.ext.mb_regex.search_regs = None;
     }
-    let run = if syntax == SYNTAX_RUBY && opts & EXTEND == 0 {
-        let run = limits::Run::parse(pattern, enc);
-        // Compile the original first for diagnostics and fall back to it
-        // if the additional grouping exceeds the compiler's depth limit.
-        if run.is_none()
-            && let Some(expanded) = limits::expand_classes(pattern)
-            && let Ok(explicit) = compile(&expanded)
-        {
-            reg = explicit;
-        }
-        run
-    } else {
-        None
-    };
     let cjk = enc.max_enc_len() > 1 && enc.name() != "UTF-8";
     Some(Box::new(Regex {
         inner: reg,
         wide,
-        run,
         cjk,
     }))
 }
@@ -1009,7 +976,7 @@ fn mb_ereg_match(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     let subject = Subject::new(&re, &s);
-    let (params, limit) = match_params(vm, &re, true);
+    let params = match_params(vm, true);
     let (result, _) = regexec::onig_match_with_param(
         &re.inner,
         &subject.bytes,
@@ -1019,16 +986,7 @@ fn mb_ereg_match(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         Options::NONE,
         &params,
     );
-    Zval::Bool(
-        result >= 0
-            && !re.run.is_some_and(|run| {
-                run.exceeds(
-                    limit,
-                    regexec::onig_get_encoding(&re.inner),
-                    &subject.bytes[..result as usize],
-                )
-            }),
-    )
+    Zval::Bool(result >= 0)
 }
 
 /// `_php_mb_regex_ereg_search_exec`

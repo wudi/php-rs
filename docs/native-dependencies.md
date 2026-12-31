@@ -166,9 +166,10 @@ packages separately before removing libzstd from a runtime image.
 
 ## Multibyte regular expressions
 
-`ext-mbstring` uses Ferroni with its C comparison features disabled. The
-previous `onig_sys` build could compile C even when no shared library
-appeared in the binary. CI checks the Cargo feature graph as well as the
+`ext-mbstring` uses the [Rust compiler and matcher from Ferroni](../crates/php-engine/third_party/ferroni/README.md).
+The import excludes the C comparison bindings and build script. The previous
+`onig_sys` build could compile C even when no shared library appeared in
+the binary. CI checks the Cargo feature graph as well as the
 native symbols in the CLI and FPM binaries. Run the audit before stripping
 to expose bundled Oniguruma and libzip definitions. The PHP constant
 `MB_ONIGURUMA_VERSION` reports the compatibility version.
@@ -186,21 +187,20 @@ target/php-reference-8.5.14-dev/sapi/cli/php -n scripts/gen_mbregex_tables.php >
 rustfmt --edition 2024 "$tables"
 ```
 
-Run `tests/run.sh tests/cases/mbstring` and the upstream `ext/mbstring`
-PHPT suite. Include `mbregex_stack_limit.phpt`, `mbregex_stack_limit2.phpt`
-and `retry_limit.phpt` when updating the matcher. A compressed backtrack
-record can represent many choices in a greedy run. The adapter accounts
-for literal runs and character classes. Where a class is part of a
-compound Ruby expression, the adapter can group it to retain individual
-backtrack records. Other syntax modes and complex expressions still
-depend on the matcher's own stack accounting.
+PHP exposes the peak number of backtrack records through
+`mbstring.regex_stack_limit`. The compiler emits individual choices for
+greedy repetitions and the usual mark for a lookbehind. The matcher tracks
+the initial stack allowance across candidate positions within a search.
+The PHP adapter passes the original pattern and reads the limits on each
+call, including searches that reuse a compiled pattern.
 
-A remaining difference is the stack threshold for consecutive repetitions.
-With `mbstring.regex_stack_limit=499`, `mb_ereg('x+x', str_repeat('x', 500))`
-returns false in the pinned PHP and true with Ferroni 2.9.2. With a limit
-of 1001 and the same subject, `(x)+(x)+` succeeds in PHP and fails with
-Ferroni. The final capture spans do not identify the peak number of choices
-across several loops. Retest these cases when updating the matcher.
+Run `cargo test --locked -p ferroni`, `tests/run.sh tests/cases/mbstring`
+and the upstream `ext/mbstring` PHPT suite. Include `mbregex_stack_limit.phpt`,
+`mbregex_stack_limit2.phpt` and `retry_limit.phpt` when updating the matcher.
+The [sequence tests](../tests/cases/mbstring/regex_stack_sequences.php)
+cover adjacent repetitions, captures, multibyte subjects and failed
+candidates. For 500 copies of `x`, the minimum successful limits for
+`x+x` and `(x)+(x)+` are 500 and 1001 respectively.
 
 ## Remaining direct links
 

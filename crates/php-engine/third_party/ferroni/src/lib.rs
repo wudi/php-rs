@@ -7,7 +7,6 @@ mod first_bytes;
 mod leading_run;
 mod literal_trie;
 pub mod oniguruma;
-mod possessify;
 pub mod regcomp;
 pub mod regenc;
 pub mod regerror;

@@ -1615,6 +1615,9 @@ pub(crate) struct MatchArg {
     pub retry_limit_in_match: u64,
     pub retry_limit_in_search: u64,
     pub retry_limit_in_search_counter: u64,
+    // Logical size of the stack reused by subsequent attempts of this
+    // search. Zero means that this is the first attempt.
+    saved_stack_size: usize,
     pub match_stack_limit: u32,
     pub time_limit: u64, // milliseconds, 0 = unlimited
     /// Progress and retraction callbacks copied from the match parameters.
@@ -1692,6 +1695,7 @@ impl MatchArg {
             retry_limit_in_search: limits.retry_limit_in_search,
             retry_limit_in_search_counter: 0,
             match_stack_limit: limits.match_stack_limit,
+            saved_stack_size: 0,
             time_limit: limits.time_limit,
             progress_callout: limits.progress_callout,
             retraction_callout: limits.retraction_callout,
@@ -1749,6 +1753,7 @@ impl MatchArg {
         let limits = limits.unwrap_or_else(SearchLimits::process_wide);
         self.options = option | reg.options;
         self.start = start;
+        self.saved_stack_size = 0;
         self.best_len = ONIG_MISMATCH;
         self.best_s = 0;
         self.callout_each_match_best_len = ONIG_MISMATCH;
@@ -1776,6 +1781,7 @@ impl MatchArg {
         self.options = option | reg.options;
         self.region = region;
         self.start = start;
+        self.saved_stack_size = 0;
         self.best_len = ONIG_MISMATCH;
         self.best_s = 0;
         self.callout_each_match_best_len = ONIG_MISMATCH;
@@ -1799,6 +1805,7 @@ impl MatchArg {
     ) {
         self.options = option | reg.options;
         self.start = start;
+        self.saved_stack_size = 0;
         self.best_len = ONIG_MISMATCH;
         self.best_s = 0;
         self.callout_each_match_best_len = ONIG_MISMATCH;
@@ -1834,26 +1841,32 @@ impl MatchArg {
 // Stack limit check
 // ============================================================================
 
-/// The number of entries the backtrack stack may hold under
-/// `match_stack_limit` (C: `stack_double`), bottom sentinel included. A push
-/// beyond it stops the match with `ONIGERR_MATCH_STACK_LIMIT_OVER`.
-///
-/// C checks the limit only when it reallocates a heap stack. Its first
-/// stack of `INIT_MATCH_STACK_SIZE` entries lives on the C stack and doubles
-/// to the heap without a check, and a limit below that size grants the push
-/// that finds it full before the limit applies. Under any limit below
-/// `2 * INIT_MATCH_STACK_SIZE` C therefore completes every search that holds
-/// at most `2 * INIT_MATCH_STACK_SIZE + 1` entries, and Ferroni takes that
-/// count as its cap (ADR-017, rule 3). C's allowance below it depends on its
-/// allocation history, so a search that C stops there may complete in
-/// Ferroni with the result C returns without the limit (rule 2).
+/// The reference keeps the first 160 entries on the machine stack when
+/// its two capture arrays need at most 50 pointers. Only that initial
+/// allocation doubles once without consulting the limit. Even a failed
+/// attempt saves a heap stack for the next candidate of the same search.
+/// Track that history separately from the reusable Rust buffer.
 #[inline]
-pub(crate) fn match_stack_cap(match_stack_limit: u32) -> usize {
-    match match_stack_limit {
-        0 => HARD_MATCH_STACK_CAP,
-        limit if (limit as usize) < MATCH_STACK_LIMIT_FLOOR => MATCH_STACK_LIMIT_FLOOR + 1,
-        limit => limit as usize,
+fn match_stack_cap(msa: &mut MatchArg, num_mem: usize) -> usize {
+    let limit = msa.match_stack_limit as usize;
+    if limit == 0 {
+        return HARD_MATCH_STACK_CAP;
     }
+    if limit >= MATCH_STACK_LIMIT_FLOOR {
+        return limit;
+    }
+    let mut size = msa.saved_stack_size;
+    if size == 0 {
+        msa.saved_stack_size = INIT_MATCH_STACK_SIZE;
+        size = if (num_mem + 1) * 2 <= 50 {
+            MATCH_STACK_LIMIT_FLOOR
+        } else {
+            INIT_MATCH_STACK_SIZE
+        };
+    }
+    // stack_double grants the push that changes an oversized heap
+    // allocation's logical size to the lower limit.
+    if size > limit { size + 1 } else { limit }
 }
 
 /// Count `backtracks` backtracks against the retry and time limits (C's
@@ -5246,7 +5259,8 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
     let mut retry_limit_in_match = retry_limit_of_attempt(msa);
     let mut retry_in_match_counter: u64 = 0;
     let match_stack_limit = msa.match_stack_limit;
-    let stack_cap = match_stack_cap(match_stack_limit);
+    let mut stack_cap = match_stack_cap(msa, num_mem);
+    let mut stack_shrunk = false;
     let time_limit_ms = msa.time_limit;
 
     // Subexpression call limits (C: `subexp_call_nest_counter`,
@@ -5333,6 +5347,8 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
                         // Positions only grow, so this start runs with the
                         // same capture tracking as the scan's first one.
                         debug_assert!(msa.capture_position != Some(next));
+                        stack_cap = match_stack_cap(msa, num_mem);
+                        stack_shrunk = false;
                         scan.at = next;
                         sstart = next;
                         msa.best_len = ONIG_MISMATCH;
@@ -5400,6 +5416,22 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
         if stack.len() > stack_cap {
             best_len = ONIGERR_MATCH_STACK_LIMIT_OVER;
             break;
+        }
+
+        if match_stack_limit != 0 && stack_cap > match_stack_limit as usize {
+            let limit = match_stack_limit as usize;
+            // Here the cap includes the one push that grew an
+            // oversized stack. Reaching it means that push took place.
+            if stack.len() == stack_cap {
+                msa.saved_stack_size = limit;
+                stack_shrunk = true;
+            } else if stack_shrunk {
+                // Existing records can unwind, but further pushes above
+                // the reduced logical capacity must fail.
+                stack_cap = limit.max(stack.len());
+            } else if stack.len() > INIT_MATCH_STACK_SIZE {
+                msa.saved_stack_size = MATCH_STACK_LIMIT_FLOOR;
+            }
         }
 
         let opcode = op.opcode;
@@ -7299,10 +7331,10 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
                         p = (p as i32 + gate.addr) as usize;
                         retry_in_match_counter += u64::from(gate.skipped_retries);
                     } else if (s < right_range && str_data[s] == c)
-                        // Rust-only (ADR-008): under a match stack limit the
-                        // guard pushes like its unguarded instruction, as a
-                        // skipped push would leave out an entry the limit counts.
-                        || match_stack_limit != 0
+                        // Only guards added to an unconditional push must
+                        // restore its stack entry. The original conditional
+                        // loop jumps over a failed iteration without a push.
+                        || (skipped_retries != 0 && match_stack_limit != 0)
                         || !guard_may_jump(skipped_retries, reg, msa, exact_guard_retries)
                     {
                         // Character matches: push alternative and continue
@@ -10140,9 +10172,12 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
     msa: &mut MatchArg,
 ) -> i32 {
     let enc = reg.enc;
-    // Skipping an attempt is unobservable except through the search retry
-    // budget, which counts every failed attempt.
-    let mut start_filter = start_filter.filter(|_| msa.retry_limit_in_search == 0);
+    // An extra start filter can skip the first failed attempt and
+    // incorrectly grant a later candidate the initial stack allowance.
+    let small_stack = (1..MATCH_STACK_LIMIT_FLOOR as u32).contains(&msa.match_stack_limit);
+    let bypass_map = map_search_bypassed(reg) || (small_stack && reg.extra_map_optimizer);
+    let may_filter = msa.retry_limit_in_search == 0 && !small_stack;
+    let mut start_filter = start_filter.filter(|_| may_filter);
     // Position-led RegSet searches still honor FIND_LONGEST within each
     // attempted position, but must return the earliest successful position.
     // Public onig_search retains its historical global-longest behavior.
@@ -10281,7 +10316,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
             }};
         }
 
-        if reg.optimize != OptimizeType::None && !map_search_bypassed(reg) {
+        if reg.optimize != OptimizeType::None && !bypass_map {
             // Threshold length check (inside optimize branch, matching C)
             if (end as i32 - range as i32) < reg.threshold_len {
                 return ONIG_MISMATCH;
@@ -10488,7 +10523,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
     } else if start == end {
         // Empty string. Without the extra map C has no optimizer and no
         // threshold (`map_search_bypassed`).
-        if reg.threshold_len == 0 || map_search_bypassed(reg) {
+        if reg.threshold_len == 0 || bypass_map {
             let mut s = start;
             msa.best_len = ONIG_MISMATCH;
             msa.best_s = 0;
@@ -10505,7 +10540,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
     }
 
     // === Threshold length check ===
-    if (end as i32 - cur_start as i32) < reg.threshold_len && !map_search_bypassed(reg) {
+    if (end as i32 - cur_start as i32) < reg.threshold_len && !bypass_map {
         return ONIG_MISMATCH;
     }
 
@@ -10526,7 +10561,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
     };
 
     // Use optimization if available
-    if reg.optimize != OptimizeType::None && !map_search_bypassed(reg) {
+    if reg.optimize != OptimizeType::None && !bypass_map {
         // Calculate search range for optimization
         let sch_range = if reg.dist_max != 0 {
             if reg.dist_max == INFINITE_LEN || end.saturating_sub(cur_range) < reg.dist_max as usize
@@ -10723,7 +10758,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
             }
             // Fall through to normal position loop below. Only this path
             // looks up the Rust-only filter, which keeps it off the others.
-            if msa.retry_limit_in_search == 0 {
+            if may_filter {
                 // The same as `or_else` on each source in turn, without the
                 // closure calls on every search.
                 if start_filter.is_none() {
@@ -10744,7 +10779,7 @@ fn onig_search_inner_core_impl<const WINDOW_SCAN: bool>(
     // after a leading look-behind filters the position loop where it sits at
     // the match start; the loop leaves a start to the look-behind where its
     // characters do not line up.
-    if map_search_bypassed(reg) && reg.dist_max == 0 && !find_longest && may_skip_attempts(msa) {
+    if bypass_map && reg.dist_max == 0 && !find_longest && may_skip_attempts(msa) {
         start_filter = start_filter.or(Some(reg.map_slice()));
     }
 

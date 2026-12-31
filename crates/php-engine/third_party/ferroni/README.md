@@ -13,6 +13,16 @@ The manifest keeps the lint settings for the upstream control flow and
 unused helpers retained in the port. The parent workspace pins the Rust
 dependencies in its lockfile.
 
+## Local changes
+
+PHP exposes the peak backtracking stack depth and the point where a
+search fails. The compiler keeps separate loop choices and lookbehind
+marks. It retains the reference's automatic atomic repeats and the
+expansion rule for mandatory dots. The executor distinguishes original
+conditional jumps from guards added to unconditional pushes. It models the
+initial stack allocation and its reuse across attempts independently of
+the Rust buffer's capacity.
+
 For updates, compare the initial import and subsequent changes in this
 directory. Run the [mbstring compatibility checks](../../../../docs/native-dependencies.md#multibyte-regular-expressions)
 against the pinned reference before updating the compiler or matcher.
