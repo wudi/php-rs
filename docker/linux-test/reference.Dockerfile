@@ -16,12 +16,13 @@ FROM php-rs-linux-builder
 ARG PHP_SRC_REV=50207d1f5ad6c3e291ac413c86315190f30d8541
 ARG TOOLCHAIN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# Only the reference CLI needs libzip and Oniguruma for zip and mbregex.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     autoconf bison re2c git \
     libtidy-dev libgmp-dev libsnmp-dev unixodbc-dev libffi-dev \
     libgdbm-dev liblmdb-dev \
     libpng-dev libjpeg62-turbo-dev libfreetype-dev libwebp-dev \
-    libreadline-dev libbz2-dev \
+    libreadline-dev libbz2-dev libzip-dev libonig-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git init -q /opt/php-src \
