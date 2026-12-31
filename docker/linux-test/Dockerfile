@@ -19,7 +19,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     build-essential pkg-config cmake perl clang python3 \
     libssl-dev zlib1g-dev \
     libxml2-dev libxslt1-dev libicu-dev \
-    libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
+    libcurl4-openssl-dev libtidy-dev libsqlite3-dev \
     libsodium-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev \
     default-libmysqlclient-dev libonig-dev libsnmp-dev unixodbc-dev libmongoc-dev \

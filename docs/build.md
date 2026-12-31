@@ -13,7 +13,7 @@ then build the default interpreter.
 
 ```sh
 brew install pkgconf curl freetds gd icu4c@79 libpq libsodium \
-  libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
+  mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
 cargo build --release --locked -p php-cli
 ```
 

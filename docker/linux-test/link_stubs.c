@@ -2,8 +2,6 @@
    socket suites never call these; they only let the test binary link. */
 #include <stddef.h>
 
-int zip_file_is_seekable(void *f) { (void)f; return 0; }
-
 int PQclosePrepared(void *c, const char *n) { (void)c; (void)n; return 0; }
 int PQclosePortal(void *c, const char *n) { (void)c; (void)n; return 0; }
 int PQchangePassword(void *c, const char *u, const char *p) { (void)c; (void)u; (void)p; return 1; }

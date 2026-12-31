@@ -126,7 +126,7 @@ commands from `AGENTS.md` on the host.
 ## What the shims are for
 
 - **`cc-link-stub` + `link_stubs.c`**: bookworm's libraries predate symbols
-  the reference build links (`zip_file_is_seekable`, `PQclosePrepared` and
+  the reference build links (`PQclosePrepared` and
   friends, the sodium aegis AEADs, `sqlite3_stmt_explain`,
   `mysql_real_escape_string_quote`). The wrapper appends one stub object to
   link commands only; the affected builtins are not exercised by the socket

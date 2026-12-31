@@ -334,7 +334,7 @@ optional providers and their backends.
 | `ext-bz2` | Rust codec shared with Phar and Composer |
 | `ext-curl` | libcurl (engine); Composer also needs libcurl independently |
 | `ext-intl` | ICU and the ICU C++ shim |
-| `ext-zip` | libzip |
+| `ext-zip` | Rust ZIP reader, writer and compression codecs |
 | `ext-libxml`, `ext-dom`, `ext-simplexml`, `ext-xml`, `ext-xmlreader`, `ext-xmlwriter`, `ext-soap` | shared libxml2 and XML shims |
 | `ext-xsl` | libxslt/libexslt plus the shared XML backend |
 | `ext-mbstring` | Oniguruma for multibyte regular expressions |
@@ -378,13 +378,13 @@ interfaces. Module numbers and default enumeration order remain unchanged.
 Composer reads and writes tar.bz2 archives with the Rust bzip2 codec even
 when the PHP bz2 extension is disabled. The PHP extension reports the Rust
 codec version in `phpinfo()`. On Ubuntu 26.04 the full build still loads
-libbz2 indirectly through libzip and FreeType (via GD). The package manager
-installs that runtime library as a dependency of those packages.
+libbz2 indirectly through FreeType (via GD).
 
 Composer creates ZIP archives with the engine's Rust `zip-writer` feature.
 It installs ZIP distributions with the Rust `zip` crate. Both paths work
-without `ext-zip` or external ZIP tools. The PHP ZipArchive API and `zip://`
-streams still require libzip. Phar has its own parser and signature layout.
+without `ext-zip` or external ZIP tools. The PHP ZipArchive API, `zip_*` functions
+and `zip://` streams share a Rust archive implementation. Phar has its own
+parser and signature layout.
 
 XML providers retain the reference dependency graph. XMLReader and XSL require
 DOM; the other XML providers require libxml. Their implementation modules share

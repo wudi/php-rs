@@ -18,5 +18,4 @@ libsybdb5
 libtidy58
 libxml2-16
 libxslt1.1
-libzip5
 zlib1g

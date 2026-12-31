@@ -14,6 +14,7 @@ how the distribution built each package.
 | libedit | Request-local line editor and EditLine V2 history codec | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
 | libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
+| libzip | [Rust ZIP extension](../crates/php-engine/src/builtins/zip.rs), zip-rs and Rust codecs | Cross-read stored, deflate, bzip2, LZMA, Zstandard and XZ entries with PHP. Cover encryption, undo, deferred sources, progress, cancellation and stream lifetime. |
 | libz | [Adapted zlib-historic encoder](../crates/php-engine/third_party/zlib-historic/README.md) and zlib-rs decoder | Compare compressed bytes, flush and reset boundaries, dictionary consumption, gzip file positions, filter errors and Composer archives. |
 | libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
 | liblber | Rust BER reader and writer for LDAP pre/post-read controls, matched values filters and virtual list views | Compare binary values, wildcard and escape handling, malformed input, LDAP result codes and reuse of a server's VLV context. |
@@ -84,13 +85,13 @@ the tested Homebrew builds of OpenLDAP and libcurl also load it.
 
 The zlib extension can be built without native zlib. The complete CLI still
 uses libcurl for Composer, and `curl-sys` depends on `libz-sys`. Keep the
-development headers for that build. Native libraries such as libzip can
-also load libz at runtime. Check both paths separately with
+development headers for that build. The curl library can also load libz
+at runtime. Check both paths separately with
 `cargo tree -p php-engine --no-default-features --features ext-zlib` and
 `cargo tree -p php-cli -i libz-sys`.
 
 On the tested Homebrew installation, GD loads Fontconfig, which loads
-libintl. GD also loads FreeType. Both FreeType and libzip load libbz2 on the
+libintl. GD also loads FreeType. FreeType loads libbz2 on the
 tested macOS and Ubuntu installations. System frameworks can introduce more
 dependencies. Removing a direct link does not make those packages safe to
 uninstall. On glibc systems the original gettext functions came from libc,
@@ -99,12 +100,39 @@ so check imported symbols as well as library counts.
 Composer also reads XZ-compressed TAR archives with `lzma-rust2` and
 `tar`. The old extraction subprocess used the system tar reader, which
 links libarchive on macOS. This change removes that subprocess from package
-installation. The CLI and FPM direct library counts stay the same. Both
-the Homebrew and Ubuntu builds of libzip still load liblzma and libzstd.
+installation. The CLI and FPM direct library counts stay the same.
 Compare the non-ZIP installation fixtures in
 [`composer_full_parity.py`](../tests/bench/composer_full_parity.py) with
 Composer 2.11.2. Check concatenation and truncated trailers with
 `cargo test --locked -p php-cli --no-default-features --test composer_xz`.
+
+## ZIP compatibility
+
+The [ZIP extension](../crates/php-engine/src/builtins/zip/) uses zip-rs for
+directory parsing, ZipCrypto and AES. Rust codecs handle all payloads, including
+Zstandard via `ruzstd` and LZMA and XZ via `lzma-rust2`. An AES read verifies
+the authentication tag before returning data. Encrypted reads stage the
+decrypted compressed stream in an anonymous temporary file. Other entries
+remain in the source archive until read or copied.
+Changes are staged beside the archive and published on successful close.
+An unmodified archive is left intact. `ZipArchive::LIBZIP_VERSION` and
+Composer's `lib-zip-libzip` describe the PHP compatibility target.
+`phpinfo()` reports the Rust implementation.
+
+Run `tests/run.sh tests/cases/zip` and the reference `ext/zip/tests` PHPTs.
+Test cross-reading with the reference CLI as well as round trips. Check
+password errors, CRC failures, file comments, attributes, duplicate names,
+unchanged entries, and callbacks that access the archive during close.
+Compressed sizes and encoded bytes can differ between codecs. Inspect the
+isolated feature graph with
+`cargo tree --locked -p php-engine --no-default-features --features ext-zip`.
+
+Composer's [ZIP writer](../crates/php-engine/src/zip_writer.rs) and
+[installer](../crates/php-cli/src/composer/install/zip_extract.rs) operate
+independently of the PHP extension. Check the archive bytes, including ZIP64
+records, and installation metadata using
+`cargo test --locked -p php-cli --no-default-features --test composer_zip`.
+Phar keeps its separate [signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs).
 
 ## Remaining direct links
 
@@ -115,10 +143,10 @@ for the feature switches.
 
 | Audited binary | Direct libraries | Notes |
 | --- | ---: | --- |
-| macOS arm64 default CLI and FPM | 22 each | Both use Homebrew PCRE2. Other native clients still load libiconv. |
-| macOS arm64 all-features CLI and FPM | 26 each | Adds libmongoc2, libbson2, Security and CoreFoundation. |
+| macOS arm64 default CLI and FPM | 21 each | Both use Homebrew PCRE2. Other native clients still load libiconv. |
+| macOS arm64 all-features CLI and FPM | 25 each | Adds libmongoc2, libbson2, Security and CoreFoundation. |
 | macOS arm64 release runtime | 2 | Only libSystem and PCRE2 are direct links. |
-| Ubuntu 26.04 arm64 all-features CLI and FPM | 26 each | Includes MongoDB and the ELF loader. The [release image](../docker/linux-release/Dockerfile) already embeds native libsodium. It still needs a Rust replacement. |
+| Ubuntu 26.04 arm64 all-features CLI and FPM | 25 each | Includes MongoDB and the ELF loader. The [release image](../docker/linux-release/Dockerfile) already embeds native libsodium. It still needs a Rust replacement. |
 | Debian 13 amd64 CLI without default features | 6 | Composer still uses libcurl. The five other entries are PCRE2, libc, libm, libgcc_s and the ELF loader. |
 
 Counts depend on the target and enabled features. A different count alone
@@ -127,7 +155,6 @@ can supply more than one API or be pulled in by a second native client.
 
 | Libraries | What a replacement must preserve |
 | --- | --- |
-| libzip | ZipArchive updates, unchange operations, compression and encryption methods, status codes, callbacks during close, procedural resources and zip:// streams. Phar's ZIP writer has its own format requirements and handles a subset of these operations. |
 | libgd | Pixel blending, palette and alpha rules, image formats, font rendering and warnings. This path also brings in compression and font libraries. |
 | libxml2, libxslt, libexslt, libtidy | Document ownership, encoding, recovery, namespaces, XPath, transformations and parser diagnostics across the XML and HTML APIs. |
 | libicui18n, libicuuc | Locale data versions, formatting, collation, segmentation, normalization and error reporting. |
@@ -158,20 +185,6 @@ when the binary has no corresponding load command.
 
 ## Priorities for further replacements
 
-* **ZIP** creation in Composer uses a [Rust writer](../crates/php-engine/src/zip_writer.rs).
-  It streams raw deflate, computes CRCs and writes local headers and the
-  central directory, including ZIP64 sizes and offsets. Compare its
-  [compression choices](https://github.com/nih-at/libzip/blob/v1.12.1/lib/zip_source_compress.c)
-  and output with Composer 2.11.2 using
-  `cargo test --locked -p php-cli --no-default-features --test composer_zip`.
-  [Composer installation](../crates/php-cli/src/composer/install/zip_extract.rs)
-  reads ZIPs in Rust, including ZIP64, Deflate64 and bzip2, without the
-  `unzip` executable. Check the selected codecs with
-  `cargo tree --locked -p zip`. Preserve executable bits, relative symlinks,
-  local timestamps and the extracted-tree cache across installations.
-  To remove libzip from PHP, validate stream reads, updates, undo, encryption,
-  deferred sources, progress and cancellation. Preserve the separate
-  [Phar signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs).
 * **SNMP** can share BER concepts with LDAP, but the wire format only covers
   part of the extension. Test MIB lookup, printable values and errors against
   a local agent as well as authenticated and encrypted v3 requests. Keep
@@ -205,7 +218,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -um "$bin" | grep -E 'libintl_|BZ2_bz|argon2_|el_init|history_init|_inflate|_deflate|_gz(read|write|open|close)|_zlibVersion'
     nm -um "$bin" | grep -E 'libresolv|_dns_(open|search|free) |_res_9_dn_expand'
     nm -um "$bin" | grep -E ' (_ber_|_sasl_|_ldap_put_vrFilter|_ldap_(create_vlv|parse_vlvresponse))'
-    nm -um "$bin" | grep -E ' _ffi_|from libffi| _(lib)?iconv'
+    nm -um "$bin" | grep -E ' _zip_| _ffi_|from libffi| _(lib)?iconv'
     DYLD_PRINT_LIBRARIES=1 "$bin" -v
 done
 ```
@@ -218,7 +231,7 @@ for bin in target/release/php-rs target/release/php-fpm; do
     nm -u "$bin" | grep -E 'gettext|textdomain|BZ2_bz|argon2_|el_init|history_init| (inflate|deflate|gz(read|write|open|close)|zlibVersion)'
     nm -u "$bin" | grep -E ' (dn_expand|res_search|res_nsearch|__res_search)(@|$)'
     nm -u "$bin" | grep -E ' (ber_|sasl_|ldap_put_vrFilter|ldap_(create_vlv|parse_vlvresponse))'
-    nm -u "$bin" | grep -E ' ffi_| iconv(_open|_close)?(@|$)'
+    nm -u "$bin" | grep -E ' zip_| ffi_| iconv(_open|_close)?(@|$)'
     ldd "$bin"
 done
 ```
