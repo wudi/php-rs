@@ -1,5 +1,20 @@
 #[cfg(feature = "ext-mbstring")]
 #[test]
+fn legacy_multibyte_rows() {
+    super::assert_php(
+        r#"<?php
+foreach (['CP950' => '8140', 'SJIS-mac' => 'e000', 'EUC-JP-2004' => '8fa8a1',
+          'ISO-2022-JP-2004' => '1b24285028211b2842'] as $enc => $hex) {
+    echo bin2hex(mb_convert_encoding(hex2bin($hex), 'UTF-8', $enc)), "\n";
+}
+"#,
+        b"eebab8\n3f\ne5ae96\ne5ae96\n",
+        0,
+    );
+}
+
+#[cfg(feature = "ext-mbstring")]
+#[test]
 fn armscii_big5() {
     super::assert_php(
         r#"<?php

@@ -567,6 +567,9 @@ fn sjis_kuten(lead: u8, trail: u8) -> u32 {
 /// `mb_sjismac_to_wchar`: one Shift_JIS-mac character, which may decode to
 /// several codepoints (the Apple gaiji entries). `None` is bad input.
 fn sjismac_char(lead: u8, trail: u8) -> Option<Vec<u32>> {
+    if !(0x40..=0xFC).contains(&trail) || trail == 0x7F {
+        return None;
+    }
     let s = sjis_kuten(lead, trail);
     let w = if s <= 0x89 {
         match s {
@@ -822,11 +825,8 @@ fn sjismac_units(s: &[u8]) -> Vec<Unit> {
                 i += 1;
                 continue;
             }
-            // the trail byte is consumed even when it is invalid; the tables
-            // then yield a kuten index past the end of JIS X 0208
-            let t = s[i + 1];
-            let valid_trail = (0x40..=0xFC).contains(&t) && t != 0x7F;
-            match sjismac_char(c, t).filter(|_| valid_trail) {
+            // An invalid trail still belongs to this two-byte unit.
+            match sjismac_char(c, s[i + 1]) {
                 Some(cps) => {
                     for cp in cps {
                         push(&mut out, cp, i, 2);
@@ -1847,16 +1847,17 @@ fn eucjp2004_units(s: &[u8]) -> Vec<Unit> {
 
 /// A JIS X 0213 plane 2 kuten row/cell as a codepoint; 0 when unassigned.
 fn jis0213_plane2(s1: u32, s2: u32) -> u32 {
-    let ok = ((s1 <= 4 && s1 != 1) || s1 == 7 || (11..=14).contains(&s1) || (77..94).contains(&s1))
-        && s2 < 94;
-    if !ok {
+    if s2 >= 94 {
         return 0;
     }
-    let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
-        .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
-        .unwrap_or(0);
-    k -= mb_tables::JISX0213_P2_OFS[k] as usize;
-    jis0213_at((s1 + 94 + k as u32) * 94 + s2)
+    // The second plane stores only assigned rows, in table order.
+    let Some(row) = mb_tables::JISX0213_P2_OFS
+        .iter()
+        .position(|&r| u32::from(r) == s1)
+    else {
+        return 0;
+    };
+    jis0213_at((94 + row as u32) * 94 + s2)
 }
 
 /// GB2312 pair of 7-bit bytes, as `mb_hz_to_wchar` computes it.
@@ -2834,30 +2835,7 @@ fn iso2022jp2004_units(s: &[u8]) -> Vec<Unit> {
         } else if st == PLANE2 {
             let s1 = c as u32 - 0x21;
             let s2 = c2 as u32 - 0x21;
-            let ok = ((s1 <= 4 && s1 != 1)
-                || s1 == 7
-                || (11..=14).contains(&s1)
-                || (77..94).contains(&s1))
-                && s2 < 94;
-            if !ok {
-                out.push(Unit {
-                    cp: BAD,
-                    start,
-                    len: 2,
-                });
-                continue;
-            }
-            let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
-                .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
-                .unwrap_or(0);
-            k -= mb_tables::JISX0213_P2_OFS[k] as usize;
-            let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
-            let mut w = tbl_at(&mb_tables::JISX0213, idx);
-            if w == 0
-                && let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY)
-            {
-                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-            }
+            let w = jis0213_plane2(s1, s2);
             out.push(Unit {
                 cp: if w == 0 { BAD } else { w },
                 start,
@@ -3556,9 +3534,14 @@ fn cp950_units(s: &[u8]) -> Vec<Unit> {
                 out.push(unit(BAD, start, 2));
                 continue;
             }
-            let i = (c as usize - 0xA1) * 157 + c2 as usize
-                - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
-            let mut w = tbl_at(&mb_tables::BIG5_UCS, i);
+            // CP950 also assigns private-use pairs below the first Big5 row.
+            let mut w = if c >= 0xA1 {
+                let i = (c as usize - 0xA1) * 157 + c2 as usize
+                    - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
+                tbl_at(&mb_tables::BIG5_UCS, i)
+            } else {
+                0
+            };
             if in_cp950_pua(c, c2) {
                 let sv = ((c as u32) << 8) | c2 as u32;
                 let row = mb_tables::CP950_PUA
@@ -10087,27 +10070,7 @@ fn dec_2004(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
             }
             let s1 = c1 - 0x21;
             let s2 = c - 0x21;
-            let ok = ((s1 <= 4 && s1 != 1)
-                || s1 == 7
-                || (11..=14).contains(&s1)
-                || (77..94).contains(&s1))
-                && s2 < 94;
-            if !ok {
-                out[*n] = BAD;
-                *n += 1;
-                return;
-            }
-            let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
-                .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
-                .unwrap_or(0);
-            k -= mb_tables::JISX0213_P2_OFS[k] as usize;
-            let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
-            let mut w = tbl_at(&mb_tables::JISX0213, idx);
-            if w == 0
-                && let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY)
-            {
-                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-            }
+            let w = jis0213_plane2(s1, s2);
             out[*n] = if w == 0 { BAD } else { w };
             *n += 1;
         }
