@@ -145,7 +145,7 @@ allthehashes = "0.1.3"
 murmur3 = "0.5.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
 # Use the Rust matcher directly without the multi-pattern scanner or C validation bindings.
-ferroni = { version = "2.9.2", default-features = false, optional = true }
+ferroni = { path = "third_party/ferroni", optional = true }
 # UTC calendar arithmetic for the recurring task scheduler.
 time = { version = "0.3.55", default-features = false }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }

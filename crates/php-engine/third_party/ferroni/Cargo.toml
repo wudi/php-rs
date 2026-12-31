@@ -1,0 +1,25 @@
+[package]
+name = "ferroni"
+version = "2.9.2"
+authors = ["Sebastian Software GmbH"]
+repository = "https://github.com/sebastian-software/ferroni"
+edition = "2024"
+license = "BSD-2-Clause"
+publish = false
+
+[dependencies]
+aho-corasick = "1"
+bitflags = "2"
+memchr = "2"
+
+[lints.clippy]
+# Keep the control flow of the upstream compiler and matcher.
+collapsible_if = "allow"
+collapsible_match = "allow"
+undocumented_unsafe_blocks = "warn"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+# As in upstream, retain helpers mirroring the public and internal C interfaces.
+dead_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)', 'cfg(feature, values("precompiled", "dfa-prefilter"))'] }

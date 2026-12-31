@@ -1,0 +1,21 @@
+//! Ferroni single-pattern compiler and matcher adapted for php-rs.
+pub mod backtrack_lint;
+pub mod backtrack_rewrite;
+pub mod encodings;
+pub mod error;
+mod first_bytes;
+mod leading_run;
+mod literal_trie;
+pub mod oniguruma;
+mod possessify;
+pub mod regcomp;
+pub mod regenc;
+pub mod regerror;
+pub mod regexec;
+mod regint;
+pub mod regparse;
+mod regparse_types;
+pub mod regsyntax;
+pub mod regtrav;
+mod required_literals;
+pub mod unicode;

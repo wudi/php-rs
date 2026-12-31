@@ -21,6 +21,9 @@
   and [notice](crates/php-engine/third_party/lexbor/NOTICE).
 - **file/libmagic** includes its
   [license](crates/php-engine/third_party/fileinfo/LICENSE).
+- **Ferroni** provides the Rust multibyte regular expression engine.
+  See its [license](crates/php-engine/third_party/ferroni/LICENSE) and
+  [source provenance](crates/php-engine/third_party/ferroni/README.md).
 - **Composer** and the bundled SPDX library include their
   [Composer license](crates/php-cli/src/composer/runtime/LICENSE) and
   [SPDX library license](crates/php-cli/src/composer/runtime/spdx/LICENSE).

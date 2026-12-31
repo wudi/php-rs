@@ -1020,13 +1020,10 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "ferroni"
 version = "2.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052c4bfb36aac0fe1f4bdbab276e14c9eca89067e598ecd0331a8684cbc21df6"
 dependencies = [
  "aho-corasick",
  "bitflags 2.13.2",
  "memchr",
- "smallvec",
 ]
 
 [[package]]
