@@ -4358,7 +4358,8 @@ string(55) "substr_count(): Argument #2 ($needle) must not be empty"
 
 #[test]
 fn string_queries() {
-    let score = 89 + binary_comparison(b"0A\0", b"CA\0");
+    let score_b = 129 + i64::from(binary_comparison(b"BA\0", b"CA\0"));
+    let score = 89 + i64::from(binary_comparison(b"0A\0", b"CA\0"));
     super::assert_php(
         r#"<?php
 function checked_string_queries(string $value, string $needle): int {
@@ -4384,8 +4385,8 @@ var_dump($query("B", "A"), $query("B", "A\0"), $query("0", "A"));
 "#,
         format!(r#"
 Deprecated: ord(): Providing a string that is not one byte long is deprecated. Use ord($str[0]) instead in /case.php on line 15
-int(128)
-int(128)
+int({score_b})
+int({score_b})
 int({score})
 "#).as_bytes(),
         0,
@@ -4435,7 +4436,7 @@ string(12) "98,98;99,99;"
 
 #[test]
 fn strings_assoc() {
-    let cmp = 100 * binary_comparison(b"hot", b"alpha");
+    let cmp = 100 * i64::from(binary_comparison(b"hot", b"alpha"));
     super::assert_php(
         super::shared::INTERPRETER_STRINGS_ASSOC,
         format!(

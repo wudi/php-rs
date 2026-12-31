@@ -39,6 +39,11 @@ case "${1:-}" in
         if [[ "$(uname -s)" == Darwin ]]; then
             # Includes Darwin CLI diagnostics and optimized stack guards.
             cargo "${cargo_config[@]}" test --release --locked -p php-cli --test compat --test workers -- --test-threads=1
+        elif [[ "$(uname -s)" == Linux ]]; then
+            # Exercise the GNU locale, terminal and archive paths on both architectures.
+            cargo "${cargo_config[@]}" test --release --locked -p php-cli --test compat -- \
+                calendar:: readline:: iconv:: strings::iconv_ zip:: bz2:: zlib:: gettext:: \
+                php_src_lang::mb_encoding_recursive_stack_limit --test-threads=1
         fi
         # Build the requested distribution features last.
         cargo "${cargo_config[@]}" build --release --locked -p php-cli "$@"

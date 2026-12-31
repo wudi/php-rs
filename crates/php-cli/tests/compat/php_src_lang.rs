@@ -276,6 +276,12 @@ class InitialChunk {
 #[cfg(not(debug_assertions))]
 #[test]
 fn mb_encoding_recursive_stack_limit() {
+    // PHP reserves an additional 16 KiB for alloca outside macOS.
+    let limit = if cfg!(target_os = "macos") {
+        229376
+    } else {
+        212992
+    };
     super::Case::new("php_src_lang/mb_encoding_recursive_stack_limit.php", r#"<?php
 // requires: mbstring
 if (($argv[1] ?? '') !== 'child') {
@@ -303,16 +309,16 @@ while (is_array($deep)) {
 }
 "#)
         .with_script()
-        .check(r#"Maximum call stack size of 229376 bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?
+        .check(format!(r#"Maximum call stack size of {limit} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?
 NULL
 bool(true)
-Maximum call stack size of 229376 bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?
+Maximum call stack size of {limit} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?
 NULL
-array(1) {
+array(1) {{
   [0]=>
   string(7) "shallow"
-}
-"#.as_bytes(), 0);
+}}
+"#).as_bytes(), 0);
 }
 
 #[test]

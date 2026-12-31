@@ -547,6 +547,27 @@ Stack trace:
 #[cfg(feature = "ext-zlib")]
 #[test]
 fn codec_boundaries() {
+    // The gzip header includes the platform OS byte. Raw streams and
+    // the transparent file mode below have identical bytes on both hosts.
+    let [fixed, filtered, huffman, rle, stored, file] = if cfg!(target_os = "linux") {
+        [
+            "bb32f7e6b6ab1308a25192437a6f3907",
+            "0f28a2fc1dc84ceededb5eff9d8e5336",
+            "4ac26e2215002c7efaf9e10f3e5d32a3",
+            "9ab88d7f2b83e505ab29a81034056af8",
+            "db9ee483766258ed0645eb87f34f038d",
+            "cbbc0ecc3d271c4fe95ddce641bda4fe",
+        ]
+    } else {
+        [
+            "c5c481dafaa90816b370736b6043c129",
+            "29c84c6c818d5387bb2018ffac45f1c4",
+            "89e152973f269bb3f7199a3f50baa6e3",
+            "8c175ce79e69787033098cddfdc17dcf",
+            "2b8189185a50b695e2f816e6d6c5bee5",
+            "0cc1bd30d87f22517ef3d374c1e27f8c",
+        ]
+    };
     super::Case::new(
         "zlib/codec_boundaries.php",
         r#"<?php
@@ -610,7 +631,7 @@ try {
 }
 "#,
     )
-    .check(r#"18b41eea04be2b4062ff1fe50c100700ff14ac09
+    .check(format!(r#"18b41eea04be2b4062ff1fe50c100700ff14ac09
 bool(true)
 int(14)
 int(1)
@@ -627,21 +648,21 @@ bool(true)
 int(14)
 int(1)
 bool(true)
-string(32) "c5c481dafaa90816b370736b6043c129"
+string(32) "{fixed}"
 bool(true)
-string(32) "29c84c6c818d5387bb2018ffac45f1c4"
+string(32) "{filtered}"
 bool(true)
-string(32) "89e152973f269bb3f7199a3f50baa6e3"
+string(32) "{huffman}"
 bool(true)
-string(32) "8c175ce79e69787033098cddfdc17dcf"
+string(32) "{rle}"
 bool(true)
 string(32) "3a4f612ef6137adda47428dcfeabfad6"
 int(70005)
 string(32) "a19bde8ce16663b6cd5387512a52afb2"
 bool(true)
-string(32) "2b8189185a50b695e2f816e6d6c5bee5"
+string(32) "{stored}"
 int(83328)
-string(32) "0cc1bd30d87f22517ef3d374c1e27f8c"
+string(32) "{file}"
 int(83328)
 string(32) "7c79894e5b1db6522b0ce19de51840ae"
 int(83328)
@@ -649,5 +670,5 @@ int(0)
 bool(false)
 bool(true)
 string(0) ""
-"#.as_bytes(),0);
+"#).as_bytes(), 0);
 }
