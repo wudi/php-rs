@@ -45,57 +45,11 @@ pub fn onig_set_default_case_fold_flag(flag: OnigCaseFoldType) -> i32 {
     0
 }
 
-/// Maximum `{n}` exact count that gets unrolled into flat bytecode.
-/// Beyond this threshold we fall back to the REPEAT/REPEAT_INC loop.
-const EXACT_REPEAT_UNROLL_THRESHOLD: i32 = 16;
-
 /// Maximum bytecode size of a finite greedy range that is expanded inline.
 ///
 /// This mirrors Oniguruma's `QUANTIFIER_EXPAND_LIMIT_SIZE` guard. Larger
 /// `{n,m}` ranges use the bounded REPEAT/REPEAT_INC bytecode instead.
 const QUANTIFIER_EXPAND_LIMIT_SIZE: OnigLen = 10;
-
-/// Rust-only: the most bytecode a `{n,}` over a body that cannot be empty
-/// writes out inline (`expand_infinite_quantifier`). The grammars and the
-/// production catalog expand at most 126.
-const INFINITE_EXPAND_LIMIT_SIZE: OnigLen = 1024;
-
-thread_local! {
-    /// Set while `upstream_body_len` measures a body the way C would.
-    static UPSTREAM_LENGTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn upstream_length() -> bool {
-    UPSTREAM_LENGTH.with(|flag| flag.get())
-}
-
-/// The length C gives a quantifier body, for the decisions C bases on it:
-/// expanding `{n,}` / `{n,m}` or using REPEAT, and jumping into a large
-/// `+` body. For a body that can match empty they are observable, since
-/// only the REPEAT and jump forms run the first iterations through the
-/// empty check. The Rust-only star opcodes and fused look-behinds (ADR-008)
-/// compile shorter than C's code, so such a body is measured again without
-/// them. They only ever shorten the code, so a body already over the limit
-/// is not measured again.
-fn upstream_body_len(
-    body: &Node,
-    body_len: i32,
-    can_be_empty: bool,
-    reg: &RegexType,
-    env: &ParseEnv,
-) -> i32 {
-    if !can_be_empty
-        || body_len < 0
-        || body_len as OnigLen > QUANTIFIER_EXPAND_LIMIT_SIZE
-        || upstream_length()
-    {
-        return body_len;
-    }
-    UPSTREAM_LENGTH.with(|flag| flag.set(true));
-    let len = compile_length_tree(body, reg, env);
-    UPSTREAM_LENGTH.with(|flag| flag.set(false));
-    len
-}
 
 /// Get encoded character length from a byte slice (for optimization functions).
 fn enclen(enc: OnigEncoding, p: &[u8], _offset: usize) -> usize {
@@ -1223,7 +1177,6 @@ fn compile_length_quantifier_node(qn: &QuantNode, reg: &RegexType, env: &ParseEn
         0
     };
     let mod_tlen = body_len + empty_len;
-    let c_body_len = upstream_body_len(body, body_len, is_empty, reg, env);
 
     if is_infinite_repeat(qn.upper) {
         if qn.lower <= 1 {
@@ -1231,13 +1184,13 @@ fn compile_length_quantifier_node(qn: &QuantNode, reg: &RegexType, env: &ParseEn
             let push_size = infinite_loop_push_size(qn);
             // C: a `+` over a large body jumps into the loop body instead of
             // emitting the body once more for the mandatory first pass.
-            let first_pass = if qn.lower == 1 && c_body_len > QUANTIFIER_EXPAND_LIMIT_SIZE as i32 {
+            let first_pass = if qn.lower == 1 && body_len > QUANTIFIER_EXPAND_LIMIT_SIZE as i32 {
                 OPSIZE_JUMP
             } else {
                 body_len * qn.lower
             };
             first_pass + push_size + mod_tlen + OPSIZE_JUMP
-        } else if expand_infinite_quantifier(qn, c_body_len) {
+        } else if expand_infinite_quantifier(qn, body_len) {
             // {n,} or {n,}?
             let n_body_len = compile_length_tree_n_times(body, qn.lower, reg, env);
             n_body_len + infinite_loop_push_size(qn) + mod_tlen + OPSIZE_JUMP
@@ -1246,24 +1199,12 @@ fn compile_length_quantifier_node(qn: &QuantNode, reg: &RegexType, env: &ParseEn
         }
     } else if qn.upper == 0 {
         0
-    } else if !is_infinite_repeat(qn.upper) && qn.lower == qn.upper {
-        // {n,n} exact repeat
-        if qn.lower == 1 {
-            body_len
-        } else if !is_empty && qn.include_referred == 0 && qn.lower <= EXACT_REPEAT_UNROLL_THRESHOLD
-        {
-            // Unroll small exact repeats into flat bytecode
-            body_len * qn.lower
-        } else {
-            // Use REPEAT opcodes for larger exact counts
-            OPSIZE_REPEAT + mod_tlen + OPSIZE_REPEAT_INC
-        }
     } else if !qn.greedy && qn.upper == 1 && qn.lower == 0 {
         // ?? path: PUSH + JUMP + body
         OPSIZE_PUSH + OPSIZE_JUMP + body_len
     } else if qn.greedy
         && !is_infinite_repeat(qn.upper)
-        && can_expand_finite_greedy_quantifier(c_body_len, qn.upper)
+        && can_expand_finite_greedy_quantifier(body_len, qn.upper)
     {
         // Greedy expansion: lower*body + (upper-lower)*(PUSH+body)
         let n = qn.upper - qn.lower;
@@ -1413,7 +1354,6 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
         0
     };
     let mod_tlen = body_len + empty_len;
-    let c_body_len = upstream_body_len(body, body_len, is_empty, reg, env);
 
     if is_infinite_repeat(qn.upper) {
         if qn.lower <= 1 {
@@ -1422,7 +1362,7 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
             // jumps over the PUSH into the loop body instead, so nested
             // quantifiers grow the bytecode linearly rather than doubling it
             // at every level.
-            let jump_into_body = qn.lower == 1 && c_body_len > QUANTIFIER_EXPAND_LIMIT_SIZE as i32;
+            let jump_into_body = qn.lower == 1 && body_len > QUANTIFIER_EXPAND_LIMIT_SIZE as i32;
             if jump_into_body {
                 let addr = if !qn.greedy {
                     OPSIZE_JUMP + SIZE_INC
@@ -1478,7 +1418,7 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
                     OperationPayload::Push { addr: -mod_tlen },
                 );
             }
-        } else if !expand_infinite_quantifier(qn, c_body_len) {
+        } else if !expand_infinite_quantifier(qn, body_len) {
             return compile_range_repeat_node(qn, body, mod_tlen, reg, env);
         } else {
             // {n,} with n >= 2
@@ -1521,46 +1461,6 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
                 );
             }
         }
-    } else if qn.lower == qn.upper {
-        // {n} exact repeat
-        if qn.lower == 1 {
-            return compile_tree(body, reg, env);
-        }
-        // Unroll small exact repeats into flat bytecode (no REPEAT/REPEAT_INC overhead)
-        if !is_empty && qn.include_referred == 0 && qn.lower <= EXACT_REPEAT_UNROLL_THRESHOLD {
-            return compile_tree_n_times(body, qn.lower, reg, env);
-        }
-        // Use REPEAT opcode for large or empty-body repeats
-        let id = entry_repeat_range(reg, qn.lower, qn.upper);
-        if let Err(e) = id {
-            return e;
-        }
-        let id = id.unwrap();
-
-        add_op(
-            reg,
-            OpCode::Repeat,
-            OperationPayload::Repeat {
-                id,
-                addr: SIZE_INC + mod_tlen + OPSIZE_REPEAT_INC,
-            },
-        );
-        // Patch u_offset to point to the body start (op after REPEAT)
-        reg.repeat_range[id as usize].u_offset = reg.ops.len() as i32;
-        let r =
-            compile_quant_body_with_empty_check(body, reg, env, qn.emptiness, qn.empty_status_mem);
-        if r != 0 {
-            return r;
-        }
-        add_op(
-            reg,
-            if qn.greedy {
-                OpCode::RepeatInc
-            } else {
-                OpCode::RepeatIncNg
-            },
-            OperationPayload::RepeatInc { id },
-        );
     } else if !qn.greedy && qn.upper == 1 && qn.lower == 0 {
         // ?? path: PUSH(skip JUMP + SIZE_INC) + JUMP(skip body + SIZE_INC) + body
         // C: COP(reg)->push.addr = SIZE_INC + OPSIZE_JUMP;
@@ -1586,7 +1486,7 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
     } else if qn.greedy
         && !is_infinite_repeat(qn.upper)
         // Keep this in sync with compile_length_quantifier_node above.
-        && can_expand_finite_greedy_quantifier(c_body_len, qn.upper)
+        && can_expand_finite_greedy_quantifier(body_len, qn.upper)
     {
         // Greedy expansion: body*lower + (upper-lower) * (PUSH + body)
         let r = compile_tree_n_times(body, qn.lower, reg, env);
@@ -1621,31 +1521,10 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
     0
 }
 
-/// Whether `{n,}` (n >= 2) repeats its body inline before the loop.
-/// C: compile_quantifier_node takes the loop form only while
-/// `len_multiply_cmp(tlen, lower, QUANTIFIER_EXPAND_LIMIT_SIZE) <= 0` and
-/// otherwise falls through to compile_range_repeat_node.
-///
-/// Both forms match the same strings unless the body may be empty: with
-/// REPEAT, the empty check also runs on the mandatory iterations. The port
-/// therefore keeps the inline form for bodies that cannot be empty, which
-/// matches faster (`(?:\w+\s+){3,}fox` 0.35 ms inline against 0.99 ms
-/// with REPEAT), up to `INFINITE_EXPAND_LIMIT_SIZE`. Past that the inline
-/// form grows with the count, and nested counts multiply it: the fuzzer's
-/// `}{1,}{26666,}{1,}{26666,}` compiled for over three minutes into some
-/// 20 GB. Such a body takes C's REPEAT.
-///
-/// The inline form is not faster for a body that may be empty either: after
-/// an empty pass, every remaining mandatory copy retries paths that already
-/// failed. `(?:(ab|cd|ef|gh|ij)?){3,}z` over longer runs of pairs measured
-/// about six times slower inline than with REPEAT.
+/// Larger mandatory prefixes use REPEAT. Each iteration contributes
+/// a counter record to the stack, even if its body cannot match empty.
 fn expand_infinite_quantifier(qn: &QuantNode, body_len: i32) -> bool {
-    let limit = if qn.emptiness == BodyEmptyType::NotEmpty {
-        INFINITE_EXPAND_LIMIT_SIZE
-    } else {
-        QUANTIFIER_EXPAND_LIMIT_SIZE
-    };
-    !len_multiply_cmp(body_len as OnigLen, qn.lower, limit)
+    !len_multiply_cmp(body_len as OnigLen, qn.lower, QUANTIFIER_EXPAND_LIMIT_SIZE)
 }
 
 /// C: compile_range_repeat_node.
@@ -7945,11 +7824,9 @@ pub(crate) fn tune_tree(
             for &back in br.back_refs() {
                 if back > 0 {
                     mem_status_on(&mut env.backrefed_mem, back as usize);
-                    // C: "More precisely, it should be checked whether
-                    // alt/repeat exists before the subject capture node ...";
-                    // C turns backtrack_mem on for every referenced group
-                    // here. The port makes that check after tune_tree, in
-                    // the Rust-only backref_groups_needing_push (ADR-008).
+                    // Both capture boundaries occupy stack entries even
+                    // if every read follows the capture on the same path.
+                    mem_status_on(&mut env.backtrack_mem, back as usize);
                 }
             }
             0
@@ -8148,60 +8025,9 @@ fn read_follows_group(group: &[TreeStep], read: &[TreeStep]) -> bool {
     false
 }
 
-/// The back-referenced groups whose captures have to be pushed.
-///
-/// C (tune_tree, BACKREF) pushes every back-referenced group so that
-/// backtracking restores its captures, and notes that this is conservative:
-/// "More precisely, it should be checked whether alt/repeat exists before
-/// the subject capture node, and then this backreference position exists
-/// before (or in) the capture node." A capture without a push keeps the last
-/// value written, also one written on a path that later failed. A read can
-/// only see such a stale value if some path reaches it without passing the
-/// group again after the backtrack. That cannot happen when
-///
-/// - the group's capture node occurs once, and every node above it is a
-///   list, an option, a capture or an atomic group, so each attempt runs the
-///   group exactly once, start to end, and in its fixed place; and
-/// - every read of the group (back reference or condition, without a
-///   recursion level) sits in a later element of a list that also holds the
-///   group, so it runs only after the group has been written on the current
-///   path.
-///
-/// Such a group then holds the same value with or without the push whenever
-/// it is read, and at the end of a match. A back reference with a recursion
-/// level reads the match stack itself, so its groups stay pushed. The
-/// capture-aware empty checks only compare captures written inside the loop
-/// body; those groups have a quantifier above them and stay pushed as well.
-/// Subroutine calls, callouts, `\K` and absent operators are not modelled;
-/// with them every back-referenced group is pushed, as in C.
-fn backref_groups_needing_push(root: &Node, env: &ParseEnv) -> MemStatusType {
-    if env.backrefed_mem == 0 {
-        return 0;
-    }
-    if env.num_call > 0 {
-        return env.backrefed_mem;
-    }
-    let mut scan = BackrefPushScan {
-        backrefed: env.backrefed_mem,
-        ..BackrefPushScan::default()
-    };
-    scan.scan(root);
-    if scan.give_up {
-        return env.backrefed_mem;
-    }
-    let mut needed = scan.forced;
-    for (g, read) in &scan.reads {
-        if !scan.read_sees_group_set(*g, read) {
-            mem_status_on(&mut needed, *g);
-        }
-    }
-    needed & env.backrefed_mem
-}
-
 /// Rust-only (ADR-008): the first byte of each back-referenced group whose
 /// capture is a plain, case-sensitive, non-empty string, and whose every read
-/// sees the capture written on its path (the analysis of
-/// `backref_groups_needing_push`). Such a group reads the same bytes at every
+/// sees the capture written on its path. Such a group reads the same bytes at every
 /// attempt: a back reference to it compares its first byte with the byte at
 /// the position first, so a failed comparison there is the whole failure.
 /// Index 0 and every other group are `None`.
@@ -10793,11 +10619,6 @@ fn compile_parsed(
 
     // Compute empty_status_mem for quantifiers (determines EmptyCheckEnd vs EmptyCheckEndMemst)
     setup_empty_status_mem(&mut root, env);
-
-    // C's tune_tree pushes the captures of every back-referenced group
-    // (backtrack_mem). Rust-only (ADR-008): push only those whose restore a
-    // read can observe.
-    env.backtrack_mem |= backref_groups_needing_push(&root, env);
 
     // Set capture/mem tracking from parse env (mirrors C's onig_compile post-parse setup)
     reg.capture_history = env.cap_history;

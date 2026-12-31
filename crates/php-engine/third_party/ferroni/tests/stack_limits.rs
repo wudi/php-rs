@@ -114,3 +114,23 @@ fn retry_limit_includes_final_atomic_attempt_and_dot_exits() {
         assert_eq!(run(needed), 0, "{pattern}");
     }
 }
+
+#[test]
+fn repeat_counters_and_backreference_captures_occupy_stack_entries() {
+    let s = "x".repeat(500) + "y";
+    for (pattern, needed) in [
+        ("x{10,}", 491),
+        ("x{11,}", 992),
+        (".{11,}", 994),
+        (r"(x+)\1", 502),
+        (r"(.+)\1", 503),
+        (r"(.*)\1", 504),
+    ] {
+        assert_eq!(
+            search(pattern, &s, needed - 1),
+            ONIGERR_MATCH_STACK_LIMIT_OVER,
+            "{pattern}"
+        );
+        assert_eq!(search(pattern, &s, needed), 0, "{pattern}");
+    }
+}

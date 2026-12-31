@@ -45,3 +45,13 @@ foreach ([499, 500, 499, 0] as $limit) {
     }
     var_dump(mb_ereg_replace('x+x', '!', $s));
 }
+
+foreach (['x', '日'] as $char) {
+    $s = str_repeat($char, 500) . 'y';
+    foreach (['x{10,}', 'x{11,}', '.{11,}', '[xy]{6}x+', '(x{2}){3,}'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [490, 491, 497, 498, 500, 991, 992, 993, 994]);
+    }
+    foreach (['(x+)\\1', '(.+)\\1', '(.*)\\1', '(?<a>x+)\\k<a>'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [500, 501, 502, 503, 504]);
+    }
+}
