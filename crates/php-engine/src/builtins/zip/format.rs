@@ -315,22 +315,22 @@ pub(super) fn write(
     torrent: bool,
     mut progress: impl FnMut(f64) -> bool,
 ) -> Result<()> {
-    let mut members: Vec<_> = slots
-        .iter()
-        .filter_map(|s| Some((s.current.as_deref()?, s.original.as_deref())))
-        .collect();
+    let mut members: Vec<_> = slots.iter().filter(|slot| !slot.deleted).collect();
     if torrent {
-        members.sort_by_cached_key(|(e, _)| e.name.to_ascii_lowercase());
+        members
+            .sort_by_cached_key(|slot| slot.current.as_ref().map(|e| e.name.to_ascii_lowercase()));
     }
     let mut directory = Vec::new();
     let count = members.len();
     if !progress(0.0) {
         return Err((32, 0));
     }
-    for (i, (entry, original)) in members.into_iter().enumerate() {
+    for (i, slot) in members.into_iter().enumerate() {
         if !progress(i as f64 / count as f64) {
             return Err((32, 0));
         }
+        let entry = slot.current.as_deref().ok_or((20, 0))?;
+        let original = slot.original.as_deref();
         let mut e = entry.clone();
         // A new source supplies its own compression and Unix mode at close
         // unless the caller explicitly chose them for this transaction.

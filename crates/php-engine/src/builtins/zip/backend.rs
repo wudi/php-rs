@@ -191,6 +191,9 @@ pub(super) struct Stat {
 pub(super) struct Slot {
     pub original: Option<Rc<Entry>>,
     pub current: Option<Rc<Entry>>,
+    // Undoing an addition leaves an empty, non-deleted slot. Its index
+    // survives until close, even though it has no source to write.
+    pub deleted: bool,
 }
 impl Slot {
     fn get(&self, flags: u32) -> Option<&Entry> {
@@ -203,7 +206,7 @@ impl Slot {
     fn dirty(&self) -> bool {
         match (&self.original, &self.current) {
             (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
-            (None, None) => false,
+            (None, None) => self.deleted,
             _ => true,
         }
     }
@@ -263,6 +266,7 @@ impl State {
                 Slot {
                     original: Some(e.clone()),
                     current: Some(e),
+                    deleted: false,
                 }
             })
             .collect();
@@ -625,7 +629,9 @@ impl State {
         if !self.writable() || self.entry(i, 0).is_none() {
             return false;
         }
-        if let Some(e) = self.slots[i as usize].current.take() {
+        let slot = &mut self.slots[i as usize];
+        slot.deleted = true;
+        if let Some(e) = slot.current.take() {
             self.names.remove(&e.name(0));
         }
         true
@@ -668,7 +674,9 @@ impl State {
         if let Some(e) = &slot.original {
             self.names.insert(e.name(0), i as usize);
         }
-        self.slots[i as usize].current = slot.original.clone();
+        let slot = &mut self.slots[i as usize];
+        slot.current.clone_from(&slot.original);
+        slot.deleted = false;
         true
     }
     pub fn undo_archive(&mut self) -> bool {
@@ -680,6 +688,7 @@ impl State {
         self.names.clear();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             slot.current.clone_from(&slot.original);
+            slot.deleted = false;
             if let Some(e) = &slot.current {
                 self.names.entry(e.name(0)).or_insert(index);
             }
@@ -687,8 +696,7 @@ impl State {
         self.undo_archive()
     }
     fn changed(&self) -> bool {
-        self.truncate
-            || self.comment != self.original_comment
+        self.comment != self.original_comment
             || self.slots.iter().any(Slot::dirty)
             || self.flags & WANT_TORRENT != 0
     }
@@ -696,9 +704,9 @@ impl State {
         if self.flags & READONLY != 0 {
             return Ok(());
         }
-        let empty = self.slots.iter().all(|s| s.current.is_none());
+        let empty = self.slots.iter().all(|s| s.deleted);
         if empty && self.flags & KEEP_EMPTY == 0 {
-            if self.changed() && self.path.exists() {
+            if (self.truncate || self.changed()) && self.path.exists() {
                 fs::remove_file(&self.path).map_err(system(22))?;
             }
             return Ok(());
