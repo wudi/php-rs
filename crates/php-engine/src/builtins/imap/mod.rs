@@ -2788,6 +2788,12 @@ const FUNCTIONS: &[FunctionDefinition] = imap_functions![
 ];
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("imap")
+    .with_info(|_, _| {
+        crate::builtins::ext_kit::info_rows(&[
+            ("IMAP c-Client Version", "2007f (pure-rust)"),
+            ("SSL Support", "enabled"),
+        ])
+    })
     .with_version(|| "1.0.3")
     .with_constants(CONSTANTS)
     .with_ini(INI)

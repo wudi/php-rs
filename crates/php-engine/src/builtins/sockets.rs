@@ -91,7 +91,7 @@ fn split_tls<'a>(vm: &Vm, addr: &'a [u8]) -> Result<(Family, Tls, &'a [u8]), Str
 
 /// Wrap a socket as a PHP stream.  `orig` is the address as passed
 /// (`stream->orig_path`, reported as `uri`), and `label` its ops label.
-fn make_stream(
+pub(super) fn make_stream(
     vm: &mut Vm,
     sock: Sock,
     orig: &[u8],
@@ -1454,6 +1454,11 @@ fn stream_socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Long(-1);
     }
+    if s.is_select_only() {
+        drop(s);
+        refuse_xport(vm);
+        return Zval::Long(-1);
+    }
     let StreamData::Net(n) = &s.data else {
         // A valid stream whose ops do not implement XPORT_API returns -1.
         return Zval::Long(-1);
@@ -1494,6 +1499,15 @@ fn stream_send_target(vm: &mut Vm, address: &[u8]) -> Option<std::net::SocketAdd
     None
 }
 
+/// Report a transport operation refused by a select-only stream.
+fn refuse_xport(vm: &mut Vm) {
+    let fname = vm.current_function_name();
+    vm.docref_warning(
+        &fname,
+        b"This socket operation is not allowed on the AMQP connection stream",
+    );
+}
+
 /// `stream_socket_recvfrom`.
 fn stream_socket_recvfrom(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
@@ -1526,6 +1540,11 @@ fn stream_socket_recvfrom(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
+    if s.is_select_only() {
+        drop(s);
+        refuse_xport(vm);
+        return Zval::Bool(false);
+    }
     let StreamData::Net(ns) = &s.data else {
         return Zval::Bool(false);
     };
@@ -1556,6 +1575,11 @@ fn stream_socket_shutdown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             2,
             "must be one of STREAM_SHUT_RD, STREAM_SHUT_WR, or STREAM_SHUT_RDWR",
         );
+        return Zval::Bool(false);
+    }
+    if s.is_select_only() {
+        drop(s);
+        refuse_xport(vm);
         return Zval::Bool(false);
     }
     let StreamData::Net(n) = &mut s.data else {
@@ -1779,6 +1803,14 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    if s.is_select_only() {
+        drop(s);
+        vm.docref_warning(
+            "stream_set_blocking",
+            b"Changing the blocking mode of the AMQP connection stream is not allowed",
+        );
+        return Zval::Bool(false);
+    }
     // a user-space stream forwards it to stream_set_option(BLOCKING, ...)
     // (userspace.c:900)
     if let StreamData::User(us) = &mut s.data {
@@ -1868,6 +1900,11 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    if s.is_select_only() {
+        drop(s);
+        refuse_xport(vm);
+        return Zval::Bool(false);
+    }
     if let Some(session) = args.deref_value(3)
         && !session.is_null()
     {

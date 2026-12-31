@@ -141,6 +141,9 @@ pub enum Kind {
     /// convert.iconv.* (ext/iconv/iconv.c): a whole-buffer conversion with a
     /// 128-byte stub for a character split across two buckets
     Iconv(Box<super::iconv::StreamFilter>),
+    /// lzf.compress / lzf.decompress (PECL LZF filter.c)
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+    Lzf(Box<super::compression::lzf::LzfFilter>),
     /// a class registered with stream_filter_register() (user_filters.c:196)
     User {
         class: ZStr,
@@ -185,6 +188,10 @@ pub const BUILTIN_FILTERS: &[&str] = &[
     "convert.*",
     "consumed",
     "dechunk",
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+    "lzf.compress",
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+    "lzf.decompress",
 ];
 
 fn builtin_available(vm: &crate::vm::Vm, name: &str) -> bool {
@@ -192,6 +199,10 @@ fn builtin_available(vm: &crate::vm::Vm, name: &str) -> bool {
         "zlib.*" => "zlib",
         "bzip2.*" => "bz2",
         "convert.iconv.*" => "iconv",
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+        "lzf.compress" | "lzf.decompress" => {
+            return vm.extension_registry().in_tree_enabled(b"lzf");
+        }
         _ => "standard",
     };
     vm.extension_registry().builtin_enabled(owner.as_bytes())
@@ -292,6 +303,17 @@ pub fn create(
         // php_iconv_stream_filter_factory_create: the name must carry
         // "convert.iconv." then "from[/|.]to"; iconv_open decides the rest
         Kind::Iconv(Box::new(super::iconv::StreamFilter::create(name)?))
+    } else if (factory == "lzf.compress" || factory == "lzf.decompress")
+        && builtin_available(vm, factory)
+    {
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+        {
+            Kind::Lzf(Box::new(super::compression::lzf::LzfFilter::create(name)?))
+        }
+        #[cfg(not(all(not(target_os = "wasi"), feature = "ext-lzf")))]
+        {
+            return None;
+        }
     } else {
         let class = filter_class(vm, name)?;
         // user_filter_factory_create (user_filters.c:283): instantiate, fill
@@ -616,6 +638,8 @@ fn run_one(
             }
             (PSFS_FEED_ME, out)
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-lzf"))]
+        Kind::Lzf(filter) => super::compression::lzf::run_filter(filter, &input, flags),
         Kind::User { .. } => unreachable!(),
     }
 }

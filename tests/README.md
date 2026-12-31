@@ -46,6 +46,18 @@ python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 
 See [the development workflow](../AGENTS.md) for verdicts and known limits.
 
+## Opt-in extension scenarios
+
+Each opt-in extension below has a CLI compat module of the same name, gated on
+its `ext-<name>` feature: `amqp`, `apcu`, `brotli`, `decimal`, `ds`, `enchant`,
+`imagick`, `lz4`, `lzf`, `maxminddb`, `snappy`, `uuid` and `zstd`. The baselines come from PHP 8.5 with the matching
+extension loaded. None of these cases needs an external service.
+
+    cargo test --locked -p php-cli --features ext-ds --test compat -- ds::
+
+The APCu cases pass `apc.enable_cli=1` themselves. The Imagick cases need a
+working ImageMagick 7 and fail in builds made with `PHPRS_IMAGICK_STUB`.
+
 ## Ev scenarios
 
 Run the bundled Ev scenarios on Unix.

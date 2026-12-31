@@ -24,6 +24,19 @@ const PATH_INCLUDE: i64 = 1;
 const PATH_EXCLUDE: i64 = 2;
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("xdebug")
+    .with_info(|vm, m| {
+        crate::builtins::ext_kit::info_rows(&[
+            ("Version", m.version()),
+            (
+                "Code Coverage",
+                if coverage_active(vm) {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            ),
+        ])
+    })
     .with_version(|| "3.5.3")
     .with_zend_extension()
     .with_functions(FUNCTIONS)

@@ -3135,32 +3135,55 @@ impl Vm<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn bundled_function_semantics(&self, func: &Func) -> bool {
-        if matches!(func.body, FuncBody::Native(_)) {
-            return false;
+    pub(crate) fn bundled_function_semantics(&self, func: &FuncRef) -> bool {
+        self.call_policy(func) & crate::func::call_policy::BUNDLED != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn call_policy(&self, func: &FuncRef) -> u32 {
+        if !self.extensions.has_custom_callables() && !matches!(func.body, FuncBody::Native(_)) {
+            return crate::func::call_policy::BUNDLED;
         }
-        if func.scope.is_none() {
-            return !self.extensions.is_custom_function(func.name.as_bytes());
-        }
-        if !self.extensions.has_custom_classes() {
-            return true;
-        }
-        if func.trait_scope.is_some()
-            && func.declaration_origin().is_some_and(|(scope, _)| {
-                self.extensions
-                    .class_definition(crate::class::class_by_id(scope).lcname.as_bytes())
-                    .is_some()
+        func.call_policy(self.extensions.call_policy_tag(), || {
+            self.resolve_call_policy(func)
+        })
+    }
+
+    #[inline(never)]
+    fn resolve_call_policy(&self, func: &Func) -> u32 {
+        use crate::class::query_class_by_id;
+        use crate::func::call_policy::BUNDLED;
+        let native = matches!(func.body, FuncBody::Native(_));
+        let Some(scope) = func.scope else {
+            return if native || self.extensions.is_custom_function(func.name.as_bytes()) {
+                0
+            } else {
+                BUNDLED
+            };
+        };
+        let custom = |scope| {
+            query_class_by_id(scope, |class| {
+                self.extensions.is_custom_class(class.lcname.as_bytes())
             })
+            .unwrap_or(false)
+        };
+        if !native
+            && (!self.extensions.has_custom_classes()
+                || !(custom(scope)
+                    || func.trait_scope.is_some()
+                        && func
+                            .declaration_origin()
+                            .is_some_and(|(origin, _)| custom(origin))))
         {
-            return false;
+            return BUNDLED;
         }
-        match func.scope {
-            Some(scope) => self
-                .extensions
-                .class_definition(crate::class::class_by_id(scope).lcname.as_bytes())
-                .is_none(),
-            None => !self.extensions.is_custom_function(func.name.as_bytes()),
-        }
+        query_class_by_id(scope, |class| {
+            let class = class.lcname.as_bytes();
+            self.extensions
+                .method_arguments(class)
+                .map_or(0, |rules| (rules.flags)(class, func.name.as_bytes()))
+        })
+        .unwrap_or(0)
     }
 
     /// ZPP for builtins: argument count, named-arg defaults, type coercion.
@@ -3179,30 +3202,33 @@ impl Vm<'_> {
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
-        let bundled = self.bundled_function_semantics(func);
-        let own_zpp = bundled && crate::builtins::zpp_skipped(func);
-        #[cfg(all(unix, feature = "ext-ev"))]
-        let own_zpp = own_zpp || (!bundled && crate::builtins::ev::uses_native_parameters(func));
-        #[cfg(all(unix, feature = "ext-ev"))]
-        let preserve_ev_scalars = !bundled
-            && func.scope.is_some_and(|scope| {
-                let class = crate::class::class_by_id(scope);
-                self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
-            });
+        use crate::func::call_policy;
+        let policy = self.call_policy(func);
+        let bundled = policy & call_policy::BUNDLED != 0;
+        let own_zpp = if bundled {
+            crate::builtins::zpp_skipped(func)
+        } else {
+            policy & call_policy::OWN_PARSING != 0
+        };
+        let preserve_scalars = policy & call_policy::KEEP_SOURCE_SCALARS != 0;
+        let rules = if policy & call_policy::CALLBACKS != 0 {
+            func.scope.and_then(|scope| {
+                crate::class::query_class_by_id(scope, |class| {
+                    self.extensions.method_arguments(class.lcname.as_bytes())
+                })
+                .flatten()
+            })
+        } else {
+            None
+        };
         // An `UNKNOWN` parameter default leaves arity validation to the
         // native handler's parameter parser.
         let (min_args, max_args) = if bundled {
-            crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams))
+            crate::builtins::zpp_arity(func, n)
         } else {
-            #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-            {
-                crate::builtins::redis_zpp_arity(self, func).unwrap_or((required, nparams))
-            }
-            #[cfg(not(all(not(target_os = "wasi"), feature = "ext-redis")))]
-            {
-                (required, nparams)
-            }
-        };
+            rules.and_then(|rules| (rules.arity?)(func))
+        }
+        .unwrap_or((required, nparams));
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
                 let exact = !variadic && min_args == max_args;
@@ -3261,6 +3287,9 @@ impl Vm<'_> {
                 {
                     break;
                 }
+                Some(crate::constexpr::CExpr::Lit(v)) => {
+                    self.frames[idx].args.push(v.clone());
+                }
                 Some(d) => {
                     let d = d.clone();
                     // a builtin's default is baked into its arginfo at
@@ -3303,6 +3332,9 @@ impl Vm<'_> {
                     return false;
                 }
                 match &p.default {
+                    Some(crate::constexpr::CExpr::Lit(v)) => {
+                        drop(self.frames[idx].args.replace(i, v.clone()));
+                    }
                     Some(d) => {
                         let d = d.clone();
                         let saved = std::mem::replace(&mut self.const_eval_silent, true);
@@ -3385,25 +3417,17 @@ impl Vm<'_> {
             let over = if bundled {
                 crate::builtins::zpp_arg_override(func, i + 1, n)
             } else {
-                #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-                let redis = crate::builtins::redis_zpp_arg_override(self, func, i + 1);
-                #[cfg(not(all(not(target_os = "wasi"), feature = "ext-redis")))]
-                let redis = None;
-                redis
+                rules.and_then(|rules| (rules.argument_type?)(func, i + 1))
             };
             let t = match (&over, &p.ty) {
                 (Some(o), _) => o,
                 (None, Some(d)) => d,
                 (None, None) => continue,
             };
-            #[cfg(all(unix, feature = "ext-ev"))]
-            let ev_path =
-                preserve_ev_scalars && i == 0 && crate::builtins::ev::has_path_argument(func);
-            #[cfg(not(all(unix, feature = "ext-ev")))]
-            let ev_path = false;
+            let path_arg = i == 0 && policy & call_policy::PATH_FIRST != 0;
             // already the declared type: skip the coercion/error scaffolding
             let val_ty = self.frames[idx].args.value_type(i).unwrap();
-            if !ev_path
+            if !path_arg
                 && over.is_none()
                 && (t.accepts_scalar(val_ty)
                     || (val_ty == crate::zval::Ty::Array
@@ -3450,11 +3474,10 @@ impl Vm<'_> {
                         (&v, &nv),
                         (Zval::Obj(a), Zval::Obj(b)) if crate::object::ZObj::ptr_eq(a, b)
                     );
-                    #[cfg(all(unix, feature = "ext-ev"))]
-                    let preserve = preserve_ev_scalars
+                    let preserve = preserve_scalars
                         && matches!(&nv, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_));
                     let invalid_path =
-                        ev_path && matches!(&nv, Zval::Str(path) if path.as_bytes().contains(&0));
+                        path_arg && matches!(&nv, Zval::Str(path) if path.as_bytes().contains(&0));
                     let old = self.frames[idx].args.replace(i, nv).unwrap().into_value();
                     if invalid_path {
                         // The exception trace sees the string produced by ZPP.
@@ -3462,7 +3485,6 @@ impl Vm<'_> {
                         self.arg_value_error(i + 1, "must not contain any null bytes");
                         return false;
                     }
-                    #[cfg(all(unix, feature = "ext-ev"))]
                     if preserve {
                         let original = if old.is_ref() { old.deref() } else { old };
                         // PHP's numeric and boolean ZPP writes to a C local.

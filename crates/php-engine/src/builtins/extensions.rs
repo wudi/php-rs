@@ -113,9 +113,36 @@ impl std::fmt::Display for RequestStartError {
 impl std::error::Error for RequestStartError {}
 
 type FallibleRequestStart = fn(&mut Vm) -> Result<(), String>;
+/// Builds the `(label, value)` rows of a module's `phpinfo()` section.
+pub type ModuleInfo = fn(&Vm, &ExtensionDefinition) -> InfoRows;
+/// Rows shown in a module's `phpinfo()` section.
+pub type InfoRows = Vec<(&'static str, String)>;
+
 type ClassHandlers = (&'static BuiltinClass, &'static ObjectHandlers);
 /// Returns true when the native handler checks this parameter's type.
 type CustomArgumentCheck = fn(&ParamInfo) -> bool;
+
+type MethodArity = fn(&crate::func::Func) -> Option<(usize, usize)>;
+type MethodArgumentType = fn(&crate::func::Func, usize) -> Option<crate::types::TypeDecl>;
+
+/// Adjustments to argument parsing for the methods an in-tree module owns.
+/// `flags` is resolved once per method; the callbacks run on each call only
+/// when `flags` includes `call_policy::CALLBACKS`.
+#[cfg_attr(
+    not(any(
+        all(unix, feature = "ext-ev"),
+        all(not(target_os = "wasi"), feature = "ext-redis")
+    )),
+    allow(dead_code, reason = "used by optional extensions")
+)]
+pub(crate) struct MethodArguments {
+    /// `call_policy` flags for a lowercase class name and a method name.
+    pub flags: fn(&[u8], &[u8]) -> u32,
+    /// Accepted argument count range.
+    pub arity: Option<MethodArity>,
+    /// Replacement type for a one-based argument number.
+    pub argument_type: Option<MethodArgumentType>,
+}
 
 /// Immutable metadata and native handlers for one PHP extension.
 ///
@@ -130,6 +157,7 @@ pub struct ExtensionDefinition {
     rust_functions: &'static [&'static [signatures::Function]],
     object_handlers: &'static [ClassHandlers],
     custom_argument_check: Option<CustomArgumentCheck>,
+    method_arguments: Option<&'static MethodArguments>,
     pub function_definitions: &'static [FunctionDefinition],
     pub constants: &'static [ConstantDefinition],
     pub classes: &'static [ClassDefinition],
@@ -147,6 +175,9 @@ pub struct ExtensionDefinition {
     /// An engine extension can also register a regular PHP module, as Opcache does.
     pub is_zend_extension: bool,
     version: fn() -> &'static str,
+    info: Option<ModuleInfo>,
+    in_tree: bool,
+    deprecated_constants: &'static [crate::extension::ConstantDeprecation],
 }
 
 impl ExtensionDefinition {
@@ -174,6 +205,7 @@ impl ExtensionDefinition {
             rust_functions: &[],
             object_handlers: &[],
             custom_argument_check: None,
+            method_arguments: None,
             function_definitions: &[],
             constants: &[],
             classes: &[],
@@ -187,6 +219,9 @@ impl ExtensionDefinition {
             post_shutdown: None,
             is_zend_extension: false,
             version: php_version,
+            info: None,
+            in_tree: false,
+            deprecated_constants: &[],
         }
     }
 
@@ -219,6 +254,15 @@ impl ExtensionDefinition {
         self
     }
 
+    #[cfg(any(
+        all(unix, feature = "ext-ev"),
+        all(not(target_os = "wasi"), feature = "ext-redis")
+    ))]
+    pub(super) const fn with_method_arguments(mut self, rules: &'static MethodArguments) -> Self {
+        self.method_arguments = Some(rules);
+        self
+    }
+
     pub const fn with_functions(mut self, functions: &'static [FunctionDefinition]) -> Self {
         self.function_definitions = functions;
         self
@@ -226,6 +270,33 @@ impl ExtensionDefinition {
     pub const fn with_classes(mut self, classes: &'static [ClassDefinition]) -> Self {
         self.classes = classes;
         self
+    }
+    /// Report a deprecation whenever PHP code reads these constants.
+    pub const fn with_deprecated_constants(
+        mut self,
+        deprecations: &'static [crate::extension::ConstantDeprecation],
+    ) -> Self {
+        self.deprecated_constants = deprecations;
+        self
+    }
+    fn install_constants(&self, vm: &mut Vm) -> Result<(), RegistryError> {
+        for constant in self.constants {
+            let attrs = self
+                .deprecated_constants
+                .iter()
+                .find(|deprecation| deprecation.name == constant.name)
+                .map(|deprecation| vec![deprecation.attribute()])
+                .unwrap_or_default();
+            if !vm.define_constant_ex(
+                crate::zval::ZStr::from(constant.name),
+                constant.value.instantiate(),
+                true,
+                attrs,
+            ) {
+                return Err(RegistryError::DuplicateConstant(constant.name));
+            }
+        }
+        Ok(())
     }
     pub const fn with_constants(mut self, constants: &'static [ConstantDefinition]) -> Self {
         self.constants = constants;
@@ -288,6 +359,16 @@ impl ExtensionDefinition {
         self
     }
 
+    /// Supply the rows shown by `phpinfo()` and `--ri` for a custom module.
+    pub const fn with_info(mut self, info: ModuleInfo) -> Self {
+        self.info = Some(info);
+        self
+    }
+
+    pub(crate) fn info(&self, vm: &Vm) -> Option<InfoRows> {
+        self.info.map(|info| info(vm, self))
+    }
+
     pub const fn with_zend_extension(mut self) -> Self {
         self.is_zend_extension = true;
         self
@@ -296,6 +377,22 @@ impl ExtensionDefinition {
     pub fn version(&self) -> &'static str {
         self.native
             .map_or_else(|| (self.version)(), |module| module.version)
+    }
+
+    /// Bundled modules and the in-tree opt-in modules install only immutable
+    /// functions and constants, so their tables can be shared per thread.
+    /// INI defaults are still applied to every request.
+    fn cacheable_startup(&self) -> bool {
+        if self.builtin {
+            return self.ini.is_empty();
+        }
+        self.in_tree
+            && self.native.is_none()
+            && self.install.is_none()
+            && self.constants.iter().all(|constant| {
+                constant.name != "SID"
+                    && !matches!(constant.value, crate::extension::ConstantValue::Array(_))
+            })
     }
 
     /// Whether this definition uses the bundled php-src declaration metadata.
@@ -319,245 +416,223 @@ fn zip_version() -> &'static str {
 }
 
 // Preserve the pinned reference build's module_registry iteration order.
-pub static DEFINITIONS: &[ExtensionDefinition] = &[
-    ExtensionDefinition::builtin("Core")
-        .with_install(0, install_core)
-        .with_rust_functions(&[
-            super::funcs::FUNCS,
-            super::classobj::FUNCS,
-            super::errfuncs::FUNCS,
-            super::phpinfo::FUNCS,
-            super::ini::FUNCS,
-            super::constants::FUNCS,
-            CORE_FUNCTIONS,
-        ]),
-    ExtensionDefinition::builtin("date")
-        .with_install(1, super::datetime::register)
-        .with_rust_functions(&[super::datetime::FUNCS]),
-    ExtensionDefinition::builtin("lexbor"),
-    #[cfg(feature = "ext-openssl")]
-    ExtensionDefinition::builtin("openssl")
-        .with_install(11, super::openssl::register)
-        .with_rust_functions(&[super::openssl::FUNCS]),
-    ExtensionDefinition::builtin("pcre")
-        .with_install(3, super::pcre::register)
-        .with_rust_functions(&[super::pcre::FUNCS]),
-    #[cfg(feature = "ext-sqlite3")]
-    ExtensionDefinition::builtin("sqlite3").with_rust_functions(&[super::sqlite3::FUNCS]),
-    #[cfg(feature = "ext-zlib")]
-    ExtensionDefinition::builtin("zlib")
-        .with_install(5, super::zlib::register)
-        .with_rust_functions(&[super::zlib::FUNCS]),
-    ExtensionDefinition::builtin("bcmath").with_rust_functions(&[super::bcmath::FUNCS]),
-    #[cfg(feature = "ext-bz2")]
-    ExtensionDefinition::builtin("bz2").with_rust_functions(&[super::bz2::FUNCS]),
-    ExtensionDefinition::builtin("calendar").with_rust_functions(&[super::calendar::FUNCS]),
-    ExtensionDefinition::builtin("ctype").with_rust_functions(&[super::locale::CTYPE_FUNCTIONS]),
-    #[cfg(feature = "ext-curl")]
-    ExtensionDefinition::builtin("curl").with_rust_functions(&[super::curl::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("dba").with_rust_functions(&[super::dba::FUNCS]),
-    ExtensionDefinition::builtin("uri"),
-    ExtensionDefinition::builtin("json").with_rust_functions(&[super::json::RUST_FUNCTIONS]),
-    #[cfg(feature = "ext-mbstring")]
-    ExtensionDefinition::builtin("mbstring")
-        .with_install(4, super::mbregex::register)
-        .with_rust_functions(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
-    ExtensionDefinition::builtin("SPL"),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("FFI").with_request_hooks(Some(super::ffi::rinit), None),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("fileinfo").with_rust_functions(&[super::fileinfo::FUNCS]),
-    ExtensionDefinition::builtin("filter").with_rust_functions(&[super::filter::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("ftp")
-        .with_install(19, super::ftp::register)
-        .with_rust_functions(&[super::ftp::FUNCS]),
-    #[cfg(feature = "ext-gd")]
-    ExtensionDefinition::builtin("gd")
-        .with_install(13, super::gd::register)
-        .with_rust_functions(&[super::gd::FUNCS]),
-    #[cfg(feature = "ext-gettext")]
-    ExtensionDefinition::builtin("gettext").with_rust_functions(&[super::gettext::FUNCS]),
-    super::gmp::EXTENSION,
-    ExtensionDefinition::builtin("hash")
-        .with_rust_functions(&[super::hash::FUNCS, super::hashext::FUNCS]),
-    ExtensionDefinition::builtin("iconv").with_rust_functions(&[super::iconv::FUNCS]),
-    #[cfg(feature = "ext-intl")]
-    ExtensionDefinition::builtin("intl")
-        .with_install(16, super::intl::register)
-        .with_rust_functions(&[
-            super::intl::FUNCS,
-            super::intl::locale::FUNCS,
-            super::intl::collator::FUNCS,
-            super::intl::normalizer::FUNCS,
-            super::intl::grapheme::FUNCS,
-            super::intl::idn::FUNCS,
-            super::intl::formatter::FUNCS,
-            super::intl::calendar::FUNCS,
-            super::intl::timezone::FUNCS,
-            super::intl::dateformat::FUNCS,
-            super::intl::msgformat::FUNCS,
-            super::intl::transliterator::FUNCS,
-            super::intl::resourcebundle::FUNCS,
-        ]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("session")
-        .with_request_hooks(Some(super::session::rinit), Some(super::session::rshutdown))
-        .with_install(6, super::session::register)
-        .with_rust_functions(&[super::session::FUNCS]),
-    #[cfg(feature = "ext-ldap")]
-    ExtensionDefinition::builtin("ldap").with_rust_functions(&[super::ldap::FUNCS]),
-    ExtensionDefinition::builtin("standard")
-        .with_install(2, super::streams::register_stdio)
-        .with_rust_functions(&[
-            super::string::RUST_FUNCTIONS,
-            super::array::RUST_FUNCTIONS,
-            super::highlight::RUST_FUNCTIONS,
-            super::phonetic::RUST_FUNCTIONS,
-            super::uuencode::RUST_FUNCTIONS,
-            super::iptc::RUST_FUNCTIONS,
-            super::string::FUNCS,
-            super::crypt::FUNCS,
-            super::pack::FUNCS,
-            super::scanf::FUNCS,
-            super::html::FUNCS,
-            super::array::FUNCS,
-            super::var::FUNCS,
-            super::serialize::FUNCS,
-            super::math::FUNCS,
-            super::locale::FUNCS,
-            super::output::FUNCS,
-            super::browscap::FUNCS,
-            #[cfg(not(target_os = "wasi"))]
-            super::exec::FUNCS,
-            super::context::FUNCS,
-            super::streams::FUNCS,
-            #[cfg(not(target_os = "wasi"))]
-            super::netfuncs::FUNCS,
-            #[cfg(not(target_os = "wasi"))]
-            super::mail::FUNCS,
-            super::csv::FUNCS,
-            super::fs::FUNCS,
-            super::http::FUNCS,
-            super::password::FUNCS,
-        ]),
-    #[cfg(feature = "ext-libxml")]
-    ExtensionDefinition::builtin("libxml")
-        .with_rust_functions(&[super::dom::libxml::FUNCS])
-        .with_install(8, super::dom::libxml::register)
-        .with_request_hooks(None, Some(super::dom::libxml::rshutdown))
-        .with_post_shutdown(super::dom::libxml::post_deactivate),
-    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
-    ExtensionDefinition::builtin("mysqlnd").with_version(super::mysqli::mysqlnd_version),
-    #[cfg(feature = "ext-mysqli")]
-    ExtensionDefinition::builtin("mysqli").with_rust_functions(&[super::mysqli::FUNCS]),
-    #[cfg(feature = "ext-odbc")]
-    ExtensionDefinition::builtin("odbc").with_rust_functions(&[super::odbc::FUNCS]),
-    ExtensionDefinition::builtin("Opcache")
-        .with_zend_extension()
-        .with_rust_functions(&[super::opcache::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("pcntl")
-        .with_request_hooks(None, Some(super::pcntl::rshutdown))
-        .with_rust_functions(&[super::pcntl::FUNCS]),
-    ExtensionDefinition::builtin("PDO").with_rust_functions(&[super::pdo::FUNCS]),
-    #[cfg(feature = "ext-pdo-dblib")]
-    ExtensionDefinition::builtin("pdo_dblib"),
-    #[cfg(feature = "ext-pdo-mysql")]
-    ExtensionDefinition::builtin("pdo_mysql"),
-    #[cfg(feature = "ext-pdo-odbc")]
-    ExtensionDefinition::builtin("PDO_ODBC"),
-    #[cfg(feature = "ext-pdo-pgsql")]
-    ExtensionDefinition::builtin("pdo_pgsql"),
-    #[cfg(feature = "ext-pdo-sqlite")]
-    ExtensionDefinition::builtin("pdo_sqlite"),
-    #[cfg(feature = "ext-pgsql")]
-    ExtensionDefinition::builtin("pgsql").with_rust_functions(&[super::pgsql::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("Phar")
-        .with_install(17, super::phar::register)
-        .with_rust_functions(&[super::phar::objects::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("posix").with_rust_functions(&[super::posix::FUNCS]),
-    ExtensionDefinition::builtin("random").with_rust_functions(&[super::random::FUNCS]),
-    #[cfg(feature = "ext-readline")]
-    ExtensionDefinition::builtin("readline").with_rust_functions(&[super::readline::FUNCS]),
-    ExtensionDefinition::builtin("Reflection"),
-    ExtensionDefinition::builtin("exif")
-        .with_install(7, super::exif::register)
-        .with_rust_functions(&[super::exif::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("shmop").with_rust_functions(&[super::shmop::FUNCS]),
-    #[cfg(feature = "ext-simplexml")]
-    ExtensionDefinition::builtin("SimpleXML").with_rust_functions(&[super::simplexml::FUNCS]),
-    #[cfg(feature = "ext-snmp")]
-    ExtensionDefinition::builtin("snmp").with_rust_functions(&[super::snmp::FUNCS]),
-    #[cfg(not(feature = "ext-snmp"))]
-    ExtensionDefinition::builtin("snmp"),
-    #[cfg(feature = "ext-soap")]
-    ExtensionDefinition::builtin("soap").with_rust_functions(&[super::soap::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sockets")
-        .with_rust_functions(&[super::sockets::FUNCS, super::sockext::FUNCS]),
-    #[cfg(feature = "ext-sodium")]
-    ExtensionDefinition::builtin("sodium")
-        .with_install(12, super::sodium::register)
-        .with_rust_functions(&[super::sodium::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvmsg").with_rust_functions(&[super::sysvmsg::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvsem").with_rust_functions(&[super::sysvsem::FUNCS]),
-    #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvshm").with_rust_functions(&[super::sysvshm::FUNCS]),
-    #[cfg(feature = "ext-tidy")]
-    ExtensionDefinition::builtin("tidy").with_rust_functions(&[super::tidy::FUNCS]),
-    ExtensionDefinition::builtin("tokenizer").with_rust_functions(&[super::tokenizer::FUNCS]),
-    #[cfg(feature = "ext-dom")]
-    ExtensionDefinition::builtin("dom")
-        .with_rust_functions(&[super::dom::FUNCS])
-        .with_version(dom_version),
-    #[cfg(feature = "ext-xml")]
-    ExtensionDefinition::builtin("xml").with_rust_functions(&[super::xml::FUNCS]),
-    #[cfg(feature = "ext-xmlreader")]
-    ExtensionDefinition::builtin("xmlreader")
-        .with_install(9, super::xmlreader::register)
-        .with_rust_functions(&[super::xmlreader::FUNCS]),
-    #[cfg(feature = "ext-xmlwriter")]
-    ExtensionDefinition::builtin("xmlwriter").with_rust_functions(&[super::xmlwriter::FUNCS]),
-    #[cfg(feature = "ext-xsl")]
-    ExtensionDefinition::builtin("xsl").with_install(18, super::xsl::register),
-    #[cfg(feature = "ext-zip")]
-    ExtensionDefinition::builtin("zip")
-        .with_rust_functions(&[super::zip::FUNCS])
-        .with_version(zip_version),
-    #[cfg(feature = "ext-parallel")]
-    super::parallel::DEFINITION,
-    #[cfg(feature = "ext-pcov")]
-    super::pcov::DEFINITION,
-    #[cfg(feature = "ext-xdebug")]
-    super::xdebug::DEFINITION,
-    #[cfg(feature = "ext-yaml")]
-    super::yaml::DEFINITION,
-    #[cfg(all(unix, feature = "ext-ev"))]
-    super::ev::DEFINITION,
-    #[cfg(feature = "ext-memcached")]
-    super::memcached::DEFINITION,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis-igbinary"))]
-    super::redis::IGBINARY,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis-msgpack"))]
-    super::redis::MSGPACK,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-    super::redis::DEFINITION,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
-    super::imap::DEFINITION,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
-    super::sqlsrv::SQLSRV_DEFINITION,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
-    super::sqlsrv::PDO_SQLSRV_DEFINITION,
-    #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
-    super::mongodb::DEFINITION,
-];
+pub static DEFINITIONS: &[ExtensionDefinition] = with_optional_extensions!(
+    mark_in_tree,
+    [
+        ExtensionDefinition::builtin("Core")
+            .with_install(0, install_core)
+            .with_rust_functions(&[
+                super::funcs::FUNCS,
+                super::classobj::FUNCS,
+                super::errfuncs::FUNCS,
+                super::phpinfo::FUNCS,
+                super::ini::FUNCS,
+                super::constants::FUNCS,
+                CORE_FUNCTIONS,
+            ]),
+        ExtensionDefinition::builtin("date")
+            .with_install(1, super::datetime::register)
+            .with_rust_functions(&[super::datetime::FUNCS]),
+        ExtensionDefinition::builtin("lexbor"),
+        #[cfg(feature = "ext-openssl")]
+        ExtensionDefinition::builtin("openssl")
+            .with_install(11, super::openssl::register)
+            .with_rust_functions(&[super::openssl::FUNCS]),
+        ExtensionDefinition::builtin("pcre")
+            .with_install(3, super::pcre::register)
+            .with_rust_functions(&[super::pcre::FUNCS]),
+        #[cfg(feature = "ext-sqlite3")]
+        ExtensionDefinition::builtin("sqlite3").with_rust_functions(&[super::sqlite3::FUNCS]),
+        #[cfg(feature = "ext-zlib")]
+        ExtensionDefinition::builtin("zlib")
+            .with_install(5, super::zlib::register)
+            .with_rust_functions(&[super::zlib::FUNCS]),
+        ExtensionDefinition::builtin("bcmath").with_rust_functions(&[super::bcmath::FUNCS]),
+        #[cfg(feature = "ext-bz2")]
+        ExtensionDefinition::builtin("bz2").with_rust_functions(&[super::bz2::FUNCS]),
+        ExtensionDefinition::builtin("calendar").with_rust_functions(&[super::calendar::FUNCS]),
+        ExtensionDefinition::builtin("ctype")
+            .with_rust_functions(&[super::locale::CTYPE_FUNCTIONS]),
+        #[cfg(feature = "ext-curl")]
+        ExtensionDefinition::builtin("curl").with_rust_functions(&[super::curl::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("dba").with_rust_functions(&[super::dba::FUNCS]),
+        ExtensionDefinition::builtin("uri"),
+        ExtensionDefinition::builtin("json").with_rust_functions(&[super::json::RUST_FUNCTIONS]),
+        #[cfg(feature = "ext-mbstring")]
+        ExtensionDefinition::builtin("mbstring")
+            .with_install(4, super::mbregex::register)
+            .with_rust_functions(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
+        ExtensionDefinition::builtin("SPL"),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("FFI").with_request_hooks(Some(super::ffi::rinit), None),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("fileinfo").with_rust_functions(&[super::fileinfo::FUNCS]),
+        ExtensionDefinition::builtin("filter").with_rust_functions(&[super::filter::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("ftp")
+            .with_install(19, super::ftp::register)
+            .with_rust_functions(&[super::ftp::FUNCS]),
+        #[cfg(feature = "ext-gd")]
+        ExtensionDefinition::builtin("gd")
+            .with_install(13, super::gd::register)
+            .with_rust_functions(&[super::gd::FUNCS]),
+        #[cfg(feature = "ext-gettext")]
+        ExtensionDefinition::builtin("gettext").with_rust_functions(&[super::gettext::FUNCS]),
+        super::gmp::EXTENSION,
+        ExtensionDefinition::builtin("hash")
+            .with_rust_functions(&[super::hash::FUNCS, super::hashext::FUNCS]),
+        ExtensionDefinition::builtin("iconv").with_rust_functions(&[super::iconv::FUNCS]),
+        #[cfg(feature = "ext-intl")]
+        ExtensionDefinition::builtin("intl")
+            .with_install(16, super::intl::register)
+            .with_rust_functions(&[
+                super::intl::FUNCS,
+                super::intl::locale::FUNCS,
+                super::intl::collator::FUNCS,
+                super::intl::normalizer::FUNCS,
+                super::intl::grapheme::FUNCS,
+                super::intl::idn::FUNCS,
+                super::intl::formatter::FUNCS,
+                super::intl::calendar::FUNCS,
+                super::intl::timezone::FUNCS,
+                super::intl::dateformat::FUNCS,
+                super::intl::msgformat::FUNCS,
+                super::intl::transliterator::FUNCS,
+                super::intl::resourcebundle::FUNCS,
+            ]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("session")
+            .with_request_hooks(Some(super::session::rinit), Some(super::session::rshutdown))
+            .with_install(6, super::session::register)
+            .with_rust_functions(&[super::session::FUNCS]),
+        #[cfg(feature = "ext-ldap")]
+        ExtensionDefinition::builtin("ldap").with_rust_functions(&[super::ldap::FUNCS]),
+        ExtensionDefinition::builtin("standard")
+            .with_install(2, super::streams::register_stdio)
+            .with_rust_functions(&[
+                super::string::RUST_FUNCTIONS,
+                super::array::RUST_FUNCTIONS,
+                super::highlight::RUST_FUNCTIONS,
+                super::phonetic::RUST_FUNCTIONS,
+                super::uuencode::RUST_FUNCTIONS,
+                super::iptc::RUST_FUNCTIONS,
+                super::string::FUNCS,
+                super::crypt::FUNCS,
+                super::pack::FUNCS,
+                super::scanf::FUNCS,
+                super::html::FUNCS,
+                super::array::FUNCS,
+                super::var::FUNCS,
+                super::serialize::FUNCS,
+                super::math::FUNCS,
+                super::locale::FUNCS,
+                super::output::FUNCS,
+                super::browscap::FUNCS,
+                #[cfg(not(target_os = "wasi"))]
+                super::exec::FUNCS,
+                super::context::FUNCS,
+                super::streams::FUNCS,
+                #[cfg(not(target_os = "wasi"))]
+                super::netfuncs::FUNCS,
+                #[cfg(not(target_os = "wasi"))]
+                super::mail::FUNCS,
+                super::csv::FUNCS,
+                super::fs::FUNCS,
+                super::http::FUNCS,
+                super::password::FUNCS,
+            ]),
+        #[cfg(feature = "ext-libxml")]
+        ExtensionDefinition::builtin("libxml")
+            .with_rust_functions(&[super::dom::libxml::FUNCS])
+            .with_install(8, super::dom::libxml::register)
+            .with_request_hooks(None, Some(super::dom::libxml::rshutdown))
+            .with_post_shutdown(super::dom::libxml::post_deactivate),
+        #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
+        ExtensionDefinition::builtin("mysqlnd").with_version(super::mysqli::mysqlnd_version),
+        #[cfg(feature = "ext-mysqli")]
+        ExtensionDefinition::builtin("mysqli").with_rust_functions(&[super::mysqli::FUNCS]),
+        #[cfg(feature = "ext-odbc")]
+        ExtensionDefinition::builtin("odbc").with_rust_functions(&[super::odbc::FUNCS]),
+        ExtensionDefinition::builtin("Opcache")
+            .with_zend_extension()
+            .with_rust_functions(&[super::opcache::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("pcntl")
+            .with_request_hooks(None, Some(super::pcntl::rshutdown))
+            .with_rust_functions(&[super::pcntl::FUNCS]),
+        ExtensionDefinition::builtin("PDO").with_rust_functions(&[super::pdo::FUNCS]),
+        #[cfg(feature = "ext-pdo-dblib")]
+        ExtensionDefinition::builtin("pdo_dblib"),
+        #[cfg(feature = "ext-pdo-mysql")]
+        ExtensionDefinition::builtin("pdo_mysql"),
+        #[cfg(feature = "ext-pdo-odbc")]
+        ExtensionDefinition::builtin("PDO_ODBC"),
+        #[cfg(feature = "ext-pdo-pgsql")]
+        ExtensionDefinition::builtin("pdo_pgsql"),
+        #[cfg(feature = "ext-pdo-sqlite")]
+        ExtensionDefinition::builtin("pdo_sqlite"),
+        #[cfg(feature = "ext-pgsql")]
+        ExtensionDefinition::builtin("pgsql").with_rust_functions(&[super::pgsql::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("Phar")
+            .with_install(17, super::phar::register)
+            .with_rust_functions(&[super::phar::objects::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("posix").with_rust_functions(&[super::posix::FUNCS]),
+        ExtensionDefinition::builtin("random").with_rust_functions(&[super::random::FUNCS]),
+        #[cfg(feature = "ext-readline")]
+        ExtensionDefinition::builtin("readline").with_rust_functions(&[super::readline::FUNCS]),
+        ExtensionDefinition::builtin("Reflection"),
+        ExtensionDefinition::builtin("exif")
+            .with_install(7, super::exif::register)
+            .with_rust_functions(&[super::exif::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("shmop").with_rust_functions(&[super::shmop::FUNCS]),
+        #[cfg(feature = "ext-simplexml")]
+        ExtensionDefinition::builtin("SimpleXML").with_rust_functions(&[super::simplexml::FUNCS]),
+        #[cfg(feature = "ext-snmp")]
+        ExtensionDefinition::builtin("snmp").with_rust_functions(&[super::snmp::FUNCS]),
+        #[cfg(not(feature = "ext-snmp"))]
+        ExtensionDefinition::builtin("snmp"),
+        #[cfg(feature = "ext-soap")]
+        ExtensionDefinition::builtin("soap").with_rust_functions(&[super::soap::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("sockets")
+            .with_rust_functions(&[super::sockets::FUNCS, super::sockext::FUNCS]),
+        #[cfg(feature = "ext-sodium")]
+        ExtensionDefinition::builtin("sodium")
+            .with_install(12, super::sodium::register)
+            .with_rust_functions(&[super::sodium::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("sysvmsg").with_rust_functions(&[super::sysvmsg::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("sysvsem").with_rust_functions(&[super::sysvsem::FUNCS]),
+        #[cfg(not(target_os = "wasi"))]
+        ExtensionDefinition::builtin("sysvshm").with_rust_functions(&[super::sysvshm::FUNCS]),
+        #[cfg(feature = "ext-tidy")]
+        ExtensionDefinition::builtin("tidy").with_rust_functions(&[super::tidy::FUNCS]),
+        ExtensionDefinition::builtin("tokenizer").with_rust_functions(&[super::tokenizer::FUNCS]),
+        #[cfg(feature = "ext-dom")]
+        ExtensionDefinition::builtin("dom")
+            .with_rust_functions(&[super::dom::FUNCS])
+            .with_version(dom_version),
+        #[cfg(feature = "ext-xml")]
+        ExtensionDefinition::builtin("xml").with_rust_functions(&[super::xml::FUNCS]),
+        #[cfg(feature = "ext-xmlreader")]
+        ExtensionDefinition::builtin("xmlreader")
+            .with_install(9, super::xmlreader::register)
+            .with_rust_functions(&[super::xmlreader::FUNCS]),
+        #[cfg(feature = "ext-xmlwriter")]
+        ExtensionDefinition::builtin("xmlwriter").with_rust_functions(&[super::xmlwriter::FUNCS]),
+        #[cfg(feature = "ext-xsl")]
+        ExtensionDefinition::builtin("xsl").with_install(18, super::xsl::register),
+        #[cfg(feature = "ext-zip")]
+        ExtensionDefinition::builtin("zip")
+            .with_rust_functions(&[super::zip::FUNCS])
+            .with_version(zip_version),
+    ]
+);
 
 /// Names in module registry order, also used by Composer's platform inventory.
 /// Derived from definitions so enumeration and lookup cannot acquire new lists.
@@ -761,14 +836,21 @@ pub struct ExtensionRegistry {
     process_states: crate::extension::ProcessStates,
     definitions: Vec<ExtensionDefinition>,
     all_builtins: bool,
-    has_custom_functions: bool,
+    /// Lowercase names of functions owned by custom modules.
+    custom_functions: std::collections::HashSet<Box<[u8]>, crate::array::FastBuildHasher>,
+    /// Whether every module can share the thread-local startup template.
+    cacheable_startup: bool,
     disabled_ini: std::collections::HashSet<&'static [u8]>,
     activation_order: Vec<usize>,
+    /// Lowercase module name to `(definition index, activation position)`.
+    module_slots: crate::array::FastHashMap<Box<[u8]>, (usize, usize)>,
     install_order: Vec<usize>,
     functions: Vec<NativeFunction>,
     function_index: std::collections::HashMap<String, usize>,
     custom_classes:
-        std::collections::HashMap<Vec<u8>, (&'static str, ClassDefinition, php_ast::ClassKind)>,
+        crate::array::FastHashMap<Vec<u8>, (&'static str, ClassDefinition, php_ast::ClassKind)>,
+    /// Process-unique tag for per-function call policy memos; 0 disables them.
+    call_policy_tag: u32,
     custom_constants: std::collections::HashMap<Vec<u8>, &'static str>,
     custom_ini: std::collections::HashMap<&'static [u8], (&'static str, IniDefinition)>,
 }
@@ -939,13 +1021,13 @@ impl ExtensionRegistry {
                             handler: definition.handler,
                             declaration: Some(definition.declaration),
                             signature: None,
-                            custom_argument_check: None,
+                            custom_argument_check: module.custom_argument_check,
                         },
                     )?;
                 }
             }
         }
-        let mut custom_classes = std::collections::HashMap::new();
+        let mut custom_classes = crate::array::FastHashMap::default();
         let mut custom_constants = std::collections::HashMap::new();
         let mut custom_ini = std::collections::HashMap::new();
         for module in &definitions {
@@ -1027,22 +1109,44 @@ impl ExtensionRegistry {
             .collect();
         let mut install_order: Vec<_> = (0..definitions.len()).collect();
         install_order.sort_by_key(|&i| definitions[i].install_order);
-        let has_custom_functions = definitions.iter().any(|module| {
-            !module.builtin
-                && (!module.function_tables.is_empty() || !module.function_definitions.is_empty())
-        });
+        let custom_functions = definitions
+            .iter()
+            .filter(|module| !module.builtin)
+            .flat_map(|module| {
+                module
+                    .function_tables
+                    .iter()
+                    .flat_map(|table| table.iter().map(|(name, _)| *name))
+                    .chain(module.function_definitions.iter().map(|f| f.name))
+            })
+            .map(|name| name.to_ascii_lowercase().into_bytes().into_boxed_slice())
+            .collect();
+        let cacheable_startup = definitions
+            .iter()
+            .all(ExtensionDefinition::cacheable_startup);
+        let module_slots = activation_order
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| {
+                let name = definitions[index].name.to_ascii_lowercase();
+                (name.into_bytes().into_boxed_slice(), (index, position))
+            })
+            .collect();
         let mut registry = Self {
             startup_identity: Arc::new(()),
             process_states: Default::default(),
             definitions,
-            has_custom_functions,
+            custom_functions,
+            cacheable_startup,
             all_builtins,
             disabled_ini,
+            module_slots,
             activation_order,
             install_order,
             functions,
             function_index: names,
             custom_classes,
+            call_policy_tag: next_call_policy_tag(),
             custom_constants,
             custom_ini,
         };
@@ -1114,7 +1218,36 @@ impl ExtensionRegistry {
     }
 
     pub fn find(&self, name: &[u8]) -> Option<&ExtensionDefinition> {
-        module_index(&self.definitions, name).map(|index| &self.definitions[index])
+        self.module_slot(name)
+            .map(|(index, _)| &self.definitions[index])
+    }
+
+    /// Canonical module name and its position in activation order.
+    pub(crate) fn activation_slot(&self, name: &[u8]) -> Option<(&'static str, usize)> {
+        self.module_slot(name)
+            .map(|(index, position)| (self.definitions[index].name, position))
+    }
+
+    fn module_slot(&self, name: &[u8]) -> Option<(usize, usize)> {
+        if let Some(&slot) = self.module_slots.get(name) {
+            return Some(slot);
+        }
+        if name.iter().any(u8::is_ascii_uppercase)
+            && let Some(&slot) = self.module_slots.get(name.to_ascii_lowercase().as_slice())
+        {
+            return Some(slot);
+        }
+        // Older PHP applications may still query the upstream product name.
+        if name.eq_ignore_ascii_case(b"zend opcache") {
+            return self
+                .module_slots
+                .get(b"opcache".as_slice())
+                .copied()
+                .filter(|&(index, _)| {
+                    self.definitions[index].builtin && self.definitions[index].name == "Opcache"
+                });
+        }
+        None
     }
 
     pub fn has_all_builtins(&self) -> bool {
@@ -1138,6 +1271,24 @@ impl ExtensionRegistry {
 
     pub fn builtin_enabled(&self, name: &[u8]) -> bool {
         self.find(name).is_some_and(|module| module.builtin)
+    }
+
+    /// True when `name` is an enabled in-tree module, including opt-in
+    /// extensions whose `builtin` flag is false.
+    #[cfg_attr(
+        not(any(
+            feature = "ext-zstd",
+            feature = "ext-brotli",
+            feature = "ext-lzf",
+            all(feature = "apcu-codec", feature = "ext-apcu")
+        )),
+        allow(
+            dead_code,
+            reason = "only optional compression wrappers and filters call this"
+        )
+    )]
+    pub(crate) fn in_tree_enabled(&self, name: &[u8]) -> bool {
+        self.find(name).is_some_and(|module| module.in_tree)
     }
 
     /// Check whether the declaration belongs to an enabled builtin module.
@@ -1167,6 +1318,26 @@ impl ExtensionRegistry {
 
     pub(crate) fn class_kind(&self, lowercase: &[u8]) -> Option<php_ast::ClassKind> {
         self.custom_classes.get(lowercase).map(|(_, _, kind)| *kind)
+    }
+
+    #[inline(always)]
+    pub(crate) fn call_policy_tag(&self) -> u32 {
+        self.call_policy_tag
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_custom_callables(&self) -> bool {
+        !self.custom_functions.is_empty() || !self.custom_classes.is_empty()
+    }
+
+    pub(crate) fn is_custom_class(&self, lowercase: &[u8]) -> bool {
+        self.custom_classes.contains_key(lowercase)
+    }
+
+    /// Argument parsing adjustments declared by the owner of a custom class.
+    pub(crate) fn method_arguments(&self, lowercase: &[u8]) -> Option<&'static MethodArguments> {
+        let (owner, _, _) = self.custom_classes.get(lowercase)?;
+        self.find(owner.as_bytes())?.method_arguments
     }
 
     #[inline]
@@ -1315,26 +1486,28 @@ impl ExtensionRegistry {
 
     #[inline(always)]
     pub(crate) fn is_custom_function(&self, name: &[u8]) -> bool {
-        if !self.has_custom_functions {
+        if self.custom_functions.is_empty() {
             return false;
         }
         self.is_custom_function_slow(name)
     }
 
-    #[cold]
     #[inline(never)]
     fn is_custom_function_slow(&self, name: &[u8]) -> bool {
-        let lowercase;
-        let name = if name.iter().any(u8::is_ascii_uppercase) {
-            lowercase = name.to_ascii_lowercase();
-            lowercase.as_slice()
-        } else {
-            name
-        };
-        self.function_owner(name)
-            .and_then(|owner| self.find(owner.as_bytes()))
-            .is_some_and(|module| !module.builtin)
+        if name.iter().any(u8::is_ascii_uppercase) {
+            let mut buffer = [0u8; 64];
+            let Some(lowercase) = buffer.get_mut(..name.len()) else {
+                return self
+                    .custom_functions
+                    .contains(name.to_ascii_lowercase().as_slice());
+            };
+            lowercase.copy_from_slice(name);
+            lowercase.make_ascii_lowercase();
+            return self.custom_functions.contains(&*lowercase);
+        }
+        self.custom_functions.contains(name)
     }
+
     pub fn function_owner(&self, lowercase: &[u8]) -> Option<&'static str> {
         let name = std::str::from_utf8(lowercase).ok()?;
         self.function_index
@@ -1385,16 +1558,18 @@ impl ExtensionRegistry {
     }
 
     pub fn install(&self, vm: &mut Vm) -> Result<(), RegistryError> {
-        // Fast path: for pure-builtin registries (every standard CLI / serve /
-        // FPM / php-runtime configuration), reuse the thread-local startup
-        // template of ~1,500 builtin functions and ~2,500 pure-value constants
-        // via O(1) `Rc::clone`, running only the tiny per-request state hooks.
-        if self
-            .definitions
-            .iter()
-            .all(|m| m.builtin && m.ini.is_empty())
-        {
-            return self.install_cached(vm);
+        // Fast path: for registries of in-tree modules (every standard CLI /
+        // serve / FPM / php-runtime configuration), reuse the thread-local
+        // startup template of ~1,500 builtin functions and ~2,500 pure-value
+        // constants via O(1) `Rc::clone`, running only the tiny per-request
+        // state hooks.
+        if self.cacheable_startup {
+            self.install_cached(vm)?;
+            return if self.custom_ini.is_empty() {
+                Ok(())
+            } else {
+                self.install_ini_defaults(vm)
+            };
         }
         self.install_uncached(vm)
     }
@@ -1412,7 +1587,7 @@ impl ExtensionRegistry {
         let tpl = if let Some(tpl) = cached {
             tpl
         } else {
-            let built = self.build_startup_template(vm);
+            let built = self.build_startup_template(vm)?;
             STARTUP_TEMPLATES.with(|cell| {
                 let mut list = cell.borrow_mut();
                 if list.len() >= 8 {
@@ -1449,7 +1624,10 @@ impl ExtensionRegistry {
 
     /// Build a reusable thread-local `StartupTemplate` under `mem::pause()` so
     /// cached tables never perturb per-request PHP heap accounting.
-    fn build_startup_template(&self, vm: &mut Vm) -> std::rc::Rc<CachedStartupTemplate> {
+    fn build_startup_template(
+        &self,
+        vm: &mut Vm,
+    ) -> Result<std::rc::Rc<CachedStartupTemplate>, RegistryError> {
         let _pause = crate::mem::pause();
         let wrappers: Vec<crate::zval::ZStr> = super::streams::BUILTIN_WRAPPERS
             .iter()
@@ -1510,6 +1688,10 @@ impl ExtensionRegistry {
             }
         }
 
+        for module in self.activation_order() {
+            module.install_constants(vm)?;
+        }
+
         let builtin_fns = std::mem::take(&mut vm.builtin_fns);
         // ZStr caches its hash through a Cell; the key bytes never change.
         #[allow(clippy::mutable_key_type)]
@@ -1521,7 +1703,7 @@ impl ExtensionRegistry {
             has_stdio: has_standard,
         });
 
-        std::rc::Rc::new(CachedStartupTemplate {
+        Ok(std::rc::Rc::new(CachedStartupTemplate {
             inner: Some(Box::new(StartupTemplateInner {
                 builtin_fns,
                 builtin_constants,
@@ -1532,7 +1714,7 @@ impl ExtensionRegistry {
                 has_session,
                 has_phar,
             })),
-        })
+        }))
     }
 
     fn install_uncached(&self, vm: &mut Vm) -> Result<(), RegistryError> {
@@ -1559,25 +1741,28 @@ impl ExtensionRegistry {
             }
         }
         for module in self.activation_order() {
-            for constant in module.constants {
-                if !vm.define_constant(
-                    crate::zval::ZStr::from(constant.name),
-                    constant.value.instantiate(),
-                    true,
-                ) {
-                    return Err(RegistryError::DuplicateConstant(constant.name));
-                }
-            }
-            for &ini in module.ini {
-                let default = ini.default.map(crate::zval::ZStr::from_slice);
-                vm.native_ini.masters.insert(ini.name, default.clone());
-                if !crate::extension::declarations::modify_ini(vm, ini, default, IniStage::Startup)
-                {
-                    return Err(RegistryError::Initialization {
-                        module: module.name,
-                        name: ini.name,
-                    });
-                }
+            module.install_constants(vm)?;
+            Self::install_module_ini(vm, module)?;
+        }
+        Ok(())
+    }
+
+    fn install_ini_defaults(&self, vm: &mut Vm) -> Result<(), RegistryError> {
+        for module in self.activation_order() {
+            Self::install_module_ini(vm, module)?;
+        }
+        Ok(())
+    }
+
+    fn install_module_ini(vm: &mut Vm, module: &ExtensionDefinition) -> Result<(), RegistryError> {
+        for &ini in module.ini {
+            let default = ini.default.map(crate::zval::ZStr::from_slice);
+            vm.native_ini.masters.insert(ini.name, default.clone());
+            if !crate::extension::declarations::modify_ini(vm, ini, default, IniStage::Startup) {
+                return Err(RegistryError::Initialization {
+                    module: module.name,
+                    name: ini.name,
+                });
             }
         }
         Ok(())
@@ -1726,6 +1911,21 @@ pub fn shared_registry() -> Arc<ExtensionRegistry> {
     Arc::clone(&REGISTRY)
 }
 
+fn next_call_policy_tag() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const STEP: u32 = crate::func::call_policy::MASK + 1;
+    static NEXT: AtomicU32 = AtomicU32::new(STEP);
+    let mut tag = NEXT.load(Ordering::Relaxed);
+    while tag != 0 {
+        let next = tag.checked_add(STEP).unwrap_or(0);
+        match NEXT.compare_exchange_weak(tag, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return tag,
+            Err(current) => tag = current,
+        }
+    }
+    0
+}
+
 fn add_function(
     functions: &mut Vec<NativeFunction>,
     names: &mut std::collections::HashMap<String, usize>,
@@ -1863,6 +2063,27 @@ mod tests {
                 owner
             );
         }
+    }
+
+    #[test]
+    fn in_tree_modules_share_the_startup_template() {
+        let registry = registry();
+        assert!(registry.cacheable_startup);
+        for function in registry.functions() {
+            let owner = registry.find(function.module.as_bytes()).unwrap();
+            let upper = function.name.to_ascii_uppercase();
+            assert_eq!(
+                registry.is_custom_function(upper.as_bytes()),
+                !owner.builtin
+            );
+        }
+        let host = ExtensionRegistry::new([
+            DEFINITIONS[0],
+            ExtensionDefinition::new("yaml").with_tables(&[&[("host_fn", |_, _| Zval::Null)]]),
+        ])
+        .unwrap();
+        assert!(!host.cacheable_startup);
+        assert!(host.is_custom_function(b"HOST_FN"));
     }
 
     #[test]

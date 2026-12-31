@@ -288,13 +288,37 @@ impl FastBuiltin {
     }
 }
 
+#[derive(Clone, Copy)]
 struct PositionalParams {
     by_value: u32,
     untyped_receives: u32,
 }
 
+/// No function has `u32::MAX` leading untyped receives.
+const UNCOMPUTED_PARAMS: PositionalParams = PositionalParams {
+    by_value: 0,
+    untyped_receives: u32::MAX,
+};
+
+/// How a resolved function's owning module wants its calls prepared.
+pub(crate) mod call_policy {
+    /// Use the bundled engine's argument parsing rules.
+    pub(crate) const BUNDLED: u32 = 1;
+    /// The handler parses its own arguments.
+    pub(crate) const OWN_PARSING: u32 = 1 << 1;
+    /// The first argument is a path and rejects NUL bytes after coercion.
+    pub(crate) const PATH_FIRST: u32 = 1 << 2;
+    /// Keep the source of coerced numbers and booleans for backtraces.
+    pub(crate) const KEEP_SOURCE_SCALARS: u32 = 1 << 3;
+    /// Consult the module's `MethodArguments` callbacks.
+    pub(crate) const CALLBACKS: u32 = 1 << 4;
+    pub(crate) const MASK: u32 = 31;
+}
+
 struct SharedFunc {
-    positional_values: std::cell::OnceCell<PositionalParams>,
+    positional_values: Cell<PositionalParams>,
+    /// Registry tag in the high bits and `call_policy` flags in the low bits.
+    call_policy: Cell<u32>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
     plain_binary_leaf: Cell<u8>,
     func: Func,
@@ -311,7 +335,8 @@ impl FuncRef {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedFunc {
-            positional_values: std::cell::OnceCell::new(),
+            positional_values: Cell::new(UNCOMPUTED_PARAMS),
+            call_policy: Cell::new(0),
             fast_builtin: std::cell::OnceCell::new(),
             plain_binary_leaf: Cell::new(0),
             func,
@@ -325,7 +350,8 @@ impl FuncRef {
         }
         let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
         shared.fast_builtin.take();
-        shared.positional_values.take();
+        shared.positional_values.set(UNCOMPUTED_PARAMS);
+        shared.call_policy.set(0);
         shared.plain_binary_leaf.set(0);
         &mut shared.func
     }
@@ -338,37 +364,62 @@ impl FuncRef {
     }
 
     #[inline]
-    fn positional_params(&self) -> &PositionalParams {
-        self.0.positional_values.get_or_init(|| {
-            use crate::opcode::{Opcode, Operand};
-            let by_value = self
+    fn positional_params(&self) -> PositionalParams {
+        let cached = self.0.positional_values.get();
+        if cached.untyped_receives != u32::MAX {
+            return cached;
+        }
+        self.compute_positional_params()
+    }
+
+    #[inline(never)]
+    fn compute_positional_params(&self) -> PositionalParams {
+        use crate::opcode::{Opcode, Operand};
+        let by_value = self
+            .params
+            .iter()
+            .position(|param| param.by_ref)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(u32::MAX);
+        // Only a supplied argument can skip its receive instruction.
+        // Stop at the first type check or non-parameter instruction.
+        let untyped_receives = match &self.body {
+            FuncBody::User(oa) => self
                 .params
                 .iter()
-                .position(|param| param.by_ref)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(u32::MAX);
-            // Only a supplied argument can skip its receive instruction.
-            // Stop at the first type check or non-parameter instruction.
-            let untyped_receives = match &self.body {
-                FuncBody::User(oa) => self
-                    .params
-                    .iter()
-                    .zip(&oa.ops)
-                    .take(by_value as usize)
-                    .enumerate()
-                    .take_while(|(i, (param, op))| {
-                        param.ty.is_none()
-                            && matches!(op.code, Opcode::Recv | Opcode::RecvInit)
-                            && op.result == Operand::Cv(*i as u32)
-                    })
-                    .count() as u32,
-                _ => 0,
-            };
-            PositionalParams {
-                by_value,
-                untyped_receives,
-            }
-        })
+                .zip(&oa.ops)
+                .take(by_value as usize)
+                .enumerate()
+                .take_while(|(i, (param, op))| {
+                    param.ty.is_none()
+                        && matches!(op.code, Opcode::Recv | Opcode::RecvInit)
+                        && op.result == Operand::Cv(*i as u32)
+                })
+                .count() as u32,
+            _ => 0,
+        };
+        let computed = PositionalParams {
+            by_value,
+            untyped_receives: untyped_receives.min(u32::MAX - 1),
+        };
+        self.0.positional_values.set(computed);
+        computed
+    }
+
+    /// Memoized `call_policy` flags for the registry identified by `tag`.
+    /// A zero tag disables memoization.
+    #[inline(always)]
+    pub(crate) fn call_policy(&self, tag: u32, compute: impl FnOnce() -> u32) -> u32 {
+        let cached = self.0.call_policy.get();
+        if tag != 0 && cached & !call_policy::MASK == tag {
+            return cached & call_policy::MASK;
+        }
+        let policy = compute();
+        // Trait origins depend on linkage that may still be in progress.
+        if tag != 0 && self.trait_scope.is_none() {
+            self.0.call_policy.set(tag | policy);
+        }
+        policy
     }
 
     /// The direct caller has already validated and copied the positional

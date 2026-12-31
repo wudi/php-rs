@@ -224,7 +224,7 @@ pub struct Frame {
     pub func: FuncRef,
     pub oa: Option<OpArrayRef>,
     pub ip: u32,
-    /// User opcode slots, or original ZPP scalar values for an Ev native frame.
+    /// User opcode slots, or original ZPP scalar values for a native frame.
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
@@ -1403,20 +1403,9 @@ impl Vm<'_> {
         &mut self,
         name: &[u8],
     ) -> Result<std::rc::Rc<crate::extension::RequestState>, crate::extension::StateError> {
-        let module = self
-            .extensions
-            .find(name)
-            .ok_or_else(|| {
-                crate::extension::StateError::UnknownModule(
-                    String::from_utf8_lossy(name).into_owned(),
-                )
-            })?
-            .name;
-        let order = self
-            .extensions
-            .activation_order()
-            .position(|entry| entry.name == module)
-            .unwrap();
+        let (module, order) = self.extensions.activation_slot(name).ok_or_else(|| {
+            crate::extension::StateError::UnknownModule(String::from_utf8_lossy(name).into_owned())
+        })?;
         self.extension_states.get(module, order)
     }
 
@@ -2341,6 +2330,11 @@ impl Vm<'_> {
         if first {
             #[cfg(feature = "ext-zlib")]
             self.start_zlib_output();
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            crate::builtins::compression::output::request_start(self);
             self.start_output_handler();
             self.start_output_buffering();
             #[cfg(feature = "ext-tidy")]

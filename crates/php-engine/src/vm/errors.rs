@@ -1162,16 +1162,15 @@ impl Vm<'_> {
             // `debug_backtrace_get_args` walks CALL_NUM_ARGS — the count
             // actually passed — not the default-filled args array
             let count = (f.num_args as usize).min(f.args.len());
+            let kept = !f.slots.is_empty()
+                && self.call_policy(&f.func) & crate::func::call_policy::KEEP_SOURCE_SCALARS != 0;
             for i in 0..count {
                 let argument = || f.args.at(i).deref();
-                #[cfg(all(unix, feature = "ext-ev"))]
                 let value = f
                     .slots
                     .get(i)
-                    .filter(|value| !value.is_undef())
+                    .filter(|value| kept && !value.is_undef())
                     .map_or_else(argument, Zval::deref);
-                #[cfg(not(all(unix, feature = "ext-ev")))]
-                let value = argument();
                 // A named argument can leave an earlier slot undefined if
                 // validation throws before filling in the defaults.
                 a.push(if value.is_undef() { Zval::Null } else { value });

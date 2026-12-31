@@ -367,6 +367,18 @@ fn init_process(_ctx: &ProcessContext<'_>) -> Result<ProcessData, String> {
 }
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("memcached")
+    .with_info(|_, m| {
+        crate::builtins::ext_kit::info_rows(&[
+            ("memcached support", "enabled"),
+            ("Version", m.version()),
+            ("libmemcached version", "pure-rust (1.0.18 compatible)"),
+            ("SASL support", "yes"),
+            ("Session support", "yes"),
+            ("igbinary support", "yes"),
+            ("json support", "yes"),
+            ("msgpack support", "yes"),
+        ])
+    })
     .with_version(|| "3.3.0")
     .with_dependencies(&[
         Dependency {

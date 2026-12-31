@@ -116,7 +116,7 @@ macro_rules! functions {
     };
 }
 
-pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("yaml")
+pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("yaml").with_info(|_, m| crate::builtins::ext_kit::info_rows(&[("LibYAML Support", "enabled"), ("Module Version", m.version()), ("LibYAML Version", "0.2.5")]))
     .with_version(|| "2.3.0")
     .with_dependencies(&[Dependency {
         name: "date",

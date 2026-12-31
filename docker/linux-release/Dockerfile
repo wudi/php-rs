@@ -13,6 +13,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libxslt1-dev libicu-dev libtidy-dev libsqlite3-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libmysqlclient-dev \
     libsnmp-dev unixodbc-dev libmongoc-dev \
+    libmagickwand-dev libenchant-2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu's libsodium 1.0.18 predates the AEGIS API used by the engine.

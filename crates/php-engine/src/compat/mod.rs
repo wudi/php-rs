@@ -30,6 +30,7 @@ fn run(source: &str, filename: &str) -> (Vec<u8>, i32) {
     crate::mem::reset_request();
     // The reference CLI runs without optional PECL modules. In particular,
     // parallel allocates an object at startup and changes every object ID.
+    // Only the bundled php-src modules carry builtin metadata.
     use crate::builtins::extensions::{ExtensionRegistry, shared_registry};
     use std::sync::{Arc, LazyLock};
     static MODULES: LazyLock<Arc<ExtensionRegistry>> = LazyLock::new(|| {
@@ -37,25 +38,8 @@ fn run(source: &str, filename: &str) -> (Vec<u8>, i32) {
         let names: Vec<_> = registry
             .definitions()
             .iter()
+            .filter(|d| d.is_builtin())
             .map(|d| d.name)
-            .filter(|name| {
-                !matches!(
-                    *name,
-                    "parallel"
-                        | "xdebug"
-                        | "pcov"
-                        | "redis"
-                        | "mongodb"
-                        | "ev"
-                        | "imap"
-                        | "yaml"
-                        | "sqlsrv"
-                        | "pdo_sqlsrv"
-                        | "memcached"
-                        | "igbinary"
-                        | "msgpack"
-                )
-            })
             .collect();
         Arc::new(ExtensionRegistry::select_builtins(&names).unwrap())
     });

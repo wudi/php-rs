@@ -57,7 +57,33 @@ fn git_commit() -> Option<String> {
     git(&["rev-parse", "--short=8", "HEAD"])
 }
 
+/// Whether the build has the default features and no opt-in extension.
+/// Every `ext-*` feature outside the manifest's `default` list is opt-in.
+fn has_default_registry() -> bool {
+    let manifest = include_str!("Cargo.toml");
+    let (_, list) = manifest
+        .split_once("\ndefault = [")
+        .expect("default feature list");
+    let (list, _) = list.split_once(']').expect("end of default feature list");
+    let defaults: Vec<String> = list
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| format!("CARGO_FEATURE_{}", name.to_uppercase().replace('-', "_")))
+        .collect();
+    env::var_os("CARGO_FEATURE_DEFAULT").is_some()
+        && !env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy();
+            key.starts_with("CARGO_FEATURE_EXT_") && !defaults.iter().any(|d| *d == key)
+        })
+}
+
 fn main() {
+    // Registry snapshots in the compat tests describe the default module set.
+    println!("cargo:rustc-check-cfg=cfg(default_registry)");
+    if has_default_registry() {
+        println!("cargo:rustc-cfg=default_registry");
+    }
     // libc's Apple bindings request libiconv even when no iconv function is
     // used. Keep only the dylibs that supply symbols to the native binaries.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

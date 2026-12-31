@@ -315,16 +315,28 @@ print_r(array_keys(["a" => 1, "b" => 2]));
 echo count([]), strlen(""), "\n";
 "#;
 
+#[cfg(feature = "ext-amqp")]
+mod amqp;
+#[cfg(feature = "ext-apcu")]
+mod apcu;
 mod arrays;
 mod basics;
+#[cfg(feature = "ext-brotli")]
+mod brotli;
 mod bz2;
 mod calendar;
 mod classes;
 mod constants;
 mod curl;
 mod dba;
+#[cfg(feature = "ext-decimal")]
+mod decimal;
 mod dir;
 mod dom;
+#[cfg(feature = "ext-ds")]
+mod ds;
+#[cfg(feature = "ext-enchant")]
+mod enchant;
 mod ev;
 mod exceptions;
 mod exec;
@@ -341,12 +353,20 @@ mod generators;
 mod gettext;
 mod iconv;
 mod image;
+#[cfg(feature = "ext-imagick")]
+mod imagick;
 mod imap;
 mod ini;
 mod intl;
 mod json;
 mod ldap;
 mod locale;
+#[cfg(feature = "ext-lz4")]
+mod lz4;
+#[cfg(feature = "ext-lzf")]
+mod lzf;
+#[cfg(feature = "ext-maxminddb")]
+mod maxminddb;
 mod memory;
 mod mongodb;
 mod network;
@@ -372,6 +392,8 @@ mod serialize;
 mod session;
 mod shared;
 mod shmop;
+#[cfg(feature = "ext-snappy")]
+mod snappy;
 mod snmp;
 mod soap;
 mod spl;
@@ -380,6 +402,8 @@ mod sqlsrv;
 mod streams;
 mod strings;
 mod tidy;
+#[cfg(feature = "ext-uuid")]
+mod uuid;
 mod xdebug;
 mod xmlreader;
 mod xmlwriter;
@@ -387,3 +411,5 @@ mod xsl;
 mod yaml;
 mod zip;
 mod zlib;
+#[cfg(feature = "ext-zstd")]
+mod zstd;

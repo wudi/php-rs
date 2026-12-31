@@ -139,6 +139,13 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Func
     if let Some(definition) = vm.extension_registry().function_declaration(lcname) {
         let mut function = crate::extension::declarations::compile_function(definition)
             .expect("validated native signature");
+        if vm
+            .extension_registry()
+            .custom_argument_check(lcname)
+            .is_some_and(|check| function.params.iter().any(check))
+        {
+            FuncRef::make_mut(&mut function).flags |= acc::CUSTOM_ARGUMENT_CHECK;
+        }
         if let Some(module) = vm
             .extension_registry()
             .function_owner(lcname)

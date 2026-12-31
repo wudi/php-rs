@@ -3,6 +3,53 @@
 #[macro_use]
 pub mod signatures;
 
+#[macro_use]
+mod ext_kit;
+include!("optional.rs");
+
+// Opt-in extensions in module enumeration order. See `optional.rs`.
+optional_extensions! {
+    ($)
+    feature = "ext-parallel" => pub(crate) parallel [all() => DEFINITION];
+    feature = "ext-pcov" => pub(crate) pcov [all() => DEFINITION];
+    feature = "ext-xdebug" => pub(crate) xdebug [all() => DEFINITION];
+    feature = "ext-yaml" => yaml [all() => DEFINITION];
+    all(unix, feature = "ext-ev") => pub(crate) ev [all() => DEFINITION];
+    feature = "ext-memcached" => pub(crate) memcached [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-redis") => redis [
+        feature = "ext-redis-igbinary" => IGBINARY,
+        feature = "ext-redis-msgpack" => MSGPACK,
+        all() => DEFINITION,
+    ];
+    all(not(target_os = "wasi"), feature = "ext-imap") => imap [all() => DEFINITION];
+    all(not(target_os = "wasi"), any(feature = "ext-sqlsrv", feature = "ext-pdo-sqlsrv")) => pub sqlsrv [
+        feature = "ext-sqlsrv" => SQLSRV_DEFINITION,
+        feature = "ext-pdo-sqlsrv" => PDO_SQLSRV_DEFINITION,
+    ];
+    all(not(target_os = "wasi"), feature = "ext-mongodb") => pub(crate) mongodb [all() => DEFINITION];
+    feature = "ext-apcu" => apcu [all() => DEFINITION];
+    all(not(target_os = "wasi"), any(
+        feature = "ext-zstd",
+        feature = "ext-lz4",
+        feature = "ext-lzf",
+        feature = "ext-brotli",
+        feature = "ext-snappy",
+    )) => pub(crate) compression [
+        feature = "ext-zstd" => ZSTD,
+        feature = "ext-lz4" => LZ4,
+        feature = "ext-lzf" => LZF,
+        feature = "ext-brotli" => BROTLI,
+        feature = "ext-snappy" => SNAPPY,
+    ];
+    feature = "ext-uuid" => uuid [all() => DEFINITION];
+    feature = "ext-ds" => ds [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-imagick") => imagick [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-enchant") => enchant [all() => DEFINITION];
+    feature = "ext-maxminddb" => maxminddb [all() => DEFINITION];
+    feature = "ext-decimal" => decimal [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-amqp") => amqp [all() => DEFINITION];
+}
+
 pub mod array;
 pub mod bcmath;
 mod browscap;
@@ -181,25 +228,6 @@ pub mod build_identity {
 #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
 pub(crate) mod coverage;
 pub mod declarations;
-#[cfg(all(unix, feature = "ext-ev"))]
-pub(crate) mod ev;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
-mod imap;
-#[cfg(feature = "ext-memcached")]
-pub(crate) mod memcached;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
-pub(crate) mod mongodb;
-#[cfg(feature = "ext-parallel")]
-pub(crate) mod parallel;
-#[cfg(feature = "ext-pcov")]
-pub(crate) mod pcov;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-mod redis;
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(feature = "ext-sqlsrv", feature = "ext-pdo-sqlsrv")
-))]
-pub mod sqlsrv;
 #[cfg(feature = "ext-tidy")]
 pub mod tidy;
 pub mod timelib_ffi;
@@ -211,8 +239,6 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
-#[cfg(feature = "ext-xdebug")]
-pub(crate) mod xdebug;
 #[cfg(feature = "ext-libxml")]
 pub mod xml;
 mod xml_decode;
@@ -228,8 +254,6 @@ pub mod xmlrw;
 pub mod xmlwriter;
 #[cfg(feature = "ext-xsl")]
 pub mod xsl;
-#[cfg(feature = "ext-yaml")]
-mod yaml;
 #[cfg(feature = "ext-zip")]
 pub mod zip;
 #[cfg(feature = "ext-zlib")]
@@ -907,73 +931,6 @@ fn zpp_arg_override_slow(
         _ => return None,
     };
     Some(TypeDecl::simple(m))
-}
-
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-pub(crate) fn redis_zpp_arg_override(
-    vm: &crate::vm::Vm,
-    func: &crate::func::Func,
-    argument: usize,
-) -> Option<crate::types::TypeDecl> {
-    use crate::types::{TypeDecl, mask};
-    let name = func.name.as_bytes();
-    let scope = crate::class::class_by_id(func.scope?);
-    if vm.extension_registry().class_owner(scope.lcname.as_bytes()) != Some("redis") {
-        return None;
-    }
-    let accepted = match argument {
-        4 | 5 if name.eq_ignore_ascii_case(b"xreadgroup") => mask::LONG | mask::NULL,
-        2 if name.eq_ignore_ascii_case(b"xtrim") => mask::STRING,
-        2 if [b"blpop".as_slice(), b"brpop", b"bzpopmin", b"bzpopmax"]
-            .iter()
-            .any(|command| name.eq_ignore_ascii_case(command)) =>
-        {
-            mask::MIXED
-        }
-        3 if name.eq_ignore_ascii_case(b"brpoplpush") => mask::DOUBLE,
-        2 if scope.lcname.as_bytes() == b"rediscluster" && name.eq_ignore_ascii_case(b"hset") => {
-            mask::MIXED
-        }
-        n if scope.lcname.as_bytes() == b"rediscluster"
-            && (n >= 2 && name.eq_ignore_ascii_case(b"zrem")
-                || n == 3
-                    && (name.eq_ignore_ascii_case(b"smove")
-                        || name.eq_ignore_ascii_case(b"zincrby"))) =>
-        {
-            mask::MIXED
-        }
-        1 if scope.lcname.as_bytes() == b"rediscluster"
-            && name.eq_ignore_ascii_case(b"punsubscribe") =>
-        {
-            mask::MIXED
-        }
-        4 if scope.lcname.as_bytes() == b"rediscluster"
-            && name.eq_ignore_ascii_case(b"zrevrangebylex") =>
-        {
-            mask::MIXED
-        }
-        _ => return None,
-    };
-    Some(TypeDecl::simple(accepted))
-}
-
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-pub(crate) fn redis_zpp_arity(
-    vm: &crate::vm::Vm,
-    func: &crate::func::Func,
-) -> Option<(usize, usize)> {
-    let name = func.name.as_bytes();
-    let arity = if name.eq_ignore_ascii_case(b"hset") {
-        (2, usize::MAX)
-    } else if name.eq_ignore_ascii_case(b"zrevrangebylex") {
-        (3, 5)
-    } else {
-        return None;
-    };
-    let scope = crate::class::class_by_id(func.scope?);
-    (scope.lcname.as_bytes() == b"rediscluster"
-        && vm.extension_registry().class_owner(scope.lcname.as_bytes()) == Some("redis"))
-    .then_some(arity)
 }
 
 /// PHP's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that

@@ -271,7 +271,12 @@ impl ClassEntry {
         };
         let object_handlers = data
             .builtin
-            .and_then(crate::builtins::extensions::registered_object_handlers);
+            .and_then(crate::builtins::extensions::registered_object_handlers)
+            .or_else(|| {
+                data.parent
+                    .as_ref()
+                    .and_then(|parent| parent.object_handlers)
+            });
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         let mut entry = Self {

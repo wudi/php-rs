@@ -2,6 +2,7 @@
 //! values so queued replies can be converted outside the native object borrow.
 
 mod admin;
+mod arguments;
 #[cfg(any(feature = "ext-redis-igbinary", feature = "ext-redis-msgpack"))]
 mod binary;
 mod cluster;
@@ -66,7 +67,37 @@ const fn ini(name: &'static str, default: &'static str) -> IniDefinition {
     }
 }
 
+fn module_info(version: &str) -> crate::extension::InfoRows {
+    let serializers = [
+        "php",
+        "json",
+        #[cfg(feature = "ext-redis-igbinary")]
+        "igbinary",
+        #[cfg(feature = "ext-redis-msgpack")]
+        "msgpack",
+    ];
+    let mut rows = crate::builtins::ext_kit::info_rows(&[
+        ("Redis Support", "enabled"),
+        ("Redis Version", version),
+        ("Redis Sentinel Version", "1.0"),
+        ("Available serializers", &serializers.join(", ")),
+    ]);
+    let compression: &[&str] = &[
+        #[cfg(feature = "ext-redis-lzf")]
+        "lzf",
+        #[cfg(feature = "ext-redis-zstd")]
+        "zstd",
+        #[cfg(feature = "ext-redis-lz4")]
+        "lz4",
+    ];
+    if !compression.is_empty() {
+        rows.push(("Available compression", compression.join(", ")));
+    }
+    rows
+}
+
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("redis")
+    .with_info(|_, m| module_info(m.version()))
     .with_version(|| "6.3.0")
     .with_dependencies(&[
         #[cfg(feature = "ext-redis-igbinary")]
@@ -89,6 +120,7 @@ pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("red
         },
     ])
     .with_classes(declarations::CLASSES)
+    .with_method_arguments(&arguments::RULES)
     .with_ini(&[
         ini("redis.arrays.algorithm", ""),
         ini("redis.arrays.auth", ""),

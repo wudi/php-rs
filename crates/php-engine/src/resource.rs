@@ -69,6 +69,12 @@ pub enum StreamData {
     /// the descriptor it was opened on.
     #[cfg(feature = "ext-bz2")]
     Bz(Box<crate::builtins::bz2::BzHandle>),
+    /// Incremental `compress.zstd://` / `compress.brotli://` handle.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(feature = "ext-zstd", feature = "ext-brotli")
+    ))]
+    Comp(Box<crate::builtins::compression::wrappers::CompHandle>),
     /// `php_stream_sqlite3_ops` (ext/sqlite3/sqlite3.c): a blob handle from
     /// SQLite3::openBlob().
     #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
@@ -378,7 +384,37 @@ fn read_plain_file(
     Ok(count)
 }
 
+/// Label of a socket stream lent by the AMQP extension for readiness checks.
+#[cfg(all(not(target_os = "wasi"), feature = "ext-amqp"))]
+pub(crate) const SELECT_ONLY_STREAM: &str = "amqp_socket";
+
 impl Stream {
+    /// Whether the descriptor belongs to another owner and this stream may
+    /// only be used for readiness checks and address lookups.
+    #[inline]
+    pub(crate) fn is_select_only(&self) -> bool {
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-amqp"))]
+        {
+            self.stream_type == SELECT_ONLY_STREAM
+        }
+        #[cfg(not(all(not(target_os = "wasi"), feature = "ext-amqp")))]
+        {
+            false
+        }
+    }
+
+    /// Warn and return true when `self` is select-only.
+    #[inline]
+    pub(crate) fn refuse_select_only(&self, vm: &mut Vm, what: &str) -> bool {
+        if !self.is_select_only() {
+            return false;
+        }
+        let fname = vm.current_function_name();
+        let message = format!("{what} the AMQP connection stream is not allowed");
+        vm.docref_warning(&fname, message.as_bytes());
+        true
+    }
+
     pub(crate) fn is_ev_descriptor(&self) -> bool {
         #[cfg(all(unix, feature = "ext-ev"))]
         {
@@ -449,6 +485,9 @@ impl Stream {
     /// the notice with the byte count the C layer would have printed.
     fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
+        if self.refuse_select_only(vm, "Reading from") {
+            return Err(std::io::Error::other("select-only stream"));
+        }
         #[cfg(not(target_os = "wasi"))]
         if let StreamData::Net(sock) = &mut self.data {
             // Nonblocking sockets can return no bytes without reaching EOF.
@@ -604,6 +643,21 @@ impl Stream {
                 buf[..k].copy_from_slice(&bytes);
                 Ok(k)
             }
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => match h.read(n, vm) {
+                Some(bytes) => {
+                    if bytes.is_empty() || h.eof() {
+                        self.eof = true;
+                    }
+                    let k = bytes.len();
+                    buf[..k].copy_from_slice(&bytes);
+                    Ok(k)
+                }
+                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
                     let k = b.len();
@@ -1037,6 +1091,9 @@ impl Stream {
     }
 
     fn note_direct_read_error(&mut self, vm: &mut Vm, want: usize, e: &std::io::Error) {
+        if self.is_select_only() {
+            return;
+        }
         // plain_wrapper.c:466: the notice quotes the count the
         // read op was given, which here is the caller's size
         let code = e.raw_os_error().unwrap_or(0);
@@ -1299,6 +1356,9 @@ impl Stream {
     }
 
     fn write_1(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
+        if self.refuse_select_only(vm, "Writing to") {
+            return None;
+        }
         // the OS-backed ops report their own failures (plain_wrapper.c:387);
         // memory/temp streams stay silent and just return -1
         let data_len = data.len();
@@ -1332,6 +1392,11 @@ impl Stream {
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => b.write(data).or(Some(0)),
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => h.write(data, vm),
             StreamData::User(us) => us.write(vm, data),
             StreamData::File(f) => {
                 // plain_wrapper.c:1209: mtime and ctime got changed
@@ -1769,6 +1834,9 @@ impl Stream {
     ) -> Option<std::os::fd::RawFd> {
         #[cfg(not(all(not(target_os = "wasi"), feature = "native-openssl")))]
         let _ = (vm, for_select);
+        if !for_select && self.is_select_only() {
+            return None;
+        }
         #[cfg(all(not(target_os = "wasi"), feature = "native-openssl"))]
         if let StreamData::Net(socket) = &self.data
             && let crate::net::Sock::Tls(tls) = &socket.sock
@@ -1924,6 +1992,11 @@ impl Stream {
             // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
             #[cfg(feature = "ext-bz2")]
             StreamData::Bz(_) => true,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => h.flush(vm),
             // phar_stream_flush: writes the archive back when it changed
             StreamData::Phar(p) => {
                 let had = p.dirty;

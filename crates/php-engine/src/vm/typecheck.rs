@@ -383,12 +383,12 @@ impl Vm<'_> {
     /// which raises its callback TypeError even with an exception pending;
     /// ordinary ZPP suppresses it (API.c:372). A dynamic call takes the
     /// plain INIT_DYNAMIC_CALL path, so it does not chain.
-    fn cuf_direct(&self, func: &Func) -> bool {
+    fn cuf_direct(&self, func: &FuncRef) -> bool {
         let n = func.name.as_bytes();
-        self.bundled_function_semantics(func)
-            && func.scope.is_none()
+        func.scope.is_none()
             && (n.eq_ignore_ascii_case(b"call_user_func")
                 || n.eq_ignore_ascii_case(b"call_user_func_array"))
+            && self.bundled_function_semantics(func)
             && self
                 .frames
                 .last()

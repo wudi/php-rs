@@ -919,6 +919,9 @@ impl Vm<'_> {
             }
             return self.read_property_magic(o, name, is, false, None);
         }
+        if let Some(r) = crate::builtins::classes::read_property_override(self, o, name, is) {
+            return r;
+        }
         if let Some(r) = crate::builtins::classes::read_property_hook(self, o, name, is) {
             return r;
         }

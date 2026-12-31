@@ -153,22 +153,7 @@ Stack trace:
 }
 
 // The observed registry is specific to the default module set.
-#[cfg(all(
-    feature = "default",
-    not(any(
-        feature = "ext-redis",
-        feature = "ext-memcached",
-        feature = "ext-mongodb",
-        feature = "ext-sqlsrv",
-        feature = "ext-pdo-sqlsrv",
-        feature = "ext-ev",
-        feature = "ext-parallel",
-        feature = "ext-pcov",
-        feature = "ext-xdebug",
-        feature = "ext-yaml",
-        feature = "ext-imap"
-    ))
-))]
+#[cfg(default_registry)]
 #[test]
 fn declared_registry() {
     super::Case::new(
@@ -243,22 +228,7 @@ bool(false)
 }
 
 // The observed registry is specific to the default module set.
-#[cfg(all(
-    feature = "default",
-    not(any(
-        feature = "ext-redis",
-        feature = "ext-memcached",
-        feature = "ext-mongodb",
-        feature = "ext-sqlsrv",
-        feature = "ext-pdo-sqlsrv",
-        feature = "ext-ev",
-        feature = "ext-parallel",
-        feature = "ext-pcov",
-        feature = "ext-xdebug",
-        feature = "ext-yaml",
-        feature = "ext-imap"
-    ))
-))]
+#[cfg(default_registry)]
 #[test]
 fn extension_dependencies() {
     super::Case::new(
@@ -653,22 +623,7 @@ if ($lines !== $expected) {
 }
 
 // The observed registry is specific to the default module set.
-#[cfg(all(
-    feature = "default",
-    not(any(
-        feature = "ext-redis",
-        feature = "ext-memcached",
-        feature = "ext-mongodb",
-        feature = "ext-sqlsrv",
-        feature = "ext-pdo-sqlsrv",
-        feature = "ext-ev",
-        feature = "ext-parallel",
-        feature = "ext-pcov",
-        feature = "ext-xdebug",
-        feature = "ext-yaml",
-        feature = "ext-imap"
-    ))
-))]
+#[cfg(default_registry)]
 #[test]
 fn extension_registry() {
     super::Case::new("reflection/extension_registry.php", r#"<?php

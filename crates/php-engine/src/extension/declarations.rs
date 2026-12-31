@@ -115,6 +115,9 @@ pub(crate) fn compile_class(definition: ClassDefinition) -> Result<ClassDeclRef,
     if definition.declaration.contains("@not-serializable") {
         class.flags |= crate::class::cflags::NOT_SERIALIZABLE;
     }
+    if definition.declaration.contains("@strict-properties") {
+        class.flags |= crate::class::cflags::NO_DYNAMIC_PROPERTIES;
+    }
     Ok(ClassDeclRef::new(class))
 }
 
@@ -137,7 +140,40 @@ pub enum ConstantValue {
     Integer(i64),
     Float(f64),
     Bytes(&'static [u8]),
+    /// A string resolved once at installation, such as a library version.
+    ComputedBytes(fn() -> &'static [u8]),
     Array(&'static [ConstantArrayItem]),
+}
+
+/// Marks one of a module's constants deprecated. Empty strings omit that
+/// part of the diagnostic.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstantDeprecation {
+    pub name: &'static str,
+    pub since: &'static str,
+    pub message: &'static str,
+}
+
+impl ConstantDeprecation {
+    pub(crate) fn attribute(self) -> crate::func::AttrDecl {
+        let args = [("since", self.since), ("message", self.message)]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(key, value)| {
+                (
+                    Some(ZStr::from(key)),
+                    crate::constexpr::CExpr::Lit(Zval::Str(ZStr::from(value))),
+                )
+            })
+            .collect();
+        crate::func::AttrDecl {
+            name: ZStr::from("Deprecated"),
+            args,
+            line: 0,
+            strict_types: false,
+            validation_error: None,
+        }
+    }
 }
 
 impl ConstantValue {
@@ -148,6 +184,7 @@ impl ConstantValue {
             Self::Integer(value) => Zval::Long(value),
             Self::Float(value) => Zval::Double(value),
             Self::Bytes(value) => Zval::Str(ZStr::from_slice(value)),
+            Self::ComputedBytes(value) => Zval::Str(ZStr::from_slice(value())),
             Self::Array(items) => {
                 let mut array = crate::array::ZArray::new();
                 for item in items {
