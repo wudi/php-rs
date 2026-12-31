@@ -535,7 +535,7 @@ fn incoming_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                         })
                     } else {
                         references::receiver_type(server, receiver, decl.container.as_deref())
-                            .is_some_and(&method_matches)
+                            .is_some_and(method_matches)
                     }
                 }
                 CallReceiver::Constructor(class) => {

@@ -855,7 +855,7 @@ fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None
     };
     // the CLI has no request body, so php://input is an empty temp stream
-    if path.as_slice().eq_ignore_ascii_case(b"php://input") {
+    if path.eq_ignore_ascii_case(b"php://input") {
         let body = vm
             .server_request
             .as_ref()

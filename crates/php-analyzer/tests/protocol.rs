@@ -5158,7 +5158,7 @@ fn dependencies_refresh_open_diagnostics_for_push_and_pull_clients() {
         };
         std::fs::write(&provider, dependency).unwrap();
         watched(1);
-        let outstanding = pull.then(&refresh);
+        let outstanding = pull.then(refresh);
         assert_eq!(diagnostic_count(3), 0);
 
         std::fs::remove_file(&provider).unwrap();
