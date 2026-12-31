@@ -341,6 +341,8 @@ mod tests {
             temporary.resize(16384, 1);
             std::hint::black_box(&temporary);
             let retained = vec![1u8; 64];
+            // Capacity alone can be constant-folded without allocating the buffer.
+            std::hint::black_box(&retained);
             drop(temporary);
             retained
         });
