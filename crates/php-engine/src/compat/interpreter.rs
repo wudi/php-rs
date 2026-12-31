@@ -3520,7 +3520,10 @@ int(12)
 // PHP returns the host memcmp result for unequal prefixes. On aarch64
 // glibc can return just the sign for multi-byte operands.
 fn binary_comparison(left: &[u8], right: &[u8]) -> i32 {
-    let len = std::hint::black_box(left.len().min(right.len()));
+    // LLVM can fold comparisons of constant bytes to their sign even
+    // with a runtime length. PHP exposes the libc result's magnitude.
+    let (left, right) = std::hint::black_box((left, right));
+    let len = left.len().min(right.len());
     // SAFETY: both inputs contain at least len initialized bytes.
     unsafe { libc::memcmp(left.as_ptr().cast(), right.as_ptr().cast(), len) }
 }
