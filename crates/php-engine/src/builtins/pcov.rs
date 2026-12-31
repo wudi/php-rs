@@ -24,6 +24,7 @@ const INCLUSIVE: i64 = 1;
 const EXCLUSIVE: i64 = 2;
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("pcov")
+    .with_info(|vm, m| phpinfo_rows(vm, m.version()).into())
     .with_version(|| "1.0.13-dev")
     .with_dependencies(&[Dependency {
         name: "pcre",

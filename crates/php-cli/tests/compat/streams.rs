@@ -260,8 +260,10 @@ $z = fopen('php://memory', 'r+');
 var_dump(stream_filter_append($z, 'no.such.filter'));
 fclose($z);
 "#)
-        .check(r#"array(9) {
-  [0]=>
+        .check([
+            // The LZF extension appends its two filters to the list.
+            if cfg!(feature = "ext-lzf") { "array(11) {\n" } else { "array(9) {\n" },
+            r#"  [0]=>
   string(6) "zlib.*"
   [1]=>
   string(7) "bzip2.*"
@@ -279,7 +281,17 @@ fclose($z);
   string(8) "consumed"
   [8]=>
   string(7) "dechunk"
-}
+"#,
+            if cfg!(feature = "ext-lzf") {
+                r#"  [9]=>
+  string(12) "lzf.compress"
+  [10]=>
+  string(14) "lzf.decompress"
+"#
+            } else {
+                ""
+            },
+            r#"}
 IS A LOWERCASE STRING.
 string(13) "stream filter"
 string(3) "123"
@@ -296,7 +308,8 @@ string(10) "round trip"
 
 Warning: stream_filter_append(): Unable to locate filter "no.such.filter" in Standard input code on line 59
 bool(false)
-"#.as_bytes(), 0);
+"#,
+        ].concat().as_bytes(), 0);
 }
 
 #[test]

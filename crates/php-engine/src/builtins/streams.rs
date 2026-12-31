@@ -798,6 +798,13 @@ pub(crate) fn close_owned_stream(vm: &mut Vm, mut stream: Stream) {
     if let StreamData::Phar(phar) = &mut stream.data {
         phar.flush(vm);
     }
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(feature = "ext-zstd", feature = "ext-brotli")
+    ))]
+    if matches!(stream.data, StreamData::Comp(_)) {
+        super::compression::close_write(vm, &mut stream);
+    }
 }
 
 /// Spend the ids an internal open registers and then drops: one for the
@@ -1181,7 +1188,12 @@ fn open_wrapper_with_options(
             log(
                 vm,
                 format!(
-                    "{fname}(): http:// wrapper is disabled in the server configuration by allow_url_fopen=0"
+                    "{fname}(): {}:// wrapper is disabled in the server configuration by allow_url_fopen=0",
+                    if lower.starts_with(b"https://") {
+                        "https"
+                    } else {
+                        "http"
+                    }
                 ),
             );
             log(
@@ -1304,6 +1316,18 @@ fn open_wrapper_with_options(
             o.wrapper_type = Some("ZLIB");
             o
         });
+    }
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-zstd"))]
+    if registered && lower.starts_with(b"compress.zstd://") {
+        return super::compression::open_wrapper(
+            vm, "zstd", path, mode, readable, writable, fname, ctx,
+        );
+    }
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-brotli"))]
+    if registered && lower.starts_with(b"compress.brotli://") {
+        return super::compression::open_wrapper(
+            vm, "brotli", path, mode, readable, writable, fname, ctx,
+        );
     }
     // Embedded `.prx` read-only virtual bundle wrapper (active only when a bundle is mounted)
     if !ignore_url
@@ -2644,6 +2668,13 @@ pub(crate) fn close_stream(
             #[cfg(not(target_os = "wasi"))]
             StreamData::Net(n) => n.close_tls(),
             StreamData::Phar(phar) => phar.flush(vm),
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(_) => {
+                super::compression::close_write(vm, s);
+            }
             StreamData::User(us) => us.close(vm),
             // userspace.c:691: a dir stream closes with dir_closedir
             StreamData::UserDir(us) => us.closedir(vm),
@@ -2754,6 +2785,11 @@ pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
         StreamData::Net(_) => true,
         #[cfg(feature = "ext-bz2")]
         StreamData::Bz(_) => true,
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(feature = "ext-zstd", feature = "ext-brotli")
+        ))]
+        StreamData::Comp(_) => true,
         #[cfg(feature = "ext-zip")]
         StreamData::Zip(_) => true,
         StreamData::Stdout => pipe(libc::STDOUT_FILENO),
@@ -3244,6 +3280,11 @@ fn is_seekable(s: &Stream) -> bool {
         // the BZip2 op set has no seek (bz2.c)
         #[cfg(feature = "ext-bz2")]
         StreamData::Bz(_) => false,
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(feature = "ext-zstd", feature = "ext-brotli")
+        ))]
+        StreamData::Comp(_) => false,
         StreamData::PipeRead(_) | StreamData::PipeWrite(_) | StreamData::Duplex(_) => false,
         #[cfg(not(target_os = "wasi"))]
         StreamData::Popen { .. } => false,
@@ -3409,6 +3450,10 @@ fn stream_is_local(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(
             b"file" | b"php" | b"glob" | b"phar" | b"compress.zlib" | b"compress.bzip2" | b"zip",
         ) => true,
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-zstd"))]
+        Some(b"compress.zstd") => true,
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-brotli"))]
+        Some(b"compress.brotli") => true,
         Some(b"data" | b"http" | b"https" | b"ftp" | b"ftps") => false,
         Some(name) => {
             // an unknown scheme warns, then falls back to the plain-files
@@ -3873,6 +3918,10 @@ pub const BUILTIN_WRAPPERS: &[&str] = &[
     "ftps",
     "compress.zlib",
     "compress.bzip2",
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-zstd"))]
+    "compress.zstd",
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-brotli"))]
+    "compress.brotli",
     "php",
     "file",
     "glob",
@@ -3892,6 +3941,10 @@ pub(crate) fn wrapper_available(vm: &Vm, scheme: &str) -> bool {
         "https" | "ftps" => "openssl",
         "compress.zlib" => "zlib",
         "compress.bzip2" => "bz2",
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-zstd"))]
+        "compress.zstd" => return vm.extension_registry().in_tree_enabled(b"zstd"),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-brotli"))]
+        "compress.brotli" => return vm.extension_registry().in_tree_enabled(b"brotli"),
         "phar" => "Phar",
         "zip" => "zip",
         _ => "standard",

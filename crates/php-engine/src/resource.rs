@@ -69,6 +69,12 @@ pub enum StreamData {
     /// the descriptor it was opened on.
     #[cfg(feature = "ext-bz2")]
     Bz(Box<crate::builtins::bz2::BzHandle>),
+    /// Incremental `compress.zstd://` / `compress.brotli://` handle.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(feature = "ext-zstd", feature = "ext-brotli")
+    ))]
+    Comp(Box<crate::builtins::compression::wrappers::CompHandle>),
     /// `php_stream_sqlite3_ops` (ext/sqlite3/sqlite3.c): a blob handle from
     /// SQLite3::openBlob().
     #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
@@ -604,6 +610,21 @@ impl Stream {
                 buf[..k].copy_from_slice(&bytes);
                 Ok(k)
             }
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => match h.read(n, vm) {
+                Some(bytes) => {
+                    if bytes.is_empty() || h.eof() {
+                        self.eof = true;
+                    }
+                    let k = bytes.len();
+                    buf[..k].copy_from_slice(&bytes);
+                    Ok(k)
+                }
+                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
                     let k = b.len();
@@ -1332,6 +1353,11 @@ impl Stream {
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => b.write(data).or(Some(0)),
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => h.write(data, vm),
             StreamData::User(us) => us.write(vm, data),
             StreamData::File(f) => {
                 // plain_wrapper.c:1209: mtime and ctime got changed
@@ -1924,6 +1950,11 @@ impl Stream {
             // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
             #[cfg(feature = "ext-bz2")]
             StreamData::Bz(_) => true,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(feature = "ext-zstd", feature = "ext-brotli")
+            ))]
+            StreamData::Comp(h) => h.flush(vm),
             // phar_stream_flush: writes the archive back when it changed
             StreamData::Phar(p) => {
                 let had = p.dirty;

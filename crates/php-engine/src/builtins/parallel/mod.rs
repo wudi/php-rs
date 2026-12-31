@@ -340,7 +340,7 @@ const CLASSES: &[ClassDefinition] = &[
     ),
 ];
 
-pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("parallel")
+pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("parallel").with_info(|_, m| crate::builtins::ext_kit::info_rows(&[("parallel support", "enabled"), ("parallel version", m.version())]))
     .with_version(|| "1.2.16")
     .with_request_hooks(Some(runtime::request_start), None)
     .with_classes(CLASSES)

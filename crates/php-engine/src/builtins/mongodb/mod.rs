@@ -56,6 +56,7 @@ const INI: &[IniDefinition] = &[IniDefinition {
 }];
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("mongodb")
+    .with_info(|_, _| phpinfo_rows())
     .with_version(|| "2.1.0")
     .with_dependencies(&[
         Dependency {

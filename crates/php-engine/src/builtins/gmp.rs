@@ -2786,6 +2786,7 @@ static OBJECT_HANDLERS: ObjectHandlers = ObjectHandlers {
     clone: Some(gmp_clone),
     serialize: Some(c_serialize),
     unserialize: Some(c_unserialize),
+    ..ObjectHandlers::NONE
 };
 
 static GMP: BuiltinClass = BuiltinClass {

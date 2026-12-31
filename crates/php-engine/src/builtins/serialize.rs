@@ -2320,6 +2320,7 @@ pub fn unserialize_with_options(
 
 /// Decode an embedded PHP value without the public unserialize() diagnostics.
 #[cfg(any(
+    feature = "ext-apcu",
     feature = "ext-yaml",
     all(not(target_os = "wasi"), feature = "ext-redis")
 ))]
@@ -2339,6 +2340,7 @@ pub(super) fn unserialize_binary(vm: &mut Vm, buf: &[u8], strings: &[ZStr]) -> O
 }
 
 #[cfg(any(
+    feature = "ext-apcu",
     feature = "ext-yaml",
     all(not(target_os = "wasi"), feature = "ext-redis")
 ))]

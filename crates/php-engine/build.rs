@@ -455,6 +455,43 @@ fn link_sodium(linux: bool) {
     }
 }
 
+fn build_brotli() {
+    let dir = Path::new("third_party/brotli");
+    let mut sources = Vec::new();
+    for sub in ["common", "dec", "enc"] {
+        let subdir = dir.join(sub);
+        let entries = fs::read_dir(&subdir).unwrap_or_else(|err| {
+            panic!(
+                "vendored brotli sources missing {}: {err}",
+                subdir.display()
+            );
+        });
+        for entry in entries {
+            let path = entry.expect("brotli source").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("c") {
+                sources.push(path);
+            }
+        }
+    }
+    if sources.is_empty() {
+        panic!("vendored brotli sources are empty");
+    }
+    sources.sort();
+    let mut b = cc::Build::new();
+    b.include(dir.join("include"));
+    b.include(dir);
+    b.define("BROTLI_BUILD_ENC_EXTRA_API", None);
+    // Keep vendored symbols local so a system libbrotli pulled in by libcurl
+    // cannot interpose or be interposed by this archive.
+    b.flag_if_supported("-fvisibility=hidden");
+    for path in &sources {
+        b.file(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!("cargo:rerun-if-changed={}", dir.join("LICENSE").display());
+    b.warnings(false).opt_level(2).compile("php_rs_brotli");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PHPRS_BUILD_IDENTITY");
     let identity = std::env::var_os("PHPRS_BUILD_IDENTITY")
@@ -497,6 +534,11 @@ fn main() {
         }
     }
     build_timelib();
+    if std::env::var_os("CARGO_FEATURE_EXT_BROTLI").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi")
+    {
+        build_brotli();
+    }
     if std::env::var_os("CARGO_FEATURE_EXT_EV").is_some()
         && std::env::var_os("CARGO_CFG_UNIX").is_some()
     {
@@ -725,7 +767,102 @@ fn main() {
         build_mongodb();
     }
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi") {
+        if std::env::var_os("CARGO_FEATURE_EXT_IMAGICK").is_some() {
+            build_imagick();
+        }
+        if std::env::var_os("CARGO_FEATURE_EXT_ENCHANT").is_some() {
+            build_pkg_config_shim("enchant", "enchant-2");
+        }
+    }
+
     emit_index_abi_hash();
+}
+
+/// Compile the Imagick MagickWand shim. ImageMagick 7 is required unless
+/// `PHPRS_IMAGICK_STUB` selects no-op stand-ins for lint-only environments.
+fn build_imagick() {
+    println!("cargo:rerun-if-env-changed=PHPRS_IMAGICK_STUB");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-changed=third_party/imagick");
+    if std::env::var_os("PHPRS_IMAGICK_STUB").is_some() {
+        let mut stubs = String::new();
+        for file in ["ffi.rs", "generated_ffi.rs"] {
+            let path = format!("src/builtins/imagick/{file}");
+            println!("cargo:rerun-if-changed={path}");
+            let source = fs::read_to_string(&path).expect("imagick FFI declarations");
+            for block in source.split("unsafe extern \"C\" {").skip(1) {
+                let block = block.split("\n}").next().unwrap_or_default();
+                for decl in block.split("fn ").skip(1) {
+                    let name = decl.split('(').next().unwrap_or_default().trim();
+                    stubs.push_str(&format!("long {name}(void) {{ return 0; }}\n"));
+                }
+            }
+        }
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let stub = out.join("imagick_stub.c");
+        fs::write(&stub, stubs).expect("write imagick stubs");
+        cc::Build::new().file(&stub).compile("php_imagick_shim");
+        return;
+    }
+    let version = std::process::Command::new("pkg-config")
+        .args(["--modversion", "MagickWand"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| {
+            panic!("ext-imagick requires ImageMagick 7 development files (pkg-config MagickWand)")
+        });
+    let major = version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major < 7 {
+        panic!("ext-imagick requires ImageMagick 7 or later, found MagickWand {version}");
+    }
+    build_pkg_config_shim("imagick", "MagickWand");
+}
+
+/// Compile `third_party/<name>/<name>_shim.c` against a pkg-config library.
+fn build_pkg_config_shim(name: &str, package: &str) {
+    let source = format!("third_party/{name}/{name}_shim.c");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-changed=third_party/{name}");
+    let output = std::process::Command::new("pkg-config")
+        .args(["--cflags", "--libs", package])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .unwrap_or_else(|| {
+            panic!("ext-{name} requires pkg-config and the {package} development files")
+        });
+    let mut build = cc::Build::new();
+    let mut link = Vec::new();
+    for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+        if let Some(dir) = flag.strip_prefix("-I") {
+            build.include(dir);
+        } else if let Some(define) = flag.strip_prefix("-D") {
+            match define.split_once('=') {
+                Some((key, value)) => build.define(key, value),
+                None => build.define(define, None),
+            };
+        } else if let Some(dir) = flag.strip_prefix("-L") {
+            link.push(format!("cargo:rustc-link-search=native={dir}"));
+        } else if let Some(lib) = flag.strip_prefix("-l") {
+            link.push(format!("cargo:rustc-link-lib={lib}"));
+        } else if flag == "-fopenmp" {
+            // The library itself carries the OpenMP runtime; shims need none.
+        } else {
+            build.flag(flag);
+        }
+    }
+    build.file(source).warnings(false).opt_level(2);
+    build.compile(&format!("php_{name}_shim"));
+    for line in link {
+        println!("{line}");
+    }
 }
 
 /// Compile the thin C shim over system libmongoc / libbson (supports both

@@ -320,6 +320,51 @@ The ABI test suite covers abandonment and host unwind, callback reentry, retaine
 root release, traced cycles, binary strings, signatures/reflection, factory
 allocation, native cloning, startup rollback and concurrent/reusable workers.
 
+## Adding an in-tree optional extension
+
+Opt-in modules live under `crates/php-engine/src/builtins/<name>/` and export
+one `ExtensionDefinition`. Adding a module takes three edits:
+
+1. Add an `ext-<name>` feature to `crates/php-engine/Cargo.toml`.
+2. Forward it from `crates/php-cli/Cargo.toml`.
+3. Add one line to the `optional_extensions!` manifest in `builtins/mod.rs`.
+   The manifest declares the Rust module and appends its definitions to the
+   registry in the listed order.
+
+Put regression cases for the module in `crates/php-cli/tests/compat/<name>.rs`
+and gate that module on its Cargo feature. The engine compat suite loads only
+the bundled php-src modules, so a new opt-in module needs no exclusion there.
+
+Keep everything else inside the module. `with_info` supplies the `phpinfo()`
+and `--ri` rows. `builtins/ext_kit.rs` provides the `ext_functions!`,
+`ext_int_constants!` and `ext_class!` declaration macros together with helpers
+for arguments, diagnostics, INI values, request state and object payloads.
+`with_object_handlers` attaches comparison, cast, debug-info, dimension and
+native foreach callbacks to a class, and `with_custom_argument_check` lets a
+function handler validate its declared parameters itself.
+
+`with_deprecated_constants` attaches `ConstantDeprecation` entries to a
+module's constants, and `ConstantValue::ComputedBytes` resolves a string
+constant, such as a linked library version, when the module is installed.
+Both are stored in the shared startup template.
+
+`ObjectHandlers` dimension fields (`dim_read`, `dim_read_w`, `dim_write`,
+`dim_isset`, `dim_unset`) override `$obj[$key]` access. A missing callback
+falls through to the ordinary object path. `foreach` is a `NativeForeach`
+cursor: `start` prepares the object that `fetch` walks, and `by_ref` supplies
+the error used when foreach is by reference. Default builds pay only the
+`object_handlers` field check. `read_property` can answer `$obj->name` reads
+and returns `None` to fall through. Subclasses inherit the handlers of their
+parent.
+
+A class declaration that contains `@strict-properties` rejects dynamic
+properties. `@not-serializable` marks a class that cannot be serialized.
+
+Registries made only of in-tree modules reuse the per-thread startup template
+for functions and scalar constants. INI defaults are applied to each request.
+A module that installs per-request state at construction through
+`with_install` opts out of that template, so prefer request hooks.
+
 ## Optional builds and provider selection
 
 The default feature set retains the pinned reference modules. The CLI forwards
@@ -347,6 +392,9 @@ optional providers and their backends.
 | `ext-pgsql`, `ext-pdo-pgsql` | shared libpq |
 | `ext-sqlite3`, `ext-pdo-sqlite` | shared optional libsqlite3-sys/system SQLite |
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
+| `ext-imagick` | ImageMagick MagickWand |
+| `ext-enchant` | Enchant 2 |
+| `ext-zstd`, `ext-lz4`, `ext-lzf`, `ext-brotli` | `zstd` and `lz4` crates; pure-Rust LZF; vendored Brotli C library |
 | `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
 
 The gettext extension stores domain bindings and parsed catalogs in the request.

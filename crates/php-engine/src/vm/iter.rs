@@ -179,6 +179,14 @@ pub enum FeIter {
         by_ref: bool,
         h: IterHandle,
     },
+    /// Optional-extension native foreach cursor (`ObjectHandlers::foreach`).
+    Native {
+        obj: ZObj,
+        pos: usize,
+        first: bool,
+        fetch: fn(&mut Vm, &ZObj, usize) -> Option<(Zval, Zval)>,
+        h: IterHandle,
+    },
 }
 
 impl Drop for FeIter {
@@ -469,6 +477,33 @@ impl Vm<'_> {
                         return;
                     }
                     if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
+                        return;
+                    }
+                    if let Some(foreach) = crate::builtins::classes::native_foreach(&o) {
+                        if by_ref {
+                            if let Some((class, message)) = foreach.by_ref {
+                                self.throw_error(class, message);
+                            } else {
+                                self.plain_error(
+                                    "An iterator cannot be used with foreach by reference",
+                                );
+                            }
+                            return;
+                        }
+                        let Some(cursor) = (foreach.start)(self, &o) else {
+                            return;
+                        };
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::Native {
+                                obj: cursor,
+                                pos: 0,
+                                first: true,
+                                fetch: foreach.fetch,
+                                h: IterHandle::take(),
+                            },
+                        );
                         return;
                     }
                     let Some(it) = self.get_iterator(&o) else {
@@ -1542,6 +1577,19 @@ impl Vm<'_> {
                 by_ref,
                 h: _,
             } => crate::builtins::classobj::iter_fetch(obj, pos, *by_ref),
+            FeIter::Native {
+                obj,
+                pos,
+                first,
+                fetch,
+                h: _,
+            } => {
+                if !*first {
+                    *pos += 1;
+                }
+                *first = false;
+                fetch(self, obj, *pos)
+            }
             FeIter::Gen { obj, first, h: _ } => {
                 let o = obj.clone();
                 if !*first {

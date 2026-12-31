@@ -1,9 +1,11 @@
 ca-certificates
 libbson2-2
 libcurl4t64
+libenchant-2-2
 libgd3
 libicu78
 libldap2
+libmagickwand-7.q16-10
 libmongoc2-2
 libmysqlclient24
 libodbc2

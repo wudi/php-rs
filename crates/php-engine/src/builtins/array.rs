@@ -1809,6 +1809,28 @@ fn sort_entries_ex(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp, stabl
     }
 }
 
+/// Stable permutation of `keys` using the engine sort, which tolerates
+/// inconsistent comparators.
+#[cfg(feature = "ext-ds")]
+pub(crate) fn sorted_order(
+    vm: &mut Vm,
+    keys: Vec<Zval>,
+    cmp: &mut dyn FnMut(&mut Vm, &Zval, &Zval) -> i32,
+) -> Vec<usize> {
+    let entries: Vec<(Key, Zval)> = keys.into_iter().map(|k| (Key::Int(0), k)).collect();
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    sort_indices(
+        vm,
+        &entries,
+        &mut order,
+        0,
+        entries.len(),
+        &mut |vm, a, b| cmp(vm, &a.1, &b.1),
+        true,
+    );
+    order
+}
+
 fn zcmp(
     vm: &mut Vm,
     e: &[(Key, Zval)],

@@ -742,7 +742,8 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
             | crate::vm::iter::FeIter::Fixed { obj, .. }
             | crate::vm::iter::FeIter::Iter { obj, .. }
             | crate::vm::iter::FeIter::Gen { obj, .. }
-            | crate::vm::iter::FeIter::WeakMap { obj, .. } => out.push(graph.object(obj.rc())),
+            | crate::vm::iter::FeIter::WeakMap { obj, .. }
+            | crate::vm::iter::FeIter::Native { obj, .. } => out.push(graph.object(obj.rc())),
         }
     }
     if let Some(s) = f.sym() {

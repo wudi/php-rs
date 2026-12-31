@@ -83,7 +83,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       MACOS_FORMULAE: >-
-        pkgconf curl freetds gd icu4c@79 libpq libsodium
+        pkgconf curl enchant freetds gd icu4c@79 imagemagick libpq libsodium
         mongo-c-driver mysql-client net-snmp openldap openssl@4 pcre2 sqlite
         tidy-html5 unixodbc
     strategy:

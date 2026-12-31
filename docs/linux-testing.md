@@ -135,5 +135,9 @@ commands from `AGENTS.md` on the host.
   the API `third_party/pdo_mysql/mysql_shim.c` compiles against, so `build.rs`
   compiles a no-op stand-in instead. pdo_mysql/mysqli do not work in this
   image, and the binary is for tests, not a Linux product target.
+- **`PHPRS_IMAGICK_STUB`**: bookworm ships ImageMagick 6 and `ext-imagick`
+  needs ImageMagick 7. `build.rs` generates no-op stand-ins for the declared
+  MagickWand symbols so the extension compiles here. Imagick does not work in
+  this image.
 - **ICU 72**: `TimeZone::getIanaID` exists only from ICU 74; `intl_shim.cpp`
   falls back to the CLDR id.

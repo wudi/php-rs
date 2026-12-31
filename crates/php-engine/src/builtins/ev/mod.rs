@@ -19,6 +19,13 @@ use crate::zval::{IndirectProperty, ZStr, Zval};
 use watcher::*;
 
 pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("ev")
+    .with_info(|_, m| {
+        crate::builtins::ext_kit::info_rows(&[
+            ("Ev support", "enabled"),
+            ("Debug support", "disabled"),
+            ("Version", m.version()),
+        ])
+    })
     .with_version(|| "1.3.1")
     .with_dependencies(&[Dependency {
         name: "sockets",
