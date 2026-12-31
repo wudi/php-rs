@@ -455,43 +455,6 @@ fn link_sodium(linux: bool) {
     }
 }
 
-fn build_brotli() {
-    let dir = Path::new("third_party/brotli");
-    let mut sources = Vec::new();
-    for sub in ["common", "dec", "enc"] {
-        let subdir = dir.join(sub);
-        let entries = fs::read_dir(&subdir).unwrap_or_else(|err| {
-            panic!(
-                "vendored brotli sources missing {}: {err}",
-                subdir.display()
-            );
-        });
-        for entry in entries {
-            let path = entry.expect("brotli source").path();
-            if path.extension().and_then(|e| e.to_str()) == Some("c") {
-                sources.push(path);
-            }
-        }
-    }
-    if sources.is_empty() {
-        panic!("vendored brotli sources are empty");
-    }
-    sources.sort();
-    let mut b = cc::Build::new();
-    b.include(dir.join("include"));
-    b.include(dir);
-    b.define("BROTLI_BUILD_ENC_EXTRA_API", None);
-    // Keep vendored symbols local so a system libbrotli pulled in by libcurl
-    // cannot interpose or be interposed by this archive.
-    b.flag_if_supported("-fvisibility=hidden");
-    for path in &sources {
-        b.file(path);
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
-    println!("cargo:rerun-if-changed={}", dir.join("LICENSE").display());
-    b.warnings(false).opt_level(2).compile("php_rs_brotli");
-}
-
 fn main() {
     println!("cargo:rerun-if-env-changed=PHPRS_BUILD_IDENTITY");
     let identity = std::env::var_os("PHPRS_BUILD_IDENTITY")
@@ -534,11 +497,6 @@ fn main() {
         }
     }
     build_timelib();
-    if std::env::var_os("CARGO_FEATURE_EXT_BROTLI").is_some()
-        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi")
-    {
-        build_brotli();
-    }
     if std::env::var_os("CARGO_FEATURE_EXT_EV").is_some()
         && std::env::var_os("CARGO_CFG_UNIX").is_some()
     {

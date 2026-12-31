@@ -23,7 +23,8 @@ case "${1:-}" in
         # A local package's display name also contains its source path.
         # Delimit features independently of that path and the dedup marker.
         cargo tree --locked -p php-engine --all-features --prefix none --format '{p}|{f}|' |
-            awk -F '[|]' '$1 ~ /^(onig_sys|libzip-sys|zip-sys|lz4-sys) / ||
+            awk -F '[|]' '$1 ~ /^(onig_sys|libzip-sys|zip-sys|lz4-sys|brotli-sys|brotli2) / ||
+                 ($1 ~ /^brotli(-decompressor)? / && $2 ~ /(^|,)ffi-api(,|$)/) ||
                  ($1 ~ /^ferroni / && $2 ~ /(^|,)(ffi|onigmo)(,|$)/) ||
                  ($1 ~ /^zstd-sys / && $2 !~ /(^|,)rust-backend(,|$)/) {
                 print "Unexpected native implementation: " $0
@@ -49,6 +50,9 @@ case "${1:-}" in
         cargo "${cargo_config[@]}" build --release --locked -p php-cli "$@"
         cargo "${cargo_config[@]}" test --release --locked -p php-lexer -p php-parser
         cargo "${cargo_config[@]}" test --release --locked -p php-cli --test direct_code --test server "$@"
+        if [[ " $* " == *" --all-features "* || " $* " == *ext-brotli* ]]; then
+            cargo "${cargo_config[@]}" test --release --locked -p php-cli --test compat "$@" -- brotli:: --test-threads=1
+        fi
         binaries="${CARGO_TARGET_DIR:-target}/release"
         scripts/check_linkage.sh --audit "$binaries/php-rs" "$binaries/php-fpm"
         "$binaries/php-rs" -v

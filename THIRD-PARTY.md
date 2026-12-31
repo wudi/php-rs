@@ -24,8 +24,10 @@
 - **Ferroni** provides the Rust multibyte regular expression engine.
   See its [license](crates/php-engine/third_party/ferroni/LICENSE) and
   [source provenance](crates/php-engine/third_party/ferroni/README.md).
-- **Brotli** is vendored from the PECL brotli 0.21.1 tree under the
-  [MIT license](crates/php-engine/third_party/brotli/LICENSE).
+- **rust-brotli** and **brotli-decompressor** provide Brotli compression
+  and decompression. See the [MIT](crates/php-engine/third_party/brotli/LICENSE)
+  and [BSD 3-Clause](crates/php-engine/third_party/brotli/LICENSE.BSD-3-Clause)
+  licenses.
 - **liblzf** is adapted from the copy bundled with PECL LZF 1.7.1 under the
   [BSD license](crates/php-engine/third_party/liblzf/LICENSE) option.
 - **PECL Imagick** `shim_im6_to_im7.c` and `shim_im6_to_im7.h` are vendored

@@ -14,7 +14,8 @@ tar -czf "dist/$archive" -C "$binary_dir" "$@" \
     crates/php-engine/third_party/lexbor/LICENSE crates/php-engine/third_party/lexbor/NOTICE \
     crates/php-engine/third_party/fileinfo/LICENSE \
     crates/php-engine/third_party/ferroni/LICENSE \
-    crates/php-engine/third_party/brotli/LICENSE crates/php-engine/third_party/liblzf/LICENSE \
+    crates/php-engine/third_party/brotli/LICENSE crates/php-engine/third_party/brotli/LICENSE.BSD-3-Clause \
+    crates/php-engine/third_party/liblzf/LICENSE \
     crates/php-engine/third_party/imagick/LICENSE \
     crates/php-cli/src/composer/runtime/LICENSE crates/php-cli/src/composer/runtime/spdx/LICENSE
 cd dist

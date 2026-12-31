@@ -201,6 +201,19 @@ impl StreamData {
         }
     }
 
+    // PECL's Brotli reader returns zero or -1 without marking the stream EOF.
+    fn is_brotli_reader(&self) -> bool {
+        #[cfg(all(feature = "ext-brotli", not(target_os = "wasi")))]
+        if let Self::Comp(handle) = self {
+            return handle.is_brotli_reader();
+        }
+        false
+    }
+
+    fn eof_on_read_error(&self, code: i32) -> bool {
+        code != libc::EBADF && !self.is_gzip() && !self.is_brotli_reader()
+    }
+
     pub(crate) fn is_bzip2(&self) -> bool {
         match self {
             #[cfg(feature = "ext-bz2")]
@@ -649,7 +662,7 @@ impl Stream {
             ))]
             StreamData::Comp(h) => match h.read(n, vm) {
                 Some(bytes) => {
-                    if bytes.is_empty() || h.eof() {
+                    if h.eof() {
                         self.eof = true;
                     }
                     let k = bytes.len();
@@ -704,7 +717,9 @@ impl Stream {
         match got {
             // a userspace read reports EOF through stream_eof only (userspace.c:664),
             // never through a zero-length stream_read
-            0 if !matches!(self.data, StreamData::User(_)) => self.eof = true,
+            0 if !matches!(self.data, StreamData::User(_)) && !self.data.is_brotli_reader() => {
+                self.eof = true
+            }
             0 => {}
             k => {
                 // php_stream_temp_read propagates the inner memory stream's
@@ -891,7 +906,7 @@ impl Stream {
                                     super::builtins::streams::os_error_text(code)
                                 ));
                             }
-                            if code != libc::EBADF && !self.data.is_gzip() {
+                            if self.data.eof_on_read_error(code) {
                                 self.eof = true;
                             }
                             // a failed read with nothing buffered is fatal;
@@ -952,7 +967,7 @@ impl Stream {
                     ));
                 }
                 // plain_wrapper.c:480: every errno but EBADF sets eof
-                if code != libc::EBADF && !self.data.is_gzip() {
+                if self.data.eof_on_read_error(code) {
                     self.eof = true;
                 }
                 return Err(e);
@@ -1108,7 +1123,7 @@ impl Stream {
                 super::builtins::streams::os_error_text(code)
             ));
         }
-        if code != libc::EBADF && !self.data.is_gzip() {
+        if self.data.eof_on_read_error(code) {
             self.eof = true;
         }
     }
@@ -2123,6 +2138,7 @@ fn suppress_read_notice(d: &StreamData) -> bool {
         return true;
     }
     d.is_gzip()
+        || d.is_brotli_reader()
         || d.is_bzip2()
         || matches!(
             d,

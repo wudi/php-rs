@@ -3,7 +3,7 @@
 #[cfg(feature = "ext-brotli")]
 mod brotli;
 #[cfg(feature = "ext-brotli")]
-mod brotli_ffi;
+mod brotli_codec;
 mod common;
 #[cfg(feature = "ext-lz4")]
 mod lz4;

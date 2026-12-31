@@ -1,4 +1,4 @@
-//! PECL brotli 0.21.1 over the vendored C library.
+//! PECL brotli 0.21.1 functions and incremental contexts.
 
 use crate::args::Arguments as CallArgs;
 use crate::builtins::BuiltinClass;
@@ -59,13 +59,14 @@ const CONSTANTS: &[ConstantDefinition] = &[
         name: "BROTLI_DICTIONARY_SUPPORT",
         value: ConstantValue::Bool(true),
     },
+    // PECL 0.21.1 exposes its bundled decoder version as major:8, minor:12, patch:12.
     ConstantDefinition {
         name: "BROTLI_VERSION_NUMBER",
-        value: ConstantValue::Integer(1 << 24),
+        value: ConstantValue::Integer((1 << 24) | (2 << 12) | 1),
     },
     ConstantDefinition {
         name: "BROTLI_VERSION_TEXT",
-        value: ConstantValue::Bytes(b"1.0.0"),
+        value: ConstantValue::Bytes(b"1.2.1"),
     },
 ];
 
@@ -156,14 +157,17 @@ static CLASSES: &[ClassDefinition] = &[
 pub(super) const BROTLI: ExtensionDefinition = ExtensionDefinition::new("brotli")
     .with_version(|| "0.21.1")
     .with_info(|vm, _| {
-        super::common::info_rows(vm, "brotli", &[
-            ("Extension version", "0.21.1"),
-            ("Brotli library", "bundled"),
-            ("Brotli library version", "1.1.0"),
-            ("Dictionary support", "enabled"),
-            ("APCu serializer support", "not built"),
-            ("Built-in output compression exclusions", MIME_EXCLUDE),
-        ])
+        super::common::info_rows(
+            vm,
+            "brotli",
+            &[
+                ("Extension version", "0.21.1"),
+                ("Brotli library", "rust-brotli"),
+                ("Dictionary support", "enabled"),
+                ("APCu serializer support", "not built"),
+                ("Built-in output compression exclusions", MIME_EXCLUDE),
+            ],
+        )
     })
     .with_constants(CONSTANTS)
     .with_ini(INI)
@@ -176,11 +180,11 @@ pub(super) const BROTLI: ExtensionDefinition = ExtensionDefinition::new("brotli"
     });
 
 struct CompressCtx {
-    encoder: Option<super::brotli_ffi::CEncoder>,
+    encoder: Option<super::brotli_codec::Encoder>,
 }
 
 struct UncompressCtx {
-    decoder: Option<super::brotli_ffi::CDecoder>,
+    decoder: Option<super::brotli_codec::Decoder>,
     finished: bool,
 }
 
@@ -233,10 +237,6 @@ fn check_level_mode(vm: &mut Vm, level: i64, mode: i64, fail_prefix: bool) -> bo
     true
 }
 
-fn reject_dict(_vm: &mut Vm, _dict: &Option<crate::zval::ZStr>) -> bool {
-    false
-}
-
 fn encoder_op(mode: i64) -> Option<i32> {
     match mode {
         0..=2 => Some(mode as i32),
@@ -245,7 +245,7 @@ fn encoder_op(mode: i64) -> Option<i32> {
 }
 
 pub(super) fn compress_bytes(input: &[u8], level: i64, mode: i64) -> Option<Vec<u8>> {
-    super::brotli_ffi::compress_bytes(input, level, mode, None)
+    super::brotli_codec::compress_bytes(input, level, mode, None)
 }
 
 fn brotli_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -260,10 +260,7 @@ fn brotli_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dict) = opt_string_arg(vm, args, 3) else {
         return Zval::Null;
     };
-    if reject_dict(vm, &dict) {
-        return FALSE;
-    }
-    let packed = super::brotli_ffi::compress_bytes(
+    let packed = super::brotli_codec::compress_bytes(
         input.as_bytes(),
         level,
         mode,
@@ -286,11 +283,10 @@ fn brotli_uncompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dict) = opt_string_arg(vm, args, 1) else {
         return Zval::Null;
     };
-    if reject_dict(vm, &dict) {
-        return FALSE;
-    }
-    let plain =
-        super::brotli_ffi::uncompress_bytes(input.as_bytes(), dict.as_ref().map(|d| d.as_bytes()));
+    let plain = super::brotli_codec::uncompress_bytes(
+        input.as_bytes(),
+        dict.as_ref().map(|d| d.as_bytes()),
+    );
     match plain {
         Some(out) => zs(out),
         None => {
@@ -310,14 +306,11 @@ fn brotli_compress_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dict) = opt_string_arg(vm, args, 2) else {
         return Zval::Null;
     };
-    if reject_dict(vm, &dict) {
-        return FALSE;
-    }
     let Some(obj) = context_object(vm, b"brotli\\compress\\context") else {
         return FALSE;
     };
     let encoder =
-        super::brotli_ffi::CEncoder::new(level, mode, dict.as_ref().map(|d| d.as_bytes()));
+        super::brotli_codec::Encoder::new(level, mode, dict.as_ref().map(|d| d.as_bytes()));
     if encoder.is_none() {
         return FALSE;
     }
@@ -346,6 +339,11 @@ fn brotli_compress_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return FALSE;
     };
+    // An empty incremental write only drives the encoder for FINISH.
+    // The stream wrapper's fflush() still flushes buffered input.
+    if input.is_empty() && op != 2 {
+        return zs(Vec::new());
+    }
     let result = obj.native::<RefCell<CompressCtx>, _>(|c| {
         let mut ctx = c.borrow_mut();
         let encoder = ctx.encoder.as_mut()?;
@@ -365,15 +363,12 @@ fn brotli_uncompress_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dict) = opt_string_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    if reject_dict(vm, &dict) {
-        return FALSE;
-    }
     let Some(obj) = context_object(vm, b"brotli\\uncompress\\context") else {
         return FALSE;
     };
     obj.native::<RefCell<UncompressCtx>, _>(|c| {
         let mut ctx = c.borrow_mut();
-        ctx.decoder = super::brotli_ffi::CDecoder::new(dict.as_ref().map(|d| d.as_bytes()));
+        ctx.decoder = super::brotli_codec::Decoder::new(dict.as_ref().map(|d| d.as_bytes()));
         ctx.finished = false;
     });
     if obj
@@ -405,7 +400,6 @@ fn brotli_uncompress_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if input.is_empty() && mode != 2 {
         return zs(Vec::new());
     }
-    let finish = mode == 2;
     let result = obj.native::<RefCell<UncompressCtx>, _>(|c| {
         let mut ctx = c.borrow_mut();
         if ctx.finished {
@@ -414,13 +408,9 @@ fn brotli_uncompress_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Some(decoder) = ctx.decoder.as_mut() else {
             return Err(());
         };
-        let (out, _, done) = decoder.feed(input.as_bytes()).ok_or(())?;
-        if finish && !done {
-            return Err(());
-        }
-        if done || finish {
-            ctx.finished = true;
-        }
+        let (out, done) = decoder.feed(input.as_bytes()).ok_or(())?;
+        // Even FINISH can return a partial result and accept more input.
+        ctx.finished = done;
         Ok(out)
     });
     match result {
@@ -462,5 +452,5 @@ fn apcu_encode(vm: &mut Vm, plain: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(feature = "ext-apcu")]
 fn apcu_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    super::brotli_ffi::uncompress_bytes(bytes, None)
+    super::brotli_codec::uncompress_bytes(bytes, None)
 }

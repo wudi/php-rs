@@ -402,7 +402,7 @@ optional providers and their backends.
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
 | `ext-imagick` | ImageMagick MagickWand |
 | `ext-enchant` | Enchant 2 |
-| `ext-zstd`, `ext-lz4`, `ext-lzf`, `ext-brotli`, `ext-snappy` | `zstd` and `lz4` crates; pure-Rust LZF and Snappy; vendored Brotli C library |
+| `ext-zstd`, `ext-lz4`, `ext-lzf`, `ext-brotli`, `ext-snappy` | `zstd` with its Rust backend, `rs-lz4`, `brotli` and Rust implementations of LZF and Snappy |
 | `ext-amqp`, `ext-decimal`, `ext-maxminddb` | none: pure-Rust implementations |
 | `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
 

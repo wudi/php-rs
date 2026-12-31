@@ -28,7 +28,7 @@ apcu-codec = []
 ext-zstd = ["dep:zstd", "apcu-codec"]
 ext-lz4 = ["dep:rs-lz4", "apcu-codec"]
 ext-lzf = []
-ext-brotli = ["apcu-codec"]
+ext-brotli = ["dep:brotli", "apcu-codec"]
 ext-uuid = []
 ext-ds = []
 ext-imagick = []
@@ -182,6 +182,7 @@ openssl-sys = { version = "0.9.117", optional = true }
 libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional = true }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
+brotli = { version = "9.1.6", optional = true }
 crc = { version = "3", optional = true }
 redis = { version = "1.7", default-features = false, optional = true }
 lzf = { version = "1", optional = true }

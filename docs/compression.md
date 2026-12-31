@@ -5,9 +5,10 @@ The optional compression extensions target PECL `zstd` 0.20.0, `lz4` 0.8.2,
 Each codec is a separate Cargo feature: `ext-zstd`, `ext-lz4`, `ext-lzf`,
 `ext-brotli` and `ext-snappy`. Zstd uses the `zstd` crate. LZ4 uses the
 `rs-lz4` port. LZF uses a safe Rust port of liblzf that produces
-the same compressed bytes as the library bundled with PECL LZF. Brotli uses a
-vendored copy of the C library for one-shot, incremental, dictionary and
-stream paths. Snappy uses a safe Rust implementation of the raw block format.
+the same compressed bytes as the library bundled with PECL LZF. Brotli uses
+the `brotli` and `brotli-decompressor` crates for functions, stream wrappers,
+output compression and APCu. Snappy uses a safe Rust implementation of the raw
+block format.
 
 ## Enable the extensions
 
@@ -51,15 +52,21 @@ and applies the same optimal block-size and single-block independence rules as
 `LZ4F_compressFrame`.
 
 Brotli accepts an optional raw shared dictionary. `BROTLI_DICTIONARY_SUPPORT`
-is `true`.
+is `true`. `brotli_uncompress()` requires a complete stream and ignores
+any trailing bytes. `BROTLI_VERSION_NUMBER` and `BROTLI_VERSION_TEXT` follow
+the decoder bundled with PECL 0.21.1.
 
 ## Incremental contexts
 
 `zstd_compress_init()` / `zstd_compress_add()` and the matching uncompress pair
 use `Zstd\Compress\Context` and `Zstd\UnCompress\Context`. Brotli uses
 `Brotli\Compress\Context` and `Brotli\UnCompress\Context`, with
-`BROTLI_PROCESS`, `BROTLI_FLUSH` and `BROTLI_FINISH`. Dictionary contexts
-buffer until `BROTLI_FINISH` and then run the C dictionary codec.
+`BROTLI_PROCESS`, `BROTLI_FLUSH` and `BROTLI_FINISH`. Dictionary contexts can
+flush partway through a stream. Decoding keeps the shared prefix available
+after the sliding window wraps, even if the caller releases the dictionary.
+The incremental decoder can accept more data after a partial
+`BROTLI_FINISH` call. An empty `brotli_compress_add()` call only drives
+the encoder with `BROTLI_FINISH`.
 
 ## Streams and filters
 
@@ -81,6 +88,9 @@ started from user code.
 
 ## Known differences
 
+- Brotli can choose different matches and produce different bytes and lengths
+  than the PECL encoder. Use the same raw dictionary on both sides. The
+  encoder uses the suffix that fits in its history window.
 - Snappy output interoperates with the upstream library, but the compressed
   bytes can differ. A declared length that the input cannot possibly encode is
   rejected with a data error before any allocation.

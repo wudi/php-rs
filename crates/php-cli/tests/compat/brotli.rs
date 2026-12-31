@@ -7,7 +7,7 @@ fn dictionary() {
         r#"<?php
 $plain = str_repeat("dictionary payload ", 40);
 $dict = str_repeat("dictionary ", 20);
-var_dump(BROTLI_DICTIONARY_SUPPORT);
+var_dump(BROTLI_DICTIONARY_SUPPORT, BROTLI_VERSION_NUMBER, BROTLI_VERSION_TEXT);
 $packed = brotli_compress($plain, BROTLI_COMPRESS_LEVEL_DEFAULT, BROTLI_GENERIC, $dict);
 var_dump(brotli_uncompress($packed, $dict) === $plain);
 var_dump(brotli_uncompress($packed) === $plain);
@@ -16,10 +16,103 @@ var_dump(brotli_uncompress($packed) === $plain);
     )
     .check(
         r#"bool(true)
+int(16785409)
+string(5) "1.2.1"
 bool(true)
 bool(false)
 "#
         .as_bytes(),
+        0,
+    );
+}
+
+#[test]
+fn dictionary_after_window_wrap() {
+    // The reference encoder uses the shared prefix after 4 MiB of output.
+    super::Case::new(
+        "brotli/dictionary_after_window_wrap.php",
+        r#"<?php
+$dict = 'The quick brown fox jumps over the lazy dog and another sentence in the dictionary.';
+$plain = str_repeat('abc123', 720000) . $dict . $dict . 'The quick brown fox jumped over a dictionary.';
+$packed = hex2bin('9bd2eb4148c401c7902ba4850d38114925516ba56122472db176c61fad78905350d63e02002b5b3ee400');
+var_dump(brotli_uncompress($packed, $dict) === $plain);
+$ctx = brotli_uncompress_init(substr('!' . $dict, 1));
+unset($dict);
+$out = '';
+foreach (str_split($packed, 1) as $byte) {
+    $out .= brotli_uncompress_add($ctx, $byte, BROTLI_PROCESS);
+}
+var_dump($out === $plain, brotli_uncompress_add($ctx, '', BROTLI_FINISH));
+"#,
+    )
+    .check(b"bool(true)\nbool(true)\nstring(0) \"\"\n", 0);
+}
+
+#[test]
+fn large_window_with_full_output_block() {
+    // Encoded with the reference library's large-window mode and lgwin=25.
+    super::Case::new(
+        "brotli/large_window_with_full_output_block.php",
+        r#"<?php
+$packed = hex2bin('1159fc3f00900e131b2313a70580ed010036');
+var_dump(brotli_uncompress($packed) === str_repeat('abcd', 1024));
+var_dump(@brotli_uncompress(substr($packed, 0, -1)));
+"#,
+    )
+    .check(b"bool(true)\nbool(false)\n", 0);
+}
+
+#[test]
+fn dictionary_flush_and_finish() {
+    super::Case::new(
+        "brotli/dictionary_flush_and_finish.php",
+        r#"<?php
+$dict = str_repeat("dictionary ", 20);
+$encoder = brotli_compress_init(11, BROTLI_TEXT, $dict);
+$decoder = brotli_uncompress_init($dict);
+$part = str_repeat("dictionary payload ", 40);
+$first = brotli_compress_add($encoder, $part, BROTLI_FLUSH);
+var_dump(brotli_uncompress_add($decoder, $first) === $part);
+$last = brotli_compress_add($encoder, 'tail', BROTLI_FINISH);
+var_dump(brotli_uncompress_add($decoder, $last, BROTLI_FINISH));
+var_dump(brotli_compress_add($encoder, '', BROTLI_FINISH));
+var_dump(@brotli_compress_add($encoder, 'more', BROTLI_PROCESS));
+var_dump(@brotli_uncompress($first, $dict));
+var_dump(brotli_uncompress($first . $last . '!', $dict) === $part . 'tail');
+var_dump(brotli_uncompress(brotli_compress('', 0, BROTLI_GENERIC, ''), ''));
+"#,
+    )
+    .check(
+        b"bool(true)\nstring(4) \"tail\"\nstring(0) \"\"\nbool(false)\nbool(false)\nbool(true)\nstring(0) \"\"\n",
+        0,
+    );
+}
+
+#[test]
+fn partial_finish_and_trailing_input() {
+    super::Case::new(
+        "brotli/partial_finish_and_trailing_input.php",
+        r#"<?php
+$encoder = brotli_compress_init();
+$packed = brotli_compress_add($encoder, 'abcd', BROTLI_PROCESS);
+var_dump(brotli_compress_add($encoder, '', BROTLI_FLUSH));
+$packed .= brotli_compress_add($encoder, '', BROTLI_FINISH);
+$decoder = brotli_uncompress_init();
+var_dump(brotli_uncompress_add($decoder, substr($packed, 0, 2), BROTLI_FINISH));
+var_dump(brotli_uncompress_add($decoder, substr($packed, 2), BROTLI_FINISH));
+$both = $packed . brotli_compress('next');
+var_dump(brotli_uncompress($both));
+$file = sys_get_temp_dir() . '/first_' . getmypid() . '.br';
+file_put_contents($file, $both);
+try {
+    var_dump(file_get_contents('compress.brotli://' . $file));
+} finally {
+    unlink($file);
+}
+"#,
+    )
+    .check(
+        b"string(0) \"\"\nstring(0) \"\"\nstring(4) \"abcd\"\nstring(4) \"abcd\"\nstring(4) \"abcd\"\n",
         0,
     );
 }
@@ -172,6 +265,47 @@ int(2)
 }
 
 #[test]
+fn stream_short_reads() {
+    super::Case::new(
+        "brotli/stream_short_reads.php",
+        r#"<?php
+$packed = brotli_compress('abcd');
+$file = sys_get_temp_dir() . '/short_' . getmypid() . '.br';
+try {
+    foreach ([$packed . '!', substr($packed, 0, -1), "\xff\xff\xff", ''] as $data) {
+        file_put_contents($file, $data);
+        $f = fopen('compress.brotli://' . $file, 'rb');
+        var_dump(fread($f, 2), fread($f, 4), fread($f, 4), feof($f));
+        fclose($f);
+    }
+} finally {
+    unlink($file);
+}
+"#,
+    )
+    .check(
+        br#"string(2) "ab"
+string(2) "cd"
+string(0) ""
+bool(false)
+string(0) ""
+bool(false)
+bool(false)
+bool(false)
+string(0) ""
+string(0) ""
+string(0) ""
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+"#,
+        0,
+    );
+}
+
+#[test]
 fn streams() {
     super::Case::new(
         "brotli/streams.php",
@@ -191,6 +325,14 @@ fflush($fp);
 fwrite($fp, substr($plain, 100));
 fclose($fp);
 var_dump(file_get_contents('compress.brotli://' . $file) === $plain);
+$ctx = stream_context_create(['brotli' => ['dict' => $plain, 'level' => 11]]);
+$fp = fopen('compress.brotli://' . $file, 'w', false, $ctx);
+fwrite($fp, $plain);
+fflush($fp);
+fwrite($fp, 'tail');
+fclose($fp);
+var_dump(brotli_uncompress(file_get_contents($file), $plain) === $plain . 'tail');
+var_dump(file_get_contents('compress.brotli://' . $file, false, $ctx) === $plain . 'tail');
 ?>
 <?php
 @unlink($file);
@@ -200,6 +342,8 @@ var_dump(file_get_contents('compress.brotli://' . $file) === $plain);
     )
     .check(
         r#"bool(true)
+bool(true)
+bool(true)
 bool(true)
 bool(true)
 bool(true)

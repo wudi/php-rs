@@ -13,6 +13,7 @@ how the distribution built each package.
 | libargon2 | RustCrypto Argon2 | Verify existing PHP password hashes, including legacy encodings, and cross-verify newly generated hashes. |
 | libedit, GNU Readline and History | [Request-local Rust editor](../crates/php-engine/src/builtins/readline.rs) with platform-specific history formats | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
 | libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
+| Bundled Brotli C encoder and decoder | [Rust Brotli codec](../crates/php-engine/src/builtins/compression/brotli_codec.rs) shared by functions, stream wrappers, output handlers and APCu | Cross-decode with PECL brotli 0.21.1. Check prefix dictionaries beyond the 4 MiB window, partial writes, flush boundaries, trailing bytes and large-window streams. |
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
 | libonig, onig_sys | [Ferroni with Rust encoding adapters](../crates/php-engine/src/builtins/mbregex.rs) | Check byte offsets, character classes, case folding, named captures, replacements, retry and stack limits. |
 | libzip | [Rust ZIP extension](../crates/php-engine/src/builtins/zip.rs), zip-rs and Rust codecs | Cross-read stored, deflate, bzip2, LZMA, Zstandard and XZ entries with PHP. Cover encryption, undo, deferred sources, progress, cancellation and stream lifetime. |
@@ -186,6 +187,22 @@ Phar keeps its separate [signature layout](../crates/php-engine/src/builtins/pha
 
 ## Redis compression and shared codecs
 
+The optional Brotli extension previously compiled a bundled C archive.
+Switching to [rust-brotli](https://github.com/dropbox/rust-brotli) removes
+that archive and its FFI layer. The number of direct libraries stays the
+same. On the tested Homebrew arm64 and Ubuntu 26.04 x86-64 installations,
+libcurl itself links libbrotlidec, which loads libbrotlicommon.
+On that Ubuntu installation, FreeType also links libbrotlidec and libheif
+links both libbrotlidec and libbrotlienc. Removing these packages would
+break other clients even when the Brotli extension is disabled.
+
+Run `cargo test --locked -p php-cli --features ext-brotli --test compat -- brotli::`
+and `cargo test --locked -p php-engine --features ext-brotli,ext-apcu --test ext_compression`.
+The [CLI tests](../crates/php-cli/tests/compat/brotli.rs) include streams
+encoded by the reference library. For encoder changes, also decode php-rs
+output with PECL using the same raw dictionary. Encoded bytes and lengths
+can differ. Compare the recovered data and errors for incomplete input.
+
 The optional [Redis codecs](../crates/php-engine/src/builtins/redis/compression.rs)
 previously compiled C implementations of LZ4 and Zstandard into the binary.
 Replacing them leaves the direct library count unchanged. `rs-lz4` implements
@@ -255,9 +272,10 @@ for the feature switches.
 | Audited binary | Direct libraries | Notes |
 | --- | ---: | --- |
 | macOS arm64 default CLI and FPM | 21 each | Both use Homebrew PCRE2. Other native clients still load libiconv. |
-| macOS arm64 all-features CLI and FPM | 25 each | Adds libmongoc2, libbson2, Security and CoreFoundation. |
+| macOS arm64 all-features CLI and FPM | 28 each | Adds libmongoc2, libbson2, Security, CoreFoundation, MagickCore, MagickWand and libenchant-2. |
 | macOS arm64 release runtime | 2 | Only libSystem and PCRE2 are direct links. |
-| Ubuntu 26.04 arm64 all-features CLI and FPM | 25 each | Includes MongoDB and the ELF loader. The [release image](../docker/linux-release/Dockerfile) already embeds native libsodium. It still needs a Rust replacement. |
+| Ubuntu 26.04 arm64 default CLI and FPM | 23 each | Includes the ELF loader. The [release image](../docker/linux-release/Dockerfile) embeds native libsodium. It still needs a Rust replacement. |
+| Ubuntu 26.04 arm64 all-features CLI and FPM | 28 each | Adds libmongoc2, libbson2, MagickCore, MagickWand and libenchant-2. |
 | Debian 13 amd64 CLI without default features | 6 | Composer still uses libcurl. The five other entries are PCRE2, libc, libm, libgcc_s and the ELF loader. |
 
 Counts depend on the target and enabled features. A different count alone
@@ -267,6 +285,8 @@ can supply more than one API or be pulled in by a second native client.
 | Libraries | What a replacement must preserve |
 | --- | --- |
 | libgd | Pixel blending, palette and alpha rules, image formats, font rendering and warnings. This path also brings in compression and font libraries. |
+| libMagickCore, libMagickWand (all features) | Imagick image sequences, color spaces, metadata, format delegates, drawing and resource limits. |
+| libenchant-2 (all features) | Provider discovery and ordering, language tags, suggestions, session dictionaries and persistent additions. |
 | libxml2, libxslt, libexslt, libtidy | Document ownership, encoding, recovery, namespaces, XPath, transformations and parser diagnostics across the XML and HTML APIs. |
 | libicui18n, libicuuc | Locale data versions, formatting, collation, segmentation, normalization and error reporting. |
 | libpcre2-8 | Pattern syntax, capture offsets, backtracking controls, error codes and the behavior of preg functions used internally. PHP obtains `PCRE_VERSION` from the loaded library and the numeric constants from its build headers. |
@@ -301,7 +321,8 @@ Build the [native binaries](build.md) and check the release targets with
 `scripts/check_linkage.sh --audit`. [Native CI](../.github/scripts/ci.sh)
 runs this check for both php-rs and php-fpm. It lists direct libraries
 and fails on previously removed libraries or imports. The lint job also
-rejects `lz4-sys` and a `zstd-sys` build without `rust-backend`. The libffi check
+rejects native Brotli bindings, Brotli C API exports, `lz4-sys` and a
+`zstd-sys` build without `rust-backend`. The libffi check
 applies to the architectures using the Rust calling conventions.
 Pass explicit paths after `--audit` to inspect other binaries. Without the
 flag, the script compares common dylib paths with `REF_PHP` on macOS.

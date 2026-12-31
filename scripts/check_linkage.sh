@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compare the paths of shared macOS dependencies with a reference PHP, or
-# audit direct dependencies, imports and bundled native archive/regex symbols.
+# audit direct dependencies, imports and bundled native symbols.
 # Path changes have previously selected a different libcurl or PCRE2 build.
 set -euo pipefail
 export LC_ALL=C
@@ -26,8 +26,8 @@ linkage_macos() {
 
 linkage_audit() {
     local bin="$1"
-    local libraries='argon2|edit|readline|history|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd|onig'
-    local prefixes='rl_|argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_|onig_|OnigEncoding|OnigSyntax'
+    local libraries='argon2|edit|readline|history|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd|onig|brotli(common|enc|dec)'
+    local prefixes='rl_|argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_|onig_|OnigEncoding|OnigSyntax|Brotli(Encoder|Decoder)'
     # Match php-engine/build.rs against the binary, including cross builds.
     # Other architectures still need the system libffi backend.
     local register_abi=false
@@ -73,8 +73,8 @@ linkage_audit() {
     fi
     # These libraries can also be compiled into an executable.
     # Check before stripping. Cargo feature checks still run for stripped builds.
-    if grep -Em 1 ' _?(zip_|onig_|OnigEncoding|OnigSyntax|rl_initialize$|readline$|el_init$)' "$work/defined" >&2; then
-        echo "Unexpected bundled ZIP, regex or line editor symbol in $bin" >&2
+    if grep -Em 1 ' _?(zip_|onig_|OnigEncoding|OnigSyntax|Brotli(Encoder|Decoder)|rl_initialize$|readline$|el_init$)' "$work/defined" >&2; then
+        echo "Unexpected bundled ZIP, Brotli, regex or line editor symbol in $bin" >&2
         return 1
     fi
     # On glibc several former library calls can resolve through libc itself.

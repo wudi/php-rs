@@ -7,6 +7,9 @@ use crate::builtins::streams::{self, Opened};
 use crate::resource::{Stream, StreamData};
 use crate::vm::Vm;
 use crate::zval::Zval;
+#[cfg(feature = "ext-brotli")]
+use brotli::BrotliResult;
+#[cfg(feature = "ext-zstd")]
 use std::collections::VecDeque;
 
 use super::common::allow_bytes;
@@ -16,6 +19,7 @@ use zstd::stream::raw::{InBuffer, OutBuffer};
 #[cfg(feature = "ext-zstd")]
 use zstd::zstd_safe::{CCtx, DCtx};
 
+#[cfg(feature = "ext-zstd")]
 const IN_CHUNK: usize = 32 * 1024;
 #[cfg(feature = "ext-zstd")]
 const OUT_CHUNK: usize = 16 * 1024;
@@ -95,27 +99,22 @@ enum Encoder {
     #[cfg(feature = "ext-zstd")]
     Zstd(CCtx<'static>),
     #[cfg(feature = "ext-brotli")]
-    Brotli(super::brotli_ffi::CEncoder),
+    Brotli(super::brotli_codec::Encoder),
 }
 
 enum Decoder {
     #[cfg(feature = "ext-zstd")]
-    Zstd(DCtx<'static>),
+    Zstd(ZstdReader),
     #[cfg(feature = "ext-brotli")]
-    Brotli(super::brotli_ffi::CDecoder),
+    Brotli(BrotliReader),
 }
 
 /// One open `compress.zstd` / `compress.brotli` handle.
 pub struct CompHandle {
-    #[allow(dead_code, reason = "records which wrapper opened the handle")]
-    codec: Codec,
     writable: bool,
     inner: Stream,
     encoder: Option<Encoder>,
     decoder: Option<Decoder>,
-    pending: VecDeque<u8>,
-    leftover: Vec<u8>,
-    eof: bool,
     finished: bool,
 }
 
@@ -133,64 +132,35 @@ impl CompHandle {
             (None, Some(make_decoder(codec, dict.as_deref())?))
         };
         Some(Self {
-            codec,
             writable,
             inner,
             encoder,
             decoder,
-            pending: VecDeque::new(),
-            leftover: Vec::new(),
-            eof: false,
             finished: false,
         })
     }
 
+    #[cfg(feature = "ext-brotli")]
+    pub(crate) fn is_brotli_reader(&self) -> bool {
+        matches!(self.decoder, Some(Decoder::Brotli(_)))
+    }
+
     pub fn eof(&self) -> bool {
-        self.eof && self.pending.is_empty()
+        #[cfg(feature = "ext-zstd")]
+        if let Some(Decoder::Zstd(reader)) = &self.decoder {
+            return reader.eof && reader.pending.is_empty();
+        }
+        false
     }
 
     pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
-        if self.writable {
-            return Some(Vec::new());
+        match &mut self.decoder {
+            #[cfg(feature = "ext-zstd")]
+            Some(Decoder::Zstd(reader)) => reader.read(&mut self.inner, n, vm),
+            #[cfg(feature = "ext-brotli")]
+            Some(Decoder::Brotli(reader)) => reader.read(&mut self.inner, n, vm),
+            None => Some(Vec::new()),
         }
-        while self.pending.len() < n && !self.eof {
-            if !self.fill(vm) {
-                return None;
-            }
-        }
-        let take = n.min(self.pending.len());
-        let mut out = Vec::with_capacity(take);
-        for _ in 0..take {
-            out.push(self.pending.pop_front().unwrap());
-        }
-        Some(out)
-    }
-
-    fn fill(&mut self, vm: &mut Vm) -> bool {
-        if self.leftover.is_empty() {
-            match self.inner.read_some(IN_CHUNK, vm) {
-                Some(chunk) if chunk.is_empty() => {
-                    self.eof = true;
-                    return self.flush_decoder_tail();
-                }
-                Some(chunk) => self.leftover = chunk,
-                None => return false,
-            }
-        }
-        let input = std::mem::take(&mut self.leftover);
-        match decode_chunk(self.decoder.as_mut().unwrap(), &input, &mut self.pending) {
-            Ok(consumed) => {
-                if consumed < input.len() {
-                    self.leftover = input[consumed..].to_vec();
-                }
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn flush_decoder_tail(&mut self) -> bool {
-        decode_chunk(self.decoder.as_mut().unwrap(), &[], &mut self.pending).is_ok()
     }
 
     pub fn write(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
@@ -269,7 +239,7 @@ fn make_encoder(codec: Codec, level: i64, dict: Option<&[u8]>) -> Option<Encoder
         #[cfg(feature = "ext-zstd")]
         Codec::Zstd => Some(Encoder::Zstd(zstd_encoder(level as i32, dict)?)),
         #[cfg(feature = "ext-brotli")]
-        Codec::Brotli => Some(Encoder::Brotli(super::brotli_ffi::CEncoder::new(
+        Codec::Brotli => Some(Encoder::Brotli(super::brotli_codec::Encoder::new(
             level, 0, dict,
         )?)),
     }
@@ -278,9 +248,19 @@ fn make_encoder(codec: Codec, level: i64, dict: Option<&[u8]>) -> Option<Encoder
 fn make_decoder(codec: Codec, dict: Option<&[u8]>) -> Option<Decoder> {
     match codec {
         #[cfg(feature = "ext-zstd")]
-        Codec::Zstd => Some(Decoder::Zstd(zstd_decoder(dict)?)),
+        Codec::Zstd => Some(Decoder::Zstd(ZstdReader {
+            decoder: zstd_decoder(dict)?,
+            pending: VecDeque::new(),
+            leftover: Vec::new(),
+            eof: false,
+        })),
         #[cfg(feature = "ext-brotli")]
-        Codec::Brotli => Some(Decoder::Brotli(super::brotli_ffi::CDecoder::new(dict)?)),
+        Codec::Brotli => Some(Decoder::Brotli(BrotliReader {
+            decoder: super::brotli_codec::Decoder::new(dict)?,
+            input: Vec::new(),
+            offset: 0,
+            result: BrotliResult::NeedsMoreInput,
+        })),
     }
 }
 
@@ -341,45 +321,103 @@ fn zstd_encode(
     Ok(out)
 }
 
-fn decode_chunk(
-    decoder: &mut Decoder,
-    input: &[u8],
-    pending: &mut VecDeque<u8>,
-) -> Result<usize, ()> {
-    match decoder {
-        #[cfg(feature = "ext-zstd")]
-        Decoder::Zstd(decoder) => {
-            let mut in_buf = InBuffer::around(input);
-            let mut chunk = vec![0u8; OUT_CHUNK];
-            loop {
-                let mut output = OutBuffer::around(&mut chunk);
-                decoder
-                    .decompress_stream(&mut output, &mut in_buf)
-                    .map_err(|_| ())?;
-                let written = output.pos();
-                if written > 0 {
-                    if !allow_bytes(pending.len() + written) {
-                        return Err(());
-                    }
-                    pending.extend(&chunk[..written]);
-                }
-                if written < OUT_CHUNK && (in_buf.pos() == input.len() || written == 0) {
-                    break;
-                }
-                if written == 0 {
-                    break;
-                }
+#[cfg(feature = "ext-zstd")]
+struct ZstdReader {
+    decoder: DCtx<'static>,
+    pending: VecDeque<u8>,
+    leftover: Vec<u8>,
+    eof: bool,
+}
+
+#[cfg(feature = "ext-zstd")]
+impl ZstdReader {
+    fn read(&mut self, inner: &mut Stream, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        while self.pending.len() < n && !self.eof {
+            let input = if self.leftover.is_empty() {
+                inner.read_some(IN_CHUNK, vm)?
+            } else {
+                std::mem::take(&mut self.leftover)
+            };
+            self.eof = input.is_empty();
+            let consumed = self.decode_chunk(&input).ok()?;
+            if consumed < input.len() {
+                self.leftover = input[consumed..].to_vec();
             }
-            Ok(in_buf.pos())
         }
-        #[cfg(feature = "ext-brotli")]
-        Decoder::Brotli(decoder) => {
-            let (plain, consumed, _) = decoder.feed(input).ok_or(())?;
-            if !allow_bytes(pending.len() + plain.len()) {
-                return Err(());
+        Some(self.pending.drain(..n.min(self.pending.len())).collect())
+    }
+
+    fn decode_chunk(&mut self, input: &[u8]) -> Result<usize, ()> {
+        let mut in_buf = InBuffer::around(input);
+        let mut chunk = vec![0u8; OUT_CHUNK];
+        loop {
+            let mut output = OutBuffer::around(&mut chunk);
+            self.decoder
+                .decompress_stream(&mut output, &mut in_buf)
+                .map_err(|_| ())?;
+            let written = output.pos();
+            if written > 0 {
+                if !allow_bytes(self.pending.len() + written) {
+                    return Err(());
+                }
+                self.pending.extend(&chunk[..written]);
             }
-            pending.extend(plain);
-            Ok(consumed)
+            if written < OUT_CHUNK && (in_buf.pos() == input.len() || written == 0) {
+                break;
+            }
+            if written == 0 {
+                break;
+            }
+        }
+        Ok(in_buf.pos())
+    }
+}
+
+#[cfg(feature = "ext-brotli")]
+struct BrotliReader {
+    decoder: super::brotli_codec::Decoder,
+    input: Vec<u8>,
+    offset: usize,
+    result: BrotliResult,
+}
+
+#[cfg(feature = "ext-brotli")]
+impl BrotliReader {
+    fn read(&mut self, inner: &mut Stream, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        // PECL returns only complete output buffers or the final partial one.
+        // A truncated stream discards the unfinished read, even if it produced bytes.
+        if matches!(
+            self.result,
+            BrotliResult::ResultSuccess | BrotliResult::ResultFailure
+        ) {
+            return Some(Vec::new());
+        }
+        if !allow_bytes(n) {
+            return None;
+        }
+        let mut out = vec![0; n];
+        let mut written = 0;
+        let mut started = false;
+        loop {
+            if matches!(self.result, BrotliResult::NeedsMoreInput) {
+                self.input = inner.read_some(1 << 19, vm)?;
+                self.offset = 0;
+                if self.input.is_empty() {
+                    return started.then(Vec::new);
+                }
+            }
+            started = true;
+            self.result =
+                self.decoder
+                    .read_into(&self.input, &mut self.offset, &mut out, &mut written);
+            match self.result {
+                BrotliResult::NeedsMoreInput => continue,
+                BrotliResult::ResultFailure => return Some(Vec::new()),
+                BrotliResult::NeedsMoreOutput | BrotliResult::ResultSuccess => {
+                    out.truncate(written);
+                    return Some(out);
+                }
+            }
         }
     }
 }

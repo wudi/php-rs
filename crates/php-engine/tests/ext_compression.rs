@@ -88,7 +88,7 @@ fn compression_streams_and_first_frame() {
     )
 ))]
 #[test]
-fn apcu_codecs_compress_arrays() {
+fn apcu_codecs_compress_arrays_and_objects() {
     use php_engine::zval::ZStr;
     let run = |serializer: &str, code: &str| {
         let _request = RequestGuard::begin();
@@ -119,14 +119,28 @@ fn apcu_codecs_compress_arrays() {
                 $size = array_column(apcu_cache_info()['cache_list'], 'mem_size', 'info')['{codec}'];
                 var_dump($size > 0 && $size < 5000);
                 var_dump(apcu_fetch('{codec}') === $value);
+                $object = (object)$value;
+                var_dump(apcu_store('{codec}-object', (object)['a' => $object, 'b' => $object]));
                 ob_start(); phpinfo(INFO_MODULES); $info = ob_get_clean();
                 var_dump(str_contains($info, '{codec} active'));
                 "#
             ),
         );
-        assert_eq!(out, "bool(true)\n".repeat(4), "{codec}");
+        assert_eq!(out, "bool(true)\n".repeat(5), "{codec}");
         // The entry keeps its own codec when a later request selects another.
-        let out = run("php", &format!("var_dump(apcu_fetch('{codec}')['n']);"));
-        assert_eq!(out, "int(7)\n");
+        let out = run(
+            "php",
+            &format!(
+                r#"
+                var_dump(apcu_fetch('{codec}')['n']);
+                $stored = apcu_fetch('{codec}-object');
+                var_dump($stored->a === $stored->b, $stored->a->rows[499]);
+                "#
+            ),
+        );
+        assert_eq!(
+            out,
+            "int(7)\nbool(true)\nstring(20) \"compressible payload\"\n"
+        );
     }
 }
