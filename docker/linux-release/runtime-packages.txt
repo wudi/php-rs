@@ -4,10 +4,12 @@ libbson2-2
 libbz2-1.0
 libcurl4t64
 libedit2
+libenchant-2-2
 libffi8
 libgd3
 libicu78
 libldap2
+libmagickwand-7.q16-10
 libmongoc2-2
 libmysqlclient24
 libodbc2

@@ -3,6 +3,48 @@
 #[macro_use]
 pub mod signatures;
 
+#[macro_use]
+mod ext_kit;
+include!("optional.rs");
+
+// Opt-in extensions in module enumeration order. See `optional.rs`.
+optional_extensions! {
+    ($)
+    feature = "ext-parallel" => pub(crate) parallel [all() => DEFINITION];
+    feature = "ext-pcov" => pub(crate) pcov [all() => DEFINITION];
+    feature = "ext-xdebug" => pub(crate) xdebug [all() => DEFINITION];
+    feature = "ext-yaml" => yaml [all() => DEFINITION];
+    all(unix, feature = "ext-ev") => pub(crate) ev [all() => DEFINITION];
+    feature = "ext-memcached" => pub(crate) memcached [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-redis") => redis [
+        feature = "ext-redis-igbinary" => IGBINARY,
+        feature = "ext-redis-msgpack" => MSGPACK,
+        all() => DEFINITION,
+    ];
+    all(not(target_os = "wasi"), feature = "ext-imap") => imap [all() => DEFINITION];
+    all(not(target_os = "wasi"), any(feature = "ext-sqlsrv", feature = "ext-pdo-sqlsrv")) => pub sqlsrv [
+        feature = "ext-sqlsrv" => SQLSRV_DEFINITION,
+        feature = "ext-pdo-sqlsrv" => PDO_SQLSRV_DEFINITION,
+    ];
+    all(not(target_os = "wasi"), feature = "ext-mongodb") => pub(crate) mongodb [all() => DEFINITION];
+    feature = "ext-apcu" => apcu [all() => DEFINITION];
+    all(not(target_os = "wasi"), any(
+        feature = "ext-zstd",
+        feature = "ext-lz4",
+        feature = "ext-lzf",
+        feature = "ext-brotli",
+    )) => pub(crate) compression [
+        feature = "ext-zstd" => ZSTD,
+        feature = "ext-lz4" => LZ4,
+        feature = "ext-lzf" => LZF,
+        feature = "ext-brotli" => BROTLI,
+    ];
+    feature = "ext-uuid" => uuid [all() => DEFINITION];
+    feature = "ext-ds" => ds [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-imagick") => imagick [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-enchant") => enchant [all() => DEFINITION];
+}
+
 pub mod array;
 pub mod bcmath;
 mod browscap;
@@ -181,25 +223,6 @@ pub mod build_identity {
 #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
 pub(crate) mod coverage;
 pub mod declarations;
-#[cfg(all(unix, feature = "ext-ev"))]
-pub(crate) mod ev;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
-mod imap;
-#[cfg(feature = "ext-memcached")]
-pub(crate) mod memcached;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
-pub(crate) mod mongodb;
-#[cfg(feature = "ext-parallel")]
-pub(crate) mod parallel;
-#[cfg(feature = "ext-pcov")]
-pub(crate) mod pcov;
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-mod redis;
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(feature = "ext-sqlsrv", feature = "ext-pdo-sqlsrv")
-))]
-pub mod sqlsrv;
 #[cfg(feature = "ext-tidy")]
 pub mod tidy;
 pub mod timelib_ffi;
@@ -211,8 +234,6 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
-#[cfg(feature = "ext-xdebug")]
-pub(crate) mod xdebug;
 #[cfg(feature = "ext-libxml")]
 pub mod xml;
 mod xml_decode;
@@ -228,8 +249,6 @@ pub mod xmlrw;
 pub mod xmlwriter;
 #[cfg(feature = "ext-xsl")]
 pub mod xsl;
-#[cfg(feature = "ext-yaml")]
-mod yaml;
 #[cfg(feature = "ext-zip")]
 pub mod zip;
 #[cfg(feature = "ext-zlib")]

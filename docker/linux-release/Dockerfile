@@ -13,6 +13,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libxslt1-dev libicu-dev libzip-dev libtidy-dev libsqlite3-dev libargon2-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libsasl2-dev libmysqlclient-dev \
     libonig-dev libedit-dev libsnmp-dev unixodbc-dev libmongoc-dev \
+    libmagickwand-dev libenchant-2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # libbz2-dev does not ship pkg-config metadata. Use its stdio-enabled library.

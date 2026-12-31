@@ -23,6 +23,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libsodium-dev libargon2-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev libsasl2-dev \
     default-libmysqlclient-dev libonig-dev libedit-dev libsnmp-dev unixodbc-dev libmongoc-dev \
+    libenchant-2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # libbz2-dev ships no bzip2.pc, so bzip2-sys would compile its vendored
@@ -46,7 +47,11 @@ RUN cc -O2 -c /opt/linkstub/link_stubs.c -o /opt/linkstub/link_stubs.o \
 # third_party/pdo_mysql/mysql_shim.c (PHPRS_MYSQL_SHIM_STUB in build.rs).
 COPY mysql-fake /opt/mysql-fake
 
+# imagick: bookworm ships ImageMagick 6. Clippy only needs the extension to
+# compile, so build.rs generates no-op stand-ins for the MagickWand symbols.
+
 ENV PATH=/opt/linkstub/bin:$PATH \
     CARGO_TARGET_DIR=/build/target \
     MYSQL_INCLUDE_DIR=/opt/mysql-fake \
-    PHPRS_MYSQL_SHIM_STUB=/opt/mysql-fake/mysql_shim_stub.c
+    PHPRS_MYSQL_SHIM_STUB=/opt/mysql-fake/mysql_shim_stub.c \
+    PHPRS_IMAGICK_STUB=1

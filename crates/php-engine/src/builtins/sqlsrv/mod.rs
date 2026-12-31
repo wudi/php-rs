@@ -77,6 +77,13 @@ fn sqlsrv_request_shutdown(vm: &mut crate::vm::Vm) {
 
 #[cfg(feature = "ext-sqlsrv")]
 pub(super) const SQLSRV_DEFINITION: ExtensionDefinition = ExtensionDefinition::new("sqlsrv")
+    .with_info(|_, m| {
+        crate::builtins::ext_kit::info_rows(&[
+            ("sqlsrv support", "enabled"),
+            ("ExtensionVer", m.version()),
+            ("Backend", "pure-rust TDS (tiberius)"),
+        ])
+    })
     .with_version(|| EXTENSION_VERSION)
     .with_dependencies(&[Dependency {
         name: "date",
@@ -90,6 +97,13 @@ pub(super) const SQLSRV_DEFINITION: ExtensionDefinition = ExtensionDefinition::n
 #[cfg(feature = "ext-pdo-sqlsrv")]
 pub(super) const PDO_SQLSRV_DEFINITION: ExtensionDefinition =
     ExtensionDefinition::new("pdo_sqlsrv")
+        .with_info(|_, m| {
+            crate::builtins::ext_kit::info_rows(&[
+                ("pdo_sqlsrv support", "enabled"),
+                ("ExtensionVer", m.version()),
+                ("Backend", "pure-rust TDS (tiberius)"),
+            ])
+        })
         .with_version(|| EXTENSION_VERSION)
         .with_dependencies(&[Dependency {
             name: "PDO",

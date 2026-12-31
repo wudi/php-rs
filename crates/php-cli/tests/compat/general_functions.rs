@@ -354,22 +354,7 @@ bool(true)
 }
 
 // The observed registry is specific to the default module set.
-#[cfg(all(
-    feature = "default",
-    not(any(
-        feature = "ext-redis",
-        feature = "ext-memcached",
-        feature = "ext-mongodb",
-        feature = "ext-sqlsrv",
-        feature = "ext-pdo-sqlsrv",
-        feature = "ext-ev",
-        feature = "ext-parallel",
-        feature = "ext-pcov",
-        feature = "ext-xdebug",
-        feature = "ext-yaml",
-        feature = "ext-imap"
-    ))
-))]
+#[cfg(default_registry)]
 #[test]
 fn phpinfo_modules() {
     #[cfg(target_os = "linux")]

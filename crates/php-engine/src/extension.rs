@@ -11,8 +11,8 @@ pub mod native;
 mod process;
 pub use crate::builtins::BuiltinClass as NativeClassHandlers;
 pub use declarations::{
-    ClassDefinition, ConstantArrayItem, ConstantDefinition, ConstantKey, ConstantValue,
-    FunctionDefinition, IniAccess, IniDefinition, IniModify, IniStage,
+    ClassDefinition, ConstantArrayItem, ConstantDefinition, ConstantDeprecation, ConstantKey,
+    ConstantValue, FunctionDefinition, IniAccess, IniDefinition, IniModify, IniStage,
 };
 pub(crate) use process::ProcessStates;
 pub use process::{ProcessContext, ProcessData, ProcessInit, ProcessState, ProcessStateError};
@@ -24,8 +24,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::builtins::extensions::{
-    Dependency, DependencyKind, ExtensionDefinition, ExtensionRegistry, FunctionTable,
-    RegistryError, RequestStartError,
+    Dependency, DependencyKind, ExtensionDefinition, ExtensionRegistry, FunctionTable, InfoRows,
+    ModuleInfo, RegistryError, RequestStartError,
 };
 use crate::zval::Zval;
 
@@ -214,7 +214,7 @@ impl RequestStates {
         if self.closed {
             return Err(StateError::Closed);
         }
-        if let Some((_, _, state)) = self.states.iter().find(|(_, module, _)| *module == name) {
+        if let Some((_, _, state)) = self.states.iter().find(|(slot, _, _)| *slot == order) {
             return Ok(state.clone());
         }
         let state = Rc::new(RequestState::new()?);

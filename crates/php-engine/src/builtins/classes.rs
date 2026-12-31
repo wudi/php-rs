@@ -16,6 +16,22 @@ use crate::zval::{ZStr, Zval};
 type ObjectOperation = fn(&mut Vm, crate::opcode::Opcode, &Zval, &Zval) -> Option<Zval>;
 type ObjectComparison = fn(&mut Vm, &Zval, &Zval) -> Option<i32>;
 type LegacyUnserialize = fn(&mut Vm, &ZObj, &[u8]) -> bool;
+type DimRead = fn(&mut Vm, &ZObj, &Zval, bool) -> Option<Zval>;
+type DimReadW = fn(&mut Vm, &ZObj, Option<&Zval>) -> Option<Zval>;
+type DimWrite = fn(&mut Vm, &ZObj, Option<&Zval>, &Zval) -> bool;
+type DimIsset = fn(&mut Vm, &ZObj, &Zval, bool) -> Option<bool>;
+type DimUnset = fn(&mut Vm, &ZObj, &Zval) -> bool;
+type ReadProperty = fn(&mut Vm, &ZObj, &ZStr, bool) -> Option<Zval>;
+
+/// Native foreach cursor supplied by an optional extension.
+#[derive(Clone, Copy)]
+pub struct NativeForeach {
+    /// Prepare the object that `fetch` walks. Returning `None` aborts foreach.
+    pub start: fn(&mut Vm, &ZObj) -> Option<ZObj>,
+    pub fetch: fn(&mut Vm, &ZObj, usize) -> Option<(Zval, Zval)>,
+    /// Error class and message used when foreach is by reference.
+    pub by_ref: Option<(&'static str, &'static str)>,
+}
 
 /// Optional callbacks supplied by a native class.
 pub(crate) struct ObjectHandlers {
@@ -29,6 +45,41 @@ pub(crate) struct ObjectHandlers {
     pub clone: Option<fn(&ZObj) -> Extra>,
     pub serialize: Option<fn(&mut Vm, &ZObj) -> Vec<u8>>,
     pub unserialize: Option<LegacyUnserialize>,
+    pub dim_read: Option<DimRead>,
+    pub dim_read_w: Option<DimReadW>,
+    pub dim_write: Option<DimWrite>,
+    pub dim_isset: Option<DimIsset>,
+    pub dim_unset: Option<DimUnset>,
+    pub foreach: Option<NativeForeach>,
+    pub read_property: Option<ReadProperty>,
+}
+
+impl ObjectHandlers {
+    /// No callbacks; fill individual fields with struct update syntax.
+    #[allow(dead_code, reason = "used by optional extensions")]
+    pub(crate) const NONE: Self = Self {
+        cast_number: None,
+        cast_bool: None,
+        cast_string: None,
+        operation: None,
+        bitwise_not: None,
+        compare: None,
+        debug_info: None,
+        clone: None,
+        serialize: None,
+        unserialize: None,
+        dim_read: None,
+        dim_read_w: None,
+        dim_write: None,
+        dim_isset: None,
+        dim_unset: None,
+        foreach: None,
+        read_property: None,
+    };
+}
+
+fn object_handlers(o: &ZObj) -> Option<&'static ObjectHandlers> {
+    o.ce().object_handlers
 }
 
 fn operand_object_handlers(operand: &Zval) -> Option<&'static ObjectHandlers> {
@@ -800,6 +851,13 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
     }
     // PDO's driver-specific methods (`dbh_method_get`)
     super::pdo::driver_method(vm, o, name.as_bytes())
+}
+
+/// Read-only override for `$obj->name`. Indirect writes keep the ordinary
+/// property storage, as with a lone `read_property` handler in PHP.
+#[inline]
+pub fn read_property_override(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
+    (object_handlers(o)?.read_property?)(vm, o, name, is)
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
@@ -1803,6 +1861,9 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
         };
         return Some(super::spl_storage::read_dim(vm, o, &key, is));
     }
+    if let Some(read) = object_handlers(o).and_then(|h| h.dim_read) {
+        return Some(read(vm, o, d, is).unwrap_or(Zval::Undef));
+    }
     None
 }
 
@@ -1922,6 +1983,9 @@ pub fn dim_write_fetch_hook(
         }
         return Some(v);
     }
+    if let Some(read) = object_handlers(o).and_then(|h| h.dim_read_w) {
+        return Some(read(vm, o, d).unwrap_or(Zval::Undef));
+    }
     None
 }
 
@@ -1963,6 +2027,9 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
             }
             _ => return false,
         }
+    }
+    if let Some(write) = object_handlers(o).and_then(|h| h.dim_write) {
+        return write(vm, o, d, v);
     }
     false
 }
@@ -2009,6 +2076,9 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             return None;
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
+    if let Some(isset) = object_handlers(o).and_then(|h| h.dim_isset) {
+        return isset(vm, o, d, empty);
     }
     #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_token_list(o) {
@@ -2094,6 +2164,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
     {
         super::spl_storage::unset_dim(vm, o, &key);
         return true;
+    }
+    if let Some(unset) = object_handlers(o).and_then(|h| h.dim_unset) {
+        return unset(vm, o, d);
     }
     false
 }
@@ -2268,10 +2341,17 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
     vm.ext.clone_stack.last().is_some_and(|p| *p == o.as_ptr())
 }
 
+pub fn native_foreach(o: &ZObj) -> Option<NativeForeach> {
+    object_handlers(o).and_then(|h| h.foreach)
+}
+
 pub fn has_native_iterator(o: &ZObj) -> bool {
     // ArrayObject is an IteratorAggregate: its getIterator() hands out a real
     // ArrayIterator, which the `iterator` check below picks up
-    super::spl_dllist::is_dll(o) || super::spl_storage::is_storage(o) || super::spl_heap::is_heap(o)
+    super::spl_dllist::is_dll(o)
+        || super::spl_storage::is_storage(o)
+        || super::spl_heap::is_heap(o)
+        || native_foreach(o).is_some()
 }
 
 pub fn native_iterate(
@@ -2383,6 +2463,22 @@ pub fn native_iterate(
             if !f(vm, Zval::Long(k), Zval::Obj(obj)) {
                 break;
             }
+        }
+        return Some(());
+    }
+    if let Some(foreach) = native_foreach(it) {
+        let Some(cursor) = (foreach.start)(vm, it) else {
+            return Some(());
+        };
+        let mut pos = 0;
+        while let Some((k, v)) = (foreach.fetch)(vm, &cursor, pos) {
+            if vm.exception.is_some() {
+                break;
+            }
+            if !f(vm, k, v) {
+                break;
+            }
+            pos += 1;
         }
         return Some(());
     }

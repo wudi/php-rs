@@ -16,7 +16,8 @@ cargo build --release --locked -p php-cli
 ```
 
 Install `mongo-c-driver` with Homebrew when running a native release or
-building with `ext-mongodb`.
+building with `ext-mongodb`. Likewise install `imagemagick` for `ext-imagick`
+and `enchant` for `ext-enchant`.
 
 ## Linux release build
 
@@ -142,6 +143,12 @@ cargo build --release --locked -p php-cli --features ext-mongodb
 Embedded hosts can select built-in modules and register Rust extensions through
 `php_engine::extension`. The [extension architecture guide](extension-architecture.md)
 covers module lifecycle and C ABI loading. It also links to the Rust and C examples.
+
+`ext-apcu`, `ext-ds`, `ext-uuid`, `ext-imagick`, `ext-enchant` and the
+compression features `ext-zstd`, `ext-lz4`, `ext-lzf` and `ext-brotli` are
+enabled the same way. See [APCu](apcu.md), [data structures](ds.md),
+[UUID](uuid.md), [Imagick](imagick.md), [Enchant](enchant.md) and
+[compression](compression.md).
 
 ## PHP language server
 

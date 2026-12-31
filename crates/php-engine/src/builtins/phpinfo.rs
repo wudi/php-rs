@@ -1742,105 +1742,10 @@ fn print_module_section(p: &mut Printer, s: &Section, sort_ini: bool) {
     display_ini_entries(p, s.module, sort_ini);
 }
 
-fn custom_extension_section(_vm: &Vm, module: &super::extensions::ExtensionDefinition) -> Section {
-    let rows = match module.name {
-        #[cfg(feature = "ext-yaml")]
-        "yaml" => vec![
-            row(&["LibYAML Support", "enabled"]),
-            row(&["Module Version", module.version()]),
-            row(&["LibYAML Version", "0.2.5"]),
-        ],
-        #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
-        "sqlsrv" => vec![
-            row(&["sqlsrv support", "enabled"]),
-            row(&["ExtensionVer", module.version()]),
-            row(&["Backend", "pure-rust TDS (tiberius)"]),
-        ],
-        #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
-        "pdo_sqlsrv" => vec![
-            row(&["pdo_sqlsrv support", "enabled"]),
-            row(&["ExtensionVer", module.version()]),
-            row(&["Backend", "pure-rust TDS (tiberius)"]),
-        ],
-        #[cfg(all(unix, feature = "ext-ev"))]
-        "ev" => vec![
-            row(&["Ev support", "enabled"]),
-            row(&["Debug support", "disabled"]),
-            row(&["Version", module.version()]),
-        ],
-        #[cfg(feature = "ext-parallel")]
-        "parallel" => vec![
-            row(&["parallel support", "enabled"]),
-            row(&["parallel version", module.version()]),
-        ],
-        #[cfg(feature = "ext-pcov")]
-        "pcov" => super::pcov::phpinfo_rows(_vm, module.version())
-            .iter()
-            .map(|(key, value)| row(&[key, value]))
-            .collect(),
-        #[cfg(feature = "ext-xdebug")]
-        "xdebug" => vec![
-            row(&["Version", module.version()]),
-            row(&[
-                "Code Coverage",
-                if super::xdebug::coverage_active(_vm) {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-            ]),
-        ],
-        #[cfg(feature = "ext-memcached")]
-        "memcached" => vec![
-            row(&["memcached support", "enabled"]),
-            row(&["Version", module.version()]),
-            row(&["libmemcached version", "pure-rust (1.0.18 compatible)"]),
-            row(&["SASL support", "yes"]),
-            row(&["Session support", "yes"]),
-            row(&["igbinary support", "yes"]),
-            row(&["json support", "yes"]),
-            row(&["msgpack support", "yes"]),
-        ],
-        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-        "redis" => {
-            let serializers = [
-                "php",
-                "json",
-                #[cfg(feature = "ext-redis-igbinary")]
-                "igbinary",
-                #[cfg(feature = "ext-redis-msgpack")]
-                "msgpack",
-            ];
-            let mut rows = vec![
-                row(&["Redis Support", "enabled"]),
-                row(&["Redis Version", module.version()]),
-                row(&["Redis Sentinel Version", "1.0"]),
-                row(&["Available serializers", &serializers.join(", ")]),
-            ];
-            let compression: &[&str] = &[
-                #[cfg(feature = "ext-redis-lzf")]
-                "lzf",
-                #[cfg(feature = "ext-redis-zstd")]
-                "zstd",
-                #[cfg(feature = "ext-redis-lz4")]
-                "lz4",
-            ];
-            if !compression.is_empty() {
-                rows.push(row(&["Available compression", &compression.join(", ")]));
-            }
-            rows
-        }
-        #[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
-        "imap" => vec![
-            row(&["IMAP c-Client Version", "2007f (pure-rust)"]),
-            row(&["SSL Support", "enabled"]),
-        ],
-        #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
-        "mongodb" => super::mongodb::phpinfo_rows()
-            .into_iter()
-            .map(|(k, v)| row(&[k, &v]))
-            .collect(),
-        _ => vec![row(&["Version", module.version()])],
+fn custom_extension_section(vm: &Vm, module: &super::extensions::ExtensionDefinition) -> Section {
+    let rows = match module.info(vm) {
+        Some(rows) => rows.iter().map(|(key, value)| row(&[key, value])).collect(),
+        None => vec![row(&["Version", module.version()])],
     };
     Section {
         module: module.name,

@@ -3261,6 +3261,9 @@ impl Vm<'_> {
                 {
                     break;
                 }
+                Some(crate::constexpr::CExpr::Lit(v)) => {
+                    self.frames[idx].args.push(v.clone());
+                }
                 Some(d) => {
                     let d = d.clone();
                     // a builtin's default is baked into its arginfo at
@@ -3303,6 +3306,9 @@ impl Vm<'_> {
                     return false;
                 }
                 match &p.default {
+                    Some(crate::constexpr::CExpr::Lit(v)) => {
+                        drop(self.frames[idx].args.replace(i, v.clone()));
+                    }
                     Some(d) => {
                         let d = d.clone();
                         let saved = std::mem::replace(&mut self.const_eval_silent, true);

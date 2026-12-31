@@ -65,6 +65,9 @@ See the [architecture notes](AGENTS.md#architecture) for more detail.
 
 - [Redis](docs/redis.md) and [Memcached](docs/memcached.md) cover optional native
   modules for caching and PHP sessions.
+- [APCu](docs/apcu.md), [data structures](docs/ds.md), [Imagick](docs/imagick.md),
+  [compression](docs/compression.md), [UUID](docs/uuid.md) and
+  [Enchant](docs/enchant.md) add further opt-in modules.
 - [Optional build features](docs/build.md#optional-extensions) cover YAML and Ev.
 - [Extension architecture](docs/extension-architecture.md) covers embedding,
   Rust modules, and the external C API.
