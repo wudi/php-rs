@@ -4367,7 +4367,7 @@ fn anychar_nl_limit(
 }
 
 /// Out-of-line handler for `AnyCharStarPeekNext` and `AnyCharMlStarPeekNext`.
-/// Uses an O(1)-stack `AltLazy` range when `match_stack_limit == 0` for
+/// Uses an O(1)-stack `AltLazy` range when `allow_lazy` is set for
 /// non-NUL ASCII peek bytes when every ASCII byte in `start..limit` is
 /// guaranteed to be a character head (ASCII, or valid UTF-8), and falls back
 /// to the per-character `enclen` loop otherwise.
@@ -4382,7 +4382,7 @@ fn greedy_anychar_peek_next(
     limit: usize,
     end: usize,
     c: u8,
-    match_stack_limit: u32,
+    allow_lazy: bool,
     stack_cap: usize,
 ) -> Result<usize, i32> {
     if start >= limit {
@@ -4398,7 +4398,7 @@ fn greedy_anychar_peek_next(
             EncKind::Custom(_) => false,
         };
     if byte_scan_exact {
-        if c != 0 && match_stack_limit == 0 && dot_star_ascii_cache_enabled() {
+        if c != 0 && allow_lazy {
             if let Some(last) = memchr::memrchr(c, slice) {
                 stack.push(StackEntry::AltLazy {
                     pcode,
@@ -5259,6 +5259,10 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
     let mut retry_limit_in_match = retry_limit_of_attempt(msa);
     let mut retry_in_match_counter: u64 = 0;
     let match_stack_limit = msa.match_stack_limit;
+    // Backreferences need the capture state at each dot-star exit.
+    // Retain those alternatives even with an unlimited stack.
+    let lazy_dot_star =
+        match_stack_limit == 0 && !reg.needs_capture_tracking && dot_star_ascii_cache_enabled();
     let mut stack_cap = match_stack_cap(msa, num_mem);
     let mut stack_shrunk = false;
     let time_limit_ms = msa.time_limit;
@@ -5963,7 +5967,7 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
                 // An absent operator can lower right_range below s; C's loop
                 // (DATA_ENSURE_CHECK1) then simply does not run.
                 let nl_limit = anychar_nl_limit(enc, str_data, s, right_range, end);
-                let step = if match_stack_limit == 0 && dot_star_ascii_cache_enabled() {
+                let step = if lazy_dot_star {
                     greedy_anychar_lazy(&mut stack, p + 1, enc, str_data, s, nl_limit, stack_cap)
                 } else {
                     greedy_anychar_loop(&mut stack, p + 1, enc, str_data, s, nl_limit, stack_cap)
@@ -5979,7 +5983,7 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
             }
 
             OpCode::AnyCharMlStar => {
-                let step = if match_stack_limit == 0 && dot_star_ascii_cache_enabled() {
+                let step = if lazy_dot_star {
                     greedy_anychar_lazy(&mut stack, p + 1, enc, str_data, s, right_range, stack_cap)
                 } else {
                     greedy_anychar_loop(&mut stack, p + 1, enc, str_data, s, right_range, stack_cap)
@@ -6007,7 +6011,7 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
                         nl_limit,
                         end,
                         c,
-                        match_stack_limit,
+                        lazy_dot_star,
                         stack_cap,
                     ) {
                         Ok(next_s) => {
@@ -6036,7 +6040,7 @@ fn match_at_impl<const TRACK_CAPTURES: bool, const OPTIMIZER_MAP: bool>(
                         right_range,
                         end,
                         c,
-                        match_stack_limit,
+                        lazy_dot_star,
                         stack_cap,
                     ) {
                         Ok(next_s) => {
@@ -8287,6 +8291,20 @@ pub(crate) fn release_oversized_stack(msa: &mut MatchArg) {
 // onig_match - match at a specific position (port of C's onig_match)
 // ============================================================================
 
+/// FIND_LONGEST exhausts the alternatives, leaving the best length in
+/// the search state. The anchored API retrieves it only when the caller
+/// passed the flag at match time. PHP passes it at compile time.
+fn anchored_result(result: i32, option: OnigOptionType, msa: &MatchArg) -> i32 {
+    if result < ONIG_MISMATCH || !opton_find_longest(msa.options) {
+        return result;
+    }
+    if opton_find_longest(option) {
+        msa.best_len
+    } else {
+        ONIG_MISMATCH
+    }
+}
+
 /// Try to match the regex at exactly position `at` in the string.
 /// Returns the match length on success, ONIG_MISMATCH (-1) on failure.
 ///
@@ -8332,16 +8350,7 @@ pub fn onig_match(
 
     let result = match_at(reg, str_data, end, end, at, &mut msa);
 
-    // Handle FIND_LONGEST
-    let result = if opton_find_longest(msa.options) && result == ONIG_MISMATCH {
-        if msa.best_len >= 0 {
-            msa.best_len
-        } else {
-            result
-        }
-    } else {
-        result
-    };
+    let result = anchored_result(result, option, &msa);
 
     let region = msa.region.take();
     release_oversized_stack(&mut msa);
@@ -8404,15 +8413,7 @@ pub fn onig_match_with_param(
 
     let result = match_at(reg, str_data, end, end, at, &mut msa);
 
-    let result = if opton_find_longest(msa.options) && result == ONIG_MISMATCH {
-        if msa.best_len >= 0 {
-            msa.best_len
-        } else {
-            result
-        }
-    } else {
-        result
-    };
+    let result = anchored_result(result, option, &msa);
 
     (result, msa.region)
 }

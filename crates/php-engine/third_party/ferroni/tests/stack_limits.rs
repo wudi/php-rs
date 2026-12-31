@@ -1,5 +1,8 @@
 use ferroni::encodings::ONIG_ENCODING_UTF8;
-use ferroni::oniguruma::{ONIGERR_MATCH_STACK_LIMIT_OVER, OnigOptionType as Options, OnigRegion};
+use ferroni::oniguruma::{
+    ONIG_MISMATCH, ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
+    OnigOptionType as Options, OnigRegion,
+};
 use ferroni::{regcomp, regexec, regsyntax};
 
 fn search(pattern: &str, subject: &str, limit: u32) -> i32 {
@@ -64,4 +67,50 @@ fn initial_stack_allowance_is_local_to_one_attempt() {
         search("y+", &"y".repeat(322), 319),
         ONIGERR_MATCH_STACK_LIMIT_OVER
     );
+}
+
+#[test]
+fn longest_match_uses_the_callers_option_for_anchored_results() {
+    let re = regcomp::onig_new(
+        b"x|xx",
+        Options::FIND_LONGEST,
+        &ONIG_ENCODING_UTF8,
+        &regsyntax::OnigSyntaxRuby,
+    )
+    .unwrap();
+    let mut params = regexec::onig_new_match_param();
+    let anchored = |options, params: &regexec::OnigMatchParam| {
+        regexec::onig_match_with_param(&re, b"xx", 2, 0, None, options, params).0
+    };
+    assert_eq!(anchored(Options::NONE, &params), ONIG_MISMATCH);
+    assert_eq!(anchored(Options::FIND_LONGEST, &params), 2);
+    params.retry_limit_in_match = 1;
+    assert_eq!(
+        anchored(Options::NONE, &params),
+        ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+    );
+}
+
+#[test]
+fn retry_limit_includes_final_atomic_attempt_and_dot_exits() {
+    for (pattern, needed) in [(r"x+z|x+x", 4), (r"x+x+z|x+", 10), (r"(.+)\1", 4)] {
+        let re = regcomp::onig_new(
+            pattern.as_bytes(),
+            Options::MULTILINE | Options::SINGLELINE,
+            &ONIG_ENCODING_UTF8,
+            &regsyntax::OnigSyntaxRuby,
+        )
+        .unwrap();
+        let run = |limit| {
+            let mut params = regexec::onig_new_match_param();
+            params.retry_limit_in_match = limit;
+            regexec::onig_search_with_param(&re, b"xxxxx", 5, 0, 5, None, Options::NONE, &params).0
+        };
+        assert_eq!(
+            run(needed - 1),
+            ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
+            "{pattern}"
+        );
+        assert_eq!(run(needed), 0, "{pattern}");
+    }
 }

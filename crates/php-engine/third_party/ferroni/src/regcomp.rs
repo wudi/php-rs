@@ -1100,93 +1100,6 @@ fn compile_tree_n_times(node: &Node, n: i32, reg: &mut RegexType, env: &ParseEnv
     0
 }
 
-/// Check if this is a greedy infinite repeat of a character class [class]* / [class]+
-fn is_cclass_infinite_greedy(qn: &QuantNode) -> bool {
-    qn.greedy
-        && is_infinite_repeat(qn.upper)
-        && qn.lower <= 1
-        && qn
-            .body
-            .as_ref()
-            .is_some_and(|b| matches!(b.inner, NodeInner::CClass(_)))
-}
-
-/// Rust-only (ADR-008): the byte of a greedy `c*` / `c+` whose body is one
-/// ASCII byte. Such a body compiles to a single `Str1 c`, which matches
-/// exactly what the one-member class `[c]` matches, so the loop runs as the
-/// class star opcode (one lazy backtrack entry per run) instead of one
-/// `PUSH_OR_JUMP_EXACT1; STR_1; JUMP` round per character.
-fn single_ascii_byte_star(qn: &QuantNode) -> Option<u8> {
-    if !qn.greedy || !is_infinite_repeat(qn.upper) || qn.lower > 1 {
-        return None;
-    }
-    let body = qn.body.as_ref()?;
-    if body.has_status(ND_ST_LITERAL_ALT) {
-        return None;
-    }
-    match body.as_str()?.s.as_slice() {
-        [c] if *c < 0x80 => Some(*c),
-        _ => None,
-    }
-}
-
-/// Check if this is a greedy infinite repeat of \w or \W.
-/// Returns Some((not, ascii_mode)) if match.
-fn is_word_ctype_infinite_greedy(qn: &QuantNode) -> Option<(bool, bool)> {
-    if qn.greedy && is_infinite_repeat(qn.upper) && qn.lower <= 1 {
-        if let Some(body) = &qn.body {
-            if let NodeInner::CType(ct) = &body.inner {
-                if ct.ctype == ONIGENC_CTYPE_WORD as i32 {
-                    return Some((ct.not, ct.ascii_mode));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Only strict atomic repeats can discard the entire run of choices.
-fn has_star_instruction(qn: &QuantNode) -> bool {
-    let Some(body) = qn.body.as_deref() else {
-        return false;
-    };
-    (is_cclass_infinite_greedy(qn) && body.as_cclass().is_some())
-        || single_ascii_byte_star(qn).is_some()
-        || matches!(is_word_ctype_infinite_greedy(qn), Some((false, _)))
-}
-
-/// Rust-only (ADR-008): emit the star instruction of a repeat for which
-/// `has_star_instruction` holds, without its mandatory first pass and without
-/// a peek-next form.
-fn add_star_instruction(qn: &QuantNode, reg: &mut RegexType) -> i32 {
-    if let Some(cc) = qn.body.as_deref().and_then(Node::as_cclass) {
-        return compile_cclass_star_node(cc, reg);
-    }
-    if let Some(c) = single_ascii_byte_star(qn) {
-        let mut bs: BitSet = [0; BITSET_REAL_SIZE];
-        bitset_set_bit(&mut bs, c as usize);
-        add_op(
-            reg,
-            OpCode::CClassStar,
-            OperationPayload::CClass {
-                bsp: Box::new(bs),
-                ascii_fast: CClassAsciiFastKind::Eq(c),
-            },
-        );
-        return 0;
-    }
-    let Some((false, ascii_mode)) = is_word_ctype_infinite_greedy(qn) else {
-        unreachable!("the repeat has a star instruction");
-    };
-    let opcode = if ascii_mode {
-        OpCode::WordAsciiStar
-    } else {
-        OpCode::WordStar
-    };
-    add_op(reg, opcode, OperationPayload::None);
-    0
-}
-
 /// C's `ND_IS_STRICT_REAL_REPEAT` on a stop-backtrack bag: its body is a
 /// greedy `*` or `+` over one strict real node. C sets the flag where it
 /// tests this shape: in `tune_next` on the bag of an automatic
@@ -1215,9 +1128,6 @@ fn compile_length_strict_real_repeat(qn: &QuantNode, reg: &RegexType, env: &Pars
     let Some(mandatory) = tlen.checked_mul(qn.lower) else {
         return ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE;
     };
-    if !upstream_length() && has_star_instruction(qn) {
-        return mandatory + SIZE_INC + SIZE_INC;
-    }
     mandatory + OPSIZE_PUSH + tlen + OPSIZE_POP + OPSIZE_JUMP
 }
 
@@ -1227,22 +1137,13 @@ fn compile_length_strict_real_repeat(qn: &QuantNode, reg: &RegexType, env: &Pars
 /// needs no stack per iteration here; a mark and cut would leave the mark and
 /// the voided choices behind.
 ///
-/// Rust-only (ADR-008): a body with a star instruction runs as that
-/// instruction followed by `PopStarChoices`, which pops the choices it just
-/// pushed: one entry per run over valid UTF-8, where C's loop also holds one.
+/// The final failed iteration counts towards the retry limit, including
+/// for automatic atomic repeats such as the first loop in `x+y`.
 fn compile_strict_real_repeat(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) -> i32 {
     let body = qn.body.as_deref().expect("strict real repeat has a body");
     let r = compile_tree_n_times(body, qn.lower, reg, env);
     if r != 0 {
         return r;
-    }
-    if has_star_instruction(qn) {
-        let r = add_star_instruction(qn, reg);
-        if r != 0 {
-            return r;
-        }
-        add_op(reg, OpCode::PopStarChoices, OperationPayload::None);
-        return 0;
     }
     let len = compile_length_tree(body, reg, env);
     if len < 0 {
@@ -1270,84 +1171,14 @@ fn compile_strict_real_repeat(qn: &QuantNode, reg: &mut RegexType, env: &ParseEn
     0
 }
 
-/// Compile a character class star node (CClassStar/CClassMixStar/CClassMbStar,
-/// or their negated `*NotStar` forms). Mirrors the payload selection of
-/// `compile_cclass_node`, so each star opcode matches exactly the characters
-/// its single-character counterpart matches.
-fn compile_cclass_star_node(cc: &CClassNode, reg: &mut RegexType) -> i32 {
-    let not = cc.is_not();
-    let has_mb = cc.mbuf.is_some();
-    let has_sb = !bitset_is_empty(&cc.bs);
-
-    if has_mb && has_sb {
-        let mb_data = cc
-            .mbuf
-            .as_ref()
-            .map(|b| bbuf_to_u32_vec(&b.data))
-            .unwrap_or_default();
-        add_op(
-            reg,
-            if not {
-                OpCode::CClassMixNotStar
-            } else {
-                OpCode::CClassMixStar
-            },
-            OperationPayload::CClassMix {
-                mb: mb_data,
-                bsp: Box::new(cc.bs),
-            },
-        );
-    } else if has_mb {
-        let mb_data = cc
-            .mbuf
-            .as_ref()
-            .map(|b| bbuf_to_u32_vec(&b.data))
-            .unwrap_or_default();
-        let mb_data = multibyte_only_ranges(mb_data, reg.enc);
-        add_op(
-            reg,
-            if not {
-                OpCode::CClassMbNotStar
-            } else {
-                OpCode::CClassMbStar
-            },
-            OperationPayload::CClassMb { mb: mb_data },
-        );
-    } else {
-        let bs = single_byte_cclass_bits(cc, reg.enc);
-        let ascii_fast = detect_cclass_ascii_fast(&bs);
-        add_op(
-            reg,
-            if not {
-                OpCode::CClassNotStar
-            } else {
-                OpCode::CClassStar
-            },
-            OperationPayload::CClass {
-                bsp: Box::new(bs),
-                ascii_fast,
-            },
-        );
-    }
-    0
-}
-
 /// An unbounded greedy dot repeat can expand up to ten mandatory dots.
-///
-/// Keep backref-bearing patterns on the generic quantifier path. The specialized
-/// ANYCHAR_STAR opcodes precompute all exit points up front, which is unsafe for
-/// backref-heavy patterns like `(.*)a\\1f` that rely on conservative backtracking.
-fn is_anychar_infinite_greedy(qn: &QuantNode, env: &ParseEnv) -> bool {
-    if env.backref_num == 0
-        && qn.greedy
+fn is_anychar_infinite_greedy(qn: &QuantNode) -> bool {
+    qn.greedy
         && is_infinite_repeat(qn.upper)
         && qn.lower <= QUANTIFIER_EXPAND_LIMIT_SIZE as i32
-    {
-        if let Some(body) = &qn.body {
-            return matches!(body.inner, NodeInner::CType(ref ct) if ct.ctype == CTYPE_ANYCHAR);
-        }
-    }
-    false
+        && qn.body.as_ref().is_some_and(
+            |body| matches!(&body.inner, NodeInner::CType(ct) if ct.ctype == CTYPE_ANYCHAR),
+        )
 }
 
 /// Check if the body of a CType node has MULTILINE flag set.
@@ -1366,14 +1197,11 @@ fn compile_length_quantifier_node(qn: &QuantNode, reg: &RegexType, env: &ParseEn
             return OPSIZE_JUMP + tlen;
         }
         // {0} matches nothing
-        if is_anychar_infinite_greedy(qn, env) {
-            return SIZE_INC;
-        }
         return 0;
     }
 
     // AnyChar star/plus optimization
-    if is_anychar_infinite_greedy(qn, env) {
+    if is_anychar_infinite_greedy(qn) {
         let tlen = compile_length_tree(body, reg, env);
         if qn.next_head_exact.is_some() {
             return OPSIZE_ANYCHAR_STAR_PEEK_NEXT + tlen * qn.lower;
@@ -1548,7 +1376,7 @@ fn compile_quantifier_node(qn: &QuantNode, reg: &mut RegexType, env: &ParseEnv) 
     }
 
     // Emit the mandatory dots before the optional peek loop.
-    if is_anychar_infinite_greedy(qn, env) {
+    if is_anychar_infinite_greedy(qn) {
         let r = compile_tree_n_times(body, qn.lower, reg, env);
         if r != 0 {
             return r;
