@@ -109,13 +109,20 @@ pub(super) fn complete(vm: &mut Vm, line: &str, end: usize, repeated: bool) -> O
         ];
         let result = vm.call_value(&cb, args)?;
         if let Zval::Arr(array) = result.deref() {
+            let gnu = &vm.ext.readline.gnu;
+            let append = if super::GNU {
+                (!gnu.suppress_append && gnu.append_character() != 0)
+                    .then(|| char::from(gnu.append_character()))
+            } else {
+                Some(' ')
+            };
             // PHP supplies a single empty completion for an empty array.
             if array.is_empty() {
-                return Some(Completion::Insert(" ".into()));
+                return Some(Completion::Insert(append.into_iter().collect()));
             }
             for value in array.values() {
                 if let Some(word) = vm.to_zstr(&value.deref()) {
-                    matches.add(text, before_nul(word.as_bytes()), Some(' '), false);
+                    matches.add(text, before_nul(word.as_bytes()), append, false);
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! The blocking and callback APIs share one editor. Never read ahead on the
 //! descriptor: a PHP program may call stream_select or fgets between calls.
 use super::{
-    Vm, before_nul,
+    GNU, Vm, before_nul,
     completion::{self, Completion},
 };
 use std::io::{self, IsTerminal, Write};
@@ -155,6 +155,7 @@ pub(super) struct Editor {
     need_prompt: bool,
     buffered: bool,
     last_tab: bool,
+    pipe_line: Vec<u8>,
 }
 
 impl Editor {
@@ -171,6 +172,16 @@ impl Editor {
             prompt: before_nul(prompt).to_vec(),
             ..Self::default()
         };
+        if GNU {
+            state.gnu.prompt.clone_from(&editor.prompt);
+            state.gnu.terminal_name = std::env::var_os("TERM")
+                .unwrap_or_default()
+                .into_encoded_bytes();
+            state.gnu.done = 0;
+            state.point = 0;
+            state.end = 0;
+            state.line.clear();
+        }
         editor.redisplay();
         editor
     }
@@ -179,8 +190,12 @@ impl Editor {
         self.need_prompt = true;
     }
 
+    pub fn needs_prompt(&self) -> bool {
+        self.need_prompt
+    }
+
     pub fn redisplay(&mut self) {
-        if self.terminal.is_some() {
+        if self.terminal.is_some() || GNU {
             display(&self.prompt);
             display(self.line.as_bytes());
             display(&vec![8; self.line[self.cursor..].width()]);
@@ -190,18 +205,83 @@ impl Editor {
 
     fn finish(&mut self, vm: &mut Vm, terminator: Option<char>) -> Event {
         let mut line = std::mem::take(&mut self.line).into_bytes();
-        if let Some(b) = terminator {
+        if !GNU && let Some(b) = terminator {
             line.push(b as u8);
         }
         self.cursor = 0;
         self.recall = 0;
         self.need_prompt = true;
         vm.ext.readline.line.clone_from(&line);
+        if GNU {
+            vm.ext.readline.gnu.done = 1;
+            vm.ext.readline.point = line.len() as i32;
+            vm.ext.readline.end = line.len() as i32;
+        }
         if line.last() == Some(&b'\n') {
             line.pop();
             self.buffered = true;
         }
         Event::Line(line)
+    }
+
+    // GNU readline echoes a redirected input stream, including its prompt.
+    // Keep the bytes intact when the input is not UTF-8. Never interpret
+    // terminal signal keys on a pipe.
+    fn gnu_pipe(&mut self, vm: &mut Vm, single: bool) -> Event {
+        let mut line = std::mem::take(&mut self.pipe_line);
+        loop {
+            let pending = std::mem::take(&mut vm.ext.readline.gnu.pending);
+            let next = if pending == 0 { byte() } else { Some(pending) };
+            match next {
+                None | Some(b'\n' | b'\r') => {
+                    let eof = next.is_none() && line.is_empty();
+                    self.need_prompt = true;
+                    let state = &mut vm.ext.readline;
+                    state.line.clone_from(&line);
+                    state.point = line.len() as i32;
+                    state.end = state.point;
+                    state.gnu.done = 1;
+                    if eof {
+                        return Event::Eof;
+                    }
+                    display(b"\n");
+                    return Event::Line(line);
+                }
+                Some(b'\t') => {
+                    if let Ok(prefix) = std::str::from_utf8(&line)
+                        && let Some(Completion::Insert(suffix) | Completion::Common(suffix)) =
+                            completion::complete(vm, prefix, line.len(), false)
+                    {
+                        line.extend_from_slice(suffix.as_bytes());
+                        display(suffix.as_bytes());
+                    }
+                    if vm.exception.is_some() || vm.exiting {
+                        return Event::Eof;
+                    }
+                }
+                Some(0) => {}
+                Some(c) => {
+                    line.push(c);
+                    display(&[c]);
+                }
+            }
+            if single {
+                let mut poll = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll points at one writable descriptor and the
+                // zero timeout keeps callback reads from blocking for more.
+                if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
+                    vm.ext.readline.line.clone_from(&line);
+                    vm.ext.readline.point = line.len() as i32;
+                    vm.ext.readline.end = line.len() as i32;
+                    self.pipe_line = line;
+                    return Event::Pending;
+                }
+            }
+        }
     }
 
     fn pipe(&mut self, vm: &mut Vm, single: bool) -> Event {
@@ -396,7 +476,11 @@ impl Editor {
 
     pub fn read(&mut self, vm: &mut Vm, single: bool) -> Event {
         if self.terminal.is_none() {
-            return self.pipe(vm, single);
+            return if GNU {
+                self.gnu_pipe(vm, single)
+            } else {
+                self.pipe(vm, single)
+            };
         }
         if self.need_prompt {
             self.redisplay();

@@ -1,4 +1,4 @@
-//! EditLine V2 history is a header followed by one vis-encoded record per line.
+//! GNU history uses plain lines. EditLine V2 uses a header and vis-encoded records.
 use std::ffi::{CStr, OsStr};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -43,6 +43,9 @@ impl History {
 
     pub fn read(&mut self, path: &Path) -> io::Result<bool> {
         let mut reader = BufReader::new(File::open(path)?);
+        if super::GNU {
+            return self.read_gnu(reader);
+        }
         let mut header = [0; HEADER.len()];
         if reader.read_exact(&mut header).is_err() || header != HEADER {
             return Ok(false);
@@ -62,6 +65,29 @@ impl History {
         Ok(self.0.len() != initial)
     }
 
+    fn read_gnu(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
+        let mut line = Vec::new();
+        let mut first = true;
+        let mut timestamps = false;
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            // Only complete records are imported. An empty file is valid.
+            let Some(record) = line.strip_suffix(b"\n") else {
+                return Ok(true);
+            };
+            let record = super::before_nul(record.strip_suffix(b"\r").unwrap_or(record));
+            let timestamp = matches!(record, [b'#', b'0'..=b'9', ..]);
+            if first {
+                timestamps = timestamp;
+                first = false;
+            }
+            if !record.is_empty() && !(timestamps && timestamp) {
+                self.0.push(record.to_vec());
+            }
+        }
+    }
+
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let file = OpenOptions::new()
             .write(true)
@@ -73,6 +99,13 @@ impl History {
             file.set_permissions(Permissions::from_mode(0o600))?;
         }
         let mut out = BufWriter::new(file);
+        if super::GNU {
+            for line in &self.0 {
+                out.write_all(line)?;
+                out.write_all(b"\n")?;
+            }
+            return out.flush();
+        }
         out.write_all(HEADER)?;
         for line in &self.0 {
             for chunk in line.utf8_chunks() {

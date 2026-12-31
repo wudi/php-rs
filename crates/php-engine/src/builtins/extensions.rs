@@ -1347,7 +1347,9 @@ impl ExtensionRegistry {
             return Vec::new();
         };
         let module = definition.name;
-        if definition.builtin {
+        // The metadata was generated with libedit. GNU readline also
+        // exposes readline_list_history in its native registration order.
+        if definition.builtin && !(cfg!(target_os = "linux") && module == "readline") {
             super::extension_metadata::MODULES
                 .iter()
                 .find(|metadata| metadata.name == module)

@@ -17,6 +17,26 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_PROMPT: &str = "\\b \\> ";
 
+// Match the backend selected by the reference build on each platform.
+const GNU: bool = cfg!(target_os = "linux");
+
+#[derive(Default)]
+struct GnuState {
+    done: i32,
+    pending: u8,
+    prompt: Vec<u8>,
+    terminal_name: Vec<u8>,
+    append: Option<u8>,
+    suppress_append: bool,
+    erase_empty_line: i32,
+}
+
+impl GnuState {
+    fn append_character(&self) -> u8 {
+        self.append.unwrap_or(b' ')
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     initialized: bool,
@@ -28,7 +48,8 @@ pub(crate) struct State {
     line: Vec<u8>,
     point: i32,
     end: i32,
-    name: Vec<u8>,
+    name: Option<Vec<u8>>,
+    gnu: GnuState,
     over: i32,
 }
 
@@ -40,9 +61,11 @@ impl State {
     fn initialize(&mut self) {
         if !self.initialized {
             self.initialized = true;
-            self.line.clear();
-            self.end = 0;
-            editor::check_terminal();
+            if !GNU {
+                self.line.clear();
+                self.end = 0;
+                editor::check_terminal();
+            }
         }
     }
 
@@ -56,8 +79,25 @@ impl State {
             "line_buffer" => Zval::Str(ZStr::from_slice(&self.line)),
             "point" => Zval::Long(self.point.into()),
             "end" => Zval::Long(self.end.into()),
-            "library_version" => Zval::from("EditLine wrapper"),
-            "readline_name" => Zval::Str(ZStr::from_slice(&self.name)),
+            "mark" => Zval::Long(0),
+            "done" => Zval::Long(self.gnu.done.into()),
+            "pending_input" => Zval::Long(self.gnu.pending.into()),
+            "prompt" => Zval::Str(ZStr::from_slice(&self.gnu.prompt)),
+            "terminal_name" => Zval::Str(ZStr::from_slice(&self.gnu.terminal_name)),
+            "completion_append_character" => {
+                let byte = self.gnu.append_character();
+                Zval::Str(ZStr::from_slice(before_nul(&[byte])))
+            }
+            "completion_suppress_append" => Zval::Bool(self.gnu.suppress_append),
+            "erase_empty_line" => Zval::Long(self.gnu.erase_empty_line.into()),
+            "library_version" => Zval::from(if GNU { "8.2" } else { "EditLine wrapper" }),
+            "readline_name" => {
+                Zval::Str(ZStr::from_slice(self.name.as_deref().unwrap_or(if GNU {
+                    b"other"
+                } else {
+                    b""
+                })))
+            }
             "attempted_completion_over" => Zval::Long(self.over.into()),
             _ => Zval::Null,
         }
@@ -443,24 +483,40 @@ fn php_readline(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn readline_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    const KEYS: [&str; 6] = [
+    const KEYS: &[&str] = &[
         "line_buffer",
         "point",
         "end",
+        #[cfg(target_os = "linux")]
+        "mark",
+        #[cfg(target_os = "linux")]
+        "done",
+        #[cfg(target_os = "linux")]
+        "pending_input",
+        #[cfg(target_os = "linux")]
+        "prompt",
+        #[cfg(target_os = "linux")]
+        "terminal_name",
+        #[cfg(target_os = "linux")]
+        "completion_append_character",
+        #[cfg(target_os = "linux")]
+        "completion_suppress_append",
+        #[cfg(target_os = "linux")]
+        "erase_empty_line",
         "library_version",
         "readline_name",
         "attempted_completion_over",
     ];
     if !has_arg(a, 0) || matches!(arg(a, 0), Zval::Null) {
         let mut out = ZArray::new();
-        for key in KEYS {
+        for &key in KEYS {
             out.set(Key::from(key), vm.ext.readline.info(key));
         }
         return Zval::arr(out);
     }
     let what = vm.zval_to_bytes_silent(&arg(a, 0));
-    let Some(key) = KEYS
-        .into_iter()
+    let Some(&key) = KEYS
+        .iter()
         .find(|k| what.eq_ignore_ascii_case(k.as_bytes()))
     else {
         return Zval::Null;
@@ -478,7 +534,23 @@ fn readline_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                     vm.ext.readline.line = bytes;
                     vm.ext.readline.end = v.as_bytes().len() as i32;
                 } else {
-                    vm.ext.readline.name = bytes;
+                    vm.ext.readline.name = Some(bytes);
+                }
+            }
+            "done" => vm.ext.readline.gnu.done = to_long(&arg(a, 1)) as i32,
+            "erase_empty_line" => vm.ext.readline.gnu.erase_empty_line = to_long(&arg(a, 1)) as i32,
+            "completion_suppress_append" => {
+                vm.ext.readline.gnu.suppress_append = vm.is_true(&arg(a, 1))
+            }
+            "pending_input" | "completion_append_character" => {
+                let Some(value) = vm.to_zstr(&arg(a, 1)) else {
+                    return Zval::Null;
+                };
+                let byte = value.as_bytes().first().copied().unwrap_or_default();
+                if key == "pending_input" {
+                    vm.ext.readline.gnu.pending = byte;
+                } else {
+                    vm.ext.readline.gnu.append = Some(byte);
                 }
             }
             "attempted_completion_over" => vm.ext.readline.over = to_long(&arg(a, 1)) as i32,
@@ -498,6 +570,15 @@ fn readline_clear_history(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.ext.readline.initialize();
     vm.ext.readline.history.0.clear();
     Zval::Bool(true)
+}
+
+#[cfg(target_os = "linux")]
+fn readline_list_history(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+    let mut out = ZArray::new();
+    for line in &vm.ext.readline.history.0 {
+        out.push(Zval::Str(ZStr::from_slice(line)));
+    }
+    Zval::arr(out)
 }
 
 fn history_path(vm: &mut Vm, a: &mut CallArgs) -> Option<PathBuf> {
@@ -566,6 +647,12 @@ fn readline_callback_read_char(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
             Event::Pending => return Zval::Null,
         };
         vm.call_value(&cb, vec![value]);
+        if GNU
+            && let Some((_, Some(editor))) = &mut vm.ext.readline.callback
+            && editor.needs_prompt()
+        {
+            editor.redisplay();
+        }
     }
     Zval::Null
 }
@@ -621,6 +708,8 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     ) -> mixed),
     php_function!("readline", readline_add_history(php_param!(prompt: string)) -> true),
     php_function!("readline", readline_clear_history() -> true),
+    #[cfg(target_os = "linux")]
+    php_function!("readline", readline_list_history() -> array),
     php_function!("readline", readline_read_history(php_param!(filename: (null|string) = php_default!(null))) -> bool),
     php_function!("readline", readline_write_history(php_param!(filename: (null|string) = php_default!(null))) -> bool),
     php_function!("readline", readline_completion_function(php_param!(callback: callable)) -> bool),
