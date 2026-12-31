@@ -1,6 +1,11 @@
 #[cfg(feature = "ext-ldap")]
 #[test]
 fn constants() {
+    let (authcid, authzid, mech, realm) = if cfg!(target_os = "linux") {
+        ("NULL", "NULL", "NULL", "NULL")
+    } else {
+        ("int(24834)", "int(24835)", "int(24832)", "int(24833)")
+    };
     super::assert_php(
         r#"<?php
 // every constant the reference build defines, and the ones it does not
@@ -48,7 +53,8 @@ foreach ($names as $n) {
     var_dump(defined($n) ? constant($n) : null);
 }
 "#,
-        r#"GSLC_SSL_NO_AUTH => NULL
+        format!(
+            r#"GSLC_SSL_NO_AUTH => NULL
 LDAP_CONTROL_ASSERT => string(12) "1.3.6.1.1.12"
 LDAP_CONTROL_AUTHZID_REQUEST => string(24) "2.16.840.1.113730.3.4.16"
 LDAP_CONTROL_AUTHZID_RESPONSE => string(24) "2.16.840.1.113730.3.4.15"
@@ -113,11 +119,11 @@ LDAP_OPT_TIMEOUT => int(20482)
 LDAP_OPT_X_KEEPALIVE_IDLE => int(25344)
 LDAP_OPT_X_KEEPALIVE_INTERVAL => int(25346)
 LDAP_OPT_X_KEEPALIVE_PROBES => int(25345)
-LDAP_OPT_X_SASL_AUTHCID => int(24834)
-LDAP_OPT_X_SASL_AUTHZID => int(24835)
-LDAP_OPT_X_SASL_MECH => int(24832)
+LDAP_OPT_X_SASL_AUTHCID => {authcid}
+LDAP_OPT_X_SASL_AUTHZID => {authzid}
+LDAP_OPT_X_SASL_MECH => {mech}
 LDAP_OPT_X_SASL_NOCANON => int(24843)
-LDAP_OPT_X_SASL_REALM => int(24833)
+LDAP_OPT_X_SASL_REALM => {realm}
 LDAP_OPT_X_SASL_USERNAME => int(24844)
 LDAP_OPT_X_TLS_ALLOW => int(3)
 LDAP_OPT_X_TLS_CACERTDIR => int(24579)
@@ -148,6 +154,7 @@ LDAP_OPT_X_TLS_REQUIRE_CERT => int(24582)
 LDAP_OPT_X_TLS_TRY => int(4)
 LDAP_T61_TO_8859 => NULL
 "#
+        )
         .as_bytes(),
         0,
     );

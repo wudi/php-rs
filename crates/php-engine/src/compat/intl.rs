@@ -1,6 +1,38 @@
 #[cfg(feature = "ext-intl")]
 #[test]
 fn calendar_preferences() {
+    let thai = r#"string(18) "buddhist gregorian"
+int(0)
+string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
+int(0)
+"#;
+    let persian = r#"string(52) "persian gregorian islamic islamic-civil islamic-tbla"
+int(0)
+string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
+int(0)
+"#;
+    let gregorian = r#"string(9) "gregorian"
+int(0)
+string(176) "gregorian japanese buddhist roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
+int(0)
+"#;
+    let invalid = r#"bool(false)
+int(1)
+bool(false)
+int(1)
+"#;
+    // ICU 72 handles region overrides and malformed locale keywords differently.
+    let expected = if super::library_version("lib-icu").0 == 72 {
+        [
+            thai, thai, thai, thai, thai, thai, persian, thai, gregorian, thai, thai, gregorian,
+            thai, persian,
+        ]
+    } else {
+        [
+            thai, thai, thai, persian, persian, thai, persian, persian, thai, invalid, invalid,
+            gregorian, invalid, persian,
+        ]
+    };
     super::assert_php(
         r#"<?php
 foreach ([
@@ -15,63 +47,7 @@ foreach ([
     }
 }
 "#,
-        r#"string(18) "buddhist gregorian"
-int(0)
-string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-string(18) "buddhist gregorian"
-int(0)
-string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-string(18) "buddhist gregorian"
-int(0)
-string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-string(52) "persian gregorian islamic islamic-civil islamic-tbla"
-int(0)
-string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
-int(0)
-string(52) "persian gregorian islamic islamic-civil islamic-tbla"
-int(0)
-string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
-int(0)
-string(18) "buddhist gregorian"
-int(0)
-string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-string(52) "persian gregorian islamic islamic-civil islamic-tbla"
-int(0)
-string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
-int(0)
-string(52) "persian gregorian islamic islamic-civil islamic-tbla"
-int(0)
-string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
-int(0)
-string(18) "buddhist gregorian"
-int(0)
-string(176) "buddhist gregorian japanese roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-bool(false)
-int(1)
-bool(false)
-int(1)
-bool(false)
-int(1)
-bool(false)
-int(1)
-string(9) "gregorian"
-int(0)
-string(176) "gregorian japanese buddhist roc persian islamic-civil islamic hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa"
-int(0)
-bool(false)
-int(1)
-bool(false)
-int(1)
-string(52) "persian gregorian islamic islamic-civil islamic-tbla"
-int(0)
-string(176) "persian gregorian islamic islamic-civil islamic-tbla japanese buddhist roc hebrew chinese indian coptic ethiopic ethiopic-amete-alem iso8601 dangi islamic-umalqura islamic-rgsa"
-int(0)
-"#.as_bytes(),
+        expected.concat().as_bytes(),
         0,
     );
 }
@@ -166,6 +142,13 @@ ibm-437_P100-1995 2515 0a7f
 #[cfg(feature = "ext-intl")]
 #[test]
 fn converter_metadata() {
+    let converter_digest = if super::library_version("lib-icu").0 == 72 {
+        r#"2b3799e6bf2fb58c6501047240d7ef1a613ef861f9d1e8017f9fdfe144dc83de
+"#
+    } else {
+        r#"6557f5447ff87397631c382aff242e45b942e63a8147ba4f896e853b4fb0da5d
+"#
+    };
     super::assert_php(
         r#"<?php
 // requires: intl
@@ -176,8 +159,9 @@ foreach (['utf-0008', 'u t.f+8', 'latin-0001', "UTF-8\0suffix", 'UTF-8,version=1
     var_dump(UConverter::getAliases($name), intl_get_error_code(), intl_get_error_message());
 }
 "#,
-        r#"6557f5447ff87397631c382aff242e45b942e63a8147ba4f896e853b4fb0da5d
-array(7) {
+        [
+converter_digest,
+r#"array(7) {
   [0]=>
   string(5) "UTR22"
   [1]=>
@@ -362,7 +346,8 @@ string(12) "U_ZERO_ERROR"
 bool(false)
 int(15)
 string(93) "UConverter::getAliases(): returned error 15: U_BUFFER_OVERFLOW_ERROR: U_BUFFER_OVERFLOW_ERROR"
-"#.as_bytes(),
+"#
+].concat().as_bytes(),
         0,
     );
 }
@@ -806,6 +791,23 @@ bool(true)
 #[cfg(feature = "ext-intl")]
 #[test]
 fn grapheme_boundaries() {
+    let virama = if super::library_version("lib-icu").0 < 79 {
+        r#"int(2)
+array(2) {
+  [0]=>
+  string(6) "e0a58d"
+  [1]=>
+  string(6) "e0a495"
+}
+"#
+    } else {
+        r#"int(1)
+array(1) {
+  [0]=>
+  string(12) "e0a58de0a495"
+}
+"#
+    };
     super::assert_php(
         r#"<?php
 foreach (["👩‍👩‍👧‍👦a", "🇺🇸🇨🇦x", "e\u{0301}न\u{094D}द", "x\r\ny",
@@ -827,7 +829,13 @@ var_dump(grapheme_strlen($text), array_map('bin2hex', grapheme_str_split($text))
 $next = 0;
 var_dump(bin2hex(grapheme_extract("क\u{094D}त", 2, GRAPHEME_EXTR_MAXBYTES, 3, $next)), $next);
 "#,
-        b"int(2)\nstring(12) \"U_ZERO_ERROR\"\nstring(25) \"\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6\"\nstring(12) \"U_ZERO_ERROR\"\narray(1) {\n  [0]=>\n  string(52) \"f09f91a9e2808df09f91a9e2808df09f91a7e2808df09f91a661\"\n}\nstring(52) \"f09f91a9e2808df09f91a9e2808df09f91a7e2808df09f91a661\"\nint(26)\nstring(0) \"\"\nint(0)\nstring(0) \"\"\nint(0)\nint(3)\nstring(12) \"U_ZERO_ERROR\"\nstring(8) \"\xf0\x9f\x87\xa8\xf0\x9f\x87\xa6\"\nstring(12) \"U_ZERO_ERROR\"\narray(2) {\n  [0]=>\n  string(32) \"f09f87baf09f87b8f09f87a8f09f87a6\"\n  [1]=>\n  string(2) \"78\"\n}\nstring(34) \"f09f87baf09f87b8f09f87a8f09f87a678\"\nint(17)\nstring(0) \"\"\nint(0)\nstring(16) \"f09f87baf09f87b8\"\nint(8)\nint(2)\nstring(12) \"U_ZERO_ERROR\"\nstring(3) \"e\xcc\x81\"\nstring(12) \"U_ZERO_ERROR\"\narray(1) {\n  [0]=>\n  string(24) \"65cc81e0a4a8e0a58de0a4a6\"\n}\nstring(24) \"65cc81e0a4a8e0a58de0a4a6\"\nint(12)\nstring(6) \"65cc81\"\nint(3)\nstring(6) \"65cc81\"\nint(3)\nint(3)\nstring(12) \"U_ZERO_ERROR\"\nstring(2) \"\r\n\"\nstring(12) \"U_ZERO_ERROR\"\narray(2) {\n  [0]=>\n  string(6) \"780d0a\"\n  [1]=>\n  string(2) \"79\"\n}\nstring(8) \"780d0a79\"\nint(4)\nstring(6) \"780d0a\"\nint(3)\nstring(6) \"780d0a\"\nint(3)\nNULL\nstring(80) \"grapheme_strlen(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\nbool(false)\nstring(80) \"grapheme_substr(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\narray(2) {\n  [0]=>\n  string(6) \"61e282\"\n  [1]=>\n  string(2) \"62\"\n}\nstring(8) \"61e28262\"\nint(4)\nstring(6) \"61e282\"\nint(3)\nstring(8) \"61e28262\"\nint(4)\nNULL\nstring(80) \"grapheme_strlen(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\nbool(false)\nstring(80) \"grapheme_substr(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\narray(1) {\n  [0]=>\n  string(4) \"ff61\"\n}\nstring(2) \"61\"\nint(2)\nstring(2) \"61\"\nint(2)\nstring(2) \"61\"\nint(2)\nint(0)\nint(1)\narray(1) {\n  [0]=>\n  string(12) \"e0a58de0a495\"\n}\nstring(0) \"\"\nint(3)\n",
+        [
+"int(2)\nstring(12) \"U_ZERO_ERROR\"\nstring(25) \"👩‍👩‍👧‍👦\"\nstring(12) \"U_ZERO_ERROR\"\narray(1) {\n  [0]=>\n  string(52) \"f09f91a9e2808df09f91a9e2808df09f91a7e2808df09f91a661\"\n}\nstring(52) \"f09f91a9e2808df09f91a9e2808df09f91a7e2808df09f91a661\"\nint(26)\nstring(0) \"\"\nint(0)\nstring(0) \"\"\nint(0)\nint(3)\nstring(12) \"U_ZERO_ERROR\"\nstring(8) \"🇨🇦\"\nstring(12) \"U_ZERO_ERROR\"\narray(2) {\n  [0]=>\n  string(32) \"f09f87baf09f87b8f09f87a8f09f87a6\"\n  [1]=>\n  string(2) \"78\"\n}\nstring(34) \"f09f87baf09f87b8f09f87a8f09f87a678\"\nint(17)\nstring(0) \"\"\nint(0)\nstring(16) \"f09f87baf09f87b8\"\nint(8)\nint(2)\nstring(12) \"U_ZERO_ERROR\"\nstring(3) \"é\"\nstring(12) \"U_ZERO_ERROR\"\narray(1) {\n  [0]=>\n  string(24) \"65cc81e0a4a8e0a58de0a4a6\"\n}\nstring(24) \"65cc81e0a4a8e0a58de0a4a6\"\nint(12)\nstring(6) \"65cc81\"\nint(3)\nstring(6) \"65cc81\"\nint(3)\nint(3)\nstring(12) \"U_ZERO_ERROR\"\nstring(2) \"\r\n\"\nstring(12) \"U_ZERO_ERROR\"\narray(2) {\n  [0]=>\n  string(6) \"780d0a\"\n  [1]=>\n  string(2) \"79\"\n}\nstring(8) \"780d0a79\"\nint(4)\nstring(6) \"780d0a\"\nint(3)\nstring(6) \"780d0a\"\nint(3)\nNULL\nstring(80) \"grapheme_strlen(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\nbool(false)\nstring(80) \"grapheme_substr(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\narray(2) {\n  [0]=>\n  string(6) \"61e282\"\n  [1]=>\n  string(2) \"62\"\n}\nstring(8) \"61e28262\"\nint(4)\nstring(6) \"61e282\"\nint(3)\nstring(8) \"61e28262\"\nint(4)\nNULL\nstring(80) \"grapheme_strlen(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\nbool(false)\nstring(80) \"grapheme_substr(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND\"\narray(1) {\n  [0]=>\n  string(4) \"ff61\"\n}\nstring(2) \"61\"\nint(2)\nstring(2) \"61\"\nint(2)\nstring(2) \"61\"\nint(2)\nint(0)\n",
+virama,
+r#"string(0) ""
+int(3)
+"#
+].concat().as_bytes(),
         0,
     );
 }
@@ -897,6 +905,35 @@ int(1)
 #[cfg(feature = "ext-intl")]
 #[test]
 fn grapheme_search_offsets() {
+    let virama_offsets = if super::library_version("lib-icu").0 < 79 {
+        r#"int(3)
+int(1)
+int(3)
+int(3)
+int(1)
+int(3)
+int(1)
+int(3)
+int(3)
+int(3)
+string(7) "क क"
+string(4) "x्"
+"#
+    } else {
+        r#"int(2)
+bool(false)
+int(2)
+int(2)
+int(2)
+int(2)
+int(2)
+int(2)
+int(2)
+int(2)
+string(3) "क"
+string(8) "x्क "
+"#
+    };
     super::assert_php(
         r#"<?php
 foreach ([
@@ -914,7 +951,8 @@ foreach ([
     var_dump(grapheme_stristr($text, $needle, true, $locale));
 }
 "#,
-        r#"int(4)
+        [
+            r#"int(4)
 int(2)
 int(4)
 int(4)
@@ -926,19 +964,9 @@ int(2)
 int(4)
 string(8) "éaéaé"
 string(0) ""
-int(2)
-bool(false)
-int(2)
-int(2)
-int(2)
-int(2)
-int(2)
-int(2)
-int(2)
-int(2)
-string(3) "क"
-string(8) "x्क "
-int(2)
+"#,
+            virama_offsets,
+            r#"int(2)
 int(2)
 int(3)
 int(3)
@@ -974,7 +1002,9 @@ int(2)
 int(2)
 string(3) "éa"
 string(0) ""
-"#
+"#,
+        ]
+        .concat()
         .as_bytes(),
         0,
     );
@@ -1041,6 +1071,25 @@ foreach (['Example.COM.', 'a..B', '-X-', 'ab--xy', "X\0Y", str_repeat('A', 64),
 #[cfg(feature = "ext-intl")]
 #[test]
 fn normalizer_forms() {
+    // U+1CCF0 acquired a compatibility decomposition in Unicode 16.
+    let unchanged = r#"string(4) "𜳰"
+string(12) "U_ZERO_ERROR"
+bool(true)
+string(12) "U_ZERO_ERROR"
+NULL
+string(12) "U_ZERO_ERROR"
+"#;
+    let digit = if super::library_version("lib-icu").0 < 76 {
+        unchanged
+    } else {
+        r#"string(1) "0"
+string(12) "U_ZERO_ERROR"
+bool(false)
+string(12) "U_ZERO_ERROR"
+string(1) "0"
+string(12) "U_ZERO_ERROR"
+"#
+    };
     super::assert_php(
         r#"<?php
 foreach ([
@@ -1055,7 +1104,7 @@ foreach ([
     }
 }
 "#,
-        concat!(
+        [
 r#"string(5) "Ǻ"
 string(12) "U_ZERO_ERROR"
 bool(false)
@@ -1266,37 +1315,9 @@ bool(false)
 string(12) "U_ZERO_ERROR"
 string(33) "صلى الله عليه وسلم"
 string(12) "U_ZERO_ERROR"
-string(4) "𜳰"
-string(12) "U_ZERO_ERROR"
-bool(true)
-string(12) "U_ZERO_ERROR"
-NULL
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-bool(false)
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-string(4) "𜳰"
-string(12) "U_ZERO_ERROR"
-bool(true)
-string(12) "U_ZERO_ERROR"
-NULL
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-bool(false)
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-bool(false)
-string(12) "U_ZERO_ERROR"
-string(1) "0"
-string(12) "U_ZERO_ERROR"
-bool(false)
+"#,
+unchanged, digit, unchanged, digit, digit,
+r#"bool(false)
 string(86) "Normalizer::normalize(): Error converting input string to UTF-16: U_INVALID_CHAR_FOUND"
 bool(false)
 string(84) "Normalizer::isNormalized(): Error converting string to UTF-16.: U_INVALID_CHAR_FOUND"
@@ -1387,7 +1408,7 @@ string(84) "Normalizer::isNormalized(): Error converting string to UTF-16.: U_IN
 NULL
 string(124) "Normalizer::getRawDecomposition(): Input string must be exactly one UTF-8 encoded code point long.: U_ILLEGAL_ARGUMENT_ERROR"
 "#
-).as_bytes(),
+].concat().as_bytes(),
         0,
     );
 }
@@ -2102,6 +2123,21 @@ string(6) "é󠄀"
 #[cfg(feature = "ext-intl")]
 #[test]
 fn transliterator_name() {
+    let (compact, padded) = if super::library_version("lib-icu").0 < 79 {
+        (
+            r#"string(21) "\N{LATINSMALLLETTERA}"
+"#,
+            r#"string(40) "\N{CJK UNIFIED IDEOGRAPH-00000000004E00}"
+"#,
+        )
+    } else {
+        (
+            r#"string(1) "a"
+"#,
+            r#"string(3) "一"
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // requires: intl
@@ -2122,7 +2158,29 @@ var_dump($encode->transliterate("😀A", 0, 1));
 var_dump($encode->transliterate("😀A", 1, 2), $encode->getErrorCode());
 var_dump(transliterator_transliterate('Name-Any;NFD', '\N{LATIN CAPITAL LETTER A WITH RING ABOVE}'));
 "#,
-        b"string(8) \"NaMe-Any\"\nstring(8) \"Any-NaMe\"\nstring(96) \"\\N{LATIN CAPITAL LETTER A}\\N{GRINNING FACE}\\N{HANGUL SYLLABLE HAN}\\N{CJK UNIFIED IDEOGRAPH-4E00}\"\nstring(11) \"A\xf0\x9f\x98\x80\xed\x95\x9c\xe4\xb8\x80\"\nstring(89) \"\\N{<control-0000>}\\N{<unassigned-0378>}\\N{<private use area-E000>}\\N{<noncharacter-FDD0>}\"\nstring(9) \"\0\xcd\xb8\xee\x80\x80\xef\xb7\x90\"\nstring(1) \"a\"\nint(0)\nstring(24) \"\\N{latin small letter z}\"\nint(0)\nstring(12) \"\\N{bad_\xf0\x9f\x94\x94}\"\nint(0)\nstring(4) \"\xf0\x9f\x94\x94\"\nint(0)\nstring(3) \"\xe4\xb8\x80\"\nint(0)\nstring(4) \"\xf0\x90\x80\x80\"\nint(0)\nbool(false)\nint(10)\nstring(18) \"\\N{GRINNING FACE}A\"\nbool(false)\nint(10)\nstring(3) \"A\xcc\x8a\"\n",
+        [
+"string(8) \"NaMe-Any\"\nstring(8) \"Any-NaMe\"\nstring(96) \"\\N{LATIN CAPITAL LETTER A}\\N{GRINNING FACE}\\N{HANGUL SYLLABLE HAN}\\N{CJK UNIFIED IDEOGRAPH-4E00}\"\nstring(11) \"A😀한一\"\nstring(89) \"\\N{<control-0000>}\\N{<unassigned-0378>}\\N{<private use area-E000>}\\N{<noncharacter-FDD0>}\"\nstring(9) \"\0͸﷐\"\n",
+compact,
+r#"int(0)
+string(24) "\N{latin small letter z}"
+int(0)
+string(12) "\N{bad_🔔}"
+int(0)
+string(4) "🔔"
+int(0)
+"#,
+padded,
+r#"int(0)
+string(4) "𐀀"
+int(0)
+bool(false)
+int(10)
+string(18) "\N{GRINNING FACE}A"
+bool(false)
+int(10)
+string(3) "Å"
+"#
+].concat().as_bytes(),
         0,
     );
 }

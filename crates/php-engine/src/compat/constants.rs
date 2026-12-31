@@ -28,6 +28,11 @@ string(9) "abcabcabc" refcount(4)
 
 #[test]
 fn reference_constants() {
+    let (noescape, pathname, era_year) = if cfg!(target_os = "linux") {
+        (2, 1, true)
+    } else {
+        (1, 2, false)
+    };
     super::assert_php(
         r#"<?php
 // Global and class constant values supplied by the generated reference tables.
@@ -70,7 +75,8 @@ var_dump(MB_CASE_UPPER, PREG_SPLIT_NO_EMPTY, IMAGETYPE_PNG, PASSWORD_BCRYPT);
 var_dump(defined('GLOB_BRACE'), defined('ArrayIterator::STD_PROP_LIST'));
 var_dump(defined('DATE_ATOM'), defined('ERA_YEAR'));
 "#,
-        r#"int(1)
+        format!(
+            r#"int(1)
 int(2)
 int(1)
 int(2)
@@ -123,8 +129,8 @@ int(4)
 int(1073741824)
 int(4096)
 int(32)
-int(1)
-int(2)
+int({noescape})
+int({pathname})
 int(16)
 int(8)
 int(0)
@@ -140,8 +146,9 @@ string(2) "2y"
 bool(true)
 bool(true)
 bool(true)
-bool(false)
+bool({era_year})
 "#
+        )
         .as_bytes(),
         0,
     );

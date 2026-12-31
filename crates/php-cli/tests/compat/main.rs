@@ -65,15 +65,6 @@ impl Case {
         self
     }
 
-    #[cfg(any(
-        all(feature = "ext-redis-igbinary", feature = "ext-redis-msgpack"),
-        feature = "ext-xdebug",
-        all(
-            feature = "ext-redis-lzf",
-            feature = "ext-redis-zstd",
-            feature = "ext-redis-lz4"
-        )
-    ))]
     fn env(mut self, name: &str, value: &str) -> Self {
         self.command.env(name, value);
         self
@@ -327,6 +318,7 @@ echo count([]), strlen(""), "\n";
 mod arrays;
 mod basics;
 mod bz2;
+mod calendar;
 mod classes;
 mod constants;
 mod curl;

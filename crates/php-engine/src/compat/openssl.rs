@@ -559,6 +559,13 @@ int(384)
 #[cfg(feature = "ext-openssl")]
 #[test]
 fn rsa_encrypt() {
+    // OpenSSL 3.2 introduced implicit rejection for invalid PKCS#1 padding.
+    let version = crate::builtins::phpinfo::openssl_library_version();
+    let rejected = if version.starts_with("OpenSSL 3.0.") || version.starts_with("OpenSSL 3.1.") {
+        "bool(false)\n"
+    } else {
+        "bool(true)\n"
+    };
     super::assert_php(
         r#"<?php
 // requires: openssl
@@ -600,7 +607,7 @@ var_dump(@openssl_public_encrypt(str_repeat('x', 200), $out, $pub));
 var_dump(@openssl_private_decrypt(str_repeat("\0", 128), $out, $key));
 while (openssl_error_string() !== false);
 "#,
-        r#"bool(true)
+        [r#"bool(true)
 int(128)
 bool(true)
 string(19) "the quick brown fox"
@@ -634,8 +641,7 @@ Warning: openssl_public_decrypt(): Don't know how to get public key from this pr
 Warning: openssl_public_decrypt(): key parameter is not a valid public key in /case.php on line 33
 bool(false)
 bool(false)
-bool(true)
-"#.as_bytes(),
+"#, rejected].concat().as_bytes(),
         0,
     );
 }
@@ -789,6 +795,38 @@ bool(false)
 #[cfg(feature = "ext-openssl")]
 #[test]
 fn x509_parse() {
+    // The OpenSSL 3 reference has nine purposes and prints the authority
+    // serial in hexadecimal. OpenSSL 4 also lists the code-signing purpose.
+    let (purposes, short, long, key_len, serial) =
+        if crate::builtins::phpinfo::openssl_library_version().starts_with("OpenSSL 3.") {
+            ("9", "", "", "124", "10:00")
+        } else {
+            (
+                "10",
+                r#"  [10]=>
+  array(3) {
+    [0]=>
+    bool(false)
+    [1]=>
+    bool(false)
+    [2]=>
+    string(8) "codesign"
+  }
+"#,
+                r#"    [10]=>
+    array(3) {
+      [0]=>
+      bool(false)
+      [1]=>
+      bool(false)
+      [2]=>
+      string(12) "Code signing"
+    }
+"#,
+                "123",
+                "4096",
+            )
+        };
     super::assert_php(
         r#"<?php
 // requires: openssl
@@ -847,7 +885,8 @@ while (openssl_error_string() !== false);
 var_dump(openssl_x509_read($cert) instanceof OpenSSLCertificate);
 var_dump(get_class(openssl_x509_read($cert)));
 "#,
-        r#"int(2)
+        [
+r#"int(2)
 string(4) "4099"
 string(4) "1003"
 string(40) "/C=GB/ST=England/O=PHP.net/CN=uk.php.net"
@@ -880,7 +919,9 @@ int(1775154992)
 string(10) "RSA-SHA256"
 string(23) "sha256WithRSAEncryption"
 int(668)
-array(10) {
+"#,
+"array(", purposes, ") {",
+r#"
   [1]=>
   array(3) {
     [0]=>
@@ -962,16 +1003,9 @@ array(10) {
     [2]=>
     string(13) "timestampsign"
   }
-  [10]=>
-  array(3) {
-    [0]=>
-    bool(false)
-    [1]=>
-    bool(false)
-    [2]=>
-    string(8) "codesign"
-  }
-}
+"#,
+short,
+r#"}
 array(7) {
   ["basicConstraints"]=>
   string(8) "CA:FALSE"
@@ -982,9 +1016,13 @@ array(7) {
   ["subjectKeyIdentifier"]=>
   string(59) "92:B9:F2:E2:5E:2E:FF:16:0C:E4:7C:4D:32:D4:71:2C:4E:D7:30:B2"
   ["authorityKeyIdentifier"]=>
-  string(123) "keyid:E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
+  "#,
+"string(", key_len, ") \"keyid:",
+r#"E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
 DirName:/C=GB/ST=England/O=PHP.net/CN=php.net
-serial:4096"
+"#,
+"serial:", serial,
+r#""
   ["keyUsage"]=>
   string(35) "Digital Signature, Key Encipherment"
   ["extendedKeyUsage"]=>
@@ -1074,7 +1112,9 @@ array(16) {
   ["signatureTypeNID"]=>
   int(668)
   ["purposes"]=>
-  array(10) {
+  "#,
+"array(", purposes, ") {",
+r#"
     [1]=>
     array(3) {
       [0]=>
@@ -1156,16 +1196,9 @@ array(16) {
       [2]=>
       string(18) "Time Stamp signing"
     }
-    [10]=>
-    array(3) {
-      [0]=>
-      bool(false)
-      [1]=>
-      bool(false)
-      [2]=>
-      string(12) "Code signing"
-    }
-  }
+"#,
+long,
+r#"  }
   ["extensions"]=>
   array(7) {
     ["basicConstraints"]=>
@@ -1177,9 +1210,13 @@ array(16) {
     ["subjectKeyIdentifier"]=>
     string(59) "92:B9:F2:E2:5E:2E:FF:16:0C:E4:7C:4D:32:D4:71:2C:4E:D7:30:B2"
     ["authorityKeyIdentifier"]=>
-    string(123) "keyid:E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
+    "#,
+"string(", key_len, ") \"keyid:",
+r#"E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
 DirName:/C=GB/ST=England/O=PHP.net/CN=php.net
-serial:4096"
+"#,
+"serial:", serial,
+r#""
     ["keyUsage"]=>
     string(35) "Digital Signature, Key Encipherment"
     ["extendedKeyUsage"]=>
@@ -1195,7 +1232,8 @@ Stack trace:
 #0 /case.php(51): openssl_x509_fingerprint('-----BEGIN CERT...', 'md5', false, Array)
 #1 {main}
   thrown in /case.php on line 51
-"#.as_bytes(),
+"#
+].concat().as_bytes(),
         255,
     );
 }

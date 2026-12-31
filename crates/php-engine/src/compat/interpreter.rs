@@ -3517,8 +3517,17 @@ int(12)
     );
 }
 
+// PHP returns the host memcmp result for unequal prefixes. On aarch64
+// glibc can return just the sign for multi-byte operands.
+fn binary_comparison(left: &[u8], right: &[u8]) -> i32 {
+    let len = std::hint::black_box(left.len().min(right.len()));
+    // SAFETY: both inputs contain at least len initialized bytes.
+    unsafe { libc::memcmp(left.as_ptr().cast(), right.as_ptr().cast(), len) }
+}
+
 #[test]
 fn read_only_strings() {
+    let cmp = binary_comparison(b"\0\xff", b"\0\x01");
     super::assert_php(
         r#"<?php
 function checked_has_bytes(string $value): bool {
@@ -3567,16 +3576,18 @@ set_error_handler(function ($kind, $message) {
 var_dump(checked_first_byte("AB"));
 restore_error_handler();
 "#,
-        r#"bool(true)
+        format!(
+            r#"bool(true)
 bool(false)
 bool(true)
 bool(true)
 int(4)
 int(255)
-int(254)
+int({cmp})
 ord(): Providing a string that is not one byte long is deprecated. Use ord($str[0]) instead
 int(65)
 "#
+        )
         .as_bytes(),
         0,
     );
@@ -4347,6 +4358,7 @@ string(55) "substr_count(): Argument #2 ($needle) must not be empty"
 
 #[test]
 fn string_queries() {
+    let score = 89 + binary_comparison(b"0A\0", b"CA\0");
     super::assert_php(
         r#"<?php
 function checked_string_queries(string $value, string $needle): int {
@@ -4370,12 +4382,12 @@ for ($i = 0; $i < 24; ++$i) {
 }
 var_dump($query("B", "A"), $query("B", "A\0"), $query("0", "A"));
 "#,
-        r#"
+        format!(r#"
 Deprecated: ord(): Providing a string that is not one byte long is deprecated. Use ord($str[0]) instead in /case.php on line 15
 int(128)
 int(128)
-int(70)
-"#.as_bytes(),
+int({score})
+"#).as_bytes(),
         0,
     );
 }
@@ -4423,9 +4435,11 @@ string(12) "98,98;99,99;"
 
 #[test]
 fn strings_assoc() {
+    let cmp = 100 * binary_comparison(b"hot", b"alpha");
     super::assert_php(
         super::shared::INTERPRETER_STRINGS_ASSOC,
-        r#"func_sum=2630
+        format!(
+            r#"func_sum=2630
 null_score=0
 missing_score=0
 str_price=20
@@ -4433,13 +4447,14 @@ loop_hits=100
 loop_total=150
 loop_isset=100
 loop_truthy=100
-loop_cmp=700
+loop_cmp={cmp}
 loop_last_path=/api/v2/products.json
 loop_count=8
 loop_is_array=1
 cow_orig=10,cow_copy=90
 strcmp=0,-25,25,0,-1,1,0,-1
 "#
+        )
         .as_bytes(),
         0,
     );

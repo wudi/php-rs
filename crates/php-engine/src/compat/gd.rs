@@ -346,6 +346,8 @@ array(4) {
 #[cfg(feature = "ext-gd")]
 #[test]
 fn transforms_and_filters() {
+    // GD's bicubic interpolation support differs between the two builds.
+    let bicubic = cfg!(target_os = "linux");
     super::assert_php(
         r#"<?php
 // requires: gd
@@ -517,7 +519,7 @@ try {
     echo $e->getMessage(), "\n";
 }
 "#,
-        r#"bool(true)
+        format!(r#"bool(true)
 bool(true)
 bool(true)
 bool(true)
@@ -532,8 +534,8 @@ int(30)
 bool(true)
 int(10)
 int(10)
-object(GdImage)#6 (0) {
-}
+object(GdImage)#6 (0) {{
+}}
 bool(true)
 int(20)
 int(20)
@@ -567,7 +569,7 @@ bool(true)
 bool(true)
 bool(true)
 bool(true)
-array(6) {
+array(6) {{
   [0]=>
   float(1)
   [1]=>
@@ -580,8 +582,8 @@ array(6) {
   float(10)
   [5]=>
   float(20)
-}
-array(6) {
+}}
+array(6) {{
   [0]=>
   float(2)
   [1]=>
@@ -594,9 +596,9 @@ array(6) {
   float(0)
   [5]=>
   float(0)
-}
+}}
 int(6)
-array(6) {
+array(6) {{
   [0]=>
   float(1)
   [1]=>
@@ -609,8 +611,8 @@ array(6) {
   float(0)
   [5]=>
   float(0)
-}
-array(6) {
+}}
+array(6) {{
   [0]=>
   float(1)
   [1]=>
@@ -623,7 +625,7 @@ array(6) {
   float(0)
   [5]=>
   float(0)
-}
+}}
 bool(true)
 int(6)
 bool(true)
@@ -632,8 +634,8 @@ int(30)
 int(10)
 int(10)
 int(3)
-bool(false)
-bool(false)
+bool({bicubic})
+bool({bicubic})
 bool(true)
 imageflip(): Argument #2 ($mode) must be one of IMG_FLIP_VERTICAL, IMG_FLIP_HORIZONTAL, or IMG_FLIP_BOTH
 imagefilter(): Argument #2 ($filter) must be one of the IMG_FILTER_* filter constants
@@ -643,7 +645,7 @@ imagecrop(): Argument #2 ($rectangle) must have a "height" key
 Argument #2 ($width) and argument #3 ($height) cannot be both negative
 imageaffine(): Argument #2 ($affine) must have 6 elements
 imageaffinematrixget(): Argument #1 ($type) must be a valid element type
-"#.as_bytes(),
+"#).as_bytes(),
         0,
     );
 }

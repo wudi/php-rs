@@ -239,6 +239,7 @@ object(LibXMLError)#3 (0) {
 #[cfg(feature = "ext-libxml")]
 #[test]
 fn registration() {
+    let patch = if cfg!(target_os = "linux") { 14 } else { 13 };
     super::assert_php(
         r#"<?php
 var_dump(extension_loaded('libxml'));
@@ -251,10 +252,11 @@ var_dump($r->getVersion());
 var_dump(LIBXML_VERSION, LIBXML_DOTTED_VERSION, LIBXML_LOADED_VERSION);
 var_dump(in_array('libxml', get_loaded_extensions(), true));
 "#,
-        r#"bool(true)
+        format!(
+            r#"bool(true)
 bool(true)
 string(10) "8.5.14-dev"
-array(8) {
+array(8) {{
   [0]=>
   string(26) "libxml_set_streams_context"
   [1]=>
@@ -271,14 +273,15 @@ array(8) {
   string(33) "libxml_set_external_entity_loader"
   [7]=>
   string(33) "libxml_get_external_entity_loader"
-}
+}}
 string(6) "libxml"
 string(10) "8.5.14-dev"
-int(20913)
-string(6) "2.9.13"
-string(5) "20913"
+int(209{patch})
+string(6) "2.9.{patch}"
+string(5) "209{patch}"
 bool(true)
 "#
+        )
         .as_bytes(),
         0,
     );

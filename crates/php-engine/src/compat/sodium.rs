@@ -198,7 +198,8 @@ foreach ([["chacha20poly1305", 8], ["chacha20poly1305_ietf", 12], ["xchacha20pol
     var_dump($dn($ct, "ad", $npub, $k));
     var_dump($dn($ct, "ax", $npub, $k) === false);
 }
-var_dump(sodium_crypto_aead_aes256gcm_is_available());
+// Availability depends on the CPU and the linked libsodium build.
+var_dump(is_bool(sodium_crypto_aead_aes256gcm_is_available()));
 var_dump(strlen(sodium_crypto_aead_aegis128l_keygen()), strlen(sodium_crypto_aead_aegis256_keygen()));
 "#,
         r#"bool(false)

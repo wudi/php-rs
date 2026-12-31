@@ -1,6 +1,12 @@
 #[cfg(feature = "ext-pgsql")]
 #[test]
 fn registration() {
+    // The Linux constant table comes from the libpq 15 reference build.
+    let (version, chunk) = if cfg!(target_os = "linux") {
+        ("15.20", "")
+    } else {
+        ("18.6", "PGSQL_TUPLES_CHUNK=12\n")
+    };
     super::assert_php(
         r#"<?php
 // Check the registered functions, PgSql classes, INI directives and phpinfo
@@ -39,11 +45,12 @@ foreach ($c as $k => $v) {
     echo $k, "=", var_export($v, true), "\n";
 }
 "#,
-        r#"bool(true)
+        format!(
+            r#"bool(true)
 bool(true)
 string(10) "8.5.14-dev"
 int(123)
-array(4) {
+array(4) {{
   [0]=>
   string(10) "pg_connect"
   [1]=>
@@ -52,7 +59,7 @@ array(4) {
   string(15) "pg_connect_poll"
   [3]=>
   string(8) "pg_close"
-}
+}}
 bool(true)
 bool(false)
 int(0)
@@ -119,8 +126,8 @@ PGSQL_ERRORS_SQLSTATE=3
 PGSQL_ERRORS_TERSE=0
 PGSQL_ERRORS_VERBOSE=2
 PGSQL_FATAL_ERROR=7
-PGSQL_LIBPQ_VERSION='18.6'
-PGSQL_LIBPQ_VERSION_STR='18.6'
+PGSQL_LIBPQ_VERSION='{version}'
+PGSQL_LIBPQ_VERSION_STR='{version}'
 PGSQL_NONFATAL_ERROR=6
 PGSQL_NOTICE_ALL=2
 PGSQL_NOTICE_CLEAR=3
@@ -146,9 +153,9 @@ PGSQL_TRANSACTION_IDLE=0
 PGSQL_TRANSACTION_INERROR=3
 PGSQL_TRANSACTION_INTRANS=2
 PGSQL_TRANSACTION_UNKNOWN=4
-PGSQL_TUPLES_CHUNK=12
-PGSQL_TUPLES_OK=2
+{chunk}PGSQL_TUPLES_OK=2
 "#
+        )
         .as_bytes(),
         0,
     );

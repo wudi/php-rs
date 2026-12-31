@@ -4,6 +4,20 @@
 
 use crate::{RequestGuard, Vm, vm::output::Out};
 
+// Test the behavior of the library actually loaded by this process. The
+// reference constant tables describe the system that generated them.
+fn library_version(name: &str) -> (u32, u32) {
+    let version = crate::builtins::phpinfo::platform_library_versions()
+        .into_iter()
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .unwrap_or_else(|| panic!("missing library {name}"));
+    let mut parts = version.split('.');
+    (
+        parts.next().unwrap().parse().unwrap(),
+        parts.next().unwrap().parse().unwrap(),
+    )
+}
+
 fn run(source: &str, filename: &str) -> (Vec<u8>, i32) {
     let _request = RequestGuard::begin();
     crate::mem::reset_request();

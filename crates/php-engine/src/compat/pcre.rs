@@ -201,6 +201,13 @@ x[1] y[22] z[333]
 
 #[test]
 fn delimiters_modifiers() {
+    // PCRE2 10.42 and 10.46 report the offending byte. The 10.50
+    // reference reports the next position for these two diagnostics.
+    let (closing, quantifier) = if super::library_version("lib-pcre") < (10, 50) {
+        ("3", "2")
+    } else {
+        ("4", "3")
+    };
     super::assert_php(
         r#"<?php
 // delimiter parsing (pcre_get_compiled_regex_cache_ex)
@@ -263,7 +270,8 @@ var_dump(preg_last_error(), preg_last_error_msg());
 var_dump(preg_match('/./', "abc", $m, 0, 5));
 var_dump(preg_last_error(), preg_last_error_msg(), $m);
 "#,
-        r#"int(1)
+        [
+r#"int(1)
 int(1)
 array(2) {
   [0]=>
@@ -320,7 +328,9 @@ int(1)
 Warning: preg_match(): Compilation failed: missing closing parenthesis at offset 4 in /case.php on line 29
 bool(false)
 
-Warning: preg_match(): Compilation failed: unmatched closing parenthesis at offset 4 in /case.php on line 30
+Warning: preg_match(): Compilation failed: "#,
+"unmatched closing parenthesis at offset ", closing,
+r#" in /case.php on line 30
 bool(false)
 
 Warning: preg_match(): Compilation failed: missing terminating ] for character class at offset 3 in /case.php on line 31
@@ -335,7 +345,9 @@ bool(false)
 Warning: preg_match(): Compilation failed: using \C is incompatible with the 'u' modifier at offset 2 in /case.php on line 34
 bool(false)
 
-Warning: preg_match(): Compilation failed: quantifier does not follow a repeatable item at offset 3 in /case.php on line 35
+Warning: preg_match(): Compilation failed: "#,
+"quantifier does not follow a repeatable item at offset ", quantifier,
+r#" in /case.php on line 35
 bool(false)
 
 Warning: preg_match(): Compilation failed: unknown property after \P or \p at offset 7 in /case.php on line 36
@@ -405,7 +417,8 @@ int(1)
 string(14) "Internal error"
 array(0) {
 }
-"#.as_bytes(),
+"#
+].concat().as_bytes(),
         0,
     );
 }

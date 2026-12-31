@@ -1124,6 +1124,7 @@ bool(false)
 
 #[test]
 fn user_wrapper_callbacks() {
+    let buffer_size = crate::platform::STDIO_BUFFER_SIZE;
     super::assert_php(
         r#"<?php
 // The wrapper callbacks behind the option-style APIs: stream_set_option
@@ -1202,7 +1203,7 @@ chgrp('full://t', 'staff');
 chgrp('full://t', 42);
 chmod('full://t', 0755);
 "#,
-        b"bool(true)\nbool(true)\nset_option 1 0 NULL\nbool(true)\nset_option 4 1 500000\nbool(true)\nset_option 3 0 1024\nint(0)\nset_option 3 2 4096\nint(0)\nset_option 2 0 1024\nint(0)\n\nDeprecated: Creation of dynamic property full::$ret is deprecated in /case.php on line 60\nset_option 1 1 NULL\nbool(false)\n\nWarning: stream_set_blocking(): base::stream_set_option is not implemented! in /case.php on line 62\nbool(false)\nlock 6\nbool(true)\nlock 3\nbool(true)\n\nWarning: flock(): base::stream_lock is not implemented! in /case.php on line 66\nbool(false)\ntruncate 10\nbool(true)\n\nWarning: ftruncate(): Can't truncate this stream! in /case.php on line 69\nbool(false)\nmetadata t 1 \nmetadata t 2 nobody\nmetadata t 3 42\nmetadata t 4 staff\nmetadata t 5 42\nmetadata t 6 493\n",
+        format!("bool(true)\nbool(true)\nset_option 1 0 NULL\nbool(true)\nset_option 4 1 500000\nbool(true)\nset_option 3 0 {buffer_size}\nint(0)\nset_option 3 2 4096\nint(0)\nset_option 2 0 {buffer_size}\nint(0)\n\nDeprecated: Creation of dynamic property full::$ret is deprecated in /case.php on line 60\nset_option 1 1 NULL\nbool(false)\n\nWarning: stream_set_blocking(): base::stream_set_option is not implemented! in /case.php on line 62\nbool(false)\nlock 6\nbool(true)\nlock 3\nbool(true)\n\nWarning: flock(): base::stream_lock is not implemented! in /case.php on line 66\nbool(false)\ntruncate 10\nbool(true)\n\nWarning: ftruncate(): Can't truncate this stream! in /case.php on line 69\nbool(false)\nmetadata t 1 \nmetadata t 2 nobody\nmetadata t 3 42\nmetadata t 4 staff\nmetadata t 5 42\nmetadata t 6 493\n").as_bytes(),
         0,
     );
 }
