@@ -1650,10 +1650,7 @@ impl Walker<'_> {
                     // PHP applies strict_types at each call site; block mode
                     // is a compile error and must not change the checks.
                     if body.is_none()
-                        && constant
-                            .name
-                            .as_slice()
-                            .eq_ignore_ascii_case(b"strict_types")
+                        && constant.name.eq_ignore_ascii_case(b"strict_types")
                         && matches!(constant.value.kind, ExprKind::Int(1))
                     {
                         self.strict_types = true;

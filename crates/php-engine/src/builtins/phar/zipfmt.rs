@@ -259,7 +259,7 @@ pub fn parse_zipfile(
         }
         // the ASi "nu" extra field carries the unix permissions
         let extra = &all[name_start + name_len..name_start + name_len + extra_len];
-        process_extra(extra, &mut e).map_err(&prefix)?;
+        process_extra(extra, &mut e).map_err(prefix)?;
         a.add_virtual_dirs(&e.filename);
         match method {
             COMP_NONE => {}

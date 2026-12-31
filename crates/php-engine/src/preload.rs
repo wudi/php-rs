@@ -62,75 +62,6 @@ impl Drop for RequestState {
     }
 }
 
-#[cfg(test)]
-mod ownership_tests {
-    use super::*;
-
-    #[test]
-    fn shared_code_clears_runtime_caches_before_vm_retirement() {
-        use crate::opcode::{Op, Opcode, Operand};
-
-        let _request = crate::RequestGuard::begin();
-        let mut vm = Vm::new();
-        let function = FuncRef::new((*vm.dummy_func()).clone());
-        let weak = function.downgrade();
-        let mut ops = OpArray {
-            fn_cache: RefCell::new(vec![Some(function.downgrade())]),
-            dynamic_call_fallback: RefCell::new(vec![Some(function.downgrade())]),
-            ..OpArray::default()
-        };
-        ops.fn_cache_dirty.set(true);
-        ops.ops.push(Op::new(
-            Opcode::InitMethodCall,
-            Operand::Cv(0),
-            Operand::Const(0),
-            Operand::Unused,
-            1,
-        ));
-        ops.ops.push(Op::new(
-            Opcode::FetchObjR,
-            Operand::Cv(0),
-            Operand::Const(0),
-            Operand::Tmp(1),
-            1,
-        ));
-        ops.ops.push(Op::new(
-            Opcode::FetchClassConstant,
-            Operand::Unused,
-            Operand::Const(0),
-            Operand::Tmp(1),
-            1,
-        ));
-        ops.literals.push(Zval::Str(ZStr::from_slice(b"method")));
-        let ops = OpArrayRef::new(ops);
-        ops.method_cache.insert(1, 0, 0);
-        ops.class_constant_cache.insert(1, 0, 0);
-        ops.property_cache.insert(1, 0, Some(0), 0);
-        ops.property_cache.insert(1, 1, None, 1);
-        vm.preload_request = Some({
-            let _metadata = crate::mem::pause();
-            Box::new(RequestState {
-                functions: HashMap::new(),
-                op_arrays: vec![ops.clone()],
-            })
-        });
-        assert!(ops.cached_function(0).is_some());
-        assert_eq!(ops.method_cache.get(1, 0), Some(0));
-        assert_eq!(ops.class_constant_cache.get(1, 0), Some(0));
-        assert_eq!(ops.property_cache.get(1, 0, Some(0)), Some(0));
-        assert_eq!(ops.property_cache.get(1, 1, None), Some(1));
-        drop(vm);
-        assert!(ops.cached_function(0).is_none());
-        drop(function);
-        assert!(weak.upgrade().is_none());
-        assert!(ops.dynamic_call_fallback.borrow().is_empty());
-        assert!(!ops.method_cache.is_dirty());
-        assert_eq!(ops.class_constant_cache.get(1, 0), None);
-        assert!(!ops.property_cache.is_dirty());
-        assert_eq!(ops.property_cache.get(1, 0, Some(0)), None);
-        assert_eq!(ops.property_cache.get(1, 1, None), None);
-    }
-}
 use crate::constexpr::CExpr;
 use crate::func::{Func, FuncRef};
 use crate::opcode::{OpArray, OpArrayRef};
@@ -659,7 +590,7 @@ impl Vm<'_> {
                         name: u.name.clone(),
                         lcname: u.lcname.clone(),
                         flags: u.flags,
-                        parent: u.parent_id.map(&dep_ce),
+                        parent: u.parent_id.map(dep_ce),
                         pending_parent: u.pending_parent.clone(),
                         interfaces: u.interface_ids.iter().copied().map(&dep_ce).collect(),
                         extra_interface_names: u.extra_interface_names.clone(),
@@ -1114,5 +1045,75 @@ impl Vm<'_> {
         });
 
         Ok(started.elapsed().as_micros() as u64)
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn shared_code_clears_runtime_caches_before_vm_retirement() {
+        use crate::opcode::{Op, Opcode, Operand};
+
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let function = FuncRef::new((*vm.dummy_func()).clone());
+        let weak = function.downgrade();
+        let mut ops = OpArray {
+            fn_cache: RefCell::new(vec![Some(function.downgrade())]),
+            dynamic_call_fallback: RefCell::new(vec![Some(function.downgrade())]),
+            ..OpArray::default()
+        };
+        ops.fn_cache_dirty.set(true);
+        ops.ops.push(Op::new(
+            Opcode::InitMethodCall,
+            Operand::Cv(0),
+            Operand::Const(0),
+            Operand::Unused,
+            1,
+        ));
+        ops.ops.push(Op::new(
+            Opcode::FetchObjR,
+            Operand::Cv(0),
+            Operand::Const(0),
+            Operand::Tmp(1),
+            1,
+        ));
+        ops.ops.push(Op::new(
+            Opcode::FetchClassConstant,
+            Operand::Unused,
+            Operand::Const(0),
+            Operand::Tmp(1),
+            1,
+        ));
+        ops.literals.push(Zval::Str(ZStr::from_slice(b"method")));
+        let ops = OpArrayRef::new(ops);
+        ops.method_cache.insert(1, 0, 0);
+        ops.class_constant_cache.insert(1, 0, 0);
+        ops.property_cache.insert(1, 0, Some(0), 0);
+        ops.property_cache.insert(1, 1, None, 1);
+        vm.preload_request = Some({
+            let _metadata = crate::mem::pause();
+            Box::new(RequestState {
+                functions: HashMap::new(),
+                op_arrays: vec![ops.clone()],
+            })
+        });
+        assert!(ops.cached_function(0).is_some());
+        assert_eq!(ops.method_cache.get(1, 0), Some(0));
+        assert_eq!(ops.class_constant_cache.get(1, 0), Some(0));
+        assert_eq!(ops.property_cache.get(1, 0, Some(0)), Some(0));
+        assert_eq!(ops.property_cache.get(1, 1, None), Some(1));
+        drop(vm);
+        assert!(ops.cached_function(0).is_none());
+        drop(function);
+        assert!(weak.upgrade().is_none());
+        assert!(ops.dynamic_call_fallback.borrow().is_empty());
+        assert!(!ops.method_cache.is_dirty());
+        assert_eq!(ops.class_constant_cache.get(1, 0), None);
+        assert!(!ops.property_cache.is_dirty());
+        assert_eq!(ops.property_cache.get(1, 0, Some(0)), None);
+        assert_eq!(ops.property_cache.get(1, 1, None), None);
     }
 }

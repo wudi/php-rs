@@ -237,7 +237,7 @@ impl ConnectionConfig {
 
     fn apply_zval(&mut self, vm: &mut Vm, key: &str, val: &Zval) -> Result<(), String> {
         match key.to_ascii_lowercase().as_str() {
-            "returnDatesAsStrings" | "returndatesasstrings" => {
+            "returndatesasstrings" => {
                 self.return_dates_as_strings = truthy(val);
             }
             "formatdecimals" => {
