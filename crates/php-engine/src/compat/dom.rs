@@ -2692,6 +2692,29 @@ string(35) "<!--before--><!ELEMENT root EMPTY>
     );
 }
 
+#[cfg(feature = "ext-dom")]
+#[test]
+fn c14n_keeps_namespaced_attributes() {
+    super::assert_php(
+        r#"<?php
+$doc = Dom\XMLDocument::createFromString(
+    '<r xmlns:p="http://www.w3.org/2000/other/" xml:lang="en" p:flag="yes"><p:k/></r>'
+);
+$r = $doc->documentElement;
+$flag = $r->getAttributeNodeNS('http://www.w3.org/2000/other/', 'flag');
+var_dump($doc->C14N(), $doc->C14N(true));
+var_dump($flag === $r->getAttributeNodeNS('http://www.w3.org/2000/other/', 'flag'));
+var_dump($r->getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang'));
+"#,
+        br#"string(85) "<r xmlns:p="http://www.w3.org/2000/other/" p:flag="yes" xml:lang="en"><p:k></p:k></r>"
+string(85) "<r xmlns:p="http://www.w3.org/2000/other/" p:flag="yes" xml:lang="en"><p:k></p:k></r>"
+bool(true)
+string(2) "en"
+"#,
+        0,
+    );
+}
+
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_strings() {

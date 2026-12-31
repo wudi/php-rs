@@ -658,6 +658,15 @@ pub(crate) fn ns_href(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
     unsafe { xmlbytes(ffi::php_dom_shim_ns_href(n)) }
 }
 
+/// Compare the live URI before unlinking any attributes. Only the XMLNS
+/// namespace identifies declarations, even on attributes with a prefix.
+fn is_xmlns_namespace(ns: ffi::xmlNsPtr) -> bool {
+    // The shim accepts a null namespace. A non-null href belongs to the
+    // namespace and remains valid throughout this comparison.
+    let href = unsafe { ffi::php_dom_shim_ns_href(ns) };
+    !href.is_null() && unsafe { CStr::from_ptr(href.cast()) } == c"http://www.w3.org/2000/xmlns/"
+}
+
 pub(crate) fn node_ns(n: *const ffi::xmlNode) -> *mut ffi::xmlNs {
     unsafe { ffi::php_dom_shim_node_ns(n) }
 }

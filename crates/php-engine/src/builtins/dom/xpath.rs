@@ -245,7 +245,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
                 let mut attr = unsafe { ffi::php_dom_shim_node_properties(current) };
                 while !attr.is_null() {
                     if node_prefix(attr).as_deref() == Some(b"xmlns")
-                        && node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/")
+                        && is_xmlns_namespace(node_ns(attr))
                     {
                         bindings.entry(node_name_bytes(attr)).or_insert_with(|| {
                             nodelist::attr_value(attr.cast()).unwrap_or_default()

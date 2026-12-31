@@ -1694,7 +1694,7 @@ impl LibxmlNamespaceDeclarations {
         let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) };
         while !attr.is_null() {
             let next = node_next(attr);
-            if node_ns_href(attr).as_deref() == Some(XMLNS_NS) {
+            if is_xmlns_namespace(node_ns(attr)) {
                 // a default declaration's `xmlns` attribute has no prefix
                 let prefix = node_prefix(attr).map(|_| node_name_bytes(attr));
                 let value = nodelist::attr_value(attr.cast()).unwrap_or_default();
@@ -1726,7 +1726,7 @@ impl LibxmlNamespaceDeclarations {
         let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) };
         while !attr.is_null() {
             let ns = node_ns(attr);
-            if !ns.is_null() && ns_href(ns).as_deref() != Some(XMLNS_NS) {
+            if !ns.is_null() && !is_xmlns_namespace(ns) {
                 self.synthetic_for_attr(node, ns);
             }
             attr = node_next(attr);
@@ -5943,7 +5943,6 @@ pub fn impl_create_html_document(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 // ---- Dom\Element / Dom\Attr renaming and namespace enumeration ------------------------------
 
 const XHTML_NS: &[u8] = b"http://www.w3.org/1999/xhtml";
-const XMLNS_NS: &[u8] = b"http://www.w3.org/2000/xmlns/";
 
 /// `php_dom_libxml_ns_mapper_get_ns`: a rename only swaps the node's namespace
 /// reference and leaves the tree alone; the modern serializer writes the
@@ -6085,7 +6084,7 @@ fn collect_in_scope_namespaces(nodep: *mut ffi::xmlNode, out: &mut Vec<NsEntry>)
         let mut attrs = Vec::new();
         let mut attr = unsafe { ffi::php_dom_shim_node_properties(cur) };
         while !attr.is_null() {
-            if node_ns_href(attr).as_deref() == Some(XMLNS_NS) {
+            if is_xmlns_namespace(node_ns(attr)) {
                 attrs.push(attr);
             }
             attr = node_next(attr);
