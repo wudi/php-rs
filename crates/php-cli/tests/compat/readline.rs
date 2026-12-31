@@ -109,3 +109,116 @@ var_dump(readline_redisplay(), readline_on_new_line());
     )
     .check(expected.as_bytes(), 0);
 }
+
+#[cfg(feature = "ext-readline")]
+#[test]
+fn history() {
+    #[cfg(not(target_os = "linux"))]
+    let expected: &[u8] = r#"bool(true)
+_HiStOrY_V2_
+a\040b
+a\040b
+
+a
+a\134b\011c\012d\^Me
+\^A\^_\^?
+\M^@\M^_
+\M^@
+café\040中文
+bool(true)
+bool(true)
+_HiStOrY_V2_
+first
+a\040b
+a\040b
+
+a
+a\134b\011c\012d\^Me
+\^A\^_\^?
+\M^@\M^_
+\M^@
+café\040中文
+bool(false)
+bool(true)
+bool(true)
+_HiStOrY_V2_
+last\040line
+string(0) ""
+string(1) "a"
+int(3)
+string(0) ""
+string(3) "one"
+int(0)
+int(42)
+"#
+    .as_bytes();
+    #[cfg(target_os = "linux")]
+    let expected: &[u8] = b"bool(true)\n\
+a b\n\
+a b\n\
+\n\
+a\n\
+a\\b\tc\n\
+d\r\
+e\n\
+\x01\x1f\x7f\n\
+\x80\x9f\n\
+\xc2\x80\n\
+caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87\n\
+bool(true)\n\
+bool(true)\n\
+first\n\
+a b\n\
+a b\n\
+a\n\
+a\\b\tc\n\
+d\r\
+e\n\
+\x01\x1f\x7f\n\
+\x80\x9f\n\
+\xc2\x80\n\
+caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87\n\
+bool(true)\n\
+bool(true)\n\
+bool(true)\n\
+_HiStOrY_V2_\n\
+string(0) \"\"\n\
+string(1) \"a\"\n\
+int(3)\n\
+string(5) \"other\"\n\
+string(3) \"one\"\n\
+int(0)\n\
+int(42)\n";
+    super::Case::new(
+        "readline/history.php",
+        r#"<?php
+// requires: readline
+// History records use a byte-oriented escape format, including embedded newlines.
+$f = tempnam(sys_get_temp_dir(), 'rl');
+try {
+    readline_clear_history();
+    foreach (["a b", "a b", "", "a\0b", "a\\b\tc\nd\re", "\x01\x1f\x7f", "\x80\x9f", "\xc2\x80", "café 中文"] as $line) {
+        readline_add_history($line);
+    }
+    var_dump(readline_write_history($f));
+    echo file_get_contents($f);
+    readline_clear_history();
+    readline_add_history("first");
+    var_dump(readline_read_history($f), readline_write_history($f));
+    echo file_get_contents($f);
+    file_put_contents($f, "plain text\n");
+    var_dump(readline_read_history($f));
+    file_put_contents($f, "_HiStOrY_V2_\nlast\\040line");
+    readline_clear_history();
+    var_dump(readline_read_history($f), readline_write_history($f));
+    echo file_get_contents($f);
+    var_dump(readline_info("LINE_BUFFER", "a\0b"), readline_info("line_buffer"), readline_info("end"));
+    var_dump(readline_info("readline_name", "one"), readline_info("readline_name", "two"));
+    var_dump(readline_info("attempted_completion_over", 42), readline_info("attempted_completion_over"));
+} finally {
+    unlink($f);
+}
+"#,
+    )
+    .check(expected,0);
+}

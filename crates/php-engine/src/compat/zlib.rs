@@ -127,6 +127,10 @@ var_dump(zlib_get_coding_type());
 ini_set("zlib.output_compression", "1");
 var_dump(ini_get("zlib.output_compression"));
 var_dump(zlib_get_coding_type());
+// Modifying the script's copy of $_SERVER cannot negotiate compression.
+$_SERVER["HTTP_ACCEPT_ENCODING"] = "gzip";
+var_dump(ob_gzhandler("x", PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FINAL));
+var_dump(zlib_get_coding_type());
 "#,
         r#"bool(false)
 string(202) "bool(true)
@@ -142,6 +146,8 @@ bool(false)
 
 Warning: ini_set(): Cannot change zlib.output_compression - headers already sent in /case.php on line 15
 string(1) "0"
+bool(false)
+bool(false)
 bool(false)
 "#.as_bytes(),
         0,

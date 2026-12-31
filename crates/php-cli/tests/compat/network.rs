@@ -1654,3 +1654,150 @@ bool(false)
 bool(false)
 "#.as_bytes(), 0);
 }
+
+#[test]
+fn dns_labels() {
+    #[cfg(not(target_os = "linux"))]
+    let expected: &[u8] = r#"array(0) {
+}
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): DNS Query failed in @SCRIPT@ on line 5
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): DNS Query failed in @SCRIPT@ on line 6
+bool(false)
+
+Warning: dns_get_record(): DNS Query failed in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): DNS Query failed in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): DNS Query failed in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+dns_get_record(): Argument #1 ($hostname) must not contain any null bytes
+"#
+    .as_bytes();
+    #[cfg(target_os = "linux")]
+    let expected: &[u8] = r#"array(0) {
+}
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): An unexpected server failure occurred. in @SCRIPT@ on line 5
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): An unexpected server failure occurred. in @SCRIPT@ on line 6
+bool(false)
+
+Warning: dns_get_record(): An unexpected server failure occurred. in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): An unexpected server failure occurred. in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+
+Warning: dns_get_record(): An unexpected server failure occurred. in @SCRIPT@ on line 11
+bool(false)
+array(0) {
+}
+array(0) {
+}
+bool(false)
+bool(false)
+array(0) {
+}
+array(0) {
+}
+dns_get_record(): Argument #1 ($hostname) must not contain any null bytes
+"#
+    .as_bytes();
+    super::Case::new(
+        "network/dns_labels.php",
+        r#"<?php
+// A zero mask only performs a query when additional records are requested.
+var_dump(dns_get_record("a..invalid.", 0));
+var_dump(dns_get_record("a..invalid.", 0, $ns), $ns);
+var_dump(dns_get_record("a..invalid.", 0, $ns, $extra), $ns, $extra);
+var_dump(dns_get_record("a..invalid.", 0, raw: false));
+// Invalid wire names fail before any network traffic. The record APIs
+// differ in their warnings, return values and treatment of output arrays.
+foreach (["a..invalid.", str_repeat("a", 64) . ".invalid.", str_repeat("ab.", 86)] as $name) {
+    $authority = $additional = $hosts = $weights = ["old"];
+    var_dump(dns_get_record($name, DNS_A, $authority, $additional), $authority, $additional);
+    var_dump(dns_check_record($name, "A"));
+    var_dump(dns_get_mx($name, $hosts, $weights), $hosts, $weights);
+}
+try {
+    dns_get_record("bad\0name", DNS_A);
+} catch (ValueError $e) {
+    echo $e->getMessage(), "\n";
+}
+"#,
+    )
+    .with_script()
+    .check(expected, 0);
+}

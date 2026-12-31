@@ -26,9 +26,9 @@ On GNU/Linux the ASCII and Windows-1258 encoders read the active locale's
 [LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)
 through `nl_langinfo`. They match the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
 and encode each replacement in Rust. `ICONV_VERSION` follows the running
-glibc, as it does in PHP. Run `tests/run.sh tests/cases/iconv
-tests/cases/strings/iconv*` with additional locales installed to exercise
-language-specific rules. Run both interpreters with the same glibc and
+glibc, as it does in PHP. Run the native `iconv` and `strings` regressions with
+`tests/run.sh`. For additional locale checks, exercise language-specific rules
+with those locales installed. Run both interpreters with the same glibc and
 locale data. For example, in `C.UTF-8` the Windows-1258 transliteration
 of U+1F642 is `?` on glibc 2.36 and `:-)` on glibc 2.43. The reference PHP
 installation still needs its own converter to generate the mapping tables.
@@ -49,7 +49,7 @@ uses the reproducible single-character mapping of `ß` to `ss`.
 The FFI extension uses [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
 with [Apple's platform rules](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
 on Darwin arm64, and the [System V AMD64 ABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
-on x86-64. Run `tests/run.sh tests/cases/ffi` with `cc` available for the
+on x86-64. Run `cargo test --release --locked -p php-cli --test compat -- ffi::` with `cc` available for the
 native fixture. Compare each platform with its own PHP build, including
 the ABI number and the caller's copy of large structure arguments.
 Other native targets still use the system libffi backend. The reference
@@ -60,7 +60,7 @@ at startup. On Ubuntu arm64 the full build still loads it through libp11-kit.
 
 The [LDAP control codecs](../crates/php-engine/src/builtins/ldap/ber.rs)
 operate on byte slices. Test them without a server using
-`tests/run.sh tests/cases/ldap/control_ber.php`. For the server tests, run
+`cargo test --release --locked -p php-engine --lib compat::ldap::control_ber`. For the server tests, run
 the upstream LDAP suite serially against a disposable directory. Compare the
 entries and result codes when reusing a virtual list view context. Each
 session can receive a different opaque identifier.
@@ -122,7 +122,7 @@ Restoring the original name, comment and external attributes cancels those
 changes. An unmodified archive is left intact. Undoing a new entry leaves its
 index allocated. If a later change requires writing that slot, close reports
 `ER_INTERNAL` and leaves the original file intact. See the
-[undo regression case](../tests/cases/zip/undo_new_entries.php).
+[undo regression case](../crates/php-cli/tests/compat/zip.rs).
 
 Before close, reads of a pending string use the compression method shown by
 the directory entry. The default read length is the size of the input string.
@@ -143,7 +143,7 @@ deleted entries differently and can retain encryption on replacement. It also
 lacks LZMA, Zstandard and XZ support. php-rs uses the same Rust ZIP behavior on
 both platforms. The generated constants still reflect platform headers.
 
-Run `tests/run.sh tests/cases/zip` and the reference `ext/zip/tests` PHPTs.
+Run `cargo test --release --locked -p php-cli --test compat -- zip::` and the reference `ext/zip/tests` PHPTs.
 Test cross-reading with the reference CLI as well as round trips. Check
 password errors, CRC failures, file comments, attributes, duplicate names,
 unchanged entries, and callbacks that access the archive during close.
@@ -211,10 +211,10 @@ the initial stack allowance across candidate positions within a search.
 The PHP adapter passes the original pattern and reads the limits on each
 call, including searches that reuse a compiled pattern.
 
-Run `cargo test --locked -p ferroni`, `tests/run.sh tests/cases/mbstring`
+Run `cargo test --locked -p ferroni`, `cargo test --release --locked -p php-engine --lib compat::mbstring::`
 and the upstream `ext/mbstring` PHPT suite. Include `mbregex_stack_limit.phpt`,
 `mbregex_stack_limit2.phpt` and `retry_limit.phpt` when updating the matcher.
-The [sequence tests](../tests/cases/mbstring/regex_stack_sequences.php)
+The [sequence tests](../crates/php-engine/src/compat/mbstring.rs)
 cover adjacent repetitions, captures, multibyte subjects and failed
 candidates. For 500 copies of `x`, the minimum successful limits for
 `x+x` and `(x)+(x)+` are 500 and 1001 respectively.

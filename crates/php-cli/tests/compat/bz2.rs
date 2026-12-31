@@ -266,3 +266,108 @@ echo "Done\n";
 "#)
         .check(b"string(21) \"wrapper payload line\n\"\nstring(9) \"plainfile\"\nstring(5) \"STDIO\"\nint(28)\nstring(62) \"BZh91AY&SYvA\x1f\x9b\0\0\r\xd1\x80\0\x10@\0\"\xe1\xd6\x80 \x001\0\0\x08\x87\xa3SM\xa2Q\x92\x02WA\xa0\xee(cIMy\xcc\xf8\xbb\x92)\xc2\x84\x83\xb2\x08\xfc\xd8\"\nbool(false)\nstring(6) \"stream\"\nstring(8) \"wrapper \"\n\nWarning: fseek(): Stream does not support seeking in Standard input code on line 33\nint(-1)\nstring(8) \"payload \"\nbool(false)\nstring(7) \"Unknown\"\nDone\n", 0);
 }
+
+#[cfg(feature = "ext-bz2")]
+#[test]
+fn codec() {
+    super::Case::new(
+        "bz2/codec.php",
+        r#"<?php
+// requires: bz2
+// Compare compressed bytes and return codes, including a multi-block stream.
+$binary = str_repeat(implode('', array_map('chr', range(0, 255))), 500);
+foreach ([['', 4, 0], ["a\0b\n", 9, 250], [$binary, 1, 1], [$binary, 4, 30]] as [$data, $size, $work]) {
+    $stream = bzcompress($data, $size, $work);
+    var_dump(substr($stream, 0, 4), strlen($stream), sha1($stream));
+    foreach ([false, true] as $small) {
+        var_dump(bzdecompress($stream, $small) === $data);
+    }
+}
+$encoded = bzcompress("sample\0payload");
+$bad = $encoded;
+$bad[10] = chr(ord($bad[10]) ^ 1);
+$file = tempnam(sys_get_temp_dir(), 'bz2');
+try {
+    foreach (['plain', substr($encoded, 0, -5), $bad, $encoded . $encoded] as $bytes) {
+        var_dump(bzdecompress($bytes));
+        file_put_contents($file, $bytes);
+        $handle = bzopen($file, 'r');
+        var_dump(bzread($handle, 100), bzerror($handle), feof($handle));
+        bzclose($handle);
+    }
+} finally {
+    unlink($file);
+}
+
+// Each member needs a fresh decoder, even inside a single filter bucket.
+foreach ([false, true] as $small) {
+    $fp = fopen('php://temp', 'w+b');
+    fwrite($fp, bzcompress('one') . bzcompress("two\0") . bzcompress('three'));
+    rewind($fp);
+    stream_filter_append($fp, 'bzip2.decompress', STREAM_FILTER_READ, [
+        'concatenated' => true, 'small' => $small
+    ]);
+    var_dump(stream_get_contents($fp));
+    fclose($fp);
+}
+"#,
+    )
+    .check(b"string(4) \"BZh4\"\n\
+int(14)\n\
+string(40) \"be664c44e312812b0133173bea4bbb654fe244da\"\n\
+bool(true)\n\
+bool(true)\n\
+string(4) \"BZh9\"\n\
+int(42)\n\
+string(40) \"a4d6fde3493ee6441af4a7f71b56e8a3a334f199\"\n\
+bool(true)\n\
+bool(true)\n\
+string(4) \"BZh1\"\n\
+int(1740)\n\
+string(40) \"882c22b5db4bcb24d14bf78f58f53235ebf80219\"\n\
+bool(true)\n\
+bool(true)\n\
+string(4) \"BZh4\"\n\
+int(915)\n\
+string(40) \"ae1ed2d93601734c646320117dd085cd6212298b\"\n\
+bool(true)\n\
+bool(true)\n\
+int(-5)\n\
+bool(false)\n\
+array(2) {\n\
+\x20\x20[\"errno\"]=>\n\
+\x20\x20int(-5)\n\
+\x20\x20[\"errstr\"]=>\n\
+\x20\x20string(16) \"DATA_ERROR_MAGIC\"\n\
+}\n\
+bool(true)\n\
+string(14) \"sample\x00payload\"\n\
+bool(false)\n\
+array(2) {\n\
+\x20\x20[\"errno\"]=>\n\
+\x20\x20int(-7)\n\
+\x20\x20[\"errstr\"]=>\n\
+\x20\x20string(14) \"UNEXPECTED_EOF\"\n\
+}\n\
+bool(true)\n\
+int(-4)\n\
+bool(false)\n\
+array(2) {\n\
+\x20\x20[\"errno\"]=>\n\
+\x20\x20int(-4)\n\
+\x20\x20[\"errstr\"]=>\n\
+\x20\x20string(10) \"DATA_ERROR\"\n\
+}\n\
+bool(true)\n\
+string(14) \"sample\x00payload\"\n\
+string(14) \"sample\x00payload\"\n\
+array(2) {\n\
+\x20\x20[\"errno\"]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[\"errstr\"]=>\n\
+\x20\x20string(2) \"OK\"\n\
+}\n\
+bool(true)\n\
+string(12) \"onetwo\x00three\"\n\
+string(12) \"onetwo\x00three\"\n",0);
+}

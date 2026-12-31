@@ -1145,3 +1145,933 @@ bool(false)
         0,
     );
 }
+
+#[cfg(feature = "ext-mbstring")]
+#[test]
+fn regex_encodings() {
+    super::assert_php(
+        r#"<?php
+// requires: mbstring
+// Capture offsets and group names use the byte representation selected by
+// mb_regex_encoding(), including after a multibyte character.
+foreach (['UTF-8', 'UTF-16BE', 'UTF-16LE', 'UTF-32BE', 'UTF-32LE'] as $enc) {
+    mb_regex_encoding($enc);
+    $convert = fn($s) => mb_convert_encoding($s, $enc, 'UTF-8');
+    $subject = $convert("😀Éあa😀éb");
+    echo mb_regex_encoding(), "\n";
+    var_dump(mb_eregi($convert('(?<letter>é)([[:alpha:]])'), $subject, $m));
+    foreach ($m as $name => $value) {
+        var_dump(is_int($name) ? $name : bin2hex($name), bin2hex($value));
+    }
+    mb_ereg_search_init($subject, $convert('😀.'));
+    var_dump(mb_ereg_search_pos(), mb_ereg_search_pos(), mb_ereg_search_getpos());
+    var_dump(array_map('bin2hex', mb_split($convert('😀'), $subject)));
+    var_dump(bin2hex(mb_eregi_replace($convert('é'), $convert('Z'), $subject)));
+    var_dump(mb_ereg_match($convert('😀\\w'), $subject));
+}
+foreach (['EUC-JP', 'SJIS', 'BIG-5', 'EUC-CN', 'EUC-KR', 'EUC-TW'] as $enc) {
+    mb_regex_encoding($enc);
+    $str = mb_convert_encoding('日b', $enc, 'UTF-8');
+    echo mb_regex_encoding(), "\n";
+    mb_ereg_search_init($str, '(.)$');
+    var_dump(mb_ereg_search_pos(), mb_ereg_search_getregs());
+    if ($enc === 'EUC-JP' || $enc === 'SJIS') {
+        $kana = mb_convert_encoding('bあア', $enc, 'UTF-8');
+        mb_ereg_search_init($kana, '\p{Hiragana}|\p{Katakana}');
+        var_dump(mb_ereg_search_pos(), mb_ereg_search_pos());
+    }
+}
+foreach (['ISO-8859-1' => 'Éé', 'ISO-8859-7' => 'Αα', 'KOI8-R' => 'Яя'] as $enc => $str) {
+    mb_regex_encoding($enc);
+    $s = mb_convert_encoding($str, $enc, 'UTF-8');
+    var_dump(mb_eregi($s[0], $s[1]), mb_ereg('[[:upper:]][[:lower:]]', $s));
+}
+mb_regex_encoding('UTF-16LE');
+var_dump(mb_ereg(".\0", "\0\xd8A\0"), mb_ereg(".\0", "\0\xdc"));
+foreach (['ASCII', 'ISO-8859-1', 'SJIS', 'EUC-JP'] as $enc) {
+    mb_regex_encoding($enc);
+    var_dump(bin2hex(mb_ereg_replace('[[:blank:]]+', '.', "\x08\t \x08")));
+    if ($enc == 'SJIS' || $enc == 'EUC-JP') {
+        $text = mb_convert_encoding('字', $enc, 'UTF-8');
+        foreach (['word', 'print', 'graph', 'alpha'] as $class) {
+            var_dump(mb_ereg("[[:$class:]]", $text));
+        }
+    }
+}
+foreach (['ASCII', 'ISO-8859-1', 'SJIS', 'EUC-JP'] as $enc) {
+    mb_regex_encoding($enc);
+    var_dump(mb_ereg('\p{Word}\p{XDigit}', 'ye'), mb_ereg('\p{ASCII}', 'A'));
+    var_dump(@mb_ereg('\p{word}', 'x'));
+}
+"#,
+        r#"UTF-8
+bool(true)
+int(0)
+string(10) "c389e38182"
+int(1)
+string(4) "c389"
+string(12) "6c6574746572"
+string(4) "c389"
+array(2) {
+  [0]=>
+  int(0)
+  [1]=>
+  int(6)
+}
+array(2) {
+  [0]=>
+  int(10)
+  [1]=>
+  int(6)
+}
+int(16)
+array(3) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(12) "c389e3818261"
+  [2]=>
+  string(6) "c3a962"
+}
+string(30) "f09f98805ae3818261f09f98805a62"
+bool(true)
+UTF-16
+bool(true)
+int(0)
+string(8) "00c93042"
+int(1)
+string(4) "00c9"
+string(24) "006c00650074007400650072"
+string(4) "00c9"
+array(2) {
+  [0]=>
+  int(0)
+  [1]=>
+  int(6)
+}
+array(2) {
+  [0]=>
+  int(10)
+  [1]=>
+  int(6)
+}
+int(16)
+array(3) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(12) "00c930420061"
+  [2]=>
+  string(8) "00e90062"
+}
+string(36) "d83dde00005a30420061d83dde00005a0062"
+bool(true)
+UTF-16LE
+bool(true)
+int(0)
+string(8) "c9004230"
+int(1)
+string(4) "c900"
+string(24) "6c0065007400740065007200"
+string(4) "c900"
+array(2) {
+  [0]=>
+  int(0)
+  [1]=>
+  int(6)
+}
+array(2) {
+  [0]=>
+  int(10)
+  [1]=>
+  int(6)
+}
+int(16)
+array(3) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(12) "c90042306100"
+  [2]=>
+  string(8) "e9006200"
+}
+string(36) "3dd800de5a00423061003dd800de5a006200"
+bool(true)
+UCS-4
+bool(true)
+int(0)
+string(16) "000000c900003042"
+int(1)
+string(8) "000000c9"
+string(48) "0000006c0000006500000074000000740000006500000072"
+string(8) "000000c9"
+array(2) {
+  [0]=>
+  int(0)
+  [1]=>
+  int(8)
+}
+array(2) {
+  [0]=>
+  int(16)
+  [1]=>
+  int(8)
+}
+int(24)
+array(3) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(24) "000000c90000304200000061"
+  [2]=>
+  string(16) "000000e900000062"
+}
+string(56) "0001f6000000005a00003042000000610001f6000000005a00000062"
+bool(true)
+UCS-4LE
+bool(true)
+int(0)
+string(16) "c900000042300000"
+int(1)
+string(8) "c9000000"
+string(48) "6c0000006500000074000000740000006500000072000000"
+string(8) "c9000000"
+array(2) {
+  [0]=>
+  int(0)
+  [1]=>
+  int(8)
+}
+array(2) {
+  [0]=>
+  int(16)
+  [1]=>
+  int(8)
+}
+int(24)
+array(3) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(24) "c90000004230000061000000"
+  [2]=>
+  string(16) "e900000062000000"
+}
+string(56) "00f601005a000000423000006100000000f601005a00000062000000"
+bool(true)
+EUC-JP
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+}
+array(2) {
+  [0]=>
+  int(3)
+  [1]=>
+  int(2)
+}
+SJIS
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+}
+array(2) {
+  [0]=>
+  int(3)
+  [1]=>
+  int(2)
+}
+BIG5
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+EUC-CN
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+EUC-KR
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+EUC-TW
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(1)
+}
+array(2) {
+  [0]=>
+  string(1) "b"
+  [1]=>
+  string(1) "b"
+}
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+string(6) "082e08"
+string(6) "082e08"
+string(6) "082e08"
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+string(6) "082e08"
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+"#
+        .as_bytes(),
+        0,
+    );
+}
+
+#[cfg(feature = "ext-mbstring")]
+#[test]
+fn regex_limits() {
+    super::assert_php(
+        r#"<?php
+// requires: mbstring
+mb_regex_encoding('UTF-8');
+foreach ([499, 500, 501, 502, 0] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    foreach (['x+', 'x*', '\w+$', '^([a-z]+)$', '[[:alpha:]]*', '\p{L}+', '(?:\s+)$'] as $pattern) {
+        $s = str_repeat(str_contains($pattern, '\s') ? ' ' : 'x', 500);
+        var_dump(mb_ereg($pattern, $s), mb_ereg_match($pattern, $s));
+    }
+    var_dump(mb_ereg('\w+', str_repeat('日', 500)));
+}
+ini_set('mbstring.regex_stack_limit', 500);
+var_dump(mb_ereg_replace('[x]+', '!', str_repeat('x', 500)));
+ini_set('mbstring.regex_stack_limit', 100000);
+var_dump(mb_split('\d', '123', PHP_INT_MIN));
+var_dump(mb_ereg('(?<z>a)(?<a>b)(?<z>c)?', 'abc', $matches), $matches);
+var_dump(mb_ereg_replace_callback('(?<z>a)|(?<z>b)', fn($m) => '[' . $m['z'] . ']', 'ba'));
+var_dump(mb_ereg('(?<name>x)\k<missing>', 'x'));
+foreach ([500, 501] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    var_dump(mb_ereg('日+', str_repeat('日', 500)), mb_ereg('日*', str_repeat('日', 500)));
+}
+$pattern = '';
+for ($i = 0; $i < 75; $i++) {
+    $pattern .= "(?<n$i>.)";
+}
+mb_ereg($pattern, str_repeat('a', 75), $m);
+echo implode(',', array_filter(array_keys($m), 'is_string')), "\n";
+foreach ([499, 500, 501, 999, 1000, 1001, 1002, 1003] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    foreach ([' \s+$', '\s+(?=$)', '(?:\s|(?!)x)+$', '( )+', '(  )*', '(?<g> )+'] as $pattern) {
+        var_dump(mb_ereg($pattern, str_repeat(' ', 500)));
+    }
+}
+ini_set('mbstring.regex_stack_limit', 999);
+var_dump(mb_ereg('(x){2,}', str_repeat('x', 500)));
+ini_set('mbstring.regex_stack_limit', 100000);
+foreach (['[[:alpha:]0]|[[:digit:]]+', '[a[b]c]+', '[\\s]+', '(?x:\s+)', '\\\\s+', '(?=\d+)\w+'] as $pattern) {
+    var_dump(mb_ereg_replace($pattern, '!', 'ab 123\ss'));
+}
+"#,
+        r#"bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+
+Warning: mb_ereg_replace(): mbregex search failure in php_mbereg_replace_exec(): match-stack limit over in /case.php on line 13
+bool(false)
+array(4) {
+  [0]=>
+  string(0) ""
+  [1]=>
+  string(0) ""
+  [2]=>
+  string(0) ""
+  [3]=>
+  string(0) ""
+}
+bool(true)
+array(6) {
+  [0]=>
+  string(3) "abc"
+  [1]=>
+  string(1) "a"
+  [2]=>
+  string(1) "b"
+  [3]=>
+  string(1) "c"
+  ["a"]=>
+  string(1) "b"
+  ["z"]=>
+  string(1) "c"
+}
+string(6) "[b][a]"
+
+Warning: mb_ereg(): mbregex compile err: undefined name <missing> reference in /case.php on line 18
+bool(false)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+n71,n56,n48,n72,n57,n49,n0,n64,n73,n58,n1,n65,n74,n66,n2,n67,n3,n59,n68,n4,n10,n69,n5,n11,n20,n6,n12,n21,n7,n13,n22,n8,n14,n30,n9,n15,n31,n23,n16,n40,n32,n24,n17,n41,n33,n25,n42,n34,n26,n50,n18,n43,n35,n27,n51,n19,n36,n60,n28,n52,n44,n37,n61,n29,n53,n45,n38,n62,n54,n46,n70,n63,n55,n47,n39
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+string(7) "!! !\!!"
+string(8) "! 123\ss"
+string(9) "ab!123\ss"
+string(9) "ab!123\ss"
+string(7) "ab 123!"
+string(7) "ab !\ss"
+"#.as_bytes(),
+        0,
+    );
+}
+
+#[cfg(feature = "ext-mbstring")]
+#[test]
+fn regex_retry_sequences() {
+    super::assert_php(
+        r#"<?php
+// requires: mbstring
+mb_regex_encoding('UTF-8');
+
+foreach ([
+    ['x+z|x+x', 'xxxxx'],
+    ['x+?x+y', 'xxxxxy'],
+    ['x+x+y', 'xxxxxy'],
+    ['x+x+z|x+', 'xxxxx'],
+    ['(.+)\\1', 'xxxxx'],
+    ['(.+)\\1', '!xxxxx'],
+] as [$pattern, $subject]) {
+    echo $pattern, " ";
+    foreach ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0] as $limit) {
+        ini_set('mbstring.regex_retry_limit', $limit);
+        echo (int) mb_ereg($pattern, $subject), (int) mb_ereg_match($pattern, $subject), " ";
+    }
+    echo "\n";
+}
+
+ini_set('mbstring.regex_retry_limit', 1000000);
+foreach ([0, 100000] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    foreach ([
+        ['(.*)a\\1f', 'babfbac'],
+        ['(.*)a\\1f', 'bacbabf'],
+        ['((.*)a\\2f)', 'bacbabf'],
+        ['(.*)a\\1f', "baczzzzzz\nbazz\nzzzzbabf"],
+        ['(.+)\\1', 'a日😀日😀'],
+    ] as [$pattern, $subject]) {
+        mb_ereg_search_init($subject, $pattern);
+        var_dump(mb_ereg_search_pos(), mb_ereg_search_getregs());
+    }
+}
+
+// PHP supplies the longest-match option when compiling the expression.
+// Searching retrieves the best match, while the anchored API returns false.
+foreach (['l', 'ln', 'r'] as $options) {
+    mb_regex_set_options($options);
+    var_dump(mb_ereg_match('x|xx', 'xx'), mb_ereg('x|xx', 'xx', $matches), $matches);
+}
+var_dump(mb_ereg_match('x+', 'xx', 'l'), mb_ereg_match('x+', 'xx', 'r'));
+"#,
+        b"x+z|x+x 00 00 00 11 11 11 11 11 11 11 11 \n\
+x+?x+y 00 11 11 11 11 11 11 11 11 11 11 \n\
+x+x+y 00 00 11 11 11 11 11 11 11 11 11 \n\
+x+x+z|x+ 00 00 00 00 00 00 00 00 00 11 11 \n\
+(.+)\\1 00 00 00 11 11 11 11 11 11 11 11 \n\
+(.+)\\1 00 00 00 00 00 00 10 10 10 10 10 \n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(3)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(3)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(3) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[2]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(19)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(1)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(14)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(14) \"\xe6\x97\xa5\xf0\x9f\x98\x80\xe6\x97\xa5\xf0\x9f\x98\x80\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(7) \"\xe6\x97\xa5\xf0\x9f\x98\x80\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(3)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(3)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(3) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[2]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(19)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(4)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(4) \"babf\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(1) \"b\"\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(1)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(14)\n\
+}\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(14) \"\xe6\x97\xa5\xf0\x9f\x98\x80\xe6\x97\xa5\xf0\x9f\x98\x80\"\n\
+\x20\x20[1]=>\n\
+\x20\x20string(7) \"\xe6\x97\xa5\xf0\x9f\x98\x80\"\n\
+}\n\
+bool(false)\n\
+bool(true)\n\
+array(1) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(2) \"xx\"\n\
+}\n\
+bool(false)\n\
+bool(true)\n\
+array(1) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(2) \"xx\"\n\
+}\n\
+bool(true)\n\
+bool(true)\n\
+array(1) {\n\
+\x20\x20[0]=>\n\
+\x20\x20string(1) \"x\"\n\
+}\n\
+bool(false)\n\
+bool(true)\n",
+        0,
+    );
+}
+
+#[cfg(feature = "ext-mbstring")]
+#[test]
+fn regex_stack_sequences() {
+    super::assert_php(
+        r#"<?php
+// requires: mbstring
+mb_regex_encoding('UTF-8');
+
+function check_limit($pattern, $subject, $limits) {
+    echo $pattern, " ";
+    foreach ($limits as $limit) {
+        ini_set('mbstring.regex_stack_limit', $limit);
+        echo (int) mb_ereg($pattern, $subject), (int) mb_ereg_match($pattern, $subject), " ";
+    }
+    echo "\n";
+}
+
+foreach (['x', '日', '😀'] as $char) {
+    $s = str_repeat($char, 500);
+    foreach (['x+x', 'x+x+', 'x+(?=$)', '(?<=x)x+$', '[x]+x', '(x+)(x+)', '.{2,}'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [498, 499, 500, 501, 502, 0]);
+    }
+    foreach (['(x)+(x)+', '(?<a>x)+(?<b>x)+', '(?:x|z)+'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [999, 1000, 1001, 1002, 1003]);
+    }
+    check_limit($char . '+y+z', $s . str_repeat('y', 500) . 'z', [499, 500, 501, 999, 1000]);
+}
+
+// A failed candidate can change the stack available at the next position.
+$word = str_repeat('y', 250);
+foreach (['', '!', '😀'] as $prefix) {
+    check_limit('\\w+', $prefix . $word, [1, 160, 161, 250, 251, 319, 320]);
+    check_limit('\\w+y+', $prefix . $word . 'z', [1, 249, 250, 251]);
+}
+foreach ([24, 25] as $count) {
+    check_limit(str_repeat('()', $count) . 'y+', $word, [1, 160, 249, 250]);
+}
+
+// Reuse a compiled pattern under different limits. A failed search must
+// leave subsequent searches and replacements able to capture the suffix.
+$s = str_repeat('x', 500);
+mb_ereg_search_init($s, '(x+)(x+)');
+foreach ([499, 500, 499, 0] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    mb_ereg_search_setpos(0);
+    var_dump(mb_ereg_search_pos(), mb_ereg_search_getpos());
+    if (mb_ereg('(x+)(x+)', $s, $m)) {
+        var_dump(strlen($m[1]), $m[2]);
+    }
+    var_dump(mb_ereg_replace('x+x', '!', $s));
+}
+
+foreach (['x', '日'] as $char) {
+    $s = str_repeat($char, 500) . 'y';
+    foreach (['x{10,}', 'x{11,}', '.{11,}', '[xy]{6}x+', '(x{2}){3,}'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [490, 491, 497, 498, 500, 991, 992, 993, 994]);
+    }
+    foreach (['(x+)\\1', '(.+)\\1', '(.*)\\1', '(?<a>x+)\\k<a>'] as $pattern) {
+        check_limit(str_replace('x', $char, $pattern), $s, [500, 501, 502, 503, 504]);
+    }
+}
+"#,
+        b"x+x 00 00 11 11 11 11 \n\
+x+x+ 00 00 11 11 11 11 \n\
+x+(?=$) 00 00 00 11 11 11 \n\
+(?<=x)x+$ 00 00 10 10 10 10 \n\
+[x]+x 00 00 11 11 11 11 \n\
+(x+)(x+) 00 00 11 11 11 11 \n\
+.{2,} 00 11 11 11 11 11 \n\
+(x)+(x)+ 00 00 11 11 11 \n\
+(?<a>x)+(?<b>x)+ 00 00 11 11 11 \n\
+(?:x|z)+ 00 00 00 11 11 \n\
+x+y+z 11 11 11 11 11 \n\
+\xe6\x97\xa5+\xe6\x97\xa5 00 00 11 11 11 11 \n\
+\xe6\x97\xa5+\xe6\x97\xa5+ 00 00 11 11 11 11 \n\
+\xe6\x97\xa5+(?=$) 00 00 00 11 11 11 \n\
+(?<=\xe6\x97\xa5)\xe6\x97\xa5+$ 00 00 10 10 10 10 \n\
+[\xe6\x97\xa5]+\xe6\x97\xa5 00 00 11 11 11 11 \n\
+(\xe6\x97\xa5+)(\xe6\x97\xa5+) 00 00 11 11 11 11 \n\
+.{2,} 00 11 11 11 11 11 \n\
+(\xe6\x97\xa5)+(\xe6\x97\xa5)+ 00 00 11 11 11 \n\
+(?<a>\xe6\x97\xa5)+(?<b>\xe6\x97\xa5)+ 00 00 11 11 11 \n\
+(?:\xe6\x97\xa5|z)+ 00 00 00 11 11 \n\
+\xe6\x97\xa5+y+z 11 11 11 11 11 \n\
+\xf0\x9f\x98\x80+\xf0\x9f\x98\x80 00 00 11 11 11 11 \n\
+\xf0\x9f\x98\x80+\xf0\x9f\x98\x80+ 00 00 11 11 11 11 \n\
+\xf0\x9f\x98\x80+(?=$) 00 00 00 11 11 11 \n\
+(?<=\xf0\x9f\x98\x80)\xf0\x9f\x98\x80+$ 00 00 10 10 10 10 \n\
+[\xf0\x9f\x98\x80]+\xf0\x9f\x98\x80 00 00 11 11 11 11 \n\
+(\xf0\x9f\x98\x80+)(\xf0\x9f\x98\x80+) 00 00 11 11 11 11 \n\
+.{2,} 00 11 11 11 11 11 \n\
+(\xf0\x9f\x98\x80)+(\xf0\x9f\x98\x80)+ 00 00 11 11 11 \n\
+(?<a>\xf0\x9f\x98\x80)+(?<b>\xf0\x9f\x98\x80)+ 00 00 11 11 11 \n\
+(?:\xf0\x9f\x98\x80|z)+ 00 00 00 11 11 \n\
+\xf0\x9f\x98\x80+y+z 11 11 11 11 11 \n\
+\\w+ 11 11 11 11 11 11 11 \n\
+\\w+y+ 11 11 11 11 \n\
+\\w+ 00 00 00 00 10 10 10 \n\
+\\w+y+ 00 00 10 10 \n\
+\\w+ 00 00 00 00 10 10 10 \n\
+\\w+y+ 00 00 10 10 \n\
+()()()()()()()()()()()()()()()()()()()()()()()()y+ 11 11 11 11 \n\
+()()()()()()()()()()()()()()()()()()()()()()()()()y+ 00 00 00 11 \n\
+\n\
+Warning: mb_ereg_search_pos(): mbregex search failure in mbregex_search(): match-stack limit over in /case.php on line 42\n\
+bool(false)\n\
+int(0)\n\
+\n\
+Warning: mb_ereg_replace(): mbregex search failure in php_mbereg_replace_exec(): match-stack limit over in /case.php on line 46\n\
+bool(false)\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(500)\n\
+}\n\
+int(500)\n\
+int(499)\n\
+string(1) \"x\"\n\
+string(1) \"!\"\n\
+\n\
+Warning: mb_ereg_search_pos(): mbregex search failure in mbregex_search(): match-stack limit over in /case.php on line 42\n\
+bool(false)\n\
+int(0)\n\
+\n\
+Warning: mb_ereg_replace(): mbregex search failure in php_mbereg_replace_exec(): match-stack limit over in /case.php on line 46\n\
+bool(false)\n\
+array(2) {\n\
+\x20\x20[0]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[1]=>\n\
+\x20\x20int(500)\n\
+}\n\
+int(500)\n\
+int(499)\n\
+string(1) \"x\"\n\
+string(1) \"!\"\n\
+x{10,} 00 11 11 11 11 11 11 11 11 \n\
+x{11,} 00 00 00 00 00 00 11 11 11 \n\
+.{11,} 00 00 00 00 00 00 00 00 11 \n\
+[xy]{6}x+ 00 00 00 00 00 11 11 11 11 \n\
+(x{2}){3,} 00 00 00 11 11 11 11 11 11 \n\
+(x+)\\1 00 00 11 11 11 \n\
+(.+)\\1 00 00 00 11 11 \n\
+(.*)\\1 00 00 00 00 11 \n\
+(?<a>x+)\\k<a> 00 00 11 11 11 \n\
+\xe6\x97\xa5{10,} 00 11 11 11 11 11 11 11 11 \n\
+\xe6\x97\xa5{11,} 00 00 00 00 00 00 11 11 11 \n\
+.{11,} 00 00 00 00 00 00 00 00 11 \n\
+[\xe6\x97\xa5y]{6}\xe6\x97\xa5+ 00 00 00 00 00 11 11 11 11 \n\
+(\xe6\x97\xa5{2}){3,} 00 00 00 11 11 11 11 11 11 \n\
+(\xe6\x97\xa5+)\\1 00 00 11 11 11 \n\
+(.+)\\1 00 00 00 11 11 \n\
+(.*)\\1 00 00 00 00 11 \n\
+(?<a>\xe6\x97\xa5+)\\k<a> 00 00 11 11 11 \n",
+        0,
+    );
+}

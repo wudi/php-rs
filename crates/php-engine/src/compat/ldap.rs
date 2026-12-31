@@ -332,3 +332,151 @@ string(0) ""
         0,
     );
 }
+
+#[cfg(feature = "ext-ldap")]
+#[test]
+fn control_ber() {
+    super::assert_php(
+        r#"<?php
+// requires: ldap
+// Setting and reading controls uses no network connection.
+$link = ldap_connect("ldap://127.0.0.1");
+function control($oid, $input) {
+    global $link;
+    if (!ldap_set_option($link, LDAP_OPT_SERVER_CONTROLS, [
+        ['oid' => $oid, 'value' => $input, 'iscritical' => true]
+    ])) {
+        echo "rejected\n";
+        return;
+    }
+    ldap_get_option($link, LDAP_OPT_SERVER_CONTROLS, $controls);
+    $value = $controls[$oid]['value'];
+    if (is_string($value)) {
+        echo bin2hex($value), "\n";
+    } else {
+        var_dump($value);
+    }
+}
+
+foreach ([
+    '', 'cn=*', '(cn=A\00*)', '(sn=hi\*)', '(cn=*ab*b\2ac*end)',
+    '((cn=one) (sn=two))', '(uidNumber>=127)(sn<=x)(cn~=y)',
+    '(cn;lang-en:caseExactMatch:=Sue)', '(:1.2.3:=x)', "cn=first\0tail",
+    '(cn=' . str_repeat('x', 128) . ')', '(cn=**)', '(cn=\2)', '(cn=x',
+] as $filter) {
+    control(LDAP_CONTROL_VALUESRETURNFILTER, ['filter' => $filter]);
+}
+foreach ([[], ['cn'], ["cn\0extra", 'sn'], [1 => 'sn']] as $attrs) {
+    control(LDAP_CONTROL_PRE_READ, ['attrs' => $attrs]);
+}
+// A search entry with two binary values, followed by an empty set.
+$entry = hex2bin('641804003014300c0402636e3106040261000400300404003100');
+control(LDAP_CONTROL_POST_READ, $entry);
+control(LDAP_CONTROL_PRE_READ, substr($entry, 0, -1));
+control(LDAP_CONTROL_VLVREQUEST, [
+    'before' => 128, 'after' => -129, 'offset' => 256, 'count' => 0, 'context' => "a\0b",
+]);
+control(LDAP_CONTROL_VLVREQUEST, ['before' => 1, 'after' => 2, 'attrvalue' => "\0v"]);
+control(LDAP_CONTROL_VLVRESPONSE, hex2bin('300d02010102010a0a010004020058'));
+control(LDAP_CONTROL_VLVRESPONSE, hex2bin('3003020101'));
+var_dump(ldap_errno($link));
+var_dump(ldap_set_option(null, LDAP_OPT_SERVER_CONTROLS, [[
+    'oid' => LDAP_CONTROL_VLVREQUEST,
+    'value' => ['before' => 0, 'after' => 0, 'attrvalue' => 'cn'],
+]]));
+"#,
+        b"3000\n\
+30048702636e\n\
+300ca40a0402636e300480024100\n\
+300ba3090402736e040368692a\n\
+3016a4140402636e300e810261628103622a638203656e64\n\
+3016a3090402636e04036f6e65a3090402736e040374776f\n\
+3024a51004097569644e756d6265720403313237a6070402736e040178a8070402636e040179\n\
+3023a921810e6361736545786163744d61746368820a636e3b6c616e672d656e8303537565\n\
+300ca90a8105312e322e33830178\n\
+300da30b0402636e04056669727374\n\
+30818aa381870402636e0481807878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878\n\
+\n\
+Warning: ldap_set_option(): Failed to create control value: Bad ValuesReturnFilter: (cn=**) in /case.php on line 7\n\
+rejected\n\
+\n\
+Warning: ldap_set_option(): Failed to create control value: Bad ValuesReturnFilter: (cn=\\2) in /case.php on line 7\n\
+rejected\n\
+\n\
+Warning: ldap_set_option(): Failed to create control value: Bad ValuesReturnFilter: (cn=x in /case.php on line 7\n\
+rejected\n\
+NULL\n\
+NULL\n\
+array(1) {\n\
+\x20\x20[\"dn\"]=>\n\
+\x20\x20string(2) \"cn\"\n\
+}\n\
+\n\
+Warning: ldap_set_option(): Failed to encode attribute list in /case.php on line 7\n\
+rejected\n\
+array(2) {\n\
+\x20\x20[\"dn\"]=>\n\
+\x20\x20string(0) \"\"\n\
+\x20\x20[\"cn\"]=>\n\
+\x20\x20array(2) {\n\
+\x20\x20\x20\x20[0]=>\n\
+\x20\x20\x20\x20string(2) \"a\x00\"\n\
+\x20\x20\x20\x20[1]=>\n\
+\x20\x20\x20\x20string(0) \"\"\n\
+\x20\x20}\n\
+}\n\
+NULL\n\
+3016020200800202ff7fa007020201000201000403610062\n\
+300a02010102010281020076\n\
+array(4) {\n\
+\x20\x20[\"target\"]=>\n\
+\x20\x20int(1)\n\
+\x20\x20[\"count\"]=>\n\
+\x20\x20int(10)\n\
+\x20\x20[\"errcode\"]=>\n\
+\x20\x20int(0)\n\
+\x20\x20[\"context\"]=>\n\
+\x20\x20string(2) \"\x00X\"\n\
+}\n\
+NULL\n\
+int(-4)\n\
+\n\
+Warning: ldap_set_option(): Failed to create VLV control value: Bad parameter to an ldap routine (-9) in /case.php on line 44\n\
+bool(false)\n",
+        0,
+    );
+}
+
+#[cfg(feature = "ext-ldap")]
+#[test]
+fn validation_errors() {
+    super::assert_php(
+        r#"<?php
+// requires: ldap
+$link = ldap_connect('ldap://127.0.0.1');
+foreach ([LDAP_OPT_SERVER_CONTROLS, LDAP_OPT_CLIENT_CONTROLS] as $option) {
+    try {
+        ldap_set_option($link, $option, 'invalid');
+    } catch (TypeError $e) {
+        echo $e->getMessage(), "\n";
+    }
+}
+foreach ([
+    ['attrib' => 'cn', 'modtype' => new stdClass(), 'values' => ['x']],
+    ['attrib' => 'cn', 'modtype' => LDAP_MODIFY_BATCH_ADD, 'values' => 123],
+] as $change) {
+    try {
+        ldap_modify_batch($link, 'cn=example', [$change]);
+    } catch (TypeError $e) {
+        echo $e->getMessage(), "\n";
+    }
+}
+"#,
+        r#"ldap_set_option(): Argument #3 ($value) must be of type array for the LDAP_OPT_CLIENT_CONTROLS option, string given
+ldap_set_option(): Argument #3 ($value) must be of type array for the LDAP_OPT_CLIENT_CONTROLS option, string given
+ldap_modify_batch(): Argument #3 ($modifications_info) the value for option "modtype" must be of type int, string given
+ldap_modify_batch(): Argument #3 ($modifications_info) the value for option "values" must be of type array, string given
+"#.as_bytes(),
+        0,
+    );
+}
