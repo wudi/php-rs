@@ -1,14 +1,19 @@
-//! ext/mbstring mbregex: the `mb_ereg*`/`mb_regex*`/`mb_split` family, backed
-//! by Oniguruma and following `php_mbregex.c`.
-//!
-//! `shortcut: no pattern cache (MBREX(ht_rc)); every call recompiles`.
+//! Multibyte regular expressions following `php_mbregex.c`. The Rust
+//! engine reports capture spans as byte offsets in the original encoding.
 
 use crate::args::Arguments as CallArgs;
-use std::ffi::c_void;
-use std::ptr;
-use std::sync::Once;
+use ferroni::error::RegexError;
+use ferroni::oniguruma::{
+    ONIG_MISMATCH, OnigOptionType as Options, OnigRegion, OnigSyntaxType, RegexType,
+};
+use ferroni::regenc::OnigEncoding;
+use ferroni::{regcomp, regerror, regexec, regsyntax};
 
-use onig_sys as sys;
+mod encoding;
+mod limits;
+mod tables;
+use encoding::{Encoding, SingleByte};
+use std::borrow::Cow;
 
 use super::mbstring::{self, Enc};
 use super::{arg, has_arg};
@@ -17,94 +22,100 @@ use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
-const IGNORECASE: u32 = sys::ONIG_OPTION_IGNORECASE;
-const EXTEND: u32 = sys::ONIG_OPTION_EXTEND;
-const MULTILINE: u32 = sys::ONIG_OPTION_MULTILINE;
-const SINGLELINE: u32 = sys::ONIG_OPTION_SINGLELINE;
-const FIND_LONGEST: u32 = sys::ONIG_OPTION_FIND_LONGEST;
-const FIND_NOT_EMPTY: u32 = sys::ONIG_OPTION_FIND_NOT_EMPTY;
-/// `ONIG_MISMATCH`
-const MISMATCH: i32 = -1;
-
-// ------------------------------------------------------------- encodings
-
-type EncFn = fn() -> sys::OnigEncoding;
+const IGNORECASE: u32 = Options::IGNORECASE.bits();
+const EXTEND: u32 = Options::EXTEND.bits();
+const MULTILINE: u32 = Options::MULTILINE.bits();
+const SINGLELINE: u32 = Options::SINGLELINE.bits();
+const FIND_LONGEST: u32 = Options::FIND_LONGEST.bits();
+const FIND_NOT_EMPTY: u32 = Options::FIND_NOT_EMPTY.bits();
 
 /// `enc_name_map`: the names each Oniguruma encoding answers to; the first
 /// name is what `mb_regex_encoding()` reports.
-static ENC_MAP: &[(&[&str], EncFn)] = &[
-    (&["ASCII", "US-ASCII", "US_ASCII", "ISO646"], || {
-        &raw mut sys::OnigEncodingASCII
-    }),
-    (&["ISO-8859-1", "ISO8859-1"], || {
-        &raw mut sys::OnigEncodingISO_8859_1
-    }),
-    (&["ISO-8859-2", "ISO8859-2"], || {
-        &raw mut sys::OnigEncodingISO_8859_2
-    }),
-    (&["ISO-8859-3", "ISO8859-3"], || {
-        &raw mut sys::OnigEncodingISO_8859_3
-    }),
-    (&["ISO-8859-4", "ISO8859-4"], || {
-        &raw mut sys::OnigEncodingISO_8859_4
-    }),
-    (&["ISO-8859-5", "ISO8859-5"], || {
-        &raw mut sys::OnigEncodingISO_8859_5
-    }),
-    (&["ISO-8859-6", "ISO8859-6"], || {
-        &raw mut sys::OnigEncodingISO_8859_6
-    }),
-    (&["ISO-8859-7", "ISO8859-7"], || {
-        &raw mut sys::OnigEncodingISO_8859_7
-    }),
-    (&["ISO-8859-8", "ISO8859-8"], || {
-        &raw mut sys::OnigEncodingISO_8859_8
-    }),
-    (&["ISO-8859-9", "ISO8859-9"], || {
-        &raw mut sys::OnigEncodingISO_8859_9
-    }),
-    (&["ISO-8859-10", "ISO8859-10"], || {
-        &raw mut sys::OnigEncodingISO_8859_10
-    }),
-    (&["ISO-8859-11", "ISO8859-11"], || {
-        &raw mut sys::OnigEncodingISO_8859_11
-    }),
-    (&["ISO-8859-13", "ISO8859-13"], || {
-        &raw mut sys::OnigEncodingISO_8859_13
-    }),
-    (&["ISO-8859-14", "ISO8859-14"], || {
-        &raw mut sys::OnigEncodingISO_8859_14
-    }),
-    (&["ISO-8859-15", "ISO8859-15"], || {
-        &raw mut sys::OnigEncodingISO_8859_15
-    }),
-    (&["ISO-8859-16", "ISO8859-16"], || {
-        &raw mut sys::OnigEncodingISO_8859_16
-    }),
-    (&["UTF-8", "UTF8"], || &raw mut sys::OnigEncodingUTF8),
-    (&["UTF-16", "UTF-16BE"], || {
-        &raw mut sys::OnigEncodingUTF16_BE
-    }),
-    (&["UTF-16LE"], || &raw mut sys::OnigEncodingUTF16_LE),
-    (&["UCS-4", "UTF-32", "UTF-32BE"], || {
-        &raw mut sys::OnigEncodingUTF32_BE
-    }),
-    (&["UCS-4LE", "UTF-32LE"], || {
-        &raw mut sys::OnigEncodingUTF32_LE
-    }),
+static ENC_MAP: &[(&[&str], OnigEncoding)] = &[
+    (
+        &["ASCII", "US-ASCII", "US_ASCII", "ISO646"],
+        &Encoding::Ascii,
+    ),
+    (
+        &["ISO-8859-1", "ISO8859-1"],
+        &Encoding::Single(&tables::ISO_8859_1),
+    ),
+    (
+        &["ISO-8859-2", "ISO8859-2"],
+        &Encoding::Single(&tables::ISO_8859_2),
+    ),
+    (
+        &["ISO-8859-3", "ISO8859-3"],
+        &Encoding::Single(&tables::ISO_8859_3),
+    ),
+    (
+        &["ISO-8859-4", "ISO8859-4"],
+        &Encoding::Single(&tables::ISO_8859_4),
+    ),
+    (
+        &["ISO-8859-5", "ISO8859-5"],
+        &Encoding::Single(&tables::ISO_8859_5),
+    ),
+    (
+        &["ISO-8859-6", "ISO8859-6"],
+        &Encoding::Single(&tables::ISO_8859_6),
+    ),
+    (
+        &["ISO-8859-7", "ISO8859-7"],
+        &Encoding::Single(&tables::ISO_8859_7),
+    ),
+    (
+        &["ISO-8859-8", "ISO8859-8"],
+        &Encoding::Single(&tables::ISO_8859_8),
+    ),
+    (
+        &["ISO-8859-9", "ISO8859-9"],
+        &Encoding::Single(&tables::ISO_8859_9),
+    ),
+    (
+        &["ISO-8859-10", "ISO8859-10"],
+        &Encoding::Single(&tables::ISO_8859_10),
+    ),
+    (
+        &["ISO-8859-13", "ISO8859-13"],
+        &Encoding::Single(&tables::ISO_8859_13),
+    ),
+    (
+        &["ISO-8859-14", "ISO8859-14"],
+        &Encoding::Single(&tables::ISO_8859_14),
+    ),
+    (
+        &["ISO-8859-15", "ISO8859-15"],
+        &Encoding::Single(&tables::ISO_8859_15),
+    ),
+    (
+        &["ISO-8859-16", "ISO8859-16"],
+        &Encoding::Single(&tables::ISO_8859_16),
+    ),
+    (&["UTF-8", "UTF8"], &ferroni::encodings::ONIG_ENCODING_UTF8),
+    (
+        &["UTF-16", "UTF-16BE"],
+        &ferroni::encodings::ONIG_ENCODING_UTF8,
+    ),
+    (&["UTF-16LE"], &ferroni::encodings::ONIG_ENCODING_UTF8),
+    (
+        &["UCS-4", "UTF-32", "UTF-32BE"],
+        &ferroni::encodings::ONIG_ENCODING_UTF8,
+    ),
+    (
+        &["UCS-4LE", "UTF-32LE"],
+        &ferroni::encodings::ONIG_ENCODING_UTF8,
+    ),
     (
         &["EUC-JP", "EUCJP", "X-EUC-JP", "UJIS", "EUCJP-WIN"],
-        || &raw mut sys::OnigEncodingEUC_JP,
+        &Encoding::EucJp,
     ),
-    (&["EUC-TW", "EUCTW", "EUC_TW"], || {
-        &raw mut sys::OnigEncodingEUC_TW
-    }),
-    (&["EUC-KR", "EUCKR", "EUC_KR"], || {
-        &raw mut sys::OnigEncodingEUC_KR
-    }),
-    (&["EUC-CN", "EUCCN", "EUC_CN", "GB-2312", "GB2312"], || {
-        &raw mut sys::OnigEncodingEUC_CN
-    }),
+    (&["EUC-TW", "EUCTW", "EUC_TW"], &Encoding::EucTw),
+    (&["EUC-KR", "EUCKR", "EUC_KR"], &Encoding::EucKr),
+    (
+        &["EUC-CN", "EUCCN", "EUC_CN", "GB-2312", "GB2312"],
+        &Encoding::EucCn,
+    ),
     (
         &[
             "SJIS",
@@ -114,14 +125,16 @@ static ENC_MAP: &[(&[&str], EncFn)] = &[
             "SJIS-WIN",
             "WINDOWS-31J",
         ],
-        || &raw mut sys::OnigEncodingSJIS,
+        &Encoding::Sjis,
     ),
-    (&["KOI8R", "KOI8-R", "KOI-8R"], || {
-        &raw mut sys::OnigEncodingKOI8_R
-    }),
-    (&["BIG5", "BIG-5", "BIGFIVE", "CN-BIG5", "BIG-FIVE"], || {
-        &raw mut sys::OnigEncodingBIG5
-    }),
+    (
+        &["KOI8R", "KOI8-R", "KOI-8R"],
+        &Encoding::Single(&tables::KOI8_R),
+    ),
+    (
+        &["BIG5", "BIG-5", "BIGFIVE", "CN-BIG5", "BIG-FIVE"],
+        &Encoding::Big5,
+    ),
 ];
 
 fn enc_index(name: &[u8]) -> Option<usize> {
@@ -129,10 +142,6 @@ fn enc_index(name: &[u8]) -> Option<usize> {
     ENC_MAP
         .iter()
         .position(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(s)))
-}
-
-fn onig_enc(i: usize) -> sys::OnigEncoding {
-    (ENC_MAP[i].1)()
 }
 
 /// `_php_mb_regex_mbctype2name`
@@ -149,18 +158,15 @@ fn find_encoding(name: &[u8]) -> Option<(usize, Enc)> {
 
 // --------------------------------------------------------------- options
 
-type SyntaxFn = fn() -> *mut sys::OnigSyntaxType;
-
-/// option character -> syntax, in `_php_mb_regex_get_option_string` order
-static SYNTAXES: &[(char, SyntaxFn)] = &[
-    ('j', || &raw mut sys::OnigSyntaxJava),
-    ('u', || &raw mut sys::OnigSyntaxGnuRegex),
-    ('g', || &raw mut sys::OnigSyntaxGrep),
-    ('c', || &raw mut sys::OnigSyntaxEmacs),
-    ('r', || &raw mut sys::OnigSyntaxRuby),
-    ('z', || &raw mut sys::OnigSyntaxPerl),
-    ('b', || &raw mut sys::OnigSyntaxPosixBasic),
-    ('d', || &raw mut sys::OnigSyntaxPosixExtended),
+static SYNTAXES: &[(char, &OnigSyntaxType)] = &[
+    ('j', &regsyntax::OnigSyntaxJava),
+    ('u', &regsyntax::OnigSyntaxGnuRegex),
+    ('g', &regsyntax::OnigSyntaxGrep),
+    ('c', &regsyntax::OnigSyntaxEmacs),
+    ('r', &regsyntax::OnigSyntaxRuby),
+    ('z', &regsyntax::OnigSyntaxPerl),
+    ('b', &regsyntax::OnigSyntaxPosixBasic),
+    ('d', &regsyntax::OnigSyntaxPosixExtended),
 ];
 const SYNTAX_RUBY: usize = 4;
 
@@ -224,58 +230,76 @@ fn option_string(opts: u32, syntax: usize) -> String {
     s
 }
 
-// ------------------------------------------------------------ oniguruma
-
-fn onig_init_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        sys::onig_init();
-    });
+struct Regex {
+    inner: RegexType,
+    wide: Option<Enc>,
+    run: Option<limits::Run>,
+    cjk: bool,
 }
 
-/// a compiled pattern, freed with the wrapper
-struct Re(sys::OnigRegex);
+// Ferroni's Unicode character classes are compiled for UTF-8. For wide
+// subjects, index UTF-8 character boundaries once per operation so repeated
+// searches and replacements can still address the original PHP string.
+struct Subject<'a> {
+    bytes: Cow<'a, [u8]>,
+    offsets: Vec<(usize, usize)>,
+}
 
-impl Drop for Re {
-    fn drop(&mut self) {
-        unsafe { sys::onig_free(self.0) }
+impl<'a> Subject<'a> {
+    fn new(re: &Regex, s: &'a [u8]) -> Self {
+        let Some(enc) = re.wide else {
+            return Self {
+                bytes: Cow::Borrowed(s),
+                offsets: Vec::new(),
+            };
+        };
+        let mut text = String::new();
+        let mut offsets = Vec::new();
+        for unit in mbstring::units(enc, s) {
+            offsets.push((text.len(), unit.start));
+            text.push(char::from_u32(unit.cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        offsets.push((text.len(), s.len()));
+        Self {
+            bytes: Cow::Owned(text.into_bytes()),
+            offsets,
+        }
+    }
+
+    fn start(&self, pos: usize) -> Option<usize> {
+        if self.offsets.is_empty() {
+            return (pos <= self.bytes.len()).then_some(pos);
+        }
+        self.offsets
+            .get(self.offsets.partition_point(|&(_, byte)| byte < pos))
+            .map(|&(index, _)| index)
+    }
+
+    fn remap(&self, mut region: OnigRegion) -> Regs {
+        if !self.offsets.is_empty() {
+            for pos in region.beg.iter_mut().chain(&mut region.end) {
+                if *pos >= 0 {
+                    let i = self
+                        .offsets
+                        .partition_point(|&(index, _)| index < *pos as usize);
+                    *pos = self.offsets.get(i).map_or(-1, |&(_, byte)| byte as i32);
+                }
+            }
+        }
+        Regs(region)
     }
 }
 
-fn re_names(re: &Re) -> i32 {
-    unsafe { sys::onig_number_of_names(re.0) }
-}
-
-/// an `OnigRegion`, freed with the wrapper
-struct Regs(*mut sys::OnigRegion);
+struct Regs(OnigRegion);
 
 impl Regs {
-    fn new() -> Self {
-        Regs(unsafe { sys::onig_region_new() })
-    }
-
     fn num(&self) -> usize {
-        unsafe { (*self.0).num_regs as usize }
+        self.0.num_regs as usize
     }
 
-    /// `(beg, end)` of subpattern `i`; `-1` when it did not participate
     fn span(&self, i: usize) -> (i32, i32) {
-        unsafe { (*(*self.0).beg.add(i), *(*self.0).end.add(i)) }
+        (self.0.beg[i], self.0.end[i])
     }
-}
-
-impl Drop for Regs {
-    fn drop(&mut self) {
-        unsafe { sys::onig_region_free(self.0, 1) }
-    }
-}
-
-/// `onig_error_code_to_str`
-fn onig_err(code: i32, info: *const sys::OnigErrorInfo) -> String {
-    let mut buf = [0u8; sys::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
-    unsafe { sys::onig_error_code_to_str(buf.as_mut_ptr(), code, info) };
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
 fn limits(vm: &Vm) -> (i64, i64) {
@@ -289,58 +313,85 @@ fn limits(vm: &Vm) -> (i64, i64) {
     )
 }
 
-/// the match-limits of `_php_mb_onig_search` (`!LONG_UINT_OVFL`)
-fn set_mp_search(vm: &Vm, mp: *mut sys::OnigMatchParam) {
+fn match_params(vm: &Vm, re: &Regex, anchored: bool) -> (regexec::OnigMatchParam, u32) {
     let (stack, retry) = limits(vm);
-    let fits = |v: i64| (0..=u32::MAX as i64).contains(&v);
-    unsafe {
-        if fits(stack) {
-            sys::onig_set_match_stack_limit_size_of_match_param(mp, stack as u32);
+    let mut params = regexec::onig_new_match_param();
+    // mb_ereg_match only applies positive limits. Searches also accept
+    // zero (unlimited) and UINT_MAX.
+    let fits = |v: i64| {
+        if anchored {
+            v > 0 && v < i64::from(u32::MAX)
+        } else {
+            u32::try_from(v).is_ok()
         }
-        if fits(retry) {
-            sys::onig_set_retry_limit_in_match_of_match_param(mp, retry as u64);
-        }
+    };
+    if fits(stack) {
+        params.match_stack_limit = stack as u32;
     }
+    if fits(retry) {
+        params.retry_limit_in_match = retry as u64;
+    }
+    let limit = params.match_stack_limit;
+    if let Some(run) = re.run {
+        params.match_stack_limit = run.engine_limit(limit);
+    }
+    (params, limit)
 }
 
-/// `mb_ereg_match`'s variant: only positive limits are applied
-fn set_mp_match(vm: &Vm, mp: *mut sys::OnigMatchParam) {
-    let (stack, retry) = limits(vm);
-    let fits = |v: i64| v > 0 && v < u32::MAX as i64;
-    unsafe {
-        if fits(stack) {
-            sys::onig_set_match_stack_limit_size_of_match_param(mp, stack as u32);
-        }
-        if fits(retry) {
-            sys::onig_set_retry_limit_in_match_of_match_param(mp, retry as u64);
-        }
-    }
-}
-
-/// `_php_mb_onig_search`
-fn search(vm: &Vm, re: &Re, s: &[u8], start: usize, regs: &Regs) -> i32 {
-    let end = unsafe { s.as_ptr().add(s.len()) };
-    unsafe {
-        let mp = sys::onig_new_match_param();
-        sys::onig_initialize_match_param(mp);
-        set_mp_search(vm, mp);
-        let r = sys::onig_search_with_param(
-            re.0,
-            s.as_ptr(),
-            end,
-            s.as_ptr().add(start),
-            end,
-            regs.0,
-            0,
-            mp,
+fn search(
+    vm: &Vm,
+    re: &Regex,
+    subject: &Subject<'_>,
+    start: usize,
+) -> Result<Option<Regs>, String> {
+    let Some(start) = subject.start(start) else {
+        return Ok(None);
+    };
+    let s = &subject.bytes;
+    let enc = regexec::onig_get_encoding(&re.inner);
+    let (params, limit) = match_params(vm, re, false);
+    let mut from = start;
+    loop {
+        let (result, region) = regexec::onig_search_with_param(
+            &re.inner,
+            s,
+            s.len(),
+            from,
+            s.len(),
+            Some(OnigRegion::new()),
+            Options::NONE,
+            &params,
         );
-        sys::onig_free_match_param(mp);
-        r
+        match result {
+            ONIG_MISMATCH => return Ok(None),
+            ..0 => return Err(regerror::onig_error_code_to_str(result, None)),
+            _ => {}
+        }
+        // An end-anchor optimization can start at end - max_width,
+        // inside a multibyte character. Retry at the next boundary.
+        let pos = result as usize;
+        if re.cjk {
+            let head = enc.left_adjust_char_head(start, pos, s);
+            if head < pos {
+                from = head + enc.mbc_enc_len(&s[head..]);
+                continue;
+            }
+        }
+        if let (Some(run), Some(region)) = (re.run, &region)
+            && let Some(bytes) = s.get(pos..region.end[0] as usize)
+            && run.exceeds(limit, enc, bytes)
+        {
+            return Err(regerror::onig_error_code_to_str(
+                ferroni::oniguruma::ONIGERR_MATCH_STACK_LIMIT_OVER,
+                None,
+            ));
+        }
+        return Ok(region.map(|region| subject.remap(region)));
     }
 }
 
 /// `php_mbregex_compile_pattern`
-fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Option<Box<Re>> {
+fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Option<Box<Regex>> {
     let f = vm.current_function_name();
     if !mbstring::valid(vm.ext.mb_regex.enc_mbfl, pat) {
         vm.warn(format!(
@@ -349,27 +400,38 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         ));
         return None;
     }
-    onig_init_once();
-    let mut reg: sys::OnigRegex = ptr::null_mut();
-    let mut err = std::mem::MaybeUninit::<sys::OnigErrorInfo>::zeroed();
-    let code = unsafe {
-        sys::onig_new(
-            &mut reg,
-            pat.as_ptr(),
-            pat.as_ptr().add(pat.len()),
-            opts,
-            onig_enc(ei),
-            (SYNTAXES[syntax].1)(),
-            err.as_mut_ptr(),
-        )
+    let wide = match enc_name(ei) {
+        "UTF-16" => mbstring::lookup(b"UTF-16BE"),
+        "UCS-4" => mbstring::lookup(b"UTF-32BE"),
+        "UTF-16LE" => mbstring::lookup(b"UTF-16LE"),
+        "UCS-4LE" => mbstring::lookup(b"UTF-32LE"),
+        _ => None,
     };
-    if code != sys::ONIG_NORMAL as i32 {
-        vm.warn(format!(
-            "{f}(): mbregex compile err: {}",
-            onig_err(code, err.as_ptr())
-        ));
-        return None;
-    }
+    let converted;
+    let pattern = if let Some(enc) = wide {
+        converted = mbstring::convert_script(enc, mbstring::lookup(b"UTF-8").unwrap(), pat);
+        converted.as_slice()
+    } else {
+        pat
+    };
+    let reg = match regcomp::onig_new(
+        pattern,
+        Options::from_bits_retain(opts),
+        ENC_MAP[ei].1,
+        SYNTAXES[syntax].1,
+    ) {
+        Ok(reg) => reg,
+        Err(err) => {
+            let message = match err {
+                RegexError::Syntax { message, .. }
+                | RegexError::Encoding { message, .. }
+                | RegexError::InternalBug { message, .. } => message,
+                _ => err.to_string(),
+            };
+            vm.warn(format!("{f}(): mbregex compile err: {message}"));
+            return None;
+        }
+    };
     // php_mbregex_compile_pattern: a cache hit on the same pattern compiled
     // with other options replaces the regex MBREX(search_re) points at
     if let Some((p, o, s, e)) = &vm.ext.mb_regex.search_re_key
@@ -380,7 +442,19 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         vm.ext.mb_regex.search_re_key = None;
         vm.ext.mb_regex.search_regs = None;
     }
-    Some(Box::new(Re(reg)))
+    let enc = ENC_MAP[ei].1;
+    let run = if syntax == SYNTAX_RUBY && opts & EXTEND == 0 {
+        limits::Run::parse(pattern, enc)
+    } else {
+        None
+    };
+    let cjk = enc.max_enc_len() > 1 && enc.name() != "UTF-8";
+    Some(Box::new(Regex {
+        inner: reg,
+        wide,
+        run,
+        cjk,
+    }))
 }
 
 // ------------------------------------------------------------ VM state
@@ -394,7 +468,7 @@ pub struct RegexState {
     opts: u32,
     syntax: usize,
     /// MBREX(search_re)
-    search_re: Option<Box<Re>>,
+    search_re: Option<Box<Regex>>,
     /// Pattern/options behind `search_re`: php-src's ht_rc cache drops
     /// MBREX(search_re) when a pattern is recompiled with other options
     /// (bug #72399).
@@ -458,57 +532,55 @@ fn set_ref(v: &Zval, val: Zval) {
 
 // ------------------------------------------------------- named subpatterns
 
-struct GroupArgs<'a> {
-    groups: &'a mut ZArray,
-    s: &'a [u8],
-    regs: *mut sys::OnigRegion,
-}
-
-/// `mb_regex_groups_iter`
-unsafe extern "C" fn group_iter(
-    name: *const sys::OnigUChar,
-    name_end: *const sys::OnigUChar,
-    _ngroup_num: std::os::raw::c_int,
-    _group_nums: *mut std::os::raw::c_int,
-    reg: sys::OnigRegex,
-    parg: *mut c_void,
-) -> std::os::raw::c_int {
-    let a = unsafe { &mut *(parg as *mut GroupArgs) };
-    let nm = unsafe { std::slice::from_raw_parts(name, name_end as usize - name as usize) };
-    // with duplicate groups, the last succeeding one wins
-    let gn = unsafe { sys::onig_name_to_backref_number(reg, name, name_end, a.regs) };
-    let key = Key::Str(ZStr::from_slice(nm));
-    let (beg, end) = unsafe {
-        (
-            *(*a.regs).beg.add(gn as usize),
-            *(*a.regs).end.add(gn as usize),
-        )
-    };
-    let v = if beg >= 0 && beg < end && (end as usize) <= a.s.len() {
-        Zval::Str(ZStr::new(a.s[beg as usize..end as usize].to_vec()))
-    } else {
-        Zval::Bool(false)
-    };
-    a.groups.set(key, v);
-    0
-}
-
-fn add_names(re: &Re, regs: &Regs, s: &[u8], groups: &mut ZArray) {
-    if re_names(re) <= 0 {
-        return;
+fn add_names(re: &Regex, regs: &Regs, s: &[u8], groups: &mut ZArray) {
+    // For duplicate names PHP uses the last participating group.
+    let mut names = Vec::new();
+    regexec::onig_foreach_name(&re.inner, |name, numbers| {
+        if let Ok(index) = regexec::onig_name_to_backref_number(&re.inner, name, Some(&regs.0)) {
+            let name = if let Some(enc) = re.wide {
+                ZStr::new(mbstring::convert_script(
+                    mbstring::lookup(b"UTF-8").unwrap(),
+                    enc,
+                    name,
+                ))
+            } else {
+                ZStr::from_slice(name)
+            };
+            let hash = name
+                .iter()
+                .fold(0u32, |h, &b| h.wrapping_mul(997).wrapping_add(u32::from(b)));
+            names.push((
+                numbers[0],
+                hash.wrapping_add(hash >> 5),
+                name,
+                index as usize,
+            ));
+        }
+        0
+    });
+    names.sort_unstable_by_key(|item| item.0);
+    // onig_foreach_name visits hash buckets in order, with each new entry
+    // prepended. A resize reinserts the existing entries in traversal order
+    // before adding the next batch of names (st.c: ADD_DIRECT and rehash).
+    // The last size covers the matcher's 32767 capture limit.
+    for bins in [11, 19, 37, 67, 131, 283, 521, 1033, 2053, 4099, 8219] {
+        let count = names.len().min(6 * bins);
+        let batch = &mut names[..count];
+        batch.reverse();
+        batch.sort_by_key(|item| item.1 as usize % bins);
+        if count == names.len() {
+            break;
+        }
     }
-    let mut args = GroupArgs {
-        groups,
-        s,
-        regs: regs.0,
-    };
-    unsafe {
-        sys::onig_foreach_name(
-            re.0,
-            Some(group_iter),
-            &mut args as *mut GroupArgs as *mut c_void,
-        )
-    };
+    for (_, _, name, index) in names {
+        let (beg, end) = regs.span(index);
+        let value = if beg >= 0 && beg < end && end as usize <= s.len() {
+            Zval::Str(ZStr::from_slice(&s[beg as usize..end as usize]))
+        } else {
+            Zval::Bool(false)
+        };
+        groups.set(Key::Str(name), value);
+    }
 }
 
 // -------------------------------------------------------------- functions
@@ -570,10 +642,9 @@ fn ereg(vm: &mut Vm, a: &mut CallArgs, icase: bool) -> Zval {
     let Some(re) = compile(vm, &pat, opts, syntax, ei) else {
         return Zval::Bool(false);
     };
-    let regs = Regs::new();
-    if search(vm, &re, &s, 0, &regs) < 0 {
+    let Ok(Some(regs)) = search(vm, &re, &Subject::new(&re, &s), 0) else {
         return Zval::Bool(false);
-    }
+    };
     if let Some(m) = matches {
         let mut arr = ZArray::new();
         for i in 0..regs.num() {
@@ -645,60 +716,65 @@ fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -
     let mut out: Vec<u8> = Vec::new();
     let mut next_check = 65536usize;
     let mut pos = 0usize;
-    let regs = Regs::new();
-    let mut err = 0i32;
-    while err >= 0 {
-        err = search(vm, &re, &s, pos, &regs);
-        if err <= -2 {
-            vm.warn(format!(
-                "{f}(): mbregex search failure in php_mbereg_replace_exec(): {}",
-                onig_err(err, ptr::null())
-            ));
-            break;
-        }
-        if err >= 0 {
-            let (b0, e0) = regs.span(0);
-            out.extend_from_slice(&s[pos..b0 as usize]);
-            if let Some(call) = &call {
-                let mut subpats = ZArray::new();
-                for i in 0..regs.num() {
-                    let (beg, end) = regs.span(i);
-                    let v = if beg >= 0 {
-                        ZStr::new(s[beg as usize..end as usize].to_vec())
-                    } else {
-                        ZStr::new(Vec::new())
-                    };
-                    subpats.push(Zval::Str(v));
-                }
-                add_names(&re, &regs, &s, &mut subpats);
-                let r = vm.invoke_call(super::array::clone_call(call), vec![Zval::arr(subpats)]);
-                match r {
-                    Some(v) if vm.exception.is_none() => {
-                        if let Some(st) = vm.to_zstr(&v.deref()) {
-                            out.extend_from_slice(&st);
-                        }
-                        // a throwing callback aborts the replacement instead of
-                        // feeding the rest of the subject through unchanged
-                        if vm.exception.is_some() {
-                            return Zval::Str(ZStr::new(out));
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                substitute(&mut out, &s, &repl, &re, &regs, enc);
+    let subject = Subject::new(&re, &s);
+    loop {
+        match search(vm, &re, &subject, pos) {
+            Err(err) => {
+                vm.warn(format!(
+                    "{f}(): mbregex search failure in php_mbereg_replace_exec(): {}",
+                    err
+                ));
+                return Zval::Bool(false);
             }
-            let n = e0 as usize;
-            if pos < n {
-                pos = n;
-            } else {
+            Ok(None) => {
                 if pos < s.len() {
-                    out.push(s[pos]);
+                    out.extend_from_slice(&s[pos..]);
                 }
-                pos += 1;
+                break;
             }
-        } else if s.len() > pos {
-            out.extend_from_slice(&s[pos..]);
+            Ok(Some(regs)) => {
+                let (b0, e0) = regs.span(0);
+                out.extend_from_slice(&s[pos..b0 as usize]);
+                if let Some(call) = &call {
+                    let mut subpats = ZArray::new();
+                    for i in 0..regs.num() {
+                        let (beg, end) = regs.span(i);
+                        let v = if beg >= 0 {
+                            ZStr::new(s[beg as usize..end as usize].to_vec())
+                        } else {
+                            ZStr::new(Vec::new())
+                        };
+                        subpats.push(Zval::Str(v));
+                    }
+                    add_names(&re, &regs, &s, &mut subpats);
+                    let r =
+                        vm.invoke_call(super::array::clone_call(call), vec![Zval::arr(subpats)]);
+                    match r {
+                        Some(v) if vm.exception.is_none() => {
+                            if let Some(st) = vm.to_zstr(&v.deref()) {
+                                out.extend_from_slice(&st);
+                            }
+                            // a throwing callback aborts the replacement instead of
+                            // feeding the rest of the subject through unchanged
+                            if vm.exception.is_some() {
+                                return Zval::Str(ZStr::new(out));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    substitute(&mut out, &s, &repl, &re, &regs, enc);
+                }
+                let n = e0 as usize;
+                if pos < n {
+                    pos = n;
+                } else {
+                    if pos < s.len() {
+                        out.push(s[pos]);
+                    }
+                    pos += 1;
+                }
+            }
         }
         if out.len() >= next_check {
             if crate::mem::demand_string_bytes(out.len()) {
@@ -706,9 +782,6 @@ fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -
             }
             next_check = out.len().saturating_add(65536);
         }
-    }
-    if err <= -2 {
-        return Zval::Bool(false);
     }
     if crate::mem::demand_string_bytes(out.len()) {
         return Zval::Null;
@@ -729,9 +802,9 @@ fn mb_ereg_replace_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// `mb_regex_substitute`
-fn substitute(out: &mut Vec<u8>, s: &[u8], repl: &[u8], re: &Re, regs: &Regs, enc: Enc) {
+fn substitute(out: &mut Vec<u8>, s: &[u8], repl: &[u8], re: &Regex, regs: &Regs, enc: Enc) {
     let eos = repl.len();
-    let named_only = unsafe { sys::onig_noname_group_capture_is_active(re.0) } == 0;
+    let named_only = !regexec::onig_noname_group_capture_is_active(&re.inner);
     let mut p = 0usize;
     while p < eos {
         let clen = mbstring::char_bytes(enc, repl[p]);
@@ -820,14 +893,8 @@ fn substitute(out: &mut Vec<u8>, s: &[u8], repl: &[u8], re: &Re, regs: &Regs, en
                             .unwrap_or(-1);
                     }
                 } else {
-                    no = unsafe {
-                        sys::onig_name_to_backref_number(
-                            re.0,
-                            nm.as_ptr(),
-                            nm.as_ptr().add(nm.len()),
-                            regs.0,
-                        )
-                    } as i64;
+                    no = regexec::onig_name_to_backref_number(&re.inner, nm, Some(&regs.0))
+                        .map_or(-1, i64::from);
                 }
             }
             _ => {
@@ -873,35 +940,36 @@ fn mb_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut out = Vec::new();
     let mut chunk = 0usize;
     let mut pos = 0usize;
-    let regs = Regs::new();
-    let mut err = 0i32;
+    let subject = Subject::new(&re, &s);
     while count != 0 && pos < s.len() {
-        err = search(vm, &re, &s, pos, &regs);
-        if err < 0 {
-            break;
-        }
+        let regs = match search(vm, &re, &subject, pos) {
+            Ok(Some(regs)) => regs,
+            Ok(None) => break,
+            Err(err) => {
+                vm.warn(format!(
+                    "{f}(): mbregex search failure in mbsplit(): {}",
+                    err
+                ));
+                return Zval::Bool(false);
+            }
+        };
         let (beg, end) = regs.span(0);
         let (beg, end) = (beg as usize, end as usize);
         if pos < end {
             if beg < s.len() && beg >= chunk {
                 out.push(Zval::Str(ZStr::new(s[chunk..beg].to_vec())));
-                count -= 1;
+                count = count.saturating_sub(1);
             } else {
-                err = -2;
-                break;
+                vm.warn(format!(
+                    "{f}(): mbregex search failure in mbsplit(): internal error"
+                ));
+                return Zval::Bool(false);
             }
             chunk = end;
             pos = end;
         } else {
             pos += 1;
         }
-    }
-    if err <= -2 {
-        vm.warn(format!(
-            "{f}(): mbregex search failure in mbsplit(): {}",
-            onig_err(err, ptr::null())
-        ));
-        return Zval::Bool(false);
     }
     if s.len() > chunk {
         out.push(Zval::Str(ZStr::new(s[chunk..].to_vec())));
@@ -928,23 +996,27 @@ fn mb_ereg_match(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(re) = compile(vm, &pat, opts, syntax, ei) else {
         return Zval::Bool(false);
     };
-    let err = unsafe {
-        let mp = sys::onig_new_match_param();
-        sys::onig_initialize_match_param(mp);
-        set_mp_match(vm, mp);
-        let r = sys::onig_match_with_param(
-            re.0,
-            s.as_ptr(),
-            s.as_ptr().add(s.len()),
-            s.as_ptr(),
-            ptr::null_mut(),
-            0,
-            mp,
-        );
-        sys::onig_free_match_param(mp);
-        r
-    };
-    Zval::Bool(err >= 0)
+    let subject = Subject::new(&re, &s);
+    let (params, limit) = match_params(vm, &re, true);
+    let (result, _) = regexec::onig_match_with_param(
+        &re.inner,
+        &subject.bytes,
+        subject.bytes.len(),
+        0,
+        None,
+        Options::NONE,
+        &params,
+    );
+    Zval::Bool(
+        result >= 0
+            && !re.run.is_some_and(|run| {
+                run.exceeds(
+                    limit,
+                    regexec::onig_get_encoding(&re.inner),
+                    &subject.bytes[..result as usize],
+                )
+            }),
+    )
 }
 
 /// `_php_mb_regex_ereg_search_exec`
@@ -983,59 +1055,53 @@ fn ereg_search(vm: &mut Vm, a: &mut CallArgs, mode: u8) -> Zval {
     };
     let pos = vm.ext.mb_regex.search_pos;
     let len = s.len();
-    let regs = Regs::new();
-    let err = {
-        let re = vm.ext.mb_regex.search_re.as_ref().unwrap();
-        search(vm, re, &s, pos, &regs)
+    let re = vm.ext.mb_regex.search_re.as_ref().unwrap();
+    let regs = match search(vm, re, &Subject::new(re, &s), pos) {
+        Ok(Some(regs)) => regs,
+        Ok(None) => {
+            vm.ext.mb_regex.search_pos = len;
+            return Zval::Bool(false);
+        }
+        Err(err) => {
+            vm.warn(format!(
+                "{f}(): mbregex search failure in mbregex_search(): {}",
+                err
+            ));
+            return Zval::Bool(false);
+        }
     };
-    let ret = if err == MISMATCH {
-        vm.ext.mb_regex.search_pos = len;
-        Zval::Bool(false)
-    } else if err <= -2 {
-        vm.warn(format!(
-            "{f}(): mbregex search failure in mbregex_search(): {}",
-            onig_err(err, ptr::null())
-        ));
-        Zval::Bool(false)
+    let v = match mode {
+        1 => {
+            let (beg, end) = regs.span(0);
+            Zval::arr(ZArray::from_list(vec![
+                Zval::Long(beg as i64),
+                Zval::Long((end - beg) as i64),
+            ]))
+        }
+        2 => {
+            let mut arr = ZArray::new();
+            for i in 0..regs.num() {
+                let (beg, end) = regs.span(i);
+                let v = if beg >= 0 && beg <= end && (end as usize) <= len {
+                    Zval::Str(ZStr::new(s[beg as usize..end as usize].to_vec()))
+                } else {
+                    Zval::Bool(false)
+                };
+                arr.set(Key::Int(i as i64), v);
+            }
+            add_names(re, &regs, &s, &mut arr);
+            Zval::arr(arr)
+        }
+        _ => Zval::Bool(true),
+    };
+    let end = regs.span(0).1;
+    vm.ext.mb_regex.search_pos = if (pos as i64) <= end as i64 {
+        end as usize
     } else {
-        let v = match mode {
-            1 => {
-                let (beg, end) = regs.span(0);
-                Zval::arr(ZArray::from_list(vec![
-                    Zval::Long(beg as i64),
-                    Zval::Long((end - beg) as i64),
-                ]))
-            }
-            2 => {
-                let mut arr = ZArray::new();
-                for i in 0..regs.num() {
-                    let (beg, end) = regs.span(i);
-                    let v = if beg >= 0 && beg <= end && (end as usize) <= len {
-                        Zval::Str(ZStr::new(s[beg as usize..end as usize].to_vec()))
-                    } else {
-                        Zval::Bool(false)
-                    };
-                    arr.set(Key::Int(i as i64), v);
-                }
-                if let Some(re) = vm.ext.mb_regex.search_re.as_ref() {
-                    add_names(re, &regs, &s, &mut arr);
-                }
-                Zval::arr(arr)
-            }
-            _ => Zval::Bool(true),
-        };
-        let end = regs.span(0).1;
-        vm.ext.mb_regex.search_pos = if (pos as i64) <= end as i64 {
-            end as usize
-        } else {
-            pos + 1
-        };
-        v
+        pos + 1
     };
-    if err >= 0 {
-        vm.ext.mb_regex.search_regs = Some(regs);
-    }
-    ret
+    vm.ext.mb_regex.search_regs = Some(regs);
+    v
 }
 
 fn mb_ereg_search(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1198,17 +1264,10 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     php_function!("mbstring", mb_ereg_search_setpos(php_param!(offset: int)) -> bool),
 ];
 
-/// `MB_ONIGURUMA_VERSION` comes from the linked Oniguruma.
 pub fn register(vm: &mut Vm) {
-    onig_init_once();
-    let v = unsafe {
-        std::ffi::CStr::from_ptr(sys::onig_version())
-            .to_string_lossy()
-            .into_owned()
-    };
     vm.define_constant(
         ZStr::from("MB_ONIGURUMA_VERSION"),
-        Zval::from(v.as_str()),
+        Zval::from(regexec::onig_version()),
         true,
     );
 }

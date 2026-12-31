@@ -856,7 +856,10 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         mb.tables.push(Table::Header(MBSTRING_DOC.to_string()));
         mb.tables.push(Table::Rows(vec![
             row(&["Multibyte (japanese) regex support", "enabled"]),
-            row(&["Multibyte regex (oniguruma) version", &oniguruma_version()]),
+            row(&[
+                "Multibyte regex (oniguruma) version",
+                ferroni::regexec::onig_version(),
+            ]),
         ]));
     }
     // `PHP_MINFO(hash)` prints a second table when PHP_MHASH_BC is set.
@@ -1006,7 +1009,10 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
         #[cfg(feature = "ext-sodium")]
         ("lib-libsodium", sodium_version()),
         #[cfg(feature = "ext-mbstring")]
-        ("lib-mbstring-oniguruma", oniguruma_version()),
+        (
+            "lib-mbstring-oniguruma",
+            ferroni::regexec::onig_version().into(),
+        ),
         (
             "lib-pcre",
             pcre.split_whitespace()
@@ -1164,14 +1170,6 @@ fn sodium_version() -> String {
     } else {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
-}
-
-/// `onig_version()`, from the Oniguruma php-rs links for mbregex.
-#[cfg(feature = "ext-mbstring")]
-fn oniguruma_version() -> String {
-    unsafe { CStr::from_ptr(onig_sys::onig_version()) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// `OpenSSL_version(OPENSSL_VERSION)`; the header text comes from the
