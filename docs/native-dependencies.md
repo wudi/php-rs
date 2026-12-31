@@ -110,7 +110,9 @@ Composer 2.11.2. Check concatenation and truncated trailers with
 
 The [ZIP extension](../crates/php-engine/src/builtins/zip/) uses zip-rs for
 directory parsing, ZipCrypto and AES. Rust codecs handle all payloads, including
-Zstandard via `ruzstd` and LZMA and XZ via `lzma-rust2`. An AES read verifies
+Zstandard via the Rust backend of `zstd` and LZMA and XZ via `lzma-rust2`.
+ZIP method 93 streams at levels 1 through 22. Other values select the default
+level of 3. The decoder limits the window to 128 MiB. An AES read verifies
 the authentication tag before returning data. Encrypted reads stage the
 decrypted compressed stream in an anonymous temporary file. Other entries
 remain in the source archive until read or copied.
@@ -133,6 +135,29 @@ independently of the PHP extension. Check the archive bytes, including ZIP64
 records, and installation metadata using
 `cargo test --locked -p php-cli --no-default-features --test composer_zip`.
 Phar keeps its separate [signature layout](../crates/php-engine/src/builtins/phar/zipfmt.rs).
+
+## Redis compression and shared codecs
+
+The optional [Redis codecs](../crates/php-engine/src/builtins/redis/compression.rs)
+previously compiled C implementations of LZ4 and Zstandard into the binary.
+Replacing them leaves the direct library count unchanged. `rs-lz4` implements
+raw and high-compression blocks. The extension adds the phpredis native-endian
+length and CRC-8 prefix. Encoders from different LZ4 versions can produce
+different blocks. Check [interoperability](../tests/README.md#redis-scenarios)
+in both directions, including values larger than 64 KiB.
+
+Redis and ZIP share `zstd` with the `rust-backend` feature. Redis needs a
+frame with a declared content size. ZIP streams can omit it. The Cargo graph
+still includes `zstd-sys` for API bindings. Its Rust backend selects
+`libzstd-rs-sys`, which includes a Huffman assembly optimization on x86-64
+Unix. The locked backend is a prerelease. Retest the frame fixtures and ZIP
+levels when upgrading. Inspect the selected features with
+`cargo tree --locked -p php-engine --all-features -e features -i zstd-sys`.
+
+Other clients can still load the system libzstd. In the audited all-features
+builds on macOS and Ubuntu arm64, libmysqlclient, libmongoc2, libcurl and
+libtiff each link to it. Ubuntu's libcrypto also links to it. Check those
+packages separately before removing libzstd from a runtime image.
 
 ## Remaining direct links
 
@@ -169,19 +194,12 @@ can supply more than one API or be pulled in by a second native client.
 
 ## Native code outside the direct library list
 
-* [Multibyte regex](../crates/php-engine/src/builtins/mbregex.rs) uses
-  `onig_sys`. Its build script can compile Oniguruma or use a system
-  installation. A Rust replacement needs the same encoding-specific syntax,
-  match positions, retry limits and stack limits.
-* [Redis compression](../crates/php-engine/src/builtins/redis/compression.rs)
-  uses native codecs through the optional `lz4-sys` and `zstd-sys` crates.
-  Check high-compression levels, the phpredis length and CRC prefix on LZ4
-  blocks and Zstandard frame sizes before switching encoders. Verify both
-  directions against data written by the PHP extension.
-
-Inspect each path with `cargo tree --locked -p php-engine --all-features -i`
-followed by the crate name. These implementations still contain native code
-when the binary has no corresponding load command.
+[Multibyte regex](../crates/php-engine/src/builtins/mbregex.rs) uses
+`onig_sys`. Its build script can compile Oniguruma or use a system
+installation. A Rust replacement needs the same encoding-specific syntax,
+match positions, retry limits and stack limits. Inspect the dependency with
+`cargo tree --locked -p php-engine --all-features -i onig_sys` even when
+there is no corresponding load command.
 
 ## Priorities for further replacements
 
@@ -205,7 +223,8 @@ when the binary has no corresponding load command.
 Build the [native binaries](build.md) and check the release targets with
 `scripts/check_linkage.sh --audit`. [Native CI](../.github/scripts/ci.sh)
 runs this check for both php-rs and php-fpm. It lists direct libraries
-and fails on previously removed libraries or imports. The libffi check
+and fails on previously removed libraries or imports. The lint job also
+rejects `lz4-sys` and a `zstd-sys` build without `rust-backend`. The libffi check
 applies to the architectures using the Rust calling conventions.
 Pass explicit paths after `--audit` to inspect other binaries. Without the
 flag, the script compares common dylib paths with `REF_PHP` on macOS.

@@ -93,6 +93,10 @@ features in the Cargo feature list alongside `ext-redis`.
 | `ext-redis-zstd` | `Redis::COMPRESSION_ZSTD` |
 
 Set `Redis::OPT_SERIALIZER` or `Redis::OPT_COMPRESSION` with `setOption()`
-before writing and reading the values. See the
+before writing and reading the values. `Redis::OPT_COMPRESSION_LEVEL` selects
+high-compression LZ4 at levels 1 through 12 and regular LZ4 otherwise.
+Zstandard uses level 3 for nonpositive values and caps the level at 22.
+Both codecs use Rust implementations and require no system codec packages.
+See the
 [Redis test workflow](../tests/README.md#redis-scenarios) for phpredis
 interoperability checks and standalone, TLS, Sentinel, and cluster fixtures.

@@ -26,8 +26,8 @@ linkage_macos() {
 
 linkage_audit() {
     local bin="$1"
-    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip'
-    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_'
+    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd'
+    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_'
     # Match php-engine/build.rs against the binary, including cross builds.
     # Other architectures still need the system libffi backend.
     local register_abi=false
