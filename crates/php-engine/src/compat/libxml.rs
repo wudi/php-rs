@@ -68,6 +68,29 @@ NULL
 #[cfg(all(feature = "ext-dom", feature = "ext-libxml"))]
 #[test]
 fn errors() {
+    let (count, last_error) = if super::libxml_2_15() {
+        (
+            r#"int(1)
+"#,
+            r#"int(76)
+"#,
+        )
+    } else {
+        (
+            r#"int(2)
+"#,
+            r#"string(11) "LibXMLError"
+int(3)
+int(77)
+int(11)
+string(38) "Premature end of data in tag a line 1
+"
+string(0) ""
+int(1)
+int(77)
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // libxml_use_internal_errors() routes every parse path into the error list
@@ -113,12 +136,14 @@ foreach (libxml_get_errors() as $e) {
 var_dump(libxml_use_internal_errors(false));
 var_dump(libxml_get_errors());
 "#,
-        r#"bool(false)
+        [
+            r#"bool(false)
 bool(false)
 bool(true)
 bool(false)
-int(2)
-string(11) "LibXMLError"
+"#,
+            count,
+            r#"string(11) "LibXMLError"
 int(3)
 int(76)
 int(11)
@@ -126,16 +151,9 @@ string(48) "Opening and ending tag mismatch: b line 1 and a
 "
 string(0) ""
 int(1)
-string(11) "LibXMLError"
-int(3)
-int(77)
-int(11)
-string(38) "Premature end of data in tag a line 1
-"
-string(0) ""
-int(1)
-int(77)
-array(0) {
+"#,
+            last_error,
+            r#"array(0) {
 }
 bool(false)
 int(0)
@@ -150,7 +168,9 @@ string(79) "Element 'a': No matching global declaration available for the valida
 bool(true)
 array(0) {
 }
-"#
+"#,
+        ]
+        .concat()
         .as_bytes(),
         0,
     );
@@ -159,6 +179,25 @@ array(0) {
 #[cfg(all(feature = "ext-dom", feature = "ext-libxml"))]
 #[test]
 fn no_internal_errors() {
+    let (extra_warning, code, message) = if super::libxml_2_15() {
+        (
+            r#""#,
+            r#"  int(76)
+"#,
+            r#"  string(48) "Opening and ending tag mismatch: b line 1 and a
+"#,
+        )
+    } else {
+        (
+            r#"
+Warning: DOMDocument::loadXML(): Premature end of data in tag a line 1 in Entity, line: 1 in /case.php on line 4
+"#,
+            r#"  int(77)
+"#,
+            r#"  string(38) "Premature end of data in tag a line 1
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // internal errors OFF: warnings still go to output exactly as before
@@ -175,23 +214,26 @@ var_dump(LIBXML_ERR_NONE, LIBXML_ERR_WARNING, LIBXML_ERR_ERROR, LIBXML_ERR_FATAL
 $e = new LibXMLError;
 var_dump($e);
 "#,
-        r#"
+        [
+            r#"
 Warning: DOMDocument::loadXML(): Opening and ending tag mismatch: b line 1 and a in Entity, line: 1 in /case.php on line 4
-
-Warning: DOMDocument::loadXML(): Premature end of data in tag a line 1 in Entity, line: 1 in /case.php on line 4
-bool(false)
+"#,
+            extra_warning,
+            r#"bool(false)
 array(0) {
 }
 object(LibXMLError)#2 (6) {
   ["level"]=>
   int(3)
   ["code"]=>
-  int(77)
-  ["column"]=>
+"#,
+            code,
+            r#"  ["column"]=>
   int(11)
   ["message"]=>
-  string(38) "Premature end of data in tag a line 1
-"
+"#,
+            message,
+            r#""
   ["file"]=>
   string(0) ""
   ["line"]=>
@@ -231,7 +273,8 @@ object(LibXMLError)#3 (0) {
   ["line"]=>
   uninitialized(int)
 }
-"#.as_bytes(),
+"#,
+        ].concat().as_bytes(),
         0,
     );
 }
@@ -239,7 +282,14 @@ object(LibXMLError)#3 (0) {
 #[cfg(feature = "ext-libxml")]
 #[test]
 fn registration() {
-    let patch = if cfg!(target_os = "linux") { 14 } else { 13 };
+    let version = crate::builtins::xml::libxml_version();
+    let dotted = format!(
+        "{}.{}.{}",
+        version / 10000,
+        version / 100 % 100,
+        version % 100
+    );
+    let len = dotted.len();
     super::assert_php(
         r#"<?php
 var_dump(extension_loaded('libxml'));
@@ -276,9 +326,9 @@ array(8) {{
 }}
 string(6) "libxml"
 string(10) "8.5.14-dev"
-int(209{patch})
-string(6) "2.9.{patch}"
-string(5) "209{patch}"
+int({version})
+string({len}) "{dotted}"
+string(5) "{version}"
 bool(true)
 "#
         )

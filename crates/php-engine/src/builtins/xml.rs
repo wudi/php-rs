@@ -1639,26 +1639,25 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     ) -> (bool|int|string)),
 ];
 
-/// The LIBXML_* constants `ext/libxml` registers. XML_ERROR_*/XML_OPTION_*/
-/// XML_SAX_IMPL come from the generated reference constant table.
-pub fn register(vm: &mut Vm) {
-    let dotted = unsafe {
-        let p = php_xml_shim_libxml_dotted_version();
-        ZStr::from_slice(cstr_bytes(p.cast::<u8>()))
+pub(crate) fn libxml_version() -> i32 {
+    // SAFETY: the shim returns the version number from the libxml headers.
+    unsafe { php_xml_shim_libxml_version() }
+}
+
+/// The generated table fixes registration order, but its build may have
+/// used different headers and a different shared library.
+pub(super) fn version_constant(name: &str) -> Option<Zval> {
+    let ptr = match name {
+        "LIBXML_VERSION" => return Some(Zval::Long(libxml_version().into())),
+        // SAFETY: both functions return NUL-terminated library-owned strings.
+        "LIBXML_DOTTED_VERSION" => unsafe { php_xml_shim_libxml_dotted_version() },
+        "LIBXML_LOADED_VERSION" => unsafe { php_xml_shim_libxml_loaded_version() },
+        _ => return None,
     };
-    let version = unsafe { php_xml_shim_libxml_version() };
-    // xmlParserVersion: a string, unlike LIBXML_VERSION
-    let loaded = unsafe {
-        let p = php_xml_shim_libxml_loaded_version();
-        ZStr::from_slice(cstr_bytes(p.cast::<u8>()))
-    };
-    vm.define_constant(
-        ZStr::from("LIBXML_VERSION"),
-        Zval::Long(version as i64),
-        true,
-    );
-    vm.define_constant(ZStr::from("LIBXML_DOTTED_VERSION"), Zval::Str(dotted), true);
-    vm.define_constant(ZStr::from("LIBXML_LOADED_VERSION"), Zval::Str(loaded), true);
+    // SAFETY: copy the static version string into a request-owned value.
+    Some(Zval::Str(ZStr::from_slice(unsafe {
+        cstr_bytes(ptr.cast())
+    })))
 }
 
 pub static XML_PARSER: BuiltinClass = BuiltinClass {

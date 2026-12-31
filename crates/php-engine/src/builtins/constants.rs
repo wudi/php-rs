@@ -425,6 +425,13 @@ fn register_reference_constants(vm: &mut Vm) {
         if *name == "PHP_SAPI" && vm.sapi_name == "cli-server" {
             continue;
         }
+        #[cfg(feature = "ext-libxml")]
+        if name.starts_with("LIBXML_")
+            && let Some(value) = super::xml::version_constant(name)
+        {
+            def(vm, name, value);
+            continue;
+        }
         let z = match *v {
             ConstVal::Int(i) => Zval::Long(i),
             ConstVal::Float(f) => Zval::Double(f),

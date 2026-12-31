@@ -1108,6 +1108,60 @@ var_dump($element->childNodes->length, $first->data, $second->data, $second->par
 #[cfg(feature = "ext-dom")]
 #[test]
 fn dom_predefined_entity_release() {
+    let mut expected = String::new();
+    for (name, character) in [
+        ("amp", "&"),
+        ("lt", "<"),
+        ("gt", ">"),
+        ("quot", "\""),
+        ("apos", "'"),
+    ] {
+        let text = if super::libxml_2_15() { character } else { "" };
+        let name_len = name.len();
+        let text_len = text.len();
+        let dump = format!(
+            r#"{name}: {text}
+object(DOMEntityReference)#1 (17) {{
+  ["nodeName"]=>
+  string({name_len}) "{name}"
+  ["nodeValue"]=>
+  NULL
+  ["nodeType"]=>
+  int(5)
+  ["parentNode"]=>
+  NULL
+  ["parentElement"]=>
+  NULL
+  ["childNodes"]=>
+  string(22) "(object value omitted)"
+  ["firstChild"]=>
+  string(22) "(object value omitted)"
+  ["lastChild"]=>
+  string(22) "(object value omitted)"
+  ["previousSibling"]=>
+  NULL
+  ["nextSibling"]=>
+  NULL
+  ["attributes"]=>
+  NULL
+  ["isConnected"]=>
+  bool(false)
+  ["namespaceURI"]=>
+  NULL
+  ["prefix"]=>
+  string(0) ""
+  ["localName"]=>
+  NULL
+  ["baseURI"]=>
+  NULL
+  ["textContent"]=>
+  string({text_len}) "{text}"
+}}
+"#
+        );
+        expected.push_str(&dump.repeat(3));
+    }
+    expected.push_str("\n\n\n");
     super::assert_php(
         r#"<?php
 // requires: dom
@@ -1130,7 +1184,7 @@ echo $second->textContent, "\n";
 $doc->documentElement->appendChild($second);
 echo $doc->documentElement->textContent, "\n";
 "#,
-        b"amp: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(3) \"amp\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\namp: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(3) \"amp\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\namp: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(3) \"amp\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nlt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"lt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nlt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"lt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nlt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"lt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\ngt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"gt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\ngt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"gt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\ngt: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(2) \"gt\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nquot: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"quot\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nquot: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"quot\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\nquot: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"quot\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\napos: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"apos\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\napos: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"apos\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\napos: \nobject(DOMEntityReference)#1 (17) {\n  [\"nodeName\"]=>\n  string(4) \"apos\"\n  [\"nodeValue\"]=>\n  NULL\n  [\"nodeType\"]=>\n  int(5)\n  [\"parentNode\"]=>\n  NULL\n  [\"parentElement\"]=>\n  NULL\n  [\"childNodes\"]=>\n  string(22) \"(object value omitted)\"\n  [\"firstChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"lastChild\"]=>\n  string(22) \"(object value omitted)\"\n  [\"previousSibling\"]=>\n  NULL\n  [\"nextSibling\"]=>\n  NULL\n  [\"attributes\"]=>\n  NULL\n  [\"isConnected\"]=>\n  bool(false)\n  [\"namespaceURI\"]=>\n  NULL\n  [\"prefix\"]=>\n  string(0) \"\"\n  [\"localName\"]=>\n  NULL\n  [\"baseURI\"]=>\n  NULL\n  [\"textContent\"]=>\n  string(0) \"\"\n}\n\n\n\n",
+        expected.as_bytes(),
         0,
     );
 }

@@ -687,8 +687,7 @@ extern "C" fn generic_error(
 
 /// Initialize the shared native parser once and its thread-local callbacks once
 /// per worker thread. SimpleXML/XMLReader also need this without the DOM module.
-pub fn register(vm: &mut Vm) {
-    super::super::xml::register(vm);
+pub fn register(_vm: &mut Vm) {
     static PROCESS: std::sync::Once = std::sync::Once::new();
     PROCESS.call_once(|| unsafe {
         ffi::php_dom_shim_init();

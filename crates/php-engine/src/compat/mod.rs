@@ -18,6 +18,13 @@ fn library_version(name: &str) -> (u32, u32) {
     )
 }
 
+// The Debian reference and Ubuntu release images use libxml 2.9 and
+// 2.15 respectively. Both are calibrated with the pinned PHP CLI.
+#[cfg(any(feature = "ext-dom", feature = "ext-xml"))]
+fn libxml_2_15() -> bool {
+    library_version("lib-libxml") >= (2, 15)
+}
+
 fn run(source: &str, filename: &str) -> (Vec<u8>, i32) {
     let _request = RequestGuard::begin();
     crate::mem::reset_request();

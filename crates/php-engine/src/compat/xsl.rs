@@ -174,6 +174,77 @@ continue-b
 #[cfg(all(feature = "ext-dom", feature = "ext-xsl"))]
 #[test]
 fn native_html_output() {
+    // libxml 2.15 uses the short charset declaration and escapes double
+    // quotes in HTML attribute values. The XML documents below are unchanged.
+    let (meta, title) = if super::libxml_2_15() {
+        ("charset=\"", r#""A &quot;title&quot;""#)
+    } else {
+        (
+            r#"http-equiv="Content-Type" content="text/html; charset="#,
+            r#"'A "title"'"#,
+        )
+    };
+    let html = |charset: &str, newline: &str, initial: &[u8]| {
+        use std::fmt::Write;
+        let start = format!(
+            r#"<HTML>{newline}<head>{newline}<meta {meta}{charset}">{newline}<title>Test</title>{newline}</head>{newline}<body><div>{newline}<input checked><br><p>"#
+        );
+        let end = format!(
+            r#"lodie</p>{newline}<script>x < y & z</script><a href="https://example.test/caf%C3%A9%20menu" title={title}>Link</a><custom></custom>{newline}</div></body>{newline}</HTML>
+"#
+        );
+        let bytes = [start.as_bytes(), initial, end.as_bytes()].concat();
+        let mut encoded = String::new();
+        for byte in &bytes {
+            write!(encoded, "{byte:02x}").unwrap();
+        }
+        format!(
+            "bool(true)\nstring({}) \"{encoded}\"\nint({})\n",
+            encoded.len(),
+            bytes.len()
+        )
+    };
+    let default = html("UTF-8", "\n", "É".as_bytes());
+    let compact = html("utf-8", "", "É".as_bytes());
+    let latin1 = html("ISO-8859-1", "\n", b"\xc9");
+    let expected = [
+        &default,
+        r#"bool(true)
+int(13)
+string(3) "1.0"
+bool(false)
+NULL
+int(0)
+string(530) "3c3f786d6c2076657273696f6e3d22312e30223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703e26237843393b6c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f63616626237845393b206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
+"#,
+        &default,
+        r#"bool(true)
+int(13)
+NULL
+bool(true)
+NULL
+int(0)
+string(564) "3c3f786d6c2076657273696f6e3d22312e3022207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703e26237843393b6c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f63616626237845393b206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
+"#,
+        &compact,
+        r#"bool(true)
+int(13)
+NULL
+bool(true)
+string(5) "utf-8"
+int(0)
+string(582) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d3822207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703ec3896c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f636166c3a9206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
+"#,
+        &latin1,
+        r#"bool(true)
+int(13)
+NULL
+bool(true)
+string(10) "ISO-8859-1"
+int(0)
+string(588) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703ec96c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f636166e9206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
+"#,
+    ].concat();
     super::assert_php(
         r#"<?php
 // requires: xsl
@@ -214,47 +285,7 @@ foreach ([
     var_dump($doc->getElementsByTagName('meta')->length, bin2hex($doc->saveXML()));
 }
 "#,
-        r#"bool(true)
-string(592) "3c48544d4c3e0a3c686561643e0a3c6d65746120687474702d65717569763d22436f6e74656e742d547970652220636f6e74656e743d22746578742f68746d6c3b20636861727365743d5554462d38223e0a3c7469746c653e546573743c2f7469746c653e0a3c2f686561643e0a3c626f64793e3c6469763e0a3c696e70757420636865636b65643e3c62723e3c703ec3896c6f6469653c2f703e0a3c7363726970743e78203c20792026207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f6361662543332541392532306d656e7522207469746c653d274120227469746c6522273e4c696e6b3c2f613e3c637573746f6d3e3c2f637573746f6d3e0a3c2f6469763e3c2f626f64793e0a3c2f48544d4c3e0a"
-int(296)
-bool(true)
-int(13)
-string(3) "1.0"
-bool(false)
-NULL
-int(0)
-string(530) "3c3f786d6c2076657273696f6e3d22312e30223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703e26237843393b6c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f63616626237845393b206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
-bool(true)
-string(592) "3c48544d4c3e0a3c686561643e0a3c6d65746120687474702d65717569763d22436f6e74656e742d547970652220636f6e74656e743d22746578742f68746d6c3b20636861727365743d5554462d38223e0a3c7469746c653e546573743c2f7469746c653e0a3c2f686561643e0a3c626f64793e3c6469763e0a3c696e70757420636865636b65643e3c62723e3c703ec3896c6f6469653c2f703e0a3c7363726970743e78203c20792026207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f6361662543332541392532306d656e7522207469746c653d274120227469746c6522273e4c696e6b3c2f613e3c637573746f6d3e3c2f637573746f6d3e0a3c2f6469763e3c2f626f64793e0a3c2f48544d4c3e0a"
-int(296)
-bool(true)
-int(13)
-NULL
-bool(true)
-NULL
-int(0)
-string(564) "3c3f786d6c2076657273696f6e3d22312e3022207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703e26237843393b6c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f63616626237845393b206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
-bool(true)
-string(574) "3c48544d4c3e3c686561643e3c6d65746120687474702d65717569763d22436f6e74656e742d547970652220636f6e74656e743d22746578742f68746d6c3b20636861727365743d7574662d38223e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643e3c62723e3c703ec3896c6f6469653c2f703e3c7363726970743e78203c20792026207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f6361662543332541392532306d656e7522207469746c653d274120227469746c6522273e4c696e6b3c2f613e3c637573746f6d3e3c2f637573746f6d3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
-int(287)
-bool(true)
-int(13)
-NULL
-bool(true)
-string(5) "utf-8"
-int(0)
-string(582) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d3822207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703ec3896c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f636166c3a9206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
-bool(true)
-string(600) "3c48544d4c3e0a3c686561643e0a3c6d65746120687474702d65717569763d22436f6e74656e742d547970652220636f6e74656e743d22746578742f68746d6c3b20636861727365743d49534f2d383835392d31223e0a3c7469746c653e546573743c2f7469746c653e0a3c2f686561643e0a3c626f64793e3c6469763e0a3c696e70757420636865636b65643e3c62723e3c703ec96c6f6469653c2f703e0a3c7363726970743e78203c20792026207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f6361662543332541392532306d656e7522207469746c653d274120227469746c6522273e4c696e6b3c2f613e3c637573746f6d3e3c2f637573746f6d3e0a3c2f6469763e3c2f626f64793e0a3c2f48544d4c3e0a"
-int(300)
-bool(true)
-int(13)
-NULL
-bool(true)
-string(10) "ISO-8859-1"
-int(0)
-string(588) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c48544d4c3e3c686561643e3c7469746c653e546573743c2f7469746c653e3c2f686561643e3c626f64793e3c6469763e3c696e70757420636865636b65643d22636865636b6564222f3e3c62722f3e3c703ec96c6f6469653c2f703e3c7363726970743e7820266c743b20792026616d703b207a3c2f7363726970743e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f636166e9206d656e7522207469746c653d2241202671756f743b7469746c652671756f743b223e4c696e6b3c2f613e3c637573746f6d2f3e3c2f6469763e3c2f626f64793e3c2f48544d4c3e0a"
-"#.as_bytes(),
+        expected.as_bytes(),
         0,
     );
 }
@@ -322,6 +353,49 @@ int(16)
 #[cfg(all(feature = "ext-dom", feature = "ext-xsl"))]
 #[test]
 fn native_transform() {
+    let (attributes, parameters, standalone) = if super::libxml_2_15() {
+        (
+            r#"string(136) "<?xml version="1.0"?>
+<result z="é文" a="&quot;'&amp;&lt;&gt;&#9;&#10;&#13;" empty=""><item third="3" second="2" first="1"/></result>
+"
+<?xml version="1.0"?>
+<result z="é文" a="&quot;'&amp;&lt;&gt;&#9;&#10;&#13;" empty=""><item third="3" second="2" first="1"/></result>
+int(136)
+"#,
+            r#"string(174) "<?xml version="1.0"?>
+<result first="Aé" missing="" braces="{start}-one&amp;two-{end}"><item id="one&amp;two" label="item: Aé"/><item id="three" label="item: B"/></result>
+"
+<?xml version="1.0"?>
+<result first="Aé" missing="" braces="{start}-one&amp;two-{end}"><item id="one&amp;two" label="item: Aé"/><item id="three" label="item: B"/></result>
+int(174)
+"#,
+            r#"string(132) "3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e"
+int(66)
+string(132) "3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e"
+"#,
+        )
+    } else {
+        (
+            r#"string(145) "<?xml version="1.0"?>
+<result z="&#xE9;&#x6587;" a="&quot;'&amp;&lt;&gt;&#9;&#10;&#13;" empty=""><item third="3" second="2" first="1"/></result>
+"
+<?xml version="1.0"?>
+<result z="&#xE9;&#x6587;" a="&quot;'&amp;&lt;&gt;&#9;&#10;&#13;" empty=""><item third="3" second="2" first="1"/></result>
+int(145)
+"#,
+            r#"string(182) "<?xml version="1.0"?>
+<result first="A&#xE9;" missing="" braces="{start}-one&amp;two-{end}"><item id="one&amp;two" label="item: A&#xE9;"/><item id="three" label="item: B"/></result>
+"
+<?xml version="1.0"?>
+<result first="A&#xE9;" missing="" braces="{start}-one&amp;two-{end}"><item id="one&amp;two" label="item: A&#xE9;"/><item id="three" label="item: B"/></result>
+int(182)
+"#,
+            r#"string(150) "3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d2226237845393b262378323041433b223ec3a9e282ac3c2f68746d6c3e"
+int(75)
+string(150) "3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d2226237845393b262378323041433b223ec3a9e282ac3c2f68746d6c3e"
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // requires: xsl
@@ -526,7 +600,79 @@ foreach ($result->getElementsByTagName('match') as $match) {
     var_dump($match->textContent, $match->getLineNo());
 }
 "#,
-        b"bool(true)\n<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\n<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\nint(78)\nstring(78) \"<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\n\"\nNULL\nNULL\nint(3)\nint(0)\nbool(true)\n<?xml version=\"1.0\"?>\nA\nstring(24) \"<?xml version=\"1.0\"?>\nA\n\"\nint(0)\n<?xml version=\"1.0\"?>\nchanged\nbool(true)\n<?xml version=\"1.0\"?>\n<report><entry>before<label>A</label>after</entry><entry><label>B</label></entry></report>\nint(4)\nbool(true)\n<?xml version=\"1.0\"?>\n<out>default</out>\n<?xml version=\"1.0\"?>\n<out>a'\"&amp;&lt;&gt;&#13;\n\xc3\xa9</out>\nstring(10) \"a'\"&<>\r\n\xc3\xa9\"\n<?xml version=\"1.0\"?>\n<out>a'\"&amp;&lt;&gt;&#13;\n\xc3\xa9</out>\nint(58)\n<?xml version=\"1.0\"?>\n<out>default\xc3\xa9</out>\n<?xml version=\"1.0\"?>\n<out>default</out>\nbool(true)\n<?xml version=\"1.0\"?>\nliteral {&lt;}: plain|outer|inner\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|first|second\nstring(37) \"literal {<}: unqualified|first|second\"\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|first|second\nint(63)\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|outer|second\nbool(true)\nstring(145) \"<?xml version=\"1.0\"?>\n<result z=\"&#xE9;&#x6587;\" a=\"&quot;'&amp;&lt;&gt;&#9;&#10;&#13;\" empty=\"\"><item third=\"3\" second=\"2\" first=\"1\"/></result>\n\"\n<?xml version=\"1.0\"?>\n<result z=\"&#xE9;&#x6587;\" a=\"&quot;'&amp;&lt;&gt;&#9;&#10;&#13;\" empty=\"\"><item third=\"3\" second=\"2\" first=\"1\"/></result>\nint(145)\nstring(145) \"<?xml version=\"1.0\"?>\n<result z=\"&#xE9;&#x6587;\" a=\"&quot;'&amp;&lt;&gt;&#9;&#10;&#13;\" empty=\"\"><item third=\"3\" second=\"2\" first=\"1\"/></result>\n\"\nstring(8) \"\"'&<>\t\n\r\"\nbool(true)\nstring(182) \"<?xml version=\"1.0\"?>\n<result first=\"A&#xE9;\" missing=\"\" braces=\"{start}-one&amp;two-{end}\"><item id=\"one&amp;two\" label=\"item: A&#xE9;\"/><item id=\"three\" label=\"item: B\"/></result>\n\"\n<?xml version=\"1.0\"?>\n<result first=\"A&#xE9;\" missing=\"\" braces=\"{start}-one&amp;two-{end}\"><item id=\"one&amp;two\" label=\"item: A&#xE9;\"/><item id=\"three\" label=\"item: B\"/></result>\nint(182)\nstring(182) \"<?xml version=\"1.0\"?>\n<result first=\"A&#xE9;\" missing=\"\" braces=\"{start}-one&amp;two-{end}\"><item id=\"one&amp;two\" label=\"item: A&#xE9;\"/><item id=\"three\" label=\"item: B\"/></result>\n\"\nstring(21) \"{start}-one&two-{end}\"\nbool(true)\nstring(136) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a\"\nint(68)\nstring(136) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a\"\nstring(5) \"utf-8\"\nstring(3) \"1.0\"\nbool(false)\nstring(136) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a\"\nbool(true)\nstring(192) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a\"\nint(96)\nstring(192) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a\"\nstring(10) \"ISO-8859-1\"\nstring(3) \"1.0\"\nbool(false)\nstring(158) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a\"\nbool(true)\nstring(90) \"3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a\"\nint(45)\nstring(90) \"3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a\"\nstring(8) \"US-ASCII\"\nstring(3) \"1.0\"\nbool(false)\nstring(174) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2255532d4153434949223f3e0a3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a\"\nbool(true)\nstring(150) \"3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d2226237845393b262378323041433b223ec3a9e282ac3c2f68746d6c3e\"\nint(75)\nstring(150) \"3c3f786d6c2076657273696f6e3d22312e3122207374616e64616c6f6e653d226e6f223f3e0a3c68746d6c20613d2226237845393b262378323041433b223ec3a9e282ac3c2f68746d6c3e\"\nNULL\nstring(3) \"1.1\"\nbool(false)\nstring(138) \"3c3f786d6c2076657273696f6e3d22312e31223f3e0a3c68746d6c20613d2226237845393b262378323041433b223e26237845393b262378323041433b3c2f68746d6c3e0a\"\nbool(true)\nstring(178) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e\"\nint(89)\nstring(178) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e\"\nstring(180) \"3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e0a\"\nstring(91) \"<?xml version=\"1.0\"?>\n<list><item>override &amp; \"quote\"</item><item key=\"second\"/></list>\n\"\nstring(91) \"<?xml version=\"1.0\"?>\n<list><item>override &amp; \"quote\"</item><item key=\"second\"/></list>\n\"\nint(5)\nint(0)\nint(6)\nint(1)\nbool(true)\nstring(202) \"<?xml version=\"1.0\"?>\n<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>\n\"\n<?xml version=\"1.0\"?>\n<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>\nint(202)\nstring(202) \"<?xml version=\"1.0\"?>\n<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>\n\"\nstring(5) \"first\"\nint(11)\nstring(6) \"second\"\nint(12)\nstring(5) \"other\"\nint(13)\n",
+        [
+            "bool(true)\n<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\n<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\nint(78)\nstring(78) \"<?xml version=\"1.0\"?>\n<out><first>A</first><item>A</item><item>B</item></out>\n\"\nNULL\nNULL\nint(3)\nint(0)\nbool(true)\n<?xml version=\"1.0\"?>\nA\nstring(24) \"<?xml version=\"1.0\"?>\nA\n\"\nint(0)\n<?xml version=\"1.0\"?>\nchanged\nbool(true)\n<?xml version=\"1.0\"?>\n<report><entry>before<label>A</label>after</entry><entry><label>B</label></entry></report>\nint(4)\nbool(true)\n<?xml version=\"1.0\"?>\n<out>default</out>\n<?xml version=\"1.0\"?>\n<out>a'\"&amp;&lt;&gt;&#13;\né</out>\nstring(10) \"a'\"&<>\r\né\"\n<?xml version=\"1.0\"?>\n<out>a'\"&amp;&lt;&gt;&#13;\né</out>\nint(58)\n<?xml version=\"1.0\"?>\n<out>defaulté</out>\n<?xml version=\"1.0\"?>\n<out>default</out>\nbool(true)\n<?xml version=\"1.0\"?>\nliteral {&lt;}: plain|outer|inner\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|first|second\nstring(37) \"literal {<}: unqualified|first|second\"\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|first|second\nint(63)\n<?xml version=\"1.0\"?>\nliteral {&lt;}: unqualified|outer|second\nbool(true)\n",
+            attributes,
+            "string(145) \"<?xml version=\"1.0\"?>\n<result z=\"&#xE9;&#x6587;\" a=\"&quot;'&amp;&lt;&gt;&#9;&#10;&#13;\" empty=\"\"><item third=\"3\" second=\"2\" first=\"1\"/></result>\n\"\nstring(8) \"\"'&<>\t\n\r\"\nbool(true)\n",
+            parameters,
+            r#"string(182) "<?xml version="1.0"?>
+<result first="A&#xE9;" missing="" braces="{start}-one&amp;two-{end}"><item id="one&amp;two" label="item: A&#xE9;"/><item id="three" label="item: B"/></result>
+"
+string(21) "{start}-one&two-{end}"
+bool(true)
+string(136) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a"
+int(68)
+string(136) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a"
+string(5) "utf-8"
+string(3) "1.0"
+bool(false)
+string(136) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d227574662d38223f3e0a3c68746d6c20613d22c3a9e282ac223ec3a9e282ac3c2f68746d6c3e0a"
+bool(true)
+string(192) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a"
+int(96)
+string(192) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d3122207374616e64616c6f6e653d22796573223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a"
+string(10) "ISO-8859-1"
+string(3) "1.0"
+bool(false)
+string(158) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c68746d6c20613d22e92623383336343b223ee92623383336343b3c2f68746d6c3e0a"
+bool(true)
+string(90) "3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a"
+int(45)
+string(90) "3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a"
+string(8) "US-ASCII"
+string(3) "1.0"
+bool(false)
+string(174) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2255532d4153434949223f3e0a3c68746d6c20613d2226233233333b2623383336343b223e26233233333b2623383336343b3c2f68746d6c3e0a"
+bool(true)
+"#,
+            standalone,
+            r#"NULL
+string(3) "1.1"
+bool(false)
+string(138) "3c3f786d6c2076657273696f6e3d22312e31223f3e0a3c68746d6c20613d2226237845393b262378323041433b223e26237845393b262378323041433b3c2f68746d6c3e0a"
+bool(true)
+string(178) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e"
+int(89)
+string(178) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e"
+string(180) "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d2249534f2d383835392d31223f3e0a3c6c6973743e3c6c696e653e412042203c2f6c696e653e3c6c696e653ee9203c2f6c696e653e3c2f6c6973743e0a"
+string(91) "<?xml version="1.0"?>
+<list><item>override &amp; "quote"</item><item key="second"/></list>
+"
+string(91) "<?xml version="1.0"?>
+<list><item>override &amp; "quote"</item><item key="second"/></list>
+"
+int(5)
+int(0)
+int(6)
+int(1)
+bool(true)
+string(202) "<?xml version="1.0"?>
+<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>
+"
+<?xml version="1.0"?>
+<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>
+int(202)
+string(202) "<?xml version="1.0"?>
+<result><case><flag-present/><flag-different/><match>first</match></case><case><flag-missing/><match>second</match></case><case><flag-present/><match>other</match></case></result>
+"
+string(5) "first"
+int(11)
+string(6) "second"
+int(12)
+string(5) "other"
+int(13)
+"#,
+        ].concat().as_bytes(),
         0,
     );
 }

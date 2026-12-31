@@ -978,7 +978,13 @@ fn serialize(
                                 out.extend_from_slice(qualifier);
                                 if let Some(default) = xmlbytes(default) {
                                     out.push(b' ');
-                                    if default.contains(&b'"') && default.contains(&b'\'') {
+                                    // libxml 2.15 writes DTD defaults using the same
+                                    // character references as XML attributes.
+                                    if crate::builtins::xml::libxml_version() >= 21500 {
+                                        out.push(b'"');
+                                        escape(&mut out, &default, true);
+                                        out.push(b'"');
+                                    } else if default.contains(&b'"') && default.contains(&b'\'') {
                                         out.push(b'"');
                                         for byte in default {
                                             if byte == b'"' {

@@ -573,38 +573,7 @@ int(7)
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_default_references() {
-    super::assert_php(
-        r#"<?php
-// requires: dom simplexml
-
-foreach ([0, LIBXML_DTDATTR] as $flags) {
-    $xml = <<<'XML'
-<!DOCTYPE r [
-<!ENTITY e "hello">
-<!ATTLIST r a CDATA "x&amp;y" b CDATA "x&#38;y" c CDATA "&lt;&gt;&apos;&quot;" d CDATA "pre&e;post" w NMTOKENS "  a &#32; b  ">
-]>
-<r/>
-XML;
-    $doc = new DOMDocument;
-    $doc->loadXML($xml, $flags);
-    $modern = Dom\XMLDocument::createFromString($xml, $flags);
-    foreach ([$doc, $modern] as $document) {
-        var_dump($document->doctype->internalSubset);
-        foreach (['a', 'b', 'c', 'd', 'w'] as $name) {
-            var_dump($document->documentElement->getAttribute($name));
-        }
-        if ($flags) {
-            $attribute = $document->documentElement->getAttributeNode('d');
-            foreach ($attribute->childNodes as $child) {
-                var_dump($child->nodeType, $child->nodeName, $child->nodeValue);
-            }
-        }
-        echo $document->saveXML(), "\n";
-    }
-    echo simplexml_load_string($xml, options: $flags)->asXML();
-}
-"#,
-        r##"string(179) "<!ENTITY e "hello">
+    let expected = r##"string(179) "<!ENTITY e "hello">
 <!ATTLIST r a CDATA "x&#38;y">
 <!ATTLIST r b CDATA "x&#38;y">
 <!ATTLIST r c CDATA "<>'&quot;">
@@ -732,8 +701,48 @@ string(4) "post"
 <!ATTLIST r w NMTOKENS "a b">
 ]>
 <r a="x&amp;y" b="x&amp;y" c="&lt;&gt;'&quot;" d="pre&e;post" w="a b"/>
-"##
-        .as_bytes(),
+"##;
+    let expected = if super::libxml_2_15() {
+        expected
+            .replace(r#"string(179) "<!ENTITY"#, r#"string(197) "<!ENTITY"#)
+            .replace(r#"CDATA "x&#38;y""#, r#"CDATA "x&amp;#38;y""#)
+            .replace(r#"CDATA "<>'&quot;""#, r#"CDATA "&lt;&gt;'&quot;""#)
+            .replace(r#"CDATA "pre&e;post""#, r#"CDATA "pre&amp;e;post""#)
+    } else {
+        expected.to_owned()
+    };
+    super::assert_php(
+        r#"<?php
+// requires: dom simplexml
+
+foreach ([0, LIBXML_DTDATTR] as $flags) {
+    $xml = <<<'XML'
+<!DOCTYPE r [
+<!ENTITY e "hello">
+<!ATTLIST r a CDATA "x&amp;y" b CDATA "x&#38;y" c CDATA "&lt;&gt;&apos;&quot;" d CDATA "pre&e;post" w NMTOKENS "  a &#32; b  ">
+]>
+<r/>
+XML;
+    $doc = new DOMDocument;
+    $doc->loadXML($xml, $flags);
+    $modern = Dom\XMLDocument::createFromString($xml, $flags);
+    foreach ([$doc, $modern] as $document) {
+        var_dump($document->doctype->internalSubset);
+        foreach (['a', 'b', 'c', 'd', 'w'] as $name) {
+            var_dump($document->documentElement->getAttribute($name));
+        }
+        if ($flags) {
+            $attribute = $document->documentElement->getAttributeNode('d');
+            foreach ($attribute->childNodes as $child) {
+                var_dump($child->nodeType, $child->nodeName, $child->nodeValue);
+            }
+        }
+        echo $document->saveXML(), "\n";
+    }
+    echo simplexml_load_string($xml, options: $flags)->asXML();
+}
+"#,
+        expected.as_bytes(),
         0,
     );
 }
@@ -1143,34 +1152,7 @@ string(4) "root"
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_entity_character_references() {
-    super::assert_php(
-        r#"<?php
-// requires: dom simplexml
-
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY greeting 'h&#233;llo &#x1F600;'>
-<!ENTITY unused '&#60;child/>'>
-<!ATTLIST root fallback CDATA '&greeting;'>
-]>
-<root explicit="&greeting;">&greeting;</root>
-XML;
-
-foreach ([0, LIBXML_DTDATTR] as $flags) {
-    $legacy = new DOMDocument;
-    $legacy->loadXML($xml, $flags);
-    $modern = Dom\XMLDocument::createFromString($xml, $flags);
-    foreach ([$legacy, $modern] as $document) {
-        $root = $document->documentElement;
-        var_dump($document->doctype->internalSubset, $root->textContent,
-            $root->firstChild->firstChild->firstChild->nodeValue,
-            $root->getAttribute('explicit'), $root->getAttribute('fallback'));
-        echo $document->saveXML(), "\n";
-    }
-    echo simplexml_load_string($xml, options: $flags)->asXML();
-}
-"#,
-        r#"string(118) "<!ENTITY greeting "h&#233;llo &#x1F600;">
+    let expected = r#"string(118) "<!ENTITY greeting "h&#233;llo &#x1F600;">
 <!ENTITY unused "&#60;child/>">
 <!ATTLIST root fallback CDATA "&greeting;">
 "
@@ -1246,8 +1228,42 @@ string(11) "héllo 😀"
 <!ATTLIST root fallback CDATA "&greeting;">
 ]>
 <root explicit="&greeting;" fallback="&greeting;">&greeting;</root>
-"#
-        .as_bytes(),
+"#;
+    let expected = if super::libxml_2_15() {
+        expected
+            .replace(r#"string(118) "<!ENTITY"#, r#"string(122) "<!ENTITY"#)
+            .replace(r#"CDATA "&greeting;""#, r#"CDATA "&amp;greeting;""#)
+    } else {
+        expected.to_owned()
+    };
+    super::assert_php(
+        r#"<?php
+// requires: dom simplexml
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY greeting 'h&#233;llo &#x1F600;'>
+<!ENTITY unused '&#60;child/>'>
+<!ATTLIST root fallback CDATA '&greeting;'>
+]>
+<root explicit="&greeting;">&greeting;</root>
+XML;
+
+foreach ([0, LIBXML_DTDATTR] as $flags) {
+    $legacy = new DOMDocument;
+    $legacy->loadXML($xml, $flags);
+    $modern = Dom\XMLDocument::createFromString($xml, $flags);
+    foreach ([$legacy, $modern] as $document) {
+        $root = $document->documentElement;
+        var_dump($document->doctype->internalSubset, $root->textContent,
+            $root->firstChild->firstChild->firstChild->nodeValue,
+            $root->getAttribute('explicit'), $root->getAttribute('fallback'));
+        echo $document->saveXML(), "\n";
+    }
+    echo simplexml_load_string($xml, options: $flags)->asXML();
+}
+"#,
+        expected.as_bytes(),
         0,
     );
 }
@@ -1255,52 +1271,171 @@ string(11) "héllo 😀"
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_entity_namespace_notices() {
-    super::assert_php(
-        r#"<?php
-// requires: dom simplexml
+    // Namespace errors on 2.15 are emitted even with LIBXML_NOWARNING.
+    // Internal errors are collected once for each document API.
+    let (reported, internal) = if super::libxml_2_15() {
+        (r#"
+Warning: DOMDocument::loadXML(): Namespace prefix p for attr on item is not defined in Entity, line: 1 in /case.php on line 17
 
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY inner '<p:inner/>'>
-<!ENTITY outer '<p:item p:attr="value">
+Warning: DOMDocument::loadXML(): Namespace prefix p on item is not defined in Entity, line: 1 in /case.php on line 17
+
+Warning: DOMDocument::loadXML(): Namespace prefix p on inner is not defined in Entity, line: 1 in /case.php on line 17
+
+Warning: DOMDocument::loadXML(): Namespace prefix p on ñ is not defined in Entity, line: 3 in /case.php on line 17
+string(6) "p:item"
+NULL
+string(0) ""
+<p:item p:attr="value">
 	<child>&inner;</child>
-<p:ñ/></p:item>'>
-]>
-<root xmlns="urn:root" xmlns:p="urn:outside">&outer;&outer;</root>
-XML;
-
-$parse = [
-    static function (int $flags) use ($xml) {
-        $document = new DOMDocument;
-        $document->loadXML($xml, $flags);
-        return $document;
-    },
-    static fn (int $flags) => Dom\XMLDocument::createFromString($xml, $flags),
-];
-
-foreach ([0, LIBXML_NOWARNING] as $flags) {
-    foreach ($parse as $load) {
-        libxml_clear_errors();
-        $document = $load($flags);
-        $item = $document->documentElement->firstChild->firstChild->firstChild;
-        var_dump($item->nodeName, $item->namespaceURI, $item->getAttribute('attr'));
-        echo $document->saveXML($item), "\n";
-        var_dump(get_object_vars(libxml_get_last_error()));
-    }
-    var_dump(simplexml_load_string($xml, null, $flags)->getName());
+<p:ñ/></p:item>
+array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(53)
+  ["message"]=>
+  string(40) "Namespace prefix p on ñ is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(7)
 }
 
-libxml_use_internal_errors(true);
-foreach ($parse as $load) {
-    libxml_clear_errors();
-    $load(LIBXML_NOWARNING);
-    foreach (libxml_get_errors() as $error) {
-        var_dump(get_object_vars($error));
-    }
+Warning: Dom\XMLDocument::createFromString(): Namespace prefix p for attr on item is not defined in Entity, line: 1 in /case.php on line 20
+
+Warning: Dom\XMLDocument::createFromString(): Namespace prefix p on item is not defined in Entity, line: 1 in /case.php on line 20
+
+Warning: Dom\XMLDocument::createFromString(): Namespace prefix p on inner is not defined in Entity, line: 1 in /case.php on line 20
+
+Warning: Dom\XMLDocument::createFromString(): Namespace prefix p on ñ is not defined in Entity, line: 3 in /case.php on line 20
+string(6) "p:item"
+NULL
+NULL
+<p:item p:attr="value">
+	<child>&inner;</child>
+<p:ñ/></p:item>
+array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(53)
+  ["message"]=>
+  string(40) "Namespace prefix p on ñ is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(7)
 }
-libxml_use_internal_errors(false);
-"#,
-        r#"
+
+Warning: simplexml_load_string(): namespace error : Namespace prefix p for attr on item is not defined in /case.php on line 32
+
+Warning: simplexml_load_string(): <root xmlns="urn:root" xmlns:p="urn:outside">&outer;&outer;</root> in /case.php on line 32
+
+Warning: simplexml_load_string():                                                     ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): <p:item p:attr="value"> in /case.php on line 32
+
+Warning: simplexml_load_string():                       ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): namespace error : Namespace prefix p on item is not defined in /case.php on line 32
+
+Warning: simplexml_load_string(): <root xmlns="urn:root" xmlns:p="urn:outside">&outer;&outer;</root> in /case.php on line 32
+
+Warning: simplexml_load_string():                                                     ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): <p:item p:attr="value"> in /case.php on line 32
+
+Warning: simplexml_load_string():                       ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): namespace error : Namespace prefix p on inner is not defined in /case.php on line 32
+
+Warning: simplexml_load_string(): 	<child>&inner;</child> in /case.php on line 32
+
+Warning: simplexml_load_string(): 	              ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): <p:inner/> in /case.php on line 32
+
+Warning: simplexml_load_string():         ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): namespace error : Namespace prefix p on ñ is not defined in /case.php on line 32
+
+Warning: simplexml_load_string(): <root xmlns="urn:root" xmlns:p="urn:outside">&outer;&outer;</root> in /case.php on line 32
+
+Warning: simplexml_load_string():                                                     ^ in /case.php on line 32
+
+Warning: simplexml_load_string(): <p:ñ/></p:item> in /case.php on line 32
+
+Warning: simplexml_load_string():      ^ in /case.php on line 32
+string(4) "root"
+"#.repeat(2), r#"array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(53)
+  ["message"]=>
+  string(51) "Namespace prefix p for attr on item is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(7)
+}
+array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(53)
+  ["message"]=>
+  string(42) "Namespace prefix p on item is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(7)
+}
+array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(16)
+  ["message"]=>
+  string(43) "Namespace prefix p on inner is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(2)
+}
+array(6) {
+  ["level"]=>
+  int(2)
+  ["code"]=>
+  int(201)
+  ["column"]=>
+  int(53)
+  ["message"]=>
+  string(40) "Namespace prefix p on ñ is not defined
+"
+  ["file"]=>
+  string(0) ""
+  ["line"]=>
+  int(7)
+}
+"#)
+    } else {
+        (r#"
 Notice: DOMDocument::loadXML(): Namespace prefix p was not found in Entity, line: 1 in /case.php on line 17
 
 Notice: DOMDocument::loadXML(): Namespace default prefix was not found in Entity, line: 2 in /case.php on line 17
@@ -1426,7 +1561,7 @@ array(6) {
   int(3)
 }
 string(4) "root"
-array(6) {
+"#.to_owned(), r#"array(6) {
   ["level"]=>
   int(1)
   ["code"]=>
@@ -1486,67 +1621,54 @@ array(6) {
   ["line"]=>
   int(3)
 }
-array(6) {
-  ["level"]=>
-  int(1)
-  ["code"]=>
-  int(201)
-  ["column"]=>
-  int(23)
-  ["message"]=>
-  string(33) "Namespace prefix p was not found
-"
-  ["file"]=>
-  string(0) ""
-  ["line"]=>
-  int(1)
+"#)
+    };
+    super::assert_php(
+        r#"<?php
+// requires: dom simplexml
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY inner '<p:inner/>'>
+<!ENTITY outer '<p:item p:attr="value">
+	<child>&inner;</child>
+<p:ñ/></p:item>'>
+]>
+<root xmlns="urn:root" xmlns:p="urn:outside">&outer;&outer;</root>
+XML;
+
+$parse = [
+    static function (int $flags) use ($xml) {
+        $document = new DOMDocument;
+        $document->loadXML($xml, $flags);
+        return $document;
+    },
+    static fn (int $flags) => Dom\XMLDocument::createFromString($xml, $flags),
+];
+
+foreach ([0, LIBXML_NOWARNING] as $flags) {
+    foreach ($parse as $load) {
+        libxml_clear_errors();
+        $document = $load($flags);
+        $item = $document->documentElement->firstChild->firstChild->firstChild;
+        var_dump($item->nodeName, $item->namespaceURI, $item->getAttribute('attr'));
+        echo $document->saveXML($item), "\n";
+        var_dump(get_object_vars(libxml_get_last_error()));
+    }
+    var_dump(simplexml_load_string($xml, null, $flags)->getName());
 }
-array(6) {
-  ["level"]=>
-  int(1)
-  ["code"]=>
-  int(201)
-  ["column"]=>
-  int(8)
-  ["message"]=>
-  string(39) "Namespace default prefix was not found
-"
-  ["file"]=>
-  string(0) ""
-  ["line"]=>
-  int(2)
+
+libxml_use_internal_errors(true);
+foreach ($parse as $load) {
+    libxml_clear_errors();
+    $load(LIBXML_NOWARNING);
+    foreach (libxml_get_errors() as $error) {
+        var_dump(get_object_vars($error));
+    }
 }
-array(6) {
-  ["level"]=>
-  int(1)
-  ["code"]=>
-  int(201)
-  ["column"]=>
-  int(9)
-  ["message"]=>
-  string(33) "Namespace prefix p was not found
-"
-  ["file"]=>
-  string(0) ""
-  ["line"]=>
-  int(1)
-}
-array(6) {
-  ["level"]=>
-  int(1)
-  ["code"]=>
-  int(201)
-  ["column"]=>
-  int(5)
-  ["message"]=>
-  string(33) "Namespace prefix p was not found
-"
-  ["file"]=>
-  string(0) ""
-  ["line"]=>
-  int(3)
-}
-"#.as_bytes(),
+libxml_use_internal_errors(false);
+"#,
+        [reported.as_str(), internal, internal].concat().as_bytes(),
         0,
     );
 }
@@ -1554,6 +1676,12 @@ array(6) {
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_entity_references() {
+    let undefined_entity = if super::libxml_2_15() {
+        r#""#
+    } else {
+        r#"int(26)
+"#
+    };
     super::assert_php(
         r#"<?php
 // requires: dom simplexml
@@ -1594,7 +1722,8 @@ foreach (libxml_get_errors() as $error) {
 }
 libxml_clear_errors();
 "#,
-        r##"string(31) "first
+        [
+            r##"string(31) "first
 héllo
 secondhéllohéllo"
 int(6)
@@ -1697,8 +1826,10 @@ string(6) "héllo"
 second&greeting;&empty;<child>&greeting;</child></root>
 bool(false)
 int(62)
-int(26)
-"##
+"##,
+            undefined_entity,
+        ]
+        .concat()
         .as_bytes(),
         0,
     );
@@ -1707,6 +1838,28 @@ int(26)
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_enumeration_attlist() {
+    let errors = if super::libxml_2_15() {
+        r#"bool(false)
+int(68)
+int(118)
+bool(false)
+int(65)
+int(118)
+"#
+    } else {
+        r#"int(541)
+bool(false)
+int(68)
+int(1)
+int(61)
+int(4)
+bool(false)
+int(65)
+int(1)
+int(61)
+int(4)
+"#
+    };
     super::assert_php(
         r#"<?php
 // requires: dom simplexml
@@ -1743,7 +1896,8 @@ foreach (['a (red|red) #IMPLIED', 'a NOTATION (1) #IMPLIED',
     libxml_clear_errors();
 }
 "#,
-        r#"string(143) "<!ATTLIST root color (red | green | blue) #REQUIRED>
+        [
+            r#"string(143) "<!ATTLIST root color (red | green | blue) #REQUIRED>
 <!ATTLIST root p:format NOTATION (gif) #IMPLIED>
 <!ATTLIST root version (1 | 2) #IMPLIED>
 "
@@ -1785,18 +1939,10 @@ int(7)
 ]>
 <root xmlns:p="urn:test" color="green" p:format="gif" version="2"/>
 bool(true)
-int(541)
-bool(false)
-int(68)
-int(1)
-int(61)
-int(4)
-bool(false)
-int(65)
-int(1)
-int(61)
-int(4)
-"#
+"#,
+            errors,
+        ]
+        .concat()
         .as_bytes(),
         0,
     );
@@ -1805,85 +1951,7 @@ int(4)
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_markup_entities() {
-    super::assert_php(
-        r#"<?php
-// requires: dom simplexml
-
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY greeting "hello">
-<!ENTITY message '<item id="id"><p:label xmlns:p="urn:label" p:name="label">&greeting;</p:label></item><!--comment--><?pi data?><![CDATA[raw]]>'>
-<!ATTLIST item id ID #IMPLIED>
-]>
-<root xmlns:p="urn:outer">&message;&message;</root>
-XML;
-
-$legacy = new DOMDocument;
-$legacy->loadXML($xml);
-$modern = Dom\XMLDocument::createFromString($xml);
-foreach ([$legacy, $modern] as $document) {
-    $root = $document->documentElement;
-    $entity = $root->firstChild->firstChild;
-    var_dump($root->textContent, $entity === $root->lastChild->firstChild);
-    var_dump($document->getElementById('id') === $entity->firstChild);
-    foreach ($entity->childNodes as $child) {
-        var_dump($child->nodeName, $child->getLineNo(), $child->parentNode === $entity);
-        echo $document->saveXML($child), "\n";
-    }
-    $label = $entity->firstChild->firstChild;
-    var_dump($label->namespaceURI, $label->getAttributeNS('urn:label', 'name'));
-    echo $document->saveXML(), "\n";
-}
-$simple = simplexml_load_string($xml);
-var_dump((string) $simple);
-echo $simple->asXML();
-
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY nested '<item id="id" explicit="explicit"/>'>
-<!ENTITY message '<wrapper>&nested;<item label="override"/></wrapper>'>
-<!ATTLIST item id ID #IMPLIED label CDATA "default">
-]>
-<root>&message;&message;</root>
-XML;
-
-foreach ([0, LIBXML_DTDATTR] as $flags) {
-    $legacy = new DOMDocument;
-    $legacy->loadXML($xml, $flags);
-    $modern = Dom\XMLDocument::createFromString($xml, $flags);
-    foreach ([$legacy, $modern] as $document) {
-        $wrapper = $document->documentElement->firstChild->firstChild->firstChild;
-        $item = $wrapper->firstChild->firstChild->firstChild;
-        var_dump($document->getElementById('id') === $item);
-        echo $document->saveXML($wrapper), "\n";
-        echo $document->saveXML($item), "\n";
-    }
-}
-
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY item '<item/>'>
-<!ENTITY wrapper '<wrapper xmlns="urn:inner">&item;</wrapper>'>
-]>
-<root>&item;<left xmlns="urn:left">&item;</left><right xmlns="urn:right">&wrapper;</right></root>
-XML;
-
-$legacy = new DOMDocument;
-$legacy->loadXML($xml);
-$modern = Dom\XMLDocument::createFromString($xml);
-foreach ([$legacy, $modern] as $document) {
-    $root = $document->documentElement;
-    $declaration = $root->firstChild->firstChild;
-    $leftRef = $root->firstElementChild->firstChild;
-    $wrapper = $root->lastElementChild->firstChild->firstChild->firstChild;
-    var_dump($declaration === $leftRef->firstChild);
-    var_dump($declaration === $wrapper->firstChild->firstChild);
-    var_dump($wrapper->namespaceURI, $declaration->firstChild->namespaceURI);
-    echo $document->saveXML($declaration->firstChild), "\n";
-    echo $document->saveXML($wrapper), "\n";
-}
-"#,
-        r##"string(38) "hellocommentdatarawhellocommentdataraw"
+    let expected = r##"string(38) "hellocommentdatarawhellocommentdataraw"
 bool(true)
 bool(true)
 string(4) "item"
@@ -1972,7 +2040,114 @@ string(9) "urn:inner"
 NULL
 <item/>
 <wrapper xmlns="urn:inner">&item;</wrapper>
-"##.as_bytes(),
+"##;
+    let expected = if super::libxml_2_15() {
+        expected
+            .replace(
+                r#"string(38) "hellocommentdatarawhellocommentdataraw""#,
+                r#"string(16) "hellorawhelloraw""#,
+            )
+            .replace(r#"string(6) "rawraw""#, r#"string(16) "hellorawhelloraw""#)
+            .replace(
+                r#"bool(true)
+string(4) "item""#,
+                r#"bool(false)
+string(4) "item""#,
+            )
+            .replace(
+                r#"int(0)
+bool(true)"#,
+                r#"int(1)
+bool(true)"#,
+            )
+            .replace(
+                r#"bool(true)
+<wrapper>"#,
+                r#"bool(false)
+<wrapper>"#,
+            )
+    } else {
+        expected.to_owned()
+    };
+    super::assert_php(
+        r#"<?php
+// requires: dom simplexml
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY greeting "hello">
+<!ENTITY message '<item id="id"><p:label xmlns:p="urn:label" p:name="label">&greeting;</p:label></item><!--comment--><?pi data?><![CDATA[raw]]>'>
+<!ATTLIST item id ID #IMPLIED>
+]>
+<root xmlns:p="urn:outer">&message;&message;</root>
+XML;
+
+$legacy = new DOMDocument;
+$legacy->loadXML($xml);
+$modern = Dom\XMLDocument::createFromString($xml);
+foreach ([$legacy, $modern] as $document) {
+    $root = $document->documentElement;
+    $entity = $root->firstChild->firstChild;
+    var_dump($root->textContent, $entity === $root->lastChild->firstChild);
+    var_dump($document->getElementById('id') === $entity->firstChild);
+    foreach ($entity->childNodes as $child) {
+        var_dump($child->nodeName, $child->getLineNo(), $child->parentNode === $entity);
+        echo $document->saveXML($child), "\n";
+    }
+    $label = $entity->firstChild->firstChild;
+    var_dump($label->namespaceURI, $label->getAttributeNS('urn:label', 'name'));
+    echo $document->saveXML(), "\n";
+}
+$simple = simplexml_load_string($xml);
+var_dump((string) $simple);
+echo $simple->asXML();
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY nested '<item id="id" explicit="explicit"/>'>
+<!ENTITY message '<wrapper>&nested;<item label="override"/></wrapper>'>
+<!ATTLIST item id ID #IMPLIED label CDATA "default">
+]>
+<root>&message;&message;</root>
+XML;
+
+foreach ([0, LIBXML_DTDATTR] as $flags) {
+    $legacy = new DOMDocument;
+    $legacy->loadXML($xml, $flags);
+    $modern = Dom\XMLDocument::createFromString($xml, $flags);
+    foreach ([$legacy, $modern] as $document) {
+        $wrapper = $document->documentElement->firstChild->firstChild->firstChild;
+        $item = $wrapper->firstChild->firstChild->firstChild;
+        var_dump($document->getElementById('id') === $item);
+        echo $document->saveXML($wrapper), "\n";
+        echo $document->saveXML($item), "\n";
+    }
+}
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY item '<item/>'>
+<!ENTITY wrapper '<wrapper xmlns="urn:inner">&item;</wrapper>'>
+]>
+<root>&item;<left xmlns="urn:left">&item;</left><right xmlns="urn:right">&wrapper;</right></root>
+XML;
+
+$legacy = new DOMDocument;
+$legacy->loadXML($xml);
+$modern = Dom\XMLDocument::createFromString($xml);
+foreach ([$legacy, $modern] as $document) {
+    $root = $document->documentElement;
+    $declaration = $root->firstChild->firstChild;
+    $leftRef = $root->firstElementChild->firstChild;
+    $wrapper = $root->lastElementChild->firstChild->firstChild->firstChild;
+    var_dump($declaration === $leftRef->firstChild);
+    var_dump($declaration === $wrapper->firstChild->firstChild);
+    var_dump($wrapper->namespaceURI, $declaration->firstChild->namespaceURI);
+    echo $document->saveXML($declaration->firstChild), "\n";
+    echo $document->saveXML($wrapper), "\n";
+}
+"#,
+        expected.as_bytes(),
         0,
     );
 }
@@ -1980,6 +2155,165 @@ NULL
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_namespace_default_references() {
+    let expected = r#"string(238) "<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+"
+string(8) "urn:root"
+string(11) "urn:a&#38;b"
+NULL
+int(9)
+string(5) "&uri;"
+NULL
+int(9)
+string(7) "urn:x	y"
+NULL
+int(9)
+string(8) "urn:root"
+string(9) "urn:child"
+int(9)
+<?xml version="1.0"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+
+string(238) "<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+"
+string(8) "urn:root"
+string(11) "urn:a&#38;b"
+NULL
+int(9)
+string(5) "&uri;"
+NULL
+int(9)
+string(7) "urn:x	y"
+NULL
+int(9)
+string(8) "urn:root"
+string(9) "urn:child"
+int(9)
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&amp;#38;b" xmlns:q="&amp;uri;" xmlns:t="urn:x&#9;y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+<?xml version="1.0"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+string(238) "<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+"
+string(8) "urn:root"
+string(11) "urn:a&#38;b"
+NULL
+int(9)
+string(5) "&uri;"
+NULL
+int(9)
+string(7) "urn:x	y"
+NULL
+int(9)
+string(8) "urn:root"
+string(9) "urn:child"
+int(9)
+<?xml version="1.0"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+
+string(238) "<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+"
+string(8) "urn:root"
+string(11) "urn:a&#38;b"
+NULL
+int(9)
+string(5) "&uri;"
+NULL
+int(9)
+string(7) "urn:x	y"
+NULL
+int(9)
+string(8) "urn:root"
+string(9) "urn:child"
+int(9)
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&amp;#38;b" xmlns:q="&amp;uri;" xmlns:t="urn:x&#9;y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+<?xml version="1.0"?>
+<!DOCTYPE root [
+<!ENTITY uri "urn:entity">
+<!ATTLIST root xmlns CDATA "urn:root">
+<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
+<!ATTLIST root xmlns:q CDATA "&uri;">
+<!ATTLIST root xmlns:t CDATA "urn:x	y">
+<!ATTLIST child xmlns:p CDATA "urn:child">
+]>
+<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
+"#;
+    let expected = if super::libxml_2_15() {
+        expected
+            .replace(r#"string(238) "<!ENTITY"#, r#"string(249) "<!ENTITY"#)
+            .replace(
+                r#"CDATA #FIXED "urn:a&#38;b""#,
+                r#"CDATA #FIXED "urn:a&amp;#38;b""#,
+            )
+            .replace(r#"CDATA "&uri;""#, r#"CDATA "&amp;uri;""#)
+            .replace(r#"CDATA "urn:x	y""#, r#"CDATA "urn:x&#9;y""#)
+            .replace(
+                r#"xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y""#,
+                r#"xmlns:p="urn:a&amp;#38;b" xmlns:q="&amp;uri;" xmlns:t="urn:x&#9;y""#,
+            )
+    } else {
+        expected.to_owned()
+    };
     super::assert_php(
         r#"<?php
 // requires: dom simplexml
@@ -2010,149 +2344,7 @@ foreach ([0, LIBXML_DTDATTR] as $flags) {
     echo simplexml_load_string($xml, options: $flags)->asXML();
 }
 "#,
-        r#"string(238) "<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-"
-string(8) "urn:root"
-string(11) "urn:a&#38;b"
-NULL
-int(9)
-string(5) "&uri;"
-NULL
-int(9)
-string(7) "urn:x	y"
-NULL
-int(9)
-string(8) "urn:root"
-string(9) "urn:child"
-int(9)
-<?xml version="1.0"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-
-string(238) "<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-"
-string(8) "urn:root"
-string(11) "urn:a&#38;b"
-NULL
-int(9)
-string(5) "&uri;"
-NULL
-int(9)
-string(7) "urn:x	y"
-NULL
-int(9)
-string(8) "urn:root"
-string(9) "urn:child"
-int(9)
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&amp;#38;b" xmlns:q="&amp;uri;" xmlns:t="urn:x&#9;y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-<?xml version="1.0"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-string(238) "<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-"
-string(8) "urn:root"
-string(11) "urn:a&#38;b"
-NULL
-int(9)
-string(5) "&uri;"
-NULL
-int(9)
-string(7) "urn:x	y"
-NULL
-int(9)
-string(8) "urn:root"
-string(9) "urn:child"
-int(9)
-<?xml version="1.0"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-
-string(238) "<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-"
-string(8) "urn:root"
-string(11) "urn:a&#38;b"
-NULL
-int(9)
-string(5) "&uri;"
-NULL
-int(9)
-string(7) "urn:x	y"
-NULL
-int(9)
-string(8) "urn:root"
-string(9) "urn:child"
-int(9)
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&amp;#38;b" xmlns:q="&amp;uri;" xmlns:t="urn:x&#9;y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-<?xml version="1.0"?>
-<!DOCTYPE root [
-<!ENTITY uri "urn:entity">
-<!ATTLIST root xmlns CDATA "urn:root">
-<!ATTLIST root xmlns:p CDATA #FIXED "urn:a&#38;b">
-<!ATTLIST root xmlns:q CDATA "&uri;">
-<!ATTLIST root xmlns:t CDATA "urn:x	y">
-<!ATTLIST child xmlns:p CDATA "urn:child">
-]>
-<root xmlns="urn:root" xmlns:p="urn:a&#38;b" xmlns:q="&uri;" xmlns:t="urn:x	y"><p:item/><q:item/><t:item/><child xmlns:p="urn:child"><p:item/></child></root>
-"#.as_bytes(),
+        expected.as_bytes(),
         0,
     );
 }
@@ -2269,37 +2461,7 @@ string(9) "urn:child"
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_nested_entities() {
-    super::assert_php(
-        r#"<?php
-// requires: dom simplexml
-
-$xml = <<<'XML'
-<!DOCTYPE root [
-<!ENTITY inner ' A '>
-<!ENTITY middle '[&inner;]'>
-<!ENTITY outer 'a&amp;&middle;b'>
-<!ATTLIST root fallback CDATA '&outer;'>
-]>
-<root attribute="&outer;">&outer;<child>&outer;</child></root>
-XML;
-
-$legacy = new DOMDocument;
-$legacy->loadXML($xml, LIBXML_DTDATTR);
-$modern = Dom\XMLDocument::createFromString($xml, LIBXML_DTDATTR);
-foreach ([$legacy, $modern] as $document) {
-    $root = $document->documentElement;
-    $declaration = $root->firstChild->firstChild;
-    var_dump($root->textContent, $root->getAttribute('attribute'), $root->getAttribute('fallback'),
-        $declaration === $root->lastChild->firstChild->firstChild);
-    foreach ($declaration->childNodes as $child) {
-        var_dump($child->nodeType, $child->nodeName, $child->nodeValue, $child->getLineNo(),
-            $child->parentNode->nodeName);
-    }
-    echo $document->saveXML(), "\n";
-}
-echo simplexml_load_string($xml, options: LIBXML_DTDATTR)->asXML();
-"#,
-        r##"string(16) "a&[ A ]ba&[ A ]b"
+    let expected = r##"string(16) "a&[ A ]ba&[ A ]b"
 string(8) "a&[ A ]b"
 string(8) "a&[ A ]b"
 bool(true)
@@ -2362,8 +2524,43 @@ string(5) "outer"
 <!ATTLIST root fallback CDATA "&outer;">
 ]>
 <root attribute="&outer;" fallback="&outer;">&outer;<child>&outer;</child></root>
-"##
-        .as_bytes(),
+"##;
+    let expected = if super::libxml_2_15() {
+        expected.replace(r#"CDATA "&outer;""#, r#"CDATA "&amp;outer;""#)
+    } else {
+        expected.to_owned()
+    };
+    super::assert_php(
+        r#"<?php
+// requires: dom simplexml
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY inner ' A '>
+<!ENTITY middle '[&inner;]'>
+<!ENTITY outer 'a&amp;&middle;b'>
+<!ATTLIST root fallback CDATA '&outer;'>
+]>
+<root attribute="&outer;">&outer;<child>&outer;</child></root>
+XML;
+
+$legacy = new DOMDocument;
+$legacy->loadXML($xml, LIBXML_DTDATTR);
+$modern = Dom\XMLDocument::createFromString($xml, LIBXML_DTDATTR);
+foreach ([$legacy, $modern] as $document) {
+    $root = $document->documentElement;
+    $declaration = $root->firstChild->firstChild;
+    var_dump($root->textContent, $root->getAttribute('attribute'), $root->getAttribute('fallback'),
+        $declaration === $root->lastChild->firstChild->firstChild);
+    foreach ($declaration->childNodes as $child) {
+        var_dump($child->nodeType, $child->nodeName, $child->nodeValue, $child->getLineNo(),
+            $child->parentNode->nodeName);
+    }
+    echo $document->saveXML(), "\n";
+}
+echo simplexml_load_string($xml, options: LIBXML_DTDATTR)->asXML();
+"#,
+        expected.as_bytes(),
         0,
     );
 }
@@ -2815,6 +3012,24 @@ NULL
 #[cfg(all(feature = "ext-dom", feature = "ext-simplexml"))]
 #[test]
 fn native_xml_typed_attlist() {
+    let (dom_warnings, simplexml_warnings) = if super::libxml_2_15() {
+        (
+            r#"
+Warning: DOMDocument::loadXML(): ID  already defined in Entity, line: 11 in /case.php on line 20
+
+Warning: Dom\XMLDocument::createFromString(): ID  already defined in Entity, line: 11 in /case.php on line 21
+"#,
+            r#"
+Warning: simplexml_load_string(): element item: validity error : ID  already defined in /case.php on line 36
+
+Warning: simplexml_load_string():   <item key="  omega "/><item key="    "/> in /case.php on line 36
+
+Warning: simplexml_load_string():                                         ^ in /case.php on line 36
+"#,
+        )
+    } else {
+        (r#""#, r#""#)
+    };
     super::assert_php(
         r#"<?php
 // requires: dom simplexml
@@ -2861,7 +3076,9 @@ foreach (libxml_get_errors() as $error) {
 }
 libxml_clear_errors();
 "#,
-        r#"string(358) "<!ENTITY image SYSTEM "image.gif" NDATA gif>
+        [
+            dom_warnings,
+            r#"string(358) "<!ENTITY image SYSTEM "image.gif" NDATA gif>
 <!ATTLIST p:root p:key ID #IMPLIED>
 <!ATTLIST p:root ref IDREF #IMPLIED>
 <!ATTLIST p:root refs IDREFS #REQUIRED>
@@ -2964,7 +3181,9 @@ bool(false)
 <p:root xmlns:p="urn:test" p:key="alpha" ref="alpha" refs="alpha omega" token="a" tokens="one two" image="image" images="image image">
   <item key="omega"/><item key=""/>
 </p:root>
-<?xml version="1.0"?>
+"#,
+            simplexml_warnings,
+            r#"<?xml version="1.0"?>
 <!DOCTYPE p:root [
 <!NOTATION gif SYSTEM "image/gif" >
 <!ENTITY image SYSTEM "image.gif" NDATA gif>
@@ -2983,7 +3202,8 @@ bool(false)
 string(4) "root"
 bool(false)
 int(513)
-"#.as_bytes(),
+"#,
+        ].concat().as_bytes(),
         0,
     );
 }
@@ -2991,6 +3211,23 @@ int(513)
 #[cfg(feature = "ext-dom")]
 #[test]
 fn native_xml_typed_attribute_references() {
+    let (is_id, by_id) = if super::libxml_2_15() {
+        (
+            r#"bool(false)
+"#,
+            r#"NULL
+NULL
+"#,
+        )
+    } else {
+        (
+            r#"bool(true)
+"#,
+            r#"string(4) "root"
+string(4) "root"
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // requires: dom
@@ -3028,7 +3265,21 @@ foreach ([$legacy, $modern] as $document) {
     }
 }
 "#,
-        b"string(21) \"a  spaced  value  & b\"\nbool(true)\nint(3)\nstring(5) \"#text\"\nstring(2) \"a \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(4) \" & b\"\nstring(21) \"a\t  spaced  value  \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(3) \"a\t \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(3) \" \nb\"\nstring(5) \"a\t \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(5) \"a\t \nb\"\n<?xml version=\"1.0\"?>\n<!DOCTYPE root [\n<!ENTITY gap \" spaced  value \">\n<!ATTLIST root key ID #IMPLIED>\n<!ATTLIST root refs NMTOKENS #IMPLIED>\n<!ATTLIST root chars NMTOKENS #IMPLIED>\n]>\n<root key=\"a &gap; &amp; b\" refs=\"a&#9; &gap; &#10;b\" chars=\"a&#9; &#10;b\"/>\n\nNULL\nstring(4) \"root\"\nstring(4) \"root\"\nNULL\nstring(21) \"a  spaced  value  & b\"\nbool(true)\nint(3)\nstring(5) \"#text\"\nstring(2) \"a \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(4) \" & b\"\nstring(21) \"a\t  spaced  value  \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(3) \"a\t \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(3) \" \nb\"\nstring(5) \"a\t \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(5) \"a\t \nb\"\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE root [\n<!ENTITY gap \" spaced  value \">\n<!ATTLIST root key ID #IMPLIED>\n<!ATTLIST root refs NMTOKENS #IMPLIED>\n<!ATTLIST root chars NMTOKENS #IMPLIED>\n]>\n<root key=\"a &gap; &amp; b\" refs=\"a&#9; &gap; &#10;b\" chars=\"a&#9; &#10;b\"/>\nNULL\nstring(4) \"root\"\nstring(4) \"root\"\nNULL\n",
+        [
+            r#"string(21) "a  spaced  value  & b"
+"#,
+            is_id,
+            "int(3)\nstring(5) \"#text\"\nstring(2) \"a \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(4) \" & b\"\nstring(21) \"a\t  spaced  value  \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(3) \"a\t \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(3) \" \nb\"\nstring(5) \"a\t \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(5) \"a\t \nb\"\n<?xml version=\"1.0\"?>\n<!DOCTYPE root [\n<!ENTITY gap \" spaced  value \">\n<!ATTLIST root key ID #IMPLIED>\n<!ATTLIST root refs NMTOKENS #IMPLIED>\n<!ATTLIST root chars NMTOKENS #IMPLIED>\n]>\n<root key=\"a &gap; &amp; b\" refs=\"a&#9; &gap; &#10;b\" chars=\"a&#9; &#10;b\"/>\n\nNULL\n",
+            by_id,
+            r#"NULL
+string(21) "a  spaced  value  & b"
+"#,
+            is_id,
+            "int(3)\nstring(5) \"#text\"\nstring(2) \"a \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(4) \" & b\"\nstring(21) \"a\t  spaced  value  \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(3) \"a\t \"\nint(5)\nstring(3) \"gap\"\nNULL\nint(3)\nstring(5) \"#text\"\nstring(3) \" \nb\"\nstring(5) \"a\t \nb\"\nbool(false)\nint(3)\nstring(5) \"#text\"\nstring(5) \"a\t \nb\"\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE root [\n<!ENTITY gap \" spaced  value \">\n<!ATTLIST root key ID #IMPLIED>\n<!ATTLIST root refs NMTOKENS #IMPLIED>\n<!ATTLIST root chars NMTOKENS #IMPLIED>\n]>\n<root key=\"a &gap; &amp; b\" refs=\"a&#9; &gap; &#10;b\" chars=\"a&#9; &#10;b\"/>\nNULL\n",
+            by_id,
+            r#"NULL
+"#,
+        ].concat().as_bytes(),
         0,
     );
 }
@@ -3112,6 +3363,13 @@ string(57) "Invalid character sequence "?>" in processing instruction"
 #[cfg(feature = "ext-dom")]
 #[test]
 fn xml_override_encoding() {
+    let encoding = if super::libxml_2_15() {
+        r#"string(5) "UTF-8"
+"#
+    } else {
+        r#"string(5) "utf-8"
+"#
+    };
     super::assert_php(
         r#"<?php
 // requires: dom
@@ -3124,7 +3382,16 @@ $xml = '<?xml version="1.0" encoding="ISO-8859-1"?><root>é</root>';
 $document = Dom\XMLDocument::createFromString($xml, overrideEncoding: 'utf-8');
 var_dump($document->charset, bin2hex($document->documentElement->textContent));
 "#,
-        b"string(12) \"Windows-1252\"\nstring(14) \"c383c2a9e282ac\"\nstring(5) \"utf-8\"\nstring(4) \"c3a9\"\n",
+        [
+            r#"string(12) "Windows-1252"
+string(14) "c383c2a9e282ac"
+"#,
+            encoding,
+            r#"string(4) "c3a9"
+"#,
+        ]
+        .concat()
+        .as_bytes(),
         0,
     );
 }

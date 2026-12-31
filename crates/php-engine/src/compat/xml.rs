@@ -1,6 +1,25 @@
 #[cfg(feature = "ext-xml")]
 #[test]
 fn errors() {
+    let (unclosed, empty, cdata) = if super::libxml_2_15() {
+        (
+            r#""<a>" ok=0 code=77 Tag not finished line=1 col=4 byte=3
+"#,
+            r#""" ok=0 code=4 Not well-formed (invalid token) line=1 col=1 byte=0
+"#,
+            r#""<a><![CDATA[" ok=0 code=63 CDATA not finished line=1 col=13 byte=12
+"#,
+        )
+    } else {
+        (
+            r#""<a>" ok=0 code=5 Invalid document end line=1 col=1 byte=0
+"#,
+            r#""" ok=0 code=5 Invalid document end line=1 col=1 byte=0
+"#,
+            r#""<a><![CDATA[" ok=0 code=5 Invalid document end line=1 col=13 byte=12
+"#,
+        )
+    };
     super::assert_php(
         r#"<?php
 // ---------------- parse errors: code, string, positions ----------------
@@ -89,16 +108,20 @@ xml_set_element_handler($p, function ($p) {
 }, null);
 var_dump(xml_parse($p, '<a/>', true));
 "#,
-        r#""<a><b><\/a>" ok=0 code=76 Mismatched tag line=1 col=11 byte=10
-"<a>" ok=0 code=5 Invalid document end line=1 col=1 byte=0
-"not xml" ok=0 code=4 Not well-formed (invalid token) line=1 col=1 byte=0
-"" ok=0 code=5 Invalid document end line=1 col=1 byte=0
-"<a>&undefined;<\/a>" ok=0 code=26 Undeclared entity error line=1 col=15 byte=14
+        [
+            r#""<a><b><\/a>" ok=0 code=76 Mismatched tag line=1 col=11 byte=10
+"#,
+            unclosed,
+            r#""not xml" ok=0 code=4 Not well-formed (invalid token) line=1 col=1 byte=0
+"#,
+            empty,
+            r#""<a>&undefined;<\/a>" ok=0 code=26 Undeclared entity error line=1 col=15 byte=14
 "<a>&#xZZ;<\/a>" ok=0 code=9 Invalid character line=1 col=7 byte=6
 "<a b=\"1\" b=\"2\"\/>" ok=0 code=42 Attribute redefined line=1 col=17 byte=16
 "<a><\/b>" ok=0 code=76 Mismatched tag line=1 col=8 byte=7
-"<a><![CDATA[" ok=0 code=5 Invalid document end line=1 col=13 byte=12
-string(8) "No error"
+"#,
+            cdata,
+            r#"string(8) "No error"
 string(9) "No memory"
 string(22) "Invalid document start"
 string(14) "Empty document"
@@ -134,7 +157,8 @@ bool(false)
 int(1)
 Error: Cannot change handlers while parsing
 int(1)
-"#.as_bytes(),
+"#,
+        ].concat().as_bytes(),
         0,
     );
 }
@@ -142,6 +166,13 @@ int(1)
 #[cfg(feature = "ext-xml")]
 #[test]
 fn into_struct() {
+    let unclosed = if super::libxml_2_15() {
+        r#"int(77)
+"#
+    } else {
+        r#"int(5)
+"#
+    };
     super::assert_php(
         r#"<?php
 // ---------------- values + index arrays ----------------
@@ -203,7 +234,8 @@ var_dump(xml_parse_into_struct($p, '<a><b/></a>', $vals, $s));
 var_dump($vals);
 var_dump($s);
 "#,
-        r#"int(1)
+        [
+            r#"int(1)
 array(10) {
   [0]=>
   array(5) {
@@ -461,8 +493,9 @@ array(2) {
     int(1)
   }
 }
-int(5)
-int(1)
+"#,
+            unclosed,
+            r#"int(1)
 array(1) {
   [0]=>
   array(3) {
@@ -518,7 +551,9 @@ array(2) {
     int(1)
   }
 }
-"#
+"#,
+        ]
+        .concat()
         .as_bytes(),
         0,
     );
