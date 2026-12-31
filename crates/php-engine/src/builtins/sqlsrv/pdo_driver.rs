@@ -18,11 +18,14 @@ use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZStr, Zval};
 
 use super::client::{
-    CursorState, PlaceholderSlot, ScrollDirection, TdsConnection, rewrite_pdo_placeholders,
+    CursorState, PlaceholderSlot, ScrollDirection, TdsConnection, first_result_sql,
+    rewrite_pdo_placeholders,
 };
 use super::config::{ConnectionConfig, CursorKind};
 use super::errors::SqlsrvError;
-use super::types::{ENC_BINARY, ENC_CHAR, ENC_DEFAULT, ENC_UTF8, FormatOptions, SqlParamValue};
+use super::types::{
+    ENC_BINARY, ENC_CHAR, ENC_DEFAULT, ENC_UTF8, FormatOptions, SqlParamValue, SqlValue,
+};
 
 /// `PDO::SQLSRV_*` driver-specific attribute IDs (`php_pdo_sqlsrv_int.h`).
 pub mod attr {
@@ -130,7 +133,7 @@ pub fn append_pdo_constants(consts: &mut Vec<ConstDecl>) {
     push_str(consts, b"SQLSRV_CURSOR_STATIC", b"static");
     push_str(consts, b"SQLSRV_CURSOR_DYNAMIC", b"dynamic");
     push_str(consts, b"SQLSRV_CURSOR_KEYSET", b"keyset");
-    push_str(consts, b"SQLSRV_CURSOR_CLIENT_BUFFERED", b"buffered");
+    push_int(consts, b"SQLSRV_CURSOR_BUFFERED", 42);
 
     push_str(consts, b"SQLSRV_TXN_READ_UNCOMMITTED", b"READ_UNCOMMITTED");
     push_str(consts, b"SQLSRV_TXN_READ_COMMITTED", b"READ_COMMITTED");
@@ -165,6 +168,37 @@ impl SqlsrvPdoDriver {
     }
 }
 
+// Tiberius exposes only the name and base type on query columns. Defer the
+// server's first-result description until getColumnMeta needs identity flags.
+enum IdentityColumns {
+    Pending(Vec<&'static str>),
+    Resolved(Vec<usize>),
+}
+
+impl IdentityColumns {
+    fn for_result(cols: i64, params: &[SqlParamValue]) -> Self {
+        if cols == 0 {
+            return Self::Resolved(Vec::new());
+        }
+        // Match the parameter declarations used by Tiberius for bound values.
+        Self::Pending(
+            params
+                .iter()
+                .map(|value| match value {
+                    SqlParamValue::Null => "nvarchar(4000)",
+                    SqlParamValue::String(s) if s.len() <= 4000 => "nvarchar(4000)",
+                    SqlParamValue::String(_) => "nvarchar(max)",
+                    SqlParamValue::Bool(_) => "bit",
+                    SqlParamValue::I64(_) => "bigint",
+                    SqlParamValue::F64(_) => "float(53)",
+                    SqlParamValue::Bytes(b) if b.len() <= 8000 => "varbinary(8000)",
+                    SqlParamValue::Bytes(_) => "varbinary(max)",
+                })
+                .collect(),
+        )
+    }
+}
+
 struct SqlsrvPdoStmt {
     conn: Rc<RefCell<TdsConnection>>,
     rewritten_sql: String,
@@ -179,6 +213,7 @@ struct SqlsrvPdoStmt {
     decimal_places: Cell<i64>,
     encoding: Cell<i64>,
     cursor: RefCell<Option<CursorState>>,
+    identity_columns: RefCell<IdentityColumns>,
     last_err: RefCell<Option<SqlsrvError>>,
 }
 
@@ -187,6 +222,42 @@ impl NativeData for SqlsrvPdoStmt {
 }
 
 impl SqlsrvPdoStmt {
+    fn is_identity(&self, col: usize) -> bool {
+        let mut state = self.identity_columns.borrow_mut();
+        if let IdentityColumns::Pending(types) = &*state {
+            let declarations = types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| format!("@P{} {ty}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let timeout = self.query_timeout.get();
+            // Bind the SQL as data. Describing it must never replay the statement.
+            // If a batch cannot be described, retain the original TDS base type.
+            let result = self.conn.borrow_mut().execute_query(
+                "SELECT column_ordinal FROM sys.dm_exec_describe_first_result_set(@P1, @P2, 0) \
+                 WHERE is_identity_column = 1",
+                &[
+                    SqlParamValue::String(first_result_sql(&self.rewritten_sql).to_owned()),
+                    SqlParamValue::String(declarations),
+                ],
+                (timeout > 0).then_some(timeout as u64),
+                self.client_buffer_max_kb.get(),
+            );
+            let columns = result
+                .into_iter()
+                .flat_map(|r| r.sets)
+                .flat_map(|s| s.rows)
+                .filter_map(|row| match row.first() {
+                    Some(SqlValue::I64(n)) => usize::try_from(*n).ok()?.checked_sub(1),
+                    _ => None,
+                })
+                .collect();
+            *state = IdentityColumns::Resolved(columns);
+        }
+        matches!(&*state, IdentityColumns::Resolved(columns) if columns.contains(&col))
+    }
+
     fn record_error(&self, st: &Stmt, err: SqlsrvError) {
         *st.error_code.borrow_mut() = err.sqlstate.as_bytes().to_vec();
         *self.last_err.borrow_mut() = Some(err);
@@ -322,6 +393,7 @@ impl PdoDriver for SqlsrvPdoDriver {
             decimal_places: Cell::new(self.decimal_places.get()),
             encoding: Cell::new(self.encoding.get()),
             cursor: RefCell::new(None),
+            identity_columns: RefCell::new(IdentityColumns::Resolved(Vec::new())),
             last_err: RefCell::new(None),
         });
 
@@ -591,6 +663,8 @@ impl PdoStmt for SqlsrvPdoStmt {
         match res {
             Ok(qr) => {
                 let cols = qr.sets.first().map_or(0, |s| s.columns.len() as i64);
+                self.identity_columns
+                    .replace(IdentityColumns::for_result(cols, &ordered));
                 *self.cursor.borrow_mut() = Some(CursorState::new(self.cursor_kind.get(), qr));
                 pdo::set_column_count(st, cols);
                 st.row_count.set(self.row_count());
@@ -687,13 +761,22 @@ impl PdoStmt for SqlsrvPdoStmt {
 
     fn column_meta(&self, _vm: &mut Vm, _st: &Stmt, col: usize) -> Option<ZArray> {
         let guard = self.cursor.borrow();
-        let meta = guard.as_ref()?.current_set()?.columns.get(col)?;
+        let cursor = guard.as_ref()?;
+        let meta = cursor.current_set()?.columns.get(col)?;
+        let decl_type = if cursor.set_index == 0
+            && matches!(
+                meta.decl_type,
+                "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric"
+            )
+            && self.is_identity(col)
+        {
+            Zval::from(format!("{} identity", meta.decl_type))
+        } else {
+            Zval::from(meta.decl_type)
+        };
         let mut arr = ZArray::new();
         arr.set(Key::Str(ZStr::from_slice(b"flags")), Zval::Long(0));
-        arr.set(
-            Key::Str(ZStr::from_slice(b"sqlsrv:decl_type")),
-            Zval::from(meta.decl_type),
-        );
+        arr.set(Key::Str(ZStr::from_slice(b"sqlsrv:decl_type")), decl_type);
         arr.set(
             Key::Str(ZStr::from_slice(b"native_type")),
             Zval::from(meta.native_type),

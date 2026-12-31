@@ -3,7 +3,7 @@
 
 Run from the repository with the pinned reference PHP, the Composer benchmark
 corpus (PHPRS_CORPORA), and llvm-tools-preview for the active Rust toolchain.
-Use PHP_RS=target/pgo/php-rs with tests/run.sh or the benchmark runners.
+Use PHP_RS=target/pgo/php-rs with scripts/phpt.py or the benchmark runners.
 The default release build and its Cargo configuration remain independent.
 """
 import argparse

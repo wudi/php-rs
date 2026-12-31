@@ -10425,6 +10425,8 @@ pub(super) static DEPRECATED_CONSTS: &[(&str, &str, &str)] = &[
         "8.4",
         "as the mysqli_store_result() parameter is unused since 8.1",
     ),
+    #[cfg(feature = "ext-imap")]
+    ("NIL", "", ""),
     #[cfg(feature = "ext-pgsql")]
     (
         "PGSQL_LIBPQ_VERSION_STR",

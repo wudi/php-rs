@@ -39,28 +39,8 @@ Anonymous channel names include an instruction address. The upstream
 `channel/021.phpt` and `channel/022.phpt` cases use `EXPECTF` for that address,
 which also differs between separate runs of the ZTS reference.
 
-The PHP scripts under [tests/cases/parallel](../tests/cases/parallel) exercise a
-two-thread file hashing pipeline, FIFO job execution with bootstrap state,
-interpreter isolation during cyclic object transfer, and Sync notification
-followed by task cancellation and runtime termination. The default differential
-suite skips these cases when its reference lacks parallel.
-
-Compare the four application scenarios directly with the ZTS reference using the
-same timeout and merged-output handling as the PHPT runner.
-
-```bash
-PYTHONPATH=scripts python3 - "$parallel_ref/sapi/cli/php" <<'PY'
-from pathlib import Path
-import os
-import sys
-from phpt import run
-
-for case in sorted(Path("tests/cases/parallel").glob("*.php")):
-    commands = ([sys.argv[1], "-n", str(case)], ["target/release/php-rs", "-n", str(case)])
-    outputs = [run(cmd, os.getcwd(), 10) for cmd in commands]
-    ref, actual = outputs
-    assert ref is not None and actual is not None, f"{case}: timeout"
-    assert (ref, ref.returncode) == (actual, actual.returncode), f"{case}: output or exit status differs"
-    print(f"{case}: match")
-PY
-```
+Run the four native application scenarios with
+`cargo test --locked -p php-cli --test compat --features ext-parallel -- parallel::`.
+They cover two-thread file hashing, FIFO execution with bootstrap state,
+cyclic object transfer, Sync notification, cancellation and termination.
+The expected output and status come from the pinned ZTS build.

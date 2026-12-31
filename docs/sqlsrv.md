@@ -66,7 +66,9 @@ var_dump($stmt->fetch(PDO::FETCH_ASSOC));
 
 The repository's SQL Server fixture is Azure SQL Edge (it runs on Apple Silicon
 and Linux). `scripts/test_servers.sh` starts it as `php-rs-mssql` on
-`127.0.0.1:51433` with the `sa` password `phpRs!Passw0rd`. To start it by hand:
+`127.0.0.1:51433` with the `sa` password `phpRs!Passw0rd`. If the fixture
+already exists, use `docker start php-rs-mssql` to preserve it. The setup
+script recreates containers. To create a new fixture by hand:
 
 ```sh
 docker run -d --name php-rs-mssql \
@@ -77,16 +79,19 @@ docker run -d --name php-rs-mssql \
 Wait for the server to accept logins, then run the offline and live cases:
 
 ```sh
-cargo build --release --locked -p php-cli --features ext-sqlsrv,ext-pdo-sqlsrv
-./target/release/php-rs -n tests/cases/sqlsrv/extension_info.php
+cargo test --locked -p php-cli --features ext-sqlsrv,ext-pdo-sqlsrv --test compat -- sqlsrv::extension_info
 SQLSRV_TEST_SERVER=127.0.0.1,51433 SQLSRV_TEST_USER=sa \
   SQLSRV_TEST_PASS='phpRs!Passw0rd' \
-  ./target/release/php-rs -n tests/cases/sqlsrv/live_integration.php
+  cargo test --locked -p php-cli --features ext-sqlsrv,ext-pdo-sqlsrv --test compat -- sqlsrv::live_integration --ignored --test-threads=1
 ```
 
-`extension_info.php` needs no server and prints `OK`. `live_integration.php`
-skips when `SQLSRV_TEST_SERVER` is unset and prints `LIVE OK` on success. The
-Rust unit tests for DSN parsing, placeholder rewriting, type conversion and
+`extension_info` needs no server. `live_integration` requires an isolated
+server and an explicit `--ignored` invocation. It uses connection-local
+temporary tables in `master`. Both tests run without PHP or ODBC. Reference
+calibration used PHP 8.5.14-dev with SQLSRV and PDO_SQLSRV 5.13.3 and the
+Microsoft ODBC Driver 17.7 bundled in the local SQL Edge container.
+
+The Rust unit tests for DSN parsing, placeholder rewriting, type conversion and
 cursor navigation run with:
 
 ```sh
@@ -95,7 +100,7 @@ cargo test -p php-engine --features ext-sqlsrv,ext-pdo-sqlsrv --locked -- sqlsrv
 
 To exercise the Linux build, see
 [SQL Server extensions on Linux](linux-testing.md#sql-server-extensions-on-linux).
-Remove the fixture with `docker rm -f php-rs-mssql`.
+If you started a stopped fixture, restore it with `docker stop php-rs-mssql`.
 
 ## Behavior notes
 
@@ -117,6 +122,10 @@ Remove the fixture with `docker rm -f php-rs-mssql`.
 
 ## Known differences from Microsoft's ODBC-based driver
 
+- **Identity metadata**: For eligible numeric columns in the first result set,
+  `getColumnMeta()` requests identity flags from
+  `sys.dm_exec_describe_first_result_set` once per execution. Later result
+  sets and batches the server cannot describe retain the base type.
 - **Authentication**: SQL Server authentication (`UID`/`PWD`) is supported.
   Windows Integrated Auth / Kerberos / Azure AD interactive authentication are
   not implemented in the pure-Rust TDS backend.

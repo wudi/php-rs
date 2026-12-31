@@ -2110,6 +2110,16 @@ impl Vm<'_> {
         self.exit_status
     }
 
+    /// Run a complete in-memory main script with file semantics, including
+    /// opening tags, inclusion bookkeeping, source locations and shutdown.
+    #[cfg(test)]
+    pub(crate) fn run_test_main(&mut self, source: &[u8], filename: &[u8]) -> i32 {
+        self.argv = vec![ZStr::from_slice(filename)];
+        self.execute_source(source, filename, false, false);
+        self.shutdown();
+        self.exit_status
+    }
+
     /// Execute a mounted `.prx` self-contained bundle (AOT entrypoint + embedded
     /// symbol index + `prx://` virtual assets) with full request startup and shutdown.
     pub fn run_bundle(&mut self, bundle: &std::sync::Arc<crate::bundle::PrxBundle>) -> i32 {

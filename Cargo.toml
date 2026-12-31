@@ -7,7 +7,7 @@ version = "0.1.0-exp.5"
 edition = "2024"
 license = "MIT"
 
-# release is what tests/run.sh uses. Not incremental: rustc 1.97.1 miscompiles
+# Release runs the optimized regressions. rustc 1.97.1 miscompiles
 # php-engine incrementally (ini_eval's word match collapses every arm into the
 # `false` arm, emptying every `-d` value), while the same source built without
 # incremental is correct.

@@ -40,27 +40,27 @@ macro_rules! class_def {
 pub(super) static FUNCTIONS: &[FunctionDefinition] = &[
     FunctionDefinition {
         name: "MongoDB\\BSON\\fromPHP",
-        declaration: "namespace MongoDB\\BSON; function fromPHP(array|object $value): string {}",
+        declaration: "namespace MongoDB\\BSON; #[\\Deprecated] function fromPHP(array|object $value): string {}",
         handler: fn_from_php,
     },
     FunctionDefinition {
         name: "MongoDB\\BSON\\toPHP",
-        declaration: "namespace MongoDB\\BSON; function toPHP(string $bson, ?array $typeMap = null): array|object {}",
+        declaration: "namespace MongoDB\\BSON; #[\\Deprecated] function toPHP(string $bson, ?array $typeMap = null): array|object {}",
         handler: fn_to_php,
     },
     FunctionDefinition {
         name: "MongoDB\\BSON\\fromJSON",
-        declaration: "namespace MongoDB\\BSON; function fromJSON(string $json): string {}",
+        declaration: "namespace MongoDB\\BSON; #[\\Deprecated] function fromJSON(string $json): string {}",
         handler: fn_from_json,
     },
     FunctionDefinition {
         name: "MongoDB\\BSON\\toCanonicalExtendedJSON",
-        declaration: "namespace MongoDB\\BSON; function toCanonicalExtendedJSON(string $bson): string {}",
+        declaration: "namespace MongoDB\\BSON; #[\\Deprecated] function toCanonicalExtendedJSON(string $bson): string {}",
         handler: fn_to_canonical_extjson,
     },
     FunctionDefinition {
         name: "MongoDB\\BSON\\toRelaxedExtendedJSON",
-        declaration: "namespace MongoDB\\BSON; function toRelaxedExtendedJSON(string $bson): string {}",
+        declaration: "namespace MongoDB\\BSON; #[\\Deprecated] function toRelaxedExtendedJSON(string $bson): string {}",
         handler: fn_to_relaxed_extjson,
     },
     FunctionDefinition {

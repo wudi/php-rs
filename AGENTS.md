@@ -59,7 +59,7 @@ GitHub requires **Build and test Wasmtime and browser packages** before updating
 - Build the pinned PHP CLI in an isolated worktree with
   `python3 scripts/build_reference_php.py /path/to/php-src`.
 - Build `target/release/php-rs` before running a differential suite.
-  `tests/run.sh` and `scripts/phpt.py` default to
+  `scripts/phpt.py` defaults to
   `target/php-reference-8.5.14-dev/sapi/cli/php`; set `REF_PHP` explicitly
   to use another reference. For tests that inspect build metadata, use the
   reference-identity build described in
@@ -68,16 +68,23 @@ GitHub requires **Build and test Wasmtime and browser packages** before updating
   applicable Rust and differential tests, and rebase onto `master` before
   starting and reporting. If the rebase changes the source, repeat the affected
   checks. Confirm the relevant behavior with a small direct comparison.
-- Add a focused case under `tests/cases/<area>/` when fixing PHP behavior. For
-  php-src language regressions, put the extracted case in
-  `tests/cases/php_src_lang/` and run the original PHPT too.
+- Add a focused native Rust `#[test]` for each behavior change. Prefer
+  `crates/php-engine/src/compat/<area>.rs` for language and builtin regressions.
+  Use `crates/php-cli/tests/compat/<area>.rs` for real processes, file descriptors,
+  and filesystem side effects. Put extracted php-src language cases in the
+  `php_src_lang` module and run the original PHPT during calibration.
+- Capture expected bytes and status from PHP 8.5 with `-n` during development.
+  Keep inputs, expected output and status in Rust. Never read, include, package
+  or generate external PHP test scripts to supply Rust tests. Never invoke a
+  reference interpreter in Cargo tests. Use private temporary files made from
+  inline data only where the tested behavior needs them.
 - Use a unique temporary directory for manual probes. Run one heavy build or
   suite at a time. Run FPM, database tests with shared fixtures, and
   `tests/security` serially.
 
 | Tool | Use |
 |---|---|
-| `tests/run.sh` | Run the repo's PHP cases. A `// requires: extension` comment skips a case if the reference lacks the extension. |
+| `tests/run.sh` | Run the optimized Rust regressions without reference PHP. Pass Cargo feature options as needed. |
 | `python3 -I scripts/phpt.py -j 4 -v PATH...` | Compare upstream PHPTs, including supported extension checks, setup and cleanup. `--self-test` checks the runner. |
 | `scripts/phpt_suites.py` | Record all PHPT verdicts in a TSV and aggregate by suite with `--table`. |
 | `scripts/diff_lexer.py`, `scripts/diff_parser.py` | Compare tokenization and parser acceptance. |
@@ -280,8 +287,8 @@ Simple user calls can transfer the owned argument vector into frame slots.
 Extra positional arguments and auto-globals use the general constructor.
 Keep frames individually owned and preserve slot destruction and argument
 order when changing frame storage.
-The `functions/argument_storage.php` and
-`functions/type_predicate_opcodes.php` differential cases also run through the
+The `functions::argument_storage` and
+`functions::type_predicate_opcodes` regression cases also run through the
 warm HTTP cache check.
 
 ## Fiber state and GC
@@ -296,7 +303,7 @@ across switches.
 
 Validate optimizer and profile changes with the optimized release binary,
 upstream `Zend/tests/fibers` and the full engine regression suite.
-`php_src_lang/fiber_resume_state.php` also runs in the differential and warm
+`php_src_lang::fiber_resume_state` also runs in the native and warm
 HTTP suites.
 
 The GC root buffer is persistent bookkeeping. Exclude its allocations from
@@ -346,4 +353,4 @@ supported aggregates passed and returned by value, and nonvariadic PHP
 callbacks. Reject exceptions escaping a callback. Declared functions, typed C
 function-pointer variables and returned function pointers can be called through
 CData. Request startup loads `ffi.preload` headers and binds named scopes for
-`FFI::scope()`. Differential tests in `tests/cases/ffi/` cover these paths.
+`FFI::scope()`. Rust regressions in both `compat::ffi` modules cover these paths.

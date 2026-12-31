@@ -13,12 +13,20 @@ use crate::zval::{ZStr, Zval};
 pub enum Out {
     Stdout(std::io::Stdout),
     Capture(Vec<u8>),
+    /// The test request's stdout and stderr share one thread-local buffer.
+    #[cfg(test)]
+    Merged,
 }
 
 impl Write for Out {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         match self {
             Out::Stdout(s) => s.write(b),
+            #[cfg(test)]
+            Out::Merged => {
+                stderr_write(b);
+                Ok(b.len())
+            }
             Out::Capture(v) => {
                 v.extend_from_slice(b);
                 Ok(b.len())
@@ -28,6 +36,8 @@ impl Write for Out {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Out::Stdout(s) => s.flush(),
+            #[cfg(test)]
+            Out::Merged => Ok(()),
             Out::Capture(_) => Ok(()),
         }
     }
@@ -98,6 +108,8 @@ impl Vm<'_> {
         let _ = self.out.flush();
         match std::mem::replace(self.out.get_mut(), Out::Stdout(std::io::stdout())) {
             Out::Capture(v) => v,
+            #[cfg(test)]
+            Out::Merged => Self::take_stderr(),
             Out::Stdout(_) => Vec::new(),
         }
     }

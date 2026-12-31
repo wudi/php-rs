@@ -230,8 +230,8 @@ mod tests {
     fn retained_tree_charge_matches_the_allocation_observer() {
         let fixtures: &[&[u8]] = &[
             b"",
-            include_bytes!("../../../tests/cases/php_src_lang/fiber_resume_state.php"),
-            include_bytes!("../../../tests/cases/xmlreader/fiber_stream_callbacks.php"),
+            crate::compat::shared::PHP_SRC_LANG_FIBER_RESUME_STATE.as_bytes(),
+            crate::compat::shared::XMLREADER_FIBER_STREAM_CALLBACKS.as_bytes(),
             br#"<?php
                 namespace Demo;
                 use Library\{One, Two as Alias};

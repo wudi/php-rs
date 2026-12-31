@@ -10,8 +10,12 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rust_fixtures import case_source
 
 MAIN = b'''<?php
 header('Content-Type: text/plain');
@@ -275,9 +279,8 @@ def run(binary, root, port):
         finally:
             conn.close()
 
-    cases = Path(__file__).resolve().parents[1] / 'cases'
     for i, case in enumerate(CORPUS):
-        (root / f'case{i}.php').write_bytes((cases / case).read_bytes())
+        (root / f'case{i}.php').write_bytes(case_source(case))
     with (root / 'server.log').open('wb') as log:
         # PHP's cli-server ignores opcache.enable_cli. Explicitly disabling
         # OPcache preserves CLI string interning and default value diagnostics.

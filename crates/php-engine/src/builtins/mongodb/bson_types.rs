@@ -928,15 +928,13 @@ pub(super) fn binary_json_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         .and_then(|o| o.native::<BinaryData, _>(|d| (d.data.clone(), d.subtype)))
         .unwrap_or_default();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-    let mut inner = ZArray::new();
-    inner.set(Key::Str(b"base64".as_slice().into()), super::zstr_val(b64));
-    inner.set(
-        Key::Str(b"subType".as_slice().into()),
+    let mut result = ZArray::new();
+    result.set(Key::Str(b"$binary".as_slice().into()), super::zstr_val(b64));
+    result.set(
+        Key::Str(b"$type".as_slice().into()),
         super::zstr_val(format!("{subtype:02x}")),
     );
-    let mut outer = ZArray::new();
-    outer.set(Key::Str(b"$binary".as_slice().into()), inner.into());
-    outer.into()
+    result.into()
 }
 
 pub(super) fn binary_serialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1038,15 +1036,10 @@ pub(super) fn regex_json_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         .this_object()
         .and_then(|o| o.native::<RegexData, _>(|d| (d.pattern.clone(), d.flags.clone())))
         .unwrap_or_default();
-    let mut inner = ZArray::new();
-    inner.set(Key::Str(b"pattern".as_slice().into()), super::zstr_val(p));
-    inner.set(Key::Str(b"options".as_slice().into()), super::zstr_val(f));
-    let mut outer = ZArray::new();
-    outer.set(
-        Key::Str(b"$regularExpression".as_slice().into()),
-        inner.into(),
-    );
-    outer.into()
+    let mut result = ZArray::new();
+    result.set(Key::Str(b"$regex".as_slice().into()), super::zstr_val(p));
+    result.set(Key::Str(b"$options".as_slice().into()), super::zstr_val(f));
+    result.into()
 }
 
 pub(super) fn regex_serialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {

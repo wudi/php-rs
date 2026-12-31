@@ -87,8 +87,8 @@ docker exec -w /src php-rs-linux env \
   python3 -I scripts/phpt.py -j 16 /php-src/ext/sockets
 ```
 
-`tests/run.sh` assumes `target/release/php-rs`; use `scripts/phpt.py` with
-`PHP_RS`/`REF_PHP`, or `ln -s /build/target /src/target` inside the container.
+`tests/run.sh` uses Cargo. Set `CARGO_TARGET_DIR=/build/target` in the container.
+For upstream comparisons pass `PHP_RS` and `REF_PHP` to `scripts/phpt.py`.
 Root-guarded PHPT tests can be run as an unprivileged user
 (`docker exec -u nobody`); in the container even `nobody` may bind port 80, so
 `socket_create_listen-nobind` still skips.
@@ -114,10 +114,10 @@ docker run --rm \
   php-rs-linux-ref bash -euo pipefail -c '
     cargo test -p php-engine --features ext-sqlsrv,ext-pdo-sqlsrv --locked -- sqlsrv
     cargo build --release -p php-cli --bin php-rs --features ext-sqlsrv,ext-pdo-sqlsrv --locked
-    /build/target/release/php-rs -n tests/cases/sqlsrv/extension_info.php
+    cargo test --locked -p php-cli --features ext-sqlsrv,ext-pdo-sqlsrv --test compat -- sqlsrv::extension_info
     SQLSRV_TEST_SERVER="host.docker.internal,51433" SQLSRV_TEST_USER=sa \
       SQLSRV_TEST_PASS="phpRs!Passw0rd" \
-      /build/target/release/php-rs -n tests/cases/sqlsrv/live_integration.php'
+      cargo test --locked -p php-cli --features ext-sqlsrv,ext-pdo-sqlsrv --test compat -- sqlsrv::live_integration --ignored --test-threads=1'
 ```
 
 The reference image does not ship the `clippy` component. Run the three Clippy

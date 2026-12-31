@@ -304,8 +304,15 @@ pub(super) fn rp_get_tag_sets(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             .flatten()
     });
     match tags {
-        Some(doc) => super::bson_codec::bson_array_to_php(vm, doc.as_bytes(), None)
-            .unwrap_or_else(|_| ZArray::new().into()),
+        Some(doc) => {
+            // getTagSets() exposes each tag document as an associative array.
+            let map = super::bson_codec::TypeMap {
+                document: super::bson_codec::TargetType::Array,
+                ..Default::default()
+            };
+            super::bson_codec::decode_array(vm, doc.as_bytes(), &map, "")
+                .unwrap_or_else(|_| ZArray::new().into())
+        }
         None => ZArray::new().into(),
     }
 }

@@ -1311,7 +1311,8 @@ mod tests {
 
     #[test]
     fn indexed_named_references_keep_import_aliases_and_skip_shadowed_buffers() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
+        let project = crate::fixtures::project();
+        let root = project.path().canonicalize().unwrap();
         let declaration = "<?php namespace Demo; class Service {}";
         let path = root.join("index.php");
         let source = "<?php namespace Other; use Demo\\Service as Alias; new Alias();";

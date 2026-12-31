@@ -1,21 +1,42 @@
-# Test corpus
+# Native regressions
 
-From the repository root, build the interpreter and run the differential cases:
+Run from the repository root. None of these commands needs PHP.
 
 ```sh
-cargo build --release --locked
+cargo test --locked -p php-engine --lib compat::
+cargo test --locked -p php-cli --test compat --test workers -- --test-threads=1
 tests/run.sh
 ```
 
-The runner compares merged stdout and stderr plus exit status with the
-[reference PHP CLI](../docs/php-8.5.14-upgrade.md) under `-n`. Use reported
-differences to diagnose behavior differences. Tests that declare
-`// requires: extension` are skipped if the reference lacks that extension.
+The last command runs the optimized suites, including stack limits that depend
+on release frame sizes. Use a Rust filter for a single case, for example
+`cargo test --locked -p php-engine --lib compat::control_flow::goto_backward`.
+Feature-specific tests use Cargo features. Live services require separate,
+explicit, serial runs against disposable fixtures.
+
+## Adding a case
+
+Write one named `#[test]` in [engine compat](../crates/php-engine/src/compat)
+for each language behavior. Pass the full inline input, expected bytes and exit
+status to `super::assert_php`. Capture both output streams in order from the
+[pinned PHP 8.5 CLI](../docs/php-8.5.14-upgrade.md) with `-n` at development
+time and verify the observation twice. Keep errors, NUL bytes and final newlines.
+Use the logical path `/case.php` for the in-memory main file.
+
+Use [CLI compat](../crates/php-cli/tests/compat) when a real process or file
+descriptor matters. `Case::new` runs the Cargo-built php-rs in a private working
+directory. Use `.with_script()` when file semantics matter and `.fixture()`
+for related files. Only non-script assets may be included from disk.
+Keep every PHP input and expected result in Rust. Do not load or embed external
+PHP fixtures, generate tests in a build script, or invoke a reference CLI in
+tests. See the [migration record](../docs/rust-test-migration.md).
+
+## Optional compatibility audits
 
 The pinned reference aborts on the inline UTF byte-matching case. Run
 `cargo test --locked -p php-cli --test pcre` to check that php-rs rejects
 the pattern at compilation and continues executing the script. The ordinary
-`/u` modifier stays in the differential suite.
+`/u` modifier is covered by native regressions.
 
 To compare upstream PHPTs, pass files or directories to the PHPT runner:
 
@@ -27,14 +48,14 @@ See [the development workflow](../AGENTS.md) for verdicts and known limits.
 
 ## Ev scenarios
 
-Build the Unix CLI with the optional built-in Ev module:
+Run the bundled Ev scenarios on Unix.
 
-    cargo build --release --features ext-ev --bin php-rs
+    cargo test --locked -p php-cli --features ext-ev --test compat -- ev:: --test-threads=1
 
-Set `REF_PHP` to the pinned PHP reference with PECL Ev 1.3.1 loaded even
-under `-n`. A wrapper that adds `-d extension=/absolute/path/to/ev.so` also works.
+For an upstream audit, use PECL Ev 1.3.1 and a reference wrapper that passes
+`-d extension=/absolute/path/to/ev.so` under `-n`.
 
-    REF_PHP=/path/to/php-with-ev python3 -I scripts/phpt.py -v -j 1 tests/cases/ev
+    REF_PHP=/path/to/php-with-ev python3 -I scripts/phpt.py -v -j 1 /path/to/ev-1.3.1/tests
 
 Pass the unpacked PECL package's `tests` directory to the same runner to include
 its upstream cases. Both `05_timer.phpt` and `09_loop_timer.phpt` print absolute
@@ -66,14 +87,8 @@ scenario is differential-tested on both platforms.
 
 ## Redis scenarios
 
-Build php-rs with the optional module.
-
-    cargo build -p php-cli --release --locked --features ext-redis
-
-Use the pinned PHP 8.5.14-dev reference with phpredis 6.3.0 built against it.
-Point `REF_PHP` at a wrapper that passes `-d extension=/absolute/path/to/redis.so`
-to that PHP binary and forwards all arguments. Verify the reference reports
-`phpversion('redis') === '6.3.0'` under `-n`.
+Run the offline metadata check with
+`cargo test --locked -p php-cli --test compat --features ext-redis -- redis::metadata`.
 
 Set these variables to run the corresponding scenarios against clean, isolated
 fixtures.
@@ -88,44 +103,38 @@ fixtures.
 | `PHP_RS_REDIS_TLS_PORT`, `PHP_RS_REDIS_TLS_CA` | TLS-enabled standalone Redis on loopback and the path to its CA certificate |
 | `PHP_RS_REDIS_VECTOR_PORT` | Standalone Redis 8.4 or newer on loopback with vector-set commands enabled |
 
-Run the Redis cases serially with `tests/run.sh tests/cases/redis`.
+Use exactly two RedisArray nodes and run live checks serially.
 
-For phpredis's complete RedisArray suite, start four isolated standalone nodes
-and pass each port with a separate `--port` argument to
-`tests/TestRedis.php --class redisarray`. The upstream suite repopulates its
-shards. Start with empty fixture databases when running the differential cases
-afterward.
-
-The optional Cargo features `ext-redis-lzf`, `ext-redis-lz4` and
-`ext-redis-zstd` enable the corresponding phpredis wire formats. Enable the
-same codecs on the reference build. For an interoperability check, run
-`tests/cases/redis/compression.php` with `PHP_RS_REDIS_CODEC_MODE=write` on
-one interpreter and `PHP_RS_REDIS_CODEC_MODE=read` on the other, then swap them.
-
-Enable `ext-redis-igbinary` and `ext-redis-msgpack` to test the corresponding
-serializers. Load both PHP serializer extensions before loading a reference
-phpredis built with both serializers enabled. Set
-`PHP_RS_REDIS_BINARY_MODE=roundtrip` for the binary serializer differential
-case. With an isolated standalone Redis fixture, run
-`tests/cases/redis/binary_serializers.php` in `write` mode on one interpreter
-and `read` mode on the other to check interoperability.
+```sh
+cargo test --locked -p php-cli --test compat \
+  --features ext-redis,ext-redis-igbinary,ext-redis-msgpack,ext-redis-lzf,ext-redis-lz4,ext-redis-zstd \
+  -- redis:: --ignored --test-threads=1
+```
 
 ## IMAP scenarios
 
-Build php-rs with the optional IMAP module:
-
-    cargo build -p php-cli --release --locked --features ext-imap
-
-Run the offline and real-server cases with `tests/run.sh tests/cases/imap`
-against a reference PHP CLI with `ext-imap` enabled. Set these environment
-variables to run `tests/cases/imap/imap_real_server.php` against a live
-IMAP/POP3 server (for example, Dovecot or GreenMail in Docker):
+Run offline checks with
+`cargo test --locked -p php-cli --test compat --features ext-imap -- imap::`.
+The live scenario deletes messages in the inbox. Use a disposable fixture only.
+The baseline uses Dovecot 2.4.1 offering CRAM-MD5, PLAIN and LOGIN. Set the variables below and run the same command with `--ignored --test-threads=1`
+after the filter.
 
 | Environment variable | Fixture |
 | --- | --- |
 | `PHP_RS_IMAP_HOST` | IMAP/POP3 server hostname or IP (e.g. `127.0.0.1`) |
-| `PHP_RS_IMAP_PORT` | Plain/STARTTLS IMAP port (default `143`) |
-| `PHP_RS_IMAP_TLS_PORT` | Optional IMAPS (implicit TLS) port (e.g. `993`) |
-| `PHP_RS_POP3_PORT` | Optional POP3 port (e.g. `110`) |
+| `PHP_RS_IMAP_PORT` | Plain/STARTTLS IMAP port |
+| `PHP_RS_IMAP_TLS_PORT` | IMAPS (implicit TLS) port (e.g. `993`) |
+| `PHP_RS_POP3_PORT` | POP3 port (e.g. `110`) |
 | `PHP_RS_IMAP_USER` | Mailbox username |
 | `PHP_RS_IMAP_PASS` | Mailbox password |
+| `PHP_RS_IMAP_DISPOSABLE` | Must be `1` to enable mailbox cleanup |
+
+## MongoDB and SQL Server
+
+Use a disposable MongoDB replica set with transactions enabled. Set
+`PHP_RS_MONGODB_URI` and run `cargo test --locked -p php-cli --test compat --features ext-mongodb -- mongodb:: --ignored --test-threads=1`.
+Omit `--ignored` for offline tests. The legacy BSON functions use the 1.21.5
+extension baseline. The other scenarios use 2.1.0.
+
+See [SQL Server](../docs/sqlsrv.md) for the Docker fixture and the offline
+and live Cargo tests. Neither test requires PHP or an ODBC driver.

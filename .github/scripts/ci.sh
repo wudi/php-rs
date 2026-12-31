@@ -6,12 +6,30 @@ cargo_config=(--config 'build.rustflags = ["-Dwarnings"]')
 
 case "${1:-}" in
     lint)
+        # Keep normal test builds independent of an installed PHP and old scripts.
+        if find tests/cases crates/*/tests -type f \
+            \( -name '*.php' -o -name '*.phpt' -o -name '*.inc' \) -print | grep .; then
+            echo "Keep PHP regression inputs inline in Rust tests." >&2
+            exit 1
+        fi
+        if grep -REn --include='*.rs' --exclude-dir=composer \
+            'include_(str|bytes)!\([^)]*\.(php|phpt|inc)"|Command::new\("php"\)|REF_PHP' \
+            crates/*/tests crates/*/src; then
+            echo "Rust tests must run without PHP scripts or a reference CLI." >&2
+            exit 1
+        fi
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --locked -- -D warnings
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --all-features --locked -- -D warnings
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --no-default-features --locked -- -D warnings
         ;;
     build)
         shift
+        cargo "${cargo_config[@]}" test --release --locked -p php-engine --lib compat::
+        if [[ "$(uname -s)" == Darwin ]]; then
+            # Includes Darwin CLI diagnostics and optimized stack guards.
+            cargo "${cargo_config[@]}" test --release --locked -p php-cli --test compat --test workers -- --test-threads=1
+        fi
+        # Build the requested distribution features last.
         cargo "${cargo_config[@]}" build --release --locked -p php-cli "$@"
         cargo "${cargo_config[@]}" test --release --locked -p php-lexer -p php-parser
         cargo "${cargo_config[@]}" test --release --locked -p php-cli --test direct_code --test server "$@"

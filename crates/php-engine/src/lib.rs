@@ -11,6 +11,8 @@ pub mod bundle;
 pub mod byte_buffer;
 pub(crate) mod case_dispatch;
 pub mod class;
+#[cfg(test)]
+mod compat;
 pub mod compile;
 mod compiled_cache;
 pub mod constexpr;

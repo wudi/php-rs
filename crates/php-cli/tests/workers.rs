@@ -1,18 +1,10 @@
-//! Differential test for the worker pool: N threads, one `Vm` each, run
-//! scripts concurrently and every outcome must match `php -n` byte for byte.
-//!
-//! Set `REF_PHP` to override the reference (default `/opt/homebrew/bin/php`).
-//! The test skips itself when no reference is installed.
+//! Each worker must produce the bytes observed in an independent PHP
+//! 8.5.14-dev process under -n, including across request reuse.
 
 use std::io::Write;
 use std::path::PathBuf;
 
 use php_cli::worker::{Job, Pool};
-
-fn ref_php() -> Option<String> {
-    let p = std::env::var("REF_PHP").unwrap_or_else(|_| "/opt/homebrew/bin/php".into());
-    std::path::Path::new(&p).exists().then_some(p)
-}
 
 /// A scratch directory unique to this process and test.
 fn scratch(name: &str) -> PathBuf {
@@ -27,18 +19,6 @@ fn write_script(dir: &std::path::Path, name: &str, src: &str) -> PathBuf {
     p
 }
 
-/// `php -n <script>` with merged stdout+stderr, as the differential suite runs it.
-fn reference(php: &str, script: &std::path::Path) -> (Vec<u8>, i32) {
-    let out = std::process::Command::new(php)
-        .arg("-n")
-        .arg(script)
-        .output()
-        .expect("failed to run the reference php");
-    let mut merged = out.stdout;
-    merged.extend_from_slice(&out.stderr);
-    (merged, out.status.code().unwrap_or(-1))
-}
-
 fn job(p: &std::path::Path) -> Job {
     Job {
         path: p.to_string_lossy().into_owned(),
@@ -47,6 +27,7 @@ fn job(p: &std::path::Path) -> Job {
     }
 }
 
+#[cfg(feature = "ext-mbstring")]
 const STRINGS: &str = r#"<?php
 $s = str_repeat("abc", 1000);
 echo strlen($s), " ", strrev(substr($s, 0, 10)), "\n";
@@ -94,6 +75,7 @@ echo implode(",", iterator_to_array($g)), "\n";
 
 /// A socket script: a server on port 0, a client, an echo. Ports and
 /// resource ids are normalised because they differ between runs.
+#[cfg(feature = "ext-openssl")]
 const SOCKET: &str = r#"<?php
 $srv = stream_socket_server("tcp://127.0.0.1:0", $errno, $errstr);
 $name = stream_socket_get_name($srv, false);
@@ -114,33 +96,85 @@ fclose($c); fclose($a); fclose($srv);
 
 #[test]
 fn workers_match_the_reference_concurrently() {
-    let Some(php) = ref_php() else {
-        eprintln!("skipping: no reference php at REF_PHP");
-        return;
-    };
     let dir = scratch("concurrent");
     let scripts = [
+        #[cfg(feature = "ext-mbstring")]
         write_script(&dir, "strings.php", STRINGS),
         write_script(&dir, "arrays.php", ARRAYS),
         write_script(&dir, "objects.php", OBJECTS),
+        #[cfg(feature = "ext-openssl")]
         write_script(&dir, "socket.php", SOCKET),
     ];
     let jobs: Vec<Job> = scripts.iter().map(|p| job(p)).collect();
     let got = Pool::new(4).run_all(&jobs);
-    for (i, (script, outcome)) in scripts.iter().zip(&got).enumerate() {
-        let (want, status) = reference(&php, script);
-        assert_eq!(
-            String::from_utf8_lossy(&outcome.merged()),
-            String::from_utf8_lossy(&want),
-            "worker output differs from the reference for {} (job {i})",
-            script.display()
-        );
-        assert_eq!(
-            outcome.status,
-            status,
-            "exit status for {}",
-            script.display()
-        );
+    let expected = [
+        #[cfg(feature = "ext-mbstring")]
+        r##"3000 acbacbacba
+the-the-quick-over-lazy-jumps-fox-dog-brown
+Hello World 03.14|ff|z
+8f33d0ecfe648a745b169baf8a77658b
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+a2 b44 c666
+HÉLLO WÖRLD
+"##.as_bytes(),
+        r##"20100 100 1353400
+[[7,14,21,28,35,42,49,56,63,70,77,84,91,98,105,112,119,126,133,140,147,154,161,168,175,182,189,196],[1,8,15,22,29,36,43,50,57,64,71,78,85,92,99,106,113,120,127,134,141,148,155,162,169,176,183,190,197],[2,9,16,23,30,37,44,51,58,65,72,79,86,93,100,107,114,121,128,135,142,149,156,163,170,177,184,191,198],[3,10,17,24,31,38,45,52,59,66,73,80,87,94,101,108,115,122,129,136,143,150,157,164,171,178,185,192,199],[4,11,18,25,32,39,46,53,60,67,74,81,88,95,102,109,116,123,130,137,144,151,158,165,172,179,186,193,200],[5,12,19,26,33,40,47,54,61,68,75,82,89,96,103,110,117,124,131,138,145,152,159,166,173,180,187,194],[6,13,20,27,34,41,48,55,62,69,76,83,90,97,104,111,118,125,132,139,146,153,160,167,174,181,188,195]]
+Array
+(
+    [x] => 1
+    [y] => Array
+        (
+            [0] => 2
+            [1] => 3
+        )
+
+    [z] => Array
+        (
+            [k] => v
+        )
+
+)
+array(3) {
+  [0]=>
+  string(1) "x"
+  [1]=>
+  string(1) "y"
+  [2]=>
+  string(1) "z"
+}
+array(3) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(3)
+  ["k"]=>
+  string(1) "v"
+}
+a:3:{s:1:"x";i:1;s:1:"y";a:2:{i:0;i:2;i:1;i:3;}s:1:"z";a:1:{s:1:"k";s:1:"v";}}
+bool(true)
+"##.as_bytes(),
+        r##"P(one)
+bye n1
+bye n2
+bye n3
+after
+47
+RuntimeException: boom 7
+2,3
+bye one
+"##.as_bytes(),
+        #[cfg(feature = "ext-openssl")]
+        r##"ping
+pong
+tcp_socket/ssl blocked
+pair
+Resource id R"##.as_bytes(),
+    ];
+    assert_eq!(got.len(), jobs.len());
+    for (i, (outcome, want)) in got.iter().zip(expected).enumerate() {
+        assert_eq!(outcome.status, 0, "job {i}");
+        assert!(outcome.stderr.is_empty(), "job {i}: {:?}", outcome.stderr);
+        assert_eq!(outcome.output, want, "job {i}");
     }
 }
 
@@ -148,10 +182,6 @@ fn workers_match_the_reference_concurrently() {
 /// (globals, static variables, declared classes, object handles, GC state).
 #[test]
 fn one_worker_reuses_no_state() {
-    let Some(php) = ref_php() else {
-        eprintln!("skipping: no reference php at REF_PHP");
-        return;
-    };
     let dir = scratch("reuse");
     // two directories with different entries: a directory handle left over
     // from the previous request would collide on resource id 1
@@ -200,15 +230,23 @@ echo implode(",", $n), "\n";
     );
     let jobs = vec![job(&a), job(&b), job(&a), job(&b)];
     let got = Pool::new(1).run_all(&jobs);
-    for (i, (script, outcome)) in [&a, &b, &a, &b].iter().zip(&got).enumerate() {
-        let (want, status) = reference(&php, script);
-        assert_eq!(
-            String::from_utf8_lossy(&outcome.merged()),
-            String::from_utf8_lossy(&want),
-            "request {i} on the reused worker differs from a fresh process ({})",
-            script.display()
-        );
-        assert_eq!(outcome.status, status);
+    // The pinned ZTS reference with parallel reserves handle 1 at startup.
+    let expected: [&[u8]; 2] = if cfg!(feature = "ext-parallel") {
+        [
+            b"3 1 y\nbool(true)\n14 0\n.,..,a1,a2\n",
+            b"bool(false)\nbool(false)\n2\n1 1\n.,..,b1,b2,b3\n",
+        ]
+    } else {
+        [
+            b"2 1 y\nbool(true)\n14 0\n.,..,a1,a2\n",
+            b"bool(false)\nbool(false)\n1\n1 1\n.,..,b1,b2,b3\n",
+        ]
+    };
+    assert_eq!(got.len(), jobs.len());
+    for (i, outcome) in got.iter().enumerate() {
+        assert_eq!(outcome.status, 0, "job {i}");
+        assert!(outcome.stderr.is_empty(), "job {i}: {:?}", outcome.stderr);
+        assert_eq!(outcome.output, expected[i % 2], "job {i}");
     }
     // and the two runs of the same script are identical to each other
     assert_eq!(got[0], got[2]);
@@ -219,27 +257,17 @@ echo implode(",", $n), "\n";
 /// stderr (the pool never writes to the process's stderr itself).
 #[test]
 fn concurrent_workers_keep_their_stderr_separate() {
-    let Some(php) = ref_php() else {
-        eprintln!("skipping: no reference php at REF_PHP");
-        return;
-    };
     let dir = scratch("stderr");
     let a = write_script(&dir, "a.php", "<?php error_log('only-A'); echo \"a\\n\";");
     let b = write_script(&dir, "b.php", "<?php error_log('only-B'); echo \"b\\n\";");
     let jobs = vec![job(&a), job(&b), job(&a), job(&b)];
     let got = Pool::new(2).run_all(&jobs);
-    for (i, (script, outcome)) in [&a, &b, &a, &b].iter().zip(&got).enumerate() {
-        let (want, _) = reference(&php, script);
-        assert_eq!(
-            String::from_utf8_lossy(&outcome.merged()),
-            String::from_utf8_lossy(&want),
-            "request {i} stderr+stdout differs from the reference"
-        );
-        let other = if i % 2 == 0 { "only-B" } else { "only-A" };
-        assert!(
-            !String::from_utf8_lossy(&outcome.stderr).contains(other),
-            "request {i} picked up the other worker's error_log"
-        );
+    assert_eq!(got.len(), jobs.len());
+    for (i, outcome) in got.iter().enumerate() {
+        let (stdout, stderr) = [(b"a\n", b"only-A\n"), (b"b\n", b"only-B\n")][i % 2];
+        assert_eq!(outcome.status, 0, "request {i}");
+        assert_eq!(outcome.output, stdout, "request {i}");
+        assert_eq!(outcome.stderr, stderr, "request {i}");
     }
 }
 
@@ -272,7 +300,6 @@ fn missing_files_never_abort_the_pool() {
 #[test]
 #[ignore = "timing measurement, run with --ignored --nocapture"]
 fn measure() {
-    let Some(php) = ref_php() else { return };
     let dir = scratch("measure");
     let busy = write_script(
         &dir,
@@ -337,8 +364,7 @@ echo $n, " ", strlen(md5($s)), "\n";
         rss_kb()
     );
 
-    // sanity: the reference agrees on the busy script
-    let (want, _) = reference(&php, &busy);
+    let want = b"1199997 32\n";
     let got = Pool::new(1).run_all(&[job(&busy)]);
     assert_eq!(got[0].merged(), want);
     let mut out = std::io::stdout();

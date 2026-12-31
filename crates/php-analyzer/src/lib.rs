@@ -10,6 +10,9 @@ pub mod analysis;
 pub mod config;
 pub mod document;
 pub mod features;
+#[cfg(test)]
+#[path = "../tests/fixtures/mod.rs"]
+mod fixtures;
 pub mod php_version;
 pub mod protocol;
 pub mod server;

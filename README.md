@@ -34,7 +34,7 @@ The regular release binary stays in place.
 
 ```sh
 python3 -I scripts/build_pgo.py
-PHP_RS="$PWD/target/pgo/php-rs" tests/run.sh
+PHP_RS="$PWD/target/pgo/php-rs" python3 -I scripts/phpt.py /path/to/php-src/tests/lang
 PHP_RS="$PWD/target/pgo/php-rs" python3 -I tests/bench/frameworks.py \
     --interpreter-only --warm -r 9 --baseline "$PWD/target/release/php-rs"
 ```
@@ -71,15 +71,18 @@ See the [architecture notes](AGENTS.md#architecture) for more detail.
 
 ## Testing
 
-Build the [pinned reference CLI](docs/php-8.5.14-upgrade.md), then run
-the local differential cases and upstream PHPTs:
+Run the [native Rust regression suite](tests/README.md) without a PHP
+installation. The release run includes the optimized stack-depth cases.
 
 ```bash
 git submodule update --init
 cargo test --locked
 tests/run.sh
-python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 ```
+
+For an optional upstream comparison, build the
+[pinned reference CLI](docs/php-8.5.14-upgrade.md) and run
+`python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang`.
 
 Exact output differences help diagnose behavior differences. See
 [the development workflow](AGENTS.md) for test verdicts and known limits.

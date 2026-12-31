@@ -1300,7 +1300,7 @@ RUSTFLAGS=-Dwarnings cargo build --release --locked -p php-analyzer
 `crates/php-analyzer/tests/protocol.rs` drives the server through
 `Connection::memory()`: initialize, open clean and broken documents, assert
 diagnostics, completion, cross-file definition/references/rename, hover and
-semantic token round trips. `tests/fixtures/project/` is a small namespaced
+semantic token round trips. `tests/fixtures/mod.rs` defines a small namespaced
 project with traits, inheritance, enums, closures, promoted properties and a
 vendor-like directory.
 
@@ -1309,7 +1309,8 @@ stdio. The [CI workflow](../.github/workflows/ci.yml) checks formatting and runs
 a `-Dwarnings` release build and the language server tests on branch pushes,
 version tag pushes, and pull requests. The job covers `php-analyzer` and the frontend
 crates. When the shared lexer, parser or AST changes, also run
-`tests/run.sh` and `scripts/diff_parser.py` with the
+the Rust suite with `tests/run.sh` and compare parser acceptance using
+`scripts/diff_parser.py` with the
 [pinned PHP reference](php-8.5.14-upgrade.md).
 
 ## Benchmark records

@@ -645,7 +645,8 @@ pub fn rewrite_positional_placeholders(sql: &str) -> (String, usize) {
     let mut i = 0;
     let mut count = 0usize;
     while i < bytes.len() {
-        if let Some(next_i) = skip_literal_or_comment(sql, i, &mut out) {
+        if let Some(next_i) = literal_or_comment_end(sql, i) {
+            out.push_str(&sql[i..next_i]);
             i = next_i;
             continue;
         }
@@ -670,7 +671,8 @@ pub fn rewrite_pdo_placeholders(sql: &str) -> (String, Vec<PlaceholderSlot>) {
     let mut pos_idx = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(next_i) = skip_literal_or_comment(sql, i, &mut out) {
+        if let Some(next_i) = literal_or_comment_end(sql, i) {
+            out.push_str(&sql[i..next_i]);
             i = next_i;
             continue;
         }
@@ -701,13 +703,32 @@ pub fn rewrite_pdo_placeholders(sql: &str) -> (String, Vec<PlaceholderSlot>) {
     (out, slots)
 }
 
-/// If `sql[i..]` starts a string literal, bracket/double-quoted identifier, or comment,
-/// copy it verbatim to `out` and return the new byte offset.
-fn skip_literal_or_comment(sql: &str, i: usize, out: &mut String) -> Option<usize> {
+/// SQL Server can describe temp tables only in single-statement batches.
+/// Isolate a leading SELECT without splitting quoted text or comments.
+#[cfg(feature = "ext-pdo-sqlsrv")]
+pub(super) fn first_result_sql(sql: &str) -> &str {
+    let first = skip_leading_sql_comments(sql);
+    if !first
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("select"))
+    {
+        return sql;
+    }
+    let mut i = 0;
+    while i < first.len() {
+        if first.as_bytes()[i] == b';' {
+            return &first[..i];
+        }
+        i = literal_or_comment_end(first, i).unwrap_or(i + 1);
+    }
+    first
+}
+
+/// Return the byte offset after a string, quoted identifier or comment.
+fn literal_or_comment_end(sql: &str, i: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     match bytes[i] {
         b'\'' => {
-            let start = i;
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b'\'' {
@@ -720,11 +741,9 @@ fn skip_literal_or_comment(sql: &str, i: usize, out: &mut String) -> Option<usiz
                 }
                 j += 1;
             }
-            out.push_str(&sql[start..j]);
             Some(j)
         }
         b'"' => {
-            let start = i;
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b'"' {
@@ -737,11 +756,9 @@ fn skip_literal_or_comment(sql: &str, i: usize, out: &mut String) -> Option<usiz
                 }
                 j += 1;
             }
-            out.push_str(&sql[start..j]);
             Some(j)
         }
         b'[' => {
-            let start = i;
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b']' {
@@ -754,26 +771,21 @@ fn skip_literal_or_comment(sql: &str, i: usize, out: &mut String) -> Option<usiz
                 }
                 j += 1;
             }
-            out.push_str(&sql[start..j]);
             Some(j)
         }
         b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-            let start = i;
             let mut j = i + 2;
             while j < bytes.len() && bytes[j] != b'\n' {
                 j += 1;
             }
-            out.push_str(&sql[start..j]);
             Some(j)
         }
         b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-            let start = i;
             let mut j = i + 2;
             while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
                 j += 1;
             }
             j = (j + 2).min(bytes.len());
-            out.push_str(&sql[start..j]);
             Some(j)
         }
         _ => None,
@@ -783,6 +795,16 @@ fn skip_literal_or_comment(sql: &str, i: usize, out: &mut String) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ext-pdo-sqlsrv")]
+    #[test]
+    fn describes_leading_select_without_splitting_quoted_semicolons() {
+        let query = r#"SELECT N'你好;'';', [a;]],b], "x;y" /* ; */ -- ;
+FROM #t"#;
+        assert_eq!(first_result_sql(&format!("-- ;\n{query}; SELECT 2")), query);
+        let batch = "DECLARE @n int = 1; SELECT @n";
+        assert_eq!(first_result_sql(batch), batch);
+    }
 
     #[test]
     fn rewrites_positional_skipping_literals_and_comments() {

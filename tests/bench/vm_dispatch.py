@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rust_fixtures import exported
 from frameworks import CORPORA, DIR, fingerprints, interpreter_commands, parse_result, run_once
 from generator_profile_check import counters
 
@@ -114,9 +115,10 @@ def self_test(commands):
     missing = [key for key in required if not events[key]]
     if missing or events["method_frames"] == events["method_same_scope"]:
         raise RuntimeError(f"missing profile paths: {missing}, check inherited calls")
-    case = str(Path(DIR).parents[1] / "cases/oop/empty_property_return.php")
-    ref = subprocess.run([*commands["php"], case], capture_output=True, text=True, check=True)
-    child, result = collect([*commands["php-rs"], case])
+    with exported("crates/php-engine/src/compat/shared.rs") as directory:
+        case = str(directory / "oop/empty_property_return.php")
+        ref = subprocess.run([*commands["php"], case], capture_output=True, text=True, check=True)
+        child, result = collect([*commands["php-rs"], case])
     if ref.stderr or child.returncode or child.stdout != ref.stdout:
         raise RuntimeError("empty property guard changed output or exit status")
     # Both flush and reversed have three empty-array hits after warming.

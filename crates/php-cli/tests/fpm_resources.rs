@@ -272,9 +272,8 @@ echo "ok\n";
     let observer = format!(
         "{credentials}$d=new PDO($dsn,$user,$password); echo $d->query(\"SHOW STATUS LIKE 'Threads_connected'\")->fetchColumn(1);"
     );
-    let reference = std::env::var("REF_PHP").unwrap_or_else(|_| "/opt/homebrew/bin/php".into());
     let count = || {
-        let output = Command::new(&reference)
+        let output = Command::new(env!("CARGO_BIN_EXE_php-rs"))
             .args(["-n", "-r", &observer])
             .output()
             .unwrap();

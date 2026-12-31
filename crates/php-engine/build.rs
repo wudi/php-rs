@@ -757,6 +757,11 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_EXT_MONGODB").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi")
     {
+        // Some macOS libmongoc builds also export gzread and inflate.
+        // Resolve ext-zlib against system zlib first, including CRC errors.
+        if target_os == "macos" && std::env::var_os("CARGO_FEATURE_EXT_ZLIB").is_some() {
+            println!("cargo:rustc-link-lib=z");
+        }
         build_mongodb();
     }
 

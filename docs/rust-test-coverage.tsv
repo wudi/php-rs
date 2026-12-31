@@ -1,0 +1,1725 @@
+original_case	cargo_test_selector	baseline
+arrays/append_and_unpack.php	php-engine --lib compat::arrays::append_and_unpack	php-8.5
+arrays/array_change_key_case.php	php-engine --lib compat::arrays::array_change_key_case	php-8.5
+arrays/array_combine_stringified_keys.php	php-engine --lib compat::arrays::array_combine_stringified_keys	php-8.5
+arrays/array_diff_key_ref_value.php	php-engine --lib compat::arrays::array_diff_key_ref_value	php-8.5
+arrays/array_key_exists_key_types.php	php-engine --lib compat::arrays::array_key_exists_key_types	php-8.5
+arrays/array_key_exists_opcode.php	php-engine --lib compat::arrays::array_key_exists_opcode	php-8.5
+arrays/array_pop_shift_self_ref.php	php-engine --lib compat::arrays::array_pop_shift_self_ref	php-8.5
+arrays/array_set_index.php	php-engine --lib compat::arrays::array_set_index	php-8.5
+arrays/array_slice_length_overflow.php	php-engine --lib compat::arrays::array_slice_length_overflow	php-8.5
+arrays/array_sum_unsupported_types.php	php-engine --lib compat::arrays::array_sum_unsupported_types	php-8.5
+arrays/array_walk_objects.php	php-engine --lib compat::arrays::array_walk_objects	php-8.5
+arrays/array_walk_recursive_shared_tables.php	php-engine --lib compat::arrays::array_walk_recursive_shared_tables	php-8.5
+arrays/borrowed_dimension_read.php	php-engine --lib compat::arrays::borrowed_dimension_read	php-8.5
+arrays/borrowed_key_predicates.php	php-engine --lib compat::arrays::borrowed_key_predicates	php-8.5
+arrays/callback_frame_lifetime.php	php-engine --lib compat::arrays::callback_frame_lifetime	php-8.5
+arrays/callback_method_scope.php	php-engine --lib compat::arrays::callback_method_scope	php-8.5
+arrays/callback_value_transfer.php	php-engine --lib compat::arrays::callback_value_transfer	php-8.5
+arrays/combine_flip_column.php	php-engine --lib compat::arrays::combine_flip_column	php-8.5
+arrays/destructuring.php	php-engine --lib compat::arrays::destructuring	php-8.5
+arrays/dimension_counter.php	php-engine --lib compat::arrays::dimension_counter	php-8.5
+arrays/dimension_result_assignment.php	php-engine --lib compat::arrays::dimension_result_assignment	php-8.5
+arrays/extract_modes.php	php-engine --lib compat::arrays::extract_modes	php-8.5
+arrays/fill_and_merge_limits.php	php-engine --lib compat::arrays::fill_and_merge_limits	php-8.5
+arrays/foreach_ref_cursor_mid_loop.php	php-engine --lib compat::arrays::foreach_ref_cursor_mid_loop	php-8.5
+arrays/fused_bitand_dimension.php	php-engine --lib compat::arrays::fused_bitand_dimension	php-8.5
+arrays/fused_bitand_dimension_add.php	php-engine --lib compat::arrays::fused_bitand_dimension_add	php-8.5
+arrays/fused_foreach_add.php	php-engine --lib compat::arrays::fused_foreach_add	php-8.5
+arrays/hash_snapshot_reinsert.php	php-engine --lib compat::arrays::hash_snapshot_reinsert	php-8.5
+arrays/in_place.php	php-engine --lib compat::arrays::in_place	php-8.5
+arrays/integer_dimension_modes.php	php-engine --lib compat::arrays::integer_dimension_modes	php-8.5
+arrays/list_assign_scalar.php	php-engine --lib compat::arrays::list_assign_scalar	php-8.5
+arrays/list_local_lifetimes.php	php-engine --lib compat::arrays::list_local_lifetimes	php-8.5
+arrays/literal_construction.php	php-engine --lib compat::arrays::literal_construction	php-8.5
+arrays/merge_empty_and_keys.php	php-engine --lib compat::arrays::merge_empty_and_keys	php-8.5
+arrays/merge_recursive_and_map_refs.php	php-engine --lib compat::arrays::merge_recursive_and_map_refs	php-8.5
+arrays/mixed_integer_updates.php	php-engine --lib compat::arrays::mixed_integer_updates	php-8.5
+arrays/multisort.php	php-engine --lib compat::arrays::multisort	php-8.5
+arrays/nested_append_guards.php	php-engine --lib compat::arrays::nested_append_guards	php-8.5
+arrays/nested_reference_append.php	php-engine --lib compat::arrays::nested_reference_append	php-8.5
+arrays/offset_diagnostics.php	php-engine --lib compat::arrays::offset_diagnostics	php-8.5
+arrays/offset_float_handler_destroys.php	php-engine --lib compat::arrays::offset_float_handler_destroys	php-8.5
+arrays/owned_bucket_lifecycle.php	php-engine --lib compat::arrays::owned_bucket_lifecycle	php-8.5
+arrays/owned_callback_snapshots.php	php-engine --lib compat::arrays::owned_callback_snapshots	php-8.5
+arrays/owned_cursor_lifecycle.php	php-engine --lib compat::arrays::owned_cursor_lifecycle	php-8.5
+arrays/owned_header_lifecycle.php	php-engine --lib compat::arrays::owned_header_lifecycle	php-8.5
+arrays/owned_index_lifecycle.php	php-engine --lib compat::arrays::owned_index_lifecycle	php-8.5
+arrays/owned_nested_snapshots.php	php-engine --lib compat::arrays::owned_nested_snapshots	php-8.5
+arrays/owned_snapshots.php	php-engine --lib compat::arrays::owned_snapshots	php-8.5
+arrays/owned_sort_snapshots.php	php-engine --lib compat::arrays::owned_sort_snapshots	php-8.5
+arrays/owned_splice_scratch.php	php-engine --lib compat::arrays::owned_splice_scratch	php-8.5
+arrays/packed_capacity.php	php-engine --lib compat::arrays::packed_capacity	php-8.5
+arrays/packed_fill_heap.php	php-cli --test compat arrays::packed_fill_heap	php-8.5
+arrays/packed_location_writes.php	php-engine --lib compat::arrays::packed_location_writes	php-8.5
+arrays/path_segment_unset.php	php-engine --lib compat::arrays::path_segment_unset	php-8.5
+arrays/print_r_doubles.php	php-engine --lib compat::arrays::print_r_doubles	php-8.5
+arrays/print_r_nested.php	php-engine --lib compat::arrays::print_r_nested	php-8.5
+arrays/pure_assign_dim.php	php-engine --lib compat::arrays::pure_assign_dim	php-8.5
+arrays/range_input_types.php	php-engine --lib compat::arrays::range_input_types	php-8.5
+arrays/read_view_callback_observation.php	php-engine --lib compat::arrays::read_view_callback_observation	php-8.5
+arrays/scalar_overwrite.php	php-engine --lib compat::arrays::scalar_overwrite	php-8.5
+arrays/shared_singleton_unset.php	php-engine --lib compat::arrays::shared_singleton_unset	php-8.5
+arrays/shift_key_owner.php	php-engine --lib compat::arrays::shift_key_owner	php-8.5
+arrays/shift_mixed_cursor.php	php-engine --lib compat::arrays::shift_mixed_cursor	php-8.5
+arrays/sort_callback_mutation.php	php-engine --lib compat::arrays::sort_callback_mutation	php-8.5
+arrays/sort_self_ref.php	php-engine --lib compat::arrays::sort_self_ref	php-8.5
+arrays/sort_trivial_pointer.php	php-engine --lib compat::arrays::sort_trivial_pointer	php-8.5
+arrays/sparse_literal_cache.php	php-engine --lib compat::arrays::sparse_literal_cache	php-8.5
+arrays/splice_dtor_modifies.php	php-engine --lib compat::arrays::splice_dtor_modifies	php-8.5
+arrays/string_key_hash.php	php-engine --lib compat::arrays::string_key_hash	php-8.5
+arrays/temporary_key_operands.php	php-engine --lib compat::arrays::temporary_key_operands	php-8.5
+arrays/temporary_write_guards.php	php-engine --lib compat::arrays::temporary_write_guards	php-8.5
+arrays/unset_string_offsets.php	php-engine --lib compat::arrays::unset_string_offsets	php-8.5
+arrays/user_sort_callback_sees_original.php	php-engine --lib compat::arrays::user_sort_callback_sees_original	php-8.5
+arrays/var_export_int_slots.php	php-engine --lib compat::arrays::var_export_int_slots	php-8.5
+attributes/deprecated_nodiscard.php	php-engine --lib compat::attributes::deprecated_nodiscard	php-8.5
+attributes/nonconst_args.php	php-engine --lib compat::attributes::nonconst_args	php-8.5
+attributes/nonconst_fatal.php	php-engine --lib compat::attributes::nonconst_fatal	php-8.5
+basics/eval.php	php-engine --lib compat::basics::eval	php-8.5
+basics/eval_syntax_errors.php	php-engine --lib compat::basics::eval_syntax_errors	php-8.5
+basics/exit_float_status.php	php-engine --lib compat::basics::exit_float_status	php-8.5
+basics/getcwd.php	php-cli --test compat basics::getcwd	php-8.5
+basics/hello.php	php-engine --lib compat::basics::hello	php-8.5
+basics/inc_helper.php	php-engine --lib compat::basics::inc_helper	php-8.5
+basics/include.php	php-cli --test compat basics::include	php-8.5
+basics/include_directory.php	php-cli --test compat basics::include_directory	php-8.5
+basics/include_path.php	php-cli --test compat basics::include_path	php-8.5
+basics/include_replaced_file.php	php-cli --test compat basics::include_replaced_file	php-8.5
+basics/include_scope.php	php-cli --test compat basics::include_scope	php-8.5
+basics/included_files.php	php-cli --test compat basics::included_files	php-8.5
+basics/jit_autoglobal_keeps_assigned_value.php	php-engine --lib compat::basics::jit_autoglobal_keeps_assigned_value	php-8.5
+basics/object_handles.php	php-engine --lib compat::basics::object_handles	php-8.5
+basics/var_dump.php	php-engine --lib compat::basics::var_dump	php-8.5
+bcmath/divmod_powmod.php	php-engine --lib compat::bcmath::divmod_powmod	php-8.5
+bcmath/errors.php	php-engine --lib compat::bcmath::errors	php-8.5
+bcmath/functions.php	php-engine --lib compat::bcmath::functions	php-8.5
+bcmath/ini_scale.php	php-engine --lib compat::bcmath::ini_scale	php-8.5
+bcmath/number_object.php	php-engine --lib compat::bcmath::number_object	php-8.5
+bcmath/rounding.php	php-engine --lib compat::bcmath::rounding	php-8.5
+bz2/basics.php	php-cli --test compat bz2::basics	php-8.5
+bz2/errors.php	php-cli --test compat bz2::errors	php-8.5
+bz2/filters.php	php-cli --test compat bz2::filters	php-8.5
+bz2/wrapper.php	php-cli --test compat bz2::wrapper	php-8.5
+calendar/cal_days_in_month.php	php-engine --lib compat::calendar::cal_days_in_month	php-8.5
+calendar/cal_from_jd.php	php-engine --lib compat::calendar::cal_from_jd	php-8.5
+calendar/cal_info.php	php-engine --lib compat::calendar::cal_info	php-8.5
+calendar/easter.php	php-engine --lib compat::calendar::easter	php-8.5
+calendar/jd_names.php	php-engine --lib compat::calendar::jd_names	php-8.5
+calendar/jd_unix.php	php-engine --lib compat::calendar::jd_unix	php-8.5
+calendar/jewish.php	php-engine --lib compat::calendar::jewish	php-8.5
+call/dynamic_paren.php	php-engine --lib compat::call::dynamic_paren	php-8.5
+call/this_as_by_ref_arg.php	php-engine --lib compat::call::this_as_by_ref_arg	php-8.5
+callbacks/call_user_func.php	php-engine --lib compat::callbacks::call_user_func	php-8.5
+callbacks/callable_type_hint_deprecation.php	php-engine --lib compat::callbacks::callable_type_hint_deprecation	php-8.5
+callbacks/fcc.php	php-engine --lib compat::callbacks::fcc	php-8.5
+callbacks/invalid_callbacks.php	php-engine --lib compat::callbacks::invalid_callbacks	php-8.5
+classes/declared_interfaces_unique.php	php-engine --lib compat::classes::declared_interfaces_unique	php-8.5
+classes/fused_property_add.php	php-engine --lib compat::classes::fused_property_add	php-8.5
+classes/inherited_interface_order.php	php-engine --lib compat::classes::inherited_interface_order	php-8.5
+classes/mysqli_closed_status.php	php-engine --lib compat::classes::mysqli_closed_status	php-8.5
+classes/mysqli_driver_props.php	php-engine --lib compat::classes::mysqli_driver_props	php-8.5
+classes/mysqli_stats_types.php	php-engine --lib compat::classes::mysqli_stats_types	php-8.5
+classes/stringable_early_binding.php	php-cli --test compat classes::stringable_early_binding	php-8.5
+closures/bind.php	php-engine --lib compat::closures::bind	php-8.5
+closures/debug_info_statics.php	php-engine --lib compat::closures::debug_info_statics	php-8.5
+closures/fcc_constexpr.php	php-engine --lib compat::closures::fcc_constexpr	php-8.5
+closures/magic_trampoline_closure.php	php-engine --lib compat::closures::magic_trampoline_closure	php-8.5
+closures/static_clone_isolation.php	php-engine --lib compat::closures::static_clone_isolation	php-8.5
+closures/static_initializer_reentry.php	php-engine --lib compat::closures::static_initializer_reentry	php-8.5
+constants/const_expr_prop_on_non_object.php	php-cli --test compat constants::const_expr_prop_on_non_object	php-8.5
+constants/dynamic_string_literal.php	php-engine --lib compat::constants::dynamic_string_literal	php-8.5
+constants/reference_constants.php	php-engine --lib compat::constants::reference_constants	php-8.5
+control_flow/arithmetic_backedge.php	php-engine --lib compat::control_flow::arithmetic_backedge	php-8.5
+control_flow/boolean_consumers.php	php-engine --lib compat::control_flow::boolean_consumers	php-8.5
+control_flow/break_continue_parenthesized.php	php-engine --lib compat::control_flow::break_continue_parenthesized	php-8.5
+control_flow/break_out_of_finally.php	php-engine --lib compat::control_flow::break_out_of_finally	php-8.5
+control_flow/counter_conditions.php	php-engine --lib compat::control_flow::counter_conditions	php-8.5
+control_flow/foreach.php	php-engine --lib compat::control_flow::foreach	php-8.5
+control_flow/foreach_integer_reduction.php	php-engine --lib compat::control_flow::foreach_integer_reduction	php-8.5
+control_flow/foreach_key_by_ref.php	php-engine --lib compat::control_flow::foreach_key_by_ref	php-8.5
+control_flow/foreach_list_key.php	php-engine --lib compat::control_flow::foreach_list_key	php-8.5
+control_flow/foreach_recycled_snapshot.php	php-engine --lib compat::control_flow::foreach_recycled_snapshot	php-8.5
+control_flow/foreach_snapshot_storage.php	php-engine --lib compat::control_flow::foreach_snapshot_storage	php-8.5
+control_flow/goto.php	php-engine --lib compat::control_flow::goto	php-8.5
+control_flow/goto_backward.php	php-engine --lib compat::control_flow::goto_backward	php-8.5
+control_flow/goto_into_finally.php	php-engine --lib compat::control_flow::goto_into_finally	php-8.5
+control_flow/goto_into_loop.php	php-engine --lib compat::control_flow::goto_into_loop	php-8.5
+control_flow/goto_into_other_finally.php	php-engine --lib compat::control_flow::goto_into_other_finally	php-8.5
+control_flow/goto_into_own_finally.php	php-engine --lib compat::control_flow::goto_into_own_finally	php-8.5
+control_flow/goto_into_sibling_loop.php	php-engine --lib compat::control_flow::goto_into_sibling_loop	php-8.5
+control_flow/goto_into_switch.php	php-engine --lib compat::control_flow::goto_into_switch	php-8.5
+control_flow/goto_label_before_try.php	php-engine --lib compat::control_flow::goto_label_before_try	php-8.5
+control_flow/goto_out_of_finally.php	php-engine --lib compat::control_flow::goto_out_of_finally	php-8.5
+control_flow/goto_out_of_nested_finally.php	php-engine --lib compat::control_flow::goto_out_of_nested_finally	php-8.5
+control_flow/goto_out_of_try_runs_finally.php	php-engine --lib compat::control_flow::goto_out_of_try_runs_finally	php-8.5
+control_flow/goto_switch_cv.php	php-engine --lib compat::control_flow::goto_switch_cv	php-8.5
+control_flow/goto_within_finally.php	php-engine --lib compat::control_flow::goto_within_finally	php-8.5
+control_flow/increment_branch.php	php-engine --lib compat::control_flow::increment_branch	php-8.5
+control_flow/interpreter_dispatch.php	php-engine --lib compat::control_flow::interpreter_dispatch	php-8.5
+control_flow/interpreter_foreach.php	php-engine --lib compat::control_flow::interpreter_foreach	php-8.5
+control_flow/match.php	php-engine --lib compat::control_flow::match_case	php-8.5
+control_flow/predicate_consumers.php	php-engine --lib compat::control_flow::predicate_consumers	php-8.5
+control_flow/short_circuit_values.php	php-engine --lib compat::control_flow::short_circuit_values	php-8.5
+control_flow/switch.php	php-engine --lib compat::control_flow::switch	php-8.5
+control_flow/switch_semicolon_case.php	php-engine --lib compat::control_flow::switch_semicolon_case	php-8.5
+control_flow/void_cast_for.php	php-engine --lib compat::control_flow::void_cast_for	php-8.5
+curl/basic.php	php-cli --test compat curl::basic	php-8.5
+curl/callback_destructor.php	php-cli --test compat curl::callback_destructor	php-8.5
+curl/callbacks.php	php-cli --test compat curl::callbacks	php-8.5
+curl/certinfo.php	php-cli --test compat curl::certinfo	php-8.5
+curl/multi.php	php-cli --test compat curl::multi	php-8.5
+curl/objects.php	php-cli --test compat curl::objects	php-8.5
+curl/stderr_temp.php	php-cli --test compat curl::stderr_temp	php-8.5
+datetime/basic.php	php-engine --lib compat::datetime::basic	php-8.5
+datetime/construct.php	php-engine --lib compat::datetime::construct	php-8.5
+datetime/dateinterval_subclass_add.php	php-engine --lib compat::datetime::dateinterval_subclass_add	php-8.5
+datetime/dateperiod_iterator.php	php-engine --lib compat::datetime::dateperiod_iterator	php-8.5
+datetime/dateperiod_iterator_consumers.php	php-engine --lib compat::datetime::dateperiod_iterator_consumers	php-8.5
+datetime/diff_interval.php	php-engine --lib compat::datetime::diff_interval	php-8.5
+datetime/errors.php	php-engine --lib compat::datetime::errors	php-8.5
+datetime/format_and_mutate.php	php-engine --lib compat::datetime::format_and_mutate	php-8.5
+datetime/offset_over_99_hours.php	php-engine --lib compat::datetime::offset_over_99_hours	php-8.5
+datetime/parse_and_serialize.php	php-engine --lib compat::datetime::parse_and_serialize	php-8.5
+datetime/strtotime.php	php-engine --lib compat::datetime::strtotime	php-8.5
+datetime/timezone_dst.php	php-engine --lib compat::datetime::timezone_dst	php-8.5
+dba/database.php	php-cli --test compat dba::database	php-8.5
+declare/encoding_directives.php	php-engine --lib compat::declare::encoding_directives	php-8.5
+declare/encoding_mixed_case.php	php-engine --lib compat::declare::encoding_mixed_case	php-8.5
+declare/script_encoding.php	php-engine --lib compat::declare::script_encoding	php-8.5
+declare/strict_types.php	php-engine --lib compat::declare::strict_types	php-8.5
+destructor/binary_operand_order.php	php-engine --lib compat::destructor::binary_operand_order	php-8.5
+destructor/constructor_return.php	php-engine --lib compat::destructor::constructor_return	php-8.5
+destructor/dtor_on_frame_pop.php	php-engine --lib compat::destructor::dtor_on_frame_pop	php-8.5
+destructor/dtor_queued_with_exception.php	php-engine --lib compat::destructor::dtor_queued_with_exception	php-8.5
+destructor/dtor_throw_trace_shapes.php	php-engine --lib compat::destructor::dtor_throw_trace_shapes	php-8.5
+destructor/foreach_live_loop_cleanup.php	php-engine --lib compat::destructor::foreach_live_loop_cleanup	php-8.5
+destructor/frame_retirement_reentry.php	php-engine --lib compat::destructor::frame_retirement_reentry	php-8.5
+destructor/frame_slot_owners.php	php-engine --lib compat::destructor::frame_slot_owners	php-8.5
+destructor/frameless_call_events.php	php-engine --lib compat::destructor::frameless_call_events	php-8.5
+destructor/shared_slot_release.php	php-engine --lib compat::destructor::shared_slot_release	php-8.5
+diagnostics/assign_target_line.php	php-engine --lib compat::diagnostics::assign_target_line	php-8.5
+diagnostics/heredoc_scan_ahead_location.php	php-engine --lib compat::diagnostics::heredoc_scan_ahead_location	php-8.5
+diagnostics/heredoc_start_line.php	php-engine --lib compat::diagnostics::heredoc_start_line	php-8.5
+diagnostics/list_assign_target.php	php-engine --lib compat::diagnostics::list_assign_target	php-8.5
+diagnostics/list_standalone.php	php-engine --lib compat::diagnostics::list_standalone	php-8.5
+diagnostics/memory_exhausted.php	php-engine --lib compat::diagnostics::memory_exhausted	php-8.5
+diagnostics/nowdoc_indentation_location.php	php-engine --lib compat::diagnostics::nowdoc_indentation_location	php-8.5
+diagnostics/optional_param_deprecation_line.php	php-engine --lib compat::diagnostics::optional_param_deprecation_line	php-8.5
+diagnostics/void_return_null.php	php-engine --lib compat::diagnostics::void_return_null	php-8.5
+dir/handles.php	php-cli --test compat dir::handles	php-8.5
+dir/ids.php	php-cli --test compat dir::ids	php-8.5
+dom/append_without_argument.php	php-engine --lib compat::dom::append_without_argument	php-8.5
+dom/fragment_append_after_load_xml_identity.php	php-engine --lib compat::dom::fragment_append_after_load_xml_identity	php-8.5
+dom/is_equal_node_entity_notation.php	php-engine --lib compat::dom::is_equal_node_entity_notation	php-8.5
+dom/modern_document_id_cache.php	php-engine --lib compat::dom::modern_document_id_cache	php-8.5
+dom/native_xml_attlist.php	php-engine --lib compat::dom::native_xml_attlist	php-8.5
+dom/native_xml_attribute_entities.php	php-engine --lib compat::dom::native_xml_attribute_entities	php-8.5
+dom/native_xml_bom.php	php-cli --test compat dom::native_xml_bom	php-8.5
+dom/native_xml_default_attlist.php	php-engine --lib compat::dom::native_xml_default_attlist	php-8.5
+dom/native_xml_default_references.php	php-engine --lib compat::dom::native_xml_default_references	php-8.5
+dom/native_xml_doctype.php	php-engine --lib compat::dom::native_xml_doctype	php-8.5
+dom/native_xml_encodings.php	php-cli --test compat dom::native_xml_encodings	php-8.5
+dom/native_xml_entities.php	php-engine --lib compat::dom::native_xml_entities	php-8.5
+dom/native_xml_entity_character_references.php	php-engine --lib compat::dom::native_xml_entity_character_references	php-8.5
+dom/native_xml_entity_namespace_notices.php	php-engine --lib compat::dom::native_xml_entity_namespace_notices	php-8.5
+dom/native_xml_entity_references.php	php-engine --lib compat::dom::native_xml_entity_references	php-8.5
+dom/native_xml_enumeration_attlist.php	php-engine --lib compat::dom::native_xml_enumeration_attlist	php-8.5
+dom/native_xml_external_dtd.php	php-cli --test compat dom::native_xml_external_dtd	php-8.5
+dom/native_xml_external_dtd_encodings.php	php-cli --test compat dom::native_xml_external_dtd_encodings	php-8.5
+dom/native_xml_external_dtd_parameter_fields.php	php-cli --test compat dom::native_xml_external_dtd_parameter_fields	php-8.5
+dom/native_xml_external_dtd_parameter_files.php	php-cli --test compat dom::native_xml_external_dtd_parameter_files	php-8.5
+dom/native_xml_external_dtd_parameters.php	php-cli --test compat dom::native_xml_external_dtd_parameters	php-8.5
+dom/native_xml_external_dtd_sections.php	php-cli --test compat dom::native_xml_external_dtd_sections	php-8.5
+dom/native_xml_files.php	php-cli --test compat dom::native_xml_files	php-8.5
+dom/native_xml_markup_entities.php	php-engine --lib compat::dom::native_xml_markup_entities	php-8.5
+dom/native_xml_namespace_default_references.php	php-engine --lib compat::dom::native_xml_namespace_default_references	php-8.5
+dom/native_xml_namespace_defaults.php	php-engine --lib compat::dom::native_xml_namespace_defaults	php-8.5
+dom/native_xml_nested_entities.php	php-engine --lib compat::dom::native_xml_nested_entities	php-8.5
+dom/native_xml_notation.php	php-engine --lib compat::dom::native_xml_notation	php-8.5
+dom/native_xml_strings.php	php-engine --lib compat::dom::native_xml_strings	php-8.5
+dom/native_xml_typed_attlist.php	php-engine --lib compat::dom::native_xml_typed_attlist	php-8.5
+dom/native_xml_typed_attribute_references.php	php-engine --lib compat::dom::native_xml_typed_attribute_references	php-8.5
+dom/native_xml_utf16_output.php	php-cli --test compat dom::native_xml_utf16_output	php-8.5
+dom/owner_document_after_replace.php	php-engine --lib compat::dom::owner_document_after_replace	php-8.5
+dom/processing_instruction.php	php-engine --lib compat::dom::processing_instruction	php-8.5
+dom/replaced_tree_is_freed.php	php-cli --test compat dom::replaced_tree_is_freed	php-8.5
+dom/xml_override_encoding.php	php-engine --lib compat::dom::xml_override_encoding	php-8.5
+dom/xpath_fiber_callbacks.php	php-engine --lib compat::dom::xpath_fiber_callbacks	php-8.5
+enums/basic.php	php-engine --lib compat::enums::basic	php-8.5
+ev/array_walk_properties.phpt	php-cli --test compat ev::array_walk_properties	php-8.5
+ev/array_walk_reinsert.phpt	php-cli --test compat ev::array_walk_reinsert	php-8.5
+ev/callback_binding_scope.phpt	php-cli --test compat ev::callback_binding_scope	php-8.5
+ev/callback_dispatch.phpt	php-cli --test compat ev::callback_dispatch	php-8.5
+ev/callback_rebinding_lifetime.phpt	php-cli --test compat ev::callback_rebinding_lifetime	php-8.5
+ev/callback_result_cleanup.phpt	php-cli --test compat ev::callback_result_cleanup	php-8.5
+ev/callback_validation.phpt	php-cli --test compat ev::callback_validation	php-8.5
+ev/data_array_cleanup.phpt	php-cli --test compat ev::data_array_cleanup	php-8.5
+ev/data_cleanup.phpt	php-cli --test compat ev::data_cleanup	php-8.5
+ev/default_backend_and_signal_delivery.phpt	php-cli --test compat ev::default_backend_and_signal_delivery	php-8.5
+ev/descriptor_backpressure.phpt	php-cli --test compat ev::descriptor_backpressure	php-8.5
+ev/descriptor_cast_reconstruction.phpt	php-cli --test compat ev::descriptor_cast_reconstruction	php-8.5
+ev/descriptor_crypto_negotiation.phpt	php-cli --test compat ev::descriptor_crypto_negotiation	php-8.5
+ev/descriptor_filter_controls.phpt	php-cli --test compat ev::descriptor_filter_controls	php-8.5
+ev/descriptor_filter_journal_archive.phpt	php-cli --test compat ev::descriptor_filter_journal_archive	php-8.5
+ev/descriptor_filter_read_reentry.phpt	php-cli --test compat ev::descriptor_filter_read_reentry	php-8.5
+ev/descriptor_filter_socket_cast.phpt	php-cli --test compat ev::descriptor_filter_socket_cast	php-8.5
+ev/descriptor_filter_write_reentry.phpt	php-cli --test compat ev::descriptor_filter_write_reentry	php-8.5
+ev/descriptor_gzip_fallback.phpt	php-cli --test compat ev::descriptor_gzip_fallback	php-8.5
+ev/descriptor_invalid_cast_probe.phpt	php-cli --test compat ev::descriptor_invalid_cast_probe	php-8.5
+ev/descriptor_invalid_cast_return.phpt	php-cli --test compat ev::descriptor_invalid_cast_return	php-8.5
+ev/descriptor_nonseekable.phpt	php-cli --test compat ev::descriptor_nonseekable	php-8.5
+ev/descriptor_operation_validation.phpt	php-cli --test compat ev::descriptor_operation_validation	php-8.5
+ev/descriptor_read_filter_queries.phpt	php-cli --test compat ev::descriptor_read_filter_queries	php-8.5
+ev/descriptor_recovery.phpt	php-cli --test compat ev::descriptor_recovery	php-8.5
+ev/descriptor_socket_aliases.phpt	php-cli --test compat ev::descriptor_socket_aliases	php-8.5
+ev/descriptor_stream.phpt	php-cli --test compat ev::descriptor_stream	php-8.5
+ev/descriptor_sync.phpt	php-cli --test compat ev::descriptor_sync	php-8.5
+ev/descriptor_sync_offset.phpt	php-cli --test compat ev::descriptor_sync_offset	php-8.5
+ev/descriptor_sync_read_filter.phpt	php-cli --test compat ev::descriptor_sync_read_filter	php-8.5
+ev/descriptor_sync_write_only.phpt	php-cli --test compat ev::descriptor_sync_write_only	php-8.5
+ev/descriptor_temp_cast.phpt	php-cli --test compat ev::descriptor_temp_cast	php-8.5
+ev/descriptor_tls_cast.phpt	php-cli --test compat ev::descriptor_tls_cast	php-8.5
+ev/descriptor_wrapper_read_lifetime.phpt	php-cli --test compat ev::descriptor_wrapper_read_lifetime	php-8.5
+ev/descriptor_write_filter_queries.phpt	php-cli --test compat ev::descriptor_write_filter_queries	php-8.5
+ev/embedded_io.phpt	php-cli --test compat ev::embedded_io	php-8.5
+ev/embedded_pending.phpt	php-cli --test compat ev::embedded_pending	php-8.5
+ev/embedded_retarget_cleanup.phpt	php-cli --test compat ev::embedded_retarget_cleanup	php-8.5
+ev/exit_after_rejected_status.phpt	php-cli --test compat ev::exit_after_rejected_status	php-8.5
+ev/exit_from_nested_callback.phpt	php-cli --test compat ev::exit_from_nested_callback	php-8.5
+ev/fiber_socket_requests.phpt	php-cli --test compat ev::fiber_socket_requests	php-8.5
+ev/file_rotation.phpt	php-cli --test compat ev::file_rotation	php-8.5
+ev/filtered_descriptor.phpt	php-cli --test compat ev::filtered_descriptor	php-8.5
+ev/foreach_hooked_reinsert.phpt	php-cli --test compat ev::foreach_hooked_reinsert	php-8.5
+ev/foreach_reinsert.phpt	php-cli --test compat ev::foreach_reinsert	php-8.5
+ev/forked_worker.phpt	php-cli --test compat ev::forked_worker	php-8.5
+ev/http_request_lifecycle.phpt	php-cli --test compat ev::http_request_lifecycle	php-8.5
+ev/invalid_signal_delivery.phpt	php-cli --test compat ev::invalid_signal_delivery	php-8.5
+ev/job_retry.phpt	php-cli --test compat ev::job_retry	php-8.5
+ev/loop_argument_validation_order.phpt	php-cli --test compat ev::loop_argument_validation_order	php-8.5
+ev/loop_phases.phpt	php-cli --test compat ev::loop_phases	php-8.5
+ev/loop_reconstruction.phpt	php-cli --test compat ev::loop_reconstruction	php-8.5
+ev/loop_shutdown_teardown.phpt	php-cli --test compat ev::loop_shutdown_teardown	php-8.5
+ev/loop_suspend_resume.phpt	php-cli --test compat ev::loop_suspend_resume	php-8.5
+ev/native_cycle_visibility.phpt	php-cli --test compat ev::native_cycle_visibility	php-8.5
+ev/nested_stream_cast.phpt	php-cli --test compat ev::nested_stream_cast	php-8.5
+ev/object_lifecycle.phpt	php-cli --test compat ev::object_lifecycle	php-8.5
+ev/original_trace_args.phpt	php-cli --test compat ev::original_trace_args	php-8.5
+ev/periodic_callback_registration.phpt	php-cli --test compat ev::periodic_callback_registration	php-8.5
+ev/periodic_reconfigure.phpt	php-cli --test compat ev::periodic_reconfigure	php-8.5
+ev/periodic_reschedule.phpt	php-cli --test compat ev::periodic_reschedule	php-8.5
+ev/periodic_timestamp_bounds.phpt	php-cli --test compat ev::periodic_timestamp_bounds	php-8.5
+ev/phase_read_only.phpt	php-cli --test compat ev::phase_read_only	php-8.5
+ev/priority_assignment.phpt	php-cli --test compat ev::priority_assignment	php-8.5
+ev/process_supervisor.phpt	php-cli --test compat ev::process_supervisor	php-8.5
+ev/property_comparison.phpt	php-cli --test compat ev::property_comparison	php-8.5
+ev/serialization.phpt	php-cli --test compat ev::serialization	php-8.5
+ev/signal_loop_initialization_order.phpt	php-cli --test compat ev::signal_loop_initialization_order	php-8.5
+ev/spl_object_backing.phpt	php-cli --test compat ev::spl_object_backing	php-8.5
+ev/stopped_keepalive.phpt	php-cli --test compat ev::stopped_keepalive	php-8.5
+ev/stopped_signal_configuration.phpt	php-cli --test compat ev::stopped_signal_configuration	php-8.5
+ev/tcp_request.phpt	php-cli --test compat ev::tcp_request	php-8.5
+ev/tcp_request_peek.phpt	php-cli --test compat ev::tcp_request_peek	php-8.5
+ev/uninitialized_properties.phpt	php-cli --test compat ev::uninitialized_properties	php-8.5
+ev/uninitialized_read_only.phpt	php-cli --test compat ev::uninitialized_read_only	php-8.5
+ev/unset_native_property_order.phpt	php-cli --test compat ev::unset_native_property_order	php-8.5
+ev/user_stream_cast.phpt	php-cli --test compat ev::user_stream_cast	php-8.5
+ev/watcher_argument_validation_order.phpt	php-cli --test compat ev::watcher_argument_validation_order	php-8.5
+ev/watcher_callback_reconstruction.phpt	php-cli --test compat ev::watcher_callback_reconstruction	php-8.5
+ev/watcher_indirect_cast.phpt	php-cli --test compat ev::watcher_indirect_cast	php-8.5
+ev/watcher_indirect_properties.phpt	php-cli --test compat ev::watcher_indirect_properties	php-8.5
+ev/watcher_iteration_reassignment.phpt	php-cli --test compat ev::watcher_iteration_reassignment	php-8.5
+ev/watcher_object_interfaces.phpt	php-cli --test compat ev::watcher_object_interfaces	php-8.5
+ev/watcher_property_hooks.phpt	php-cli --test compat ev::watcher_property_hooks	php-8.5
+ev/watcher_rebuild_during_cleanup.phpt	php-cli --test compat ev::watcher_rebuild_during_cleanup	php-8.5
+ev/watcher_reconstruction.phpt	php-cli --test compat ev::watcher_reconstruction	php-8.5
+ev/watcher_release.phpt	php-cli --test compat ev::watcher_release	php-8.5
+ev/watcher_state.phpt	php-cli --test compat ev::watcher_state	php-8.5
+ev/watcher_teardown_order.phpt	php-cli --test compat ev::watcher_teardown_order	php-8.5
+exceptions/backtrace_include_pseudo_frame.php	php-cli --test compat exceptions::backtrace_include_pseudo_frame	php-8.5
+exceptions/builtin_frames.php	php-engine --lib compat::exceptions::builtin_frames	php-8.5
+exceptions/construct_property_hooks.php	php-engine --lib compat::exceptions::construct_property_hooks	php-8.5
+exceptions/deep_trace.php	php-engine --lib compat::exceptions::deep_trace	php-8.5
+exceptions/errorexception_defaults.php	php-cli --test compat exceptions::errorexception_defaults	php-8.5
+exceptions/finally_chain_cycle.php	php-engine --lib compat::exceptions::finally_chain_cycle	php-8.5
+exceptions/finally_return_loop_free.php	php-engine --lib compat::exceptions::finally_return_loop_free	php-8.5
+exceptions/handler_installs_handler.php	php-engine --lib compat::exceptions::handler_installs_handler	php-8.5
+exceptions/html_errors_docref.php	php-cli --test compat exceptions::html_errors_docref	php-8.5
+exceptions/ignore_args_ini.php	php-engine --lib compat::exceptions::ignore_args_ini	php-8.5
+exceptions/owned_trace_prefix.php	php-engine --lib compat::exceptions::owned_trace_prefix	php-8.5
+exec/backtick.php	php-cli --test compat exec::backtick	php-8.5
+exec/child_cwd.php	php-cli --test compat exec::child_cwd	php-8.5
+exec/escapeshellarg.php	php-cli --test compat exec::escapeshellarg	php-8.5
+exec/escapeshellcmd.php	php-cli --test compat exec::escapeshellcmd	php-8.5
+exec/exec_basic.php	php-cli --test compat exec::exec_basic	php-8.5
+exec/exec_output.php	php-cli --test compat exec::exec_output	php-8.5
+exec/fopen_cloexec.php	php-cli --test compat exec::fopen_cloexec	php-8.5
+exec/popen_errors.php	php-cli --test compat exec::popen_errors	php-8.5
+exec/popen_read.php	php-cli --test compat exec::popen_read	php-8.5
+exec/popen_write.php	php-cli --test compat exec::popen_write	php-8.5
+exec/proc_desc.php	php-cli --test compat exec::proc_desc	php-8.5
+exec/proc_open.php	php-cli --test compat exec::proc_open	php-8.5
+exec/proc_open_empty_environment.php	php-cli --test compat exec::proc_open_empty_environment	php-8.5
+exec/proc_redirect.php	php-cli --test compat exec::proc_redirect	php-8.5
+exec/shell_exec.php	php-cli --test compat exec::shell_exec	php-8.5
+exec/system_passthru.php	php-cli --test compat exec::system_passthru	php-8.5
+exec/timeout_disabled.php	php-cli --test compat exec::timeout_disabled	php-8.5
+exec/timeout_fused_loop.php	php-cli --test compat exec::timeout_fused_loop	php-8.5
+exec/timeout_reset.php	php-cli --test compat exec::timeout_reset	php-8.5
+exec/timeout_shutdown_twice.php	php-cli --test compat exec::timeout_shutdown_twice	php-8.5
+exec/timeout_soft.php	php-cli --test compat exec::timeout_soft	php-8.5
+exec/timeout_unaffected.php	php-cli --test compat exec::timeout_unaffected	php-8.5
+exec/usleep_signal.php	php-cli --test compat exec::usleep_signal	php-8.5
+exec/value_errors.php	php-cli --test compat exec::value_errors	php-8.5
+exif/flags_ini.php	php-cli --test compat exif::flags_ini	php-8.5
+exif/imagetype_tagname.php	php-cli --test compat exif::imagetype_tagname	php-8.5
+exif/read_data.php	php-cli --test compat exif::read_data	php-8.5
+ext_pgsql/registration.php	php-engine --lib compat::ext_pgsql::registration	php-8.5
+ffi/bit_fields.php	php-engine --lib compat::ffi::bit_fields	php-8.5
+ffi/byte_compare.php	php-engine --lib compat::ffi::byte_compare	php-8.5
+ffi/declaration_specifiers.php	php-engine --lib compat::ffi::declaration_specifiers	php-8.5
+ffi/enum_types.php	php-engine --lib compat::ffi::enum_types	php-8.5
+ffi/flexible_arrays.php	php-engine --lib compat::ffi::flexible_arrays	php-8.5
+ffi/iteration.php	php-engine --lib compat::ffi::iteration	php-8.5
+ffi/native_calls.php	php-cli --test compat ffi::native_calls	php-8.5
+ffi/native_function_pointers.php	php-cli --test compat ffi::native_function_pointers	php-8.5
+ffi/native_variables.php	php-cli --test compat ffi::native_variables	php-8.5
+ffi/pointer_distance.php	php-engine --lib compat::ffi::pointer_distance	php-8.5
+ffi/pointer_lifetime.php	php-engine --lib compat::ffi::pointer_lifetime	php-8.5
+ffi/preloaded_scopes.php	php-cli --test compat ffi::preloaded_scopes	php-8.5
+ffi/record_layout.php	php-engine --lib compat::ffi::record_layout	php-8.5
+ffi/recursive_records.php	php-engine --lib compat::ffi::recursive_records	php-8.5
+ffi/serialization.php	php-engine --lib compat::ffi::serialization	php-8.5
+ffi/typed_storage.php	php-engine --lib compat::ffi::typed_storage	php-8.5
+fibers/destructor_suspended_cycle.php	php-engine --lib compat::fibers::destructor_suspended_cycle	php-8.5
+fibers/exception_suspended_native_callback.php	php-engine --lib compat::fibers::exception_suspended_native_callback	php-8.5
+fibers/fatal_suspended_native_callback.php	php-engine --lib compat::fibers::fatal_suspended_native_callback	php-8.5
+fibers/gc_destructor_fiber.php	php-engine --lib compat::fibers::gc_destructor_fiber	php-8.5
+fibers/gc_suspended_frames.php	php-engine --lib compat::fibers::gc_suspended_frames	php-8.5
+fibers/nested_return_destructor.php	php-engine --lib compat::fibers::nested_return_destructor	php-8.5
+fibers/recursive_caching_unwind.php	php-engine --lib compat::fibers::recursive_caching_unwind	php-8.5
+fibers/stack_size_ini.php	php-cli --test compat fibers::stack_size_ini	php-8.5
+fibers/switch_blocked_in_tick.php	php-engine --lib compat::fibers::switch_blocked_in_tick	php-8.5
+fileinfo/annotations.php	php-cli --test compat fileinfo::annotations	php-8.5
+fileinfo/cdf_master_sat.php	php-cli --test compat fileinfo::cdf_master_sat	php-8.5
+fileinfo/cdf_short_stream.php	php-cli --test compat fileinfo::cdf_short_stream	php-8.5
+fileinfo/compiled_database.php	php-cli --test compat fileinfo::compiled_database	php-8.5
+fileinfo/compiled_header_fallback.php	php-cli --test compat fileinfo::compiled_header_fallback	php-8.5
+fileinfo/continuation_offsets.php	php-cli --test compat fileinfo::continuation_offsets	php-8.5
+fileinfo/continuations.php	php-cli --test compat fileinfo::continuations	php-8.5
+fileinfo/csv_detection.php	php-engine --lib compat::fileinfo::csv_detection	php-8.5
+fileinfo/database_directives.php	php-cli --test compat fileinfo::database_directives	php-8.5
+fileinfo/database_directory.php	php-cli --test compat fileinfo::database_directory	php-8.5
+fileinfo/database_escapes.php	php-cli --test compat fileinfo::database_escapes	php-8.5
+fileinfo/database_modifiers.php	php-cli --test compat fileinfo::database_modifiers	php-8.5
+fileinfo/database_numbers.php	php-cli --test compat fileinfo::database_numbers	php-8.5
+fileinfo/database_offsets.php	php-cli --test compat fileinfo::database_offsets	php-8.5
+fileinfo/database_paths.php	php-cli --test compat fileinfo::database_paths	php-8.5
+fileinfo/database_rule_body.php	php-cli --test compat fileinfo::database_rule_body	php-8.5
+fileinfo/database_sort_proxies.php	php-cli --test compat fileinfo::database_sort_proxies	php-8.5
+fileinfo/database_sort_ties.php	php-cli --test compat fileinfo::database_sort_ties	php-8.5
+fileinfo/database_strength.php	php-cli --test compat fileinfo::database_strength	php-8.5
+fileinfo/der_rules.php	php-cli --test compat fileinfo::der_rules	php-8.5
+fileinfo/diagnostic_newlines.php	php-cli --test compat fileinfo::diagnostic_newlines	php-8.5
+fileinfo/early_detectors.php	php-engine --lib compat::fileinfo::early_detectors	php-8.5
+fileinfo/empty_file.php	php-cli --test compat fileinfo::empty_file	php-8.5
+fileinfo/end_offsets.php	php-cli --test compat fileinfo::end_offsets	php-8.5
+fileinfo/eval_tail_views.php	php-cli --test compat fileinfo::eval_tail_views	php-8.5
+fileinfo/eval_views.php	php-cli --test compat fileinfo::eval_views	php-8.5
+fileinfo/format_boundaries.php	php-cli --test compat fileinfo::format_boundaries	php-8.5
+fileinfo/format_limits.php	php-cli --test compat fileinfo::format_limits	php-8.5
+fileinfo/guid_octal.php	php-cli --test compat fileinfo::guid_octal	php-8.5
+fileinfo/indirect_offsets.php	php-cli --test compat fileinfo::indirect_offsets	php-8.5
+fileinfo/named_rules.php	php-cli --test compat fileinfo::named_rules	php-8.5
+fileinfo/numeric_rules.php	php-cli --test compat fileinfo::numeric_rules	php-8.5
+fileinfo/owned_database.php	php-cli --test compat fileinfo::owned_database	php-8.5
+fileinfo/owned_storage.php	php-cli --test compat fileinfo::owned_storage	php-8.5
+fileinfo/parser_cursor_bounds.php	php-cli --test compat fileinfo::parser_cursor_bounds	php-8.5
+fileinfo/recursion_state.php	php-cli --test compat fileinfo::recursion_state	php-8.5
+fileinfo/regex_rules.php	php-cli --test compat fileinfo::regex_rules	php-8.5
+fileinfo/rule_diagnostics.php	php-cli --test compat fileinfo::rule_diagnostics	php-8.5
+fileinfo/rule_formatting.php	php-cli --test compat fileinfo::rule_formatting	php-8.5
+fileinfo/rule_groups.php	php-cli --test compat fileinfo::rule_groups	php-8.5
+fileinfo/special_files.php	php-cli --test compat fileinfo::special_files	php-8.5
+fileinfo/state_reentry.php	php-cli --test compat fileinfo::state_reentry	php-8.5
+fileinfo/string_rules.php	php-cli --test compat fileinfo::string_rules	php-8.5
+fileinfo/tail_bounds.php	php-cli --test compat fileinfo::tail_bounds	php-8.5
+fileinfo/text_encoding.php	php-engine --lib compat::fileinfo::text_encoding	php-8.5
+fileinfo/text_rules.php	php-cli --test compat fileinfo::text_rules	php-8.5
+fileinfo/windows_dates.php	php-cli --test compat fileinfo::windows_dates	php-8.5
+fs/dir_stream_seek.php	php-cli --test compat fs::dir_stream_seek	php-8.5
+fs/edges.php	php-cli --test compat fs::edges	php-8.5
+fs/empty_path.php	php-cli --test compat fs::empty_path	php-8.5
+fs/file_get_contents_bounded_directory.php	php-cli --test compat fs::file_get_contents_bounded_directory	php-8.5
+fs/flock_basic.php	php-cli --test compat fs::flock_basic	php-8.5
+fs/ftok.php	php-cli --test compat fs::ftok	php-8.5
+fs/glob_byte_paths.php	php-cli --test compat fs::glob_byte_paths	php-8.5
+fs/ini_file.php	php-cli --test compat fs::ini_file	php-8.5
+fs/links.php	php-cli --test compat fs::links	php-8.5
+fs/mkdir_empty_path.php	php-cli --test compat fs::mkdir_empty_path	php-8.5
+fs/open_basedir.php	php-cli --test compat fs::open_basedir	php-8.5
+fs/open_basedir_include.php	php-cli --test compat fs::open_basedir_include	php-8.5
+fs/open_basedir_paths.php	php-cli --test compat fs::open_basedir_paths	php-8.5
+fs/path.php	php-cli --test compat fs::path	php-8.5
+fs/spl_realpath_empty.php	php-cli --test compat fs::spl_realpath_empty	php-8.5
+ftp/api.php	php-cli --test compat ftp::api	php-8.5
+ftp/protocol.php	php-cli --test compat ftp::protocol	php-8.5
+functions/adjacent_call_sends.php	php-engine --lib compat::functions::adjacent_call_sends	php-8.5
+functions/arg_read_context_append.php	php-engine --lib compat::functions::arg_read_context_append	php-8.5
+functions/argument_storage.php	php-engine --lib compat::functions::argument_storage	php-8.5
+functions/array_predicate_edges.php	php-engine --lib compat::functions::array_predicate_edges	php-8.5
+functions/arrow_fns.php	php-engine --lib compat::functions::arrow_fns	php-8.5
+functions/assert_function_import.php	php-engine --lib compat::functions::assert_function_import	php-8.5
+functions/assert_named_args.php	php-engine --lib compat::functions::assert_named_args	php-8.5
+functions/assert_redeclaration_forbidden.php	php-engine --lib compat::functions::assert_redeclaration_forbidden	php-8.5
+functions/big.php	php-engine --lib compat::functions::big	php-8.5
+functions/binary_numeric_leaf.php	php-engine --lib compat::functions::binary_numeric_leaf	php-8.5
+functions/borrowed_string_queries.php	php-engine --lib compat::functions::borrowed_string_queries	php-8.5
+functions/builtin_argument_reentry.php	php-engine --lib compat::functions::builtin_argument_reentry	php-8.5
+functions/builtin_zpp_fastpath.php	php-engine --lib compat::functions::builtin_zpp_fastpath	php-8.5
+functions/by_ref_call_results.php	php-engine --lib compat::functions::by_ref_call_results	php-8.5
+functions/cached_nested_call.php	php-engine --lib compat::functions::cached_nested_call	php-8.5
+functions/call_lowering_matrix.php	php-engine --lib compat::functions::call_lowering_matrix	php-8.5
+functions/class_constant_defaults.php	php-engine --lib compat::functions::class_constant_defaults	php-8.5
+functions/closure_literal_guards.php	php-engine --lib compat::functions::closure_literal_guards	php-8.5
+functions/closures.php	php-engine --lib compat::functions::closures	php-8.5
+functions/constant_return_calls.php	php-engine --lib compat::functions::constant_return_calls	php-8.5
+functions/count_opcode.php	php-engine --lib compat::functions::count_opcode	php-8.5
+functions/declare_encoding_nested.php	php-engine --lib compat::functions::declare_encoding_nested	php-8.5
+functions/default_params.php	php-engine --lib compat::functions::default_params	php-8.5
+functions/dynamic_call_cache.php	php-engine --lib compat::functions::dynamic_call_cache	php-8.5
+functions/eval_static_reference.php	php-engine --lib compat::functions::eval_static_reference	php-8.5
+functions/forward_argument_guards.php	php-engine --lib compat::functions::forward_argument_guards	php-8.5
+functions/forward_conversion_edges.php	php-engine --lib compat::functions::forward_conversion_edges	php-8.5
+functions/forward_weak_transitions.php	php-engine --lib compat::functions::forward_weak_transitions	php-8.5
+functions/frame_local_reuse.php	php-engine --lib compat::functions::frame_local_reuse	php-8.5
+functions/frame_location_reentry.php	php-engine --lib compat::functions::frame_location_reentry	php-8.5
+functions/func_args_context.php	php-engine --lib compat::functions::func_args_context	php-8.5
+functions/fused_extra_arguments.php	php-engine --lib compat::functions::fused_extra_arguments	php-8.5
+functions/fused_frame_transfer.php	php-engine --lib compat::functions::fused_frame_transfer	php-8.5
+functions/fused_scalar_interrupt.php	php-cli --test compat functions::fused_scalar_interrupt	php-8.5
+functions/fused_scalar_prefix.php	php-engine --lib compat::functions::fused_scalar_prefix	php-8.5
+functions/fused_scalar_tail.php	php-engine --lib compat::functions::fused_scalar_tail	php-8.5
+functions/generator_by_ref_foreach.php	php-engine --lib compat::functions::generator_by_ref_foreach	php-8.5
+functions/generator_manual.php	php-engine --lib compat::functions::generator_manual	php-8.5
+functions/generator_yield_by_ref_notice.php	php-engine --lib compat::functions::generator_yield_by_ref_notice	php-8.5
+functions/generators.php	php-engine --lib compat::functions::generators	php-8.5
+functions/hot_method_arguments_and_foreach.php	php-engine --lib compat::functions::hot_method_arguments_and_foreach	php-8.5
+functions/implicit_receiver.php	php-engine --lib compat::functions::implicit_receiver	php-8.5
+functions/inc_redeclare.php	php-cli --test compat functions::inc_redeclare	php-8.5
+functions/literal_return_types.php	php-engine --lib compat::functions::literal_return_types	php-8.5
+functions/local_return_ownership.php	php-engine --lib compat::functions::local_return_ownership	php-8.5
+functions/missing_return_type.php	php-engine --lib compat::functions::missing_return_type	php-8.5
+functions/named_args.php	php-engine --lib compat::functions::named_args	php-8.5
+functions/named_variadic_args.php	php-engine --lib compat::functions::named_variadic_args	php-8.5
+functions/namespace_array_predicate.php	php-engine --lib compat::functions::namespace_array_predicate	php-8.5
+functions/namespace_query_guards.php	php-engine --lib compat::functions::namespace_query_guards	php-8.5
+functions/native_rust_signatures.php	php-cli --test compat functions::native_rust_signatures	php-8.5
+functions/nested_match_sends.php	php-engine --lib compat::functions::nested_match_sends	php-8.5
+functions/nodiscard_void_cast.php	php-engine --lib compat::functions::nodiscard_void_cast	php-8.5
+functions/numeric_predicate.php	php-engine --lib compat::functions::numeric_predicate	php-8.5
+functions/owned_argument_snapshots.php	php-engine --lib compat::functions::owned_argument_snapshots	php-8.5
+functions/owned_attached_slots.php	php-cli --test compat functions::owned_attached_slots	php-8.5
+functions/owned_call_control.php	php-engine --lib compat::functions::owned_call_control	php-8.5
+functions/owned_frame_buffers.php	php-engine --lib compat::functions::owned_frame_buffers	php-8.5
+functions/owned_generator_frames.php	php-engine --lib compat::functions::owned_generator_frames	php-8.5
+functions/owned_magic_buffers.php	php-engine --lib compat::functions::owned_magic_buffers	php-8.5
+functions/param_types.php	php-engine --lib compat::functions::param_types	php-8.5
+functions/pending_call_growth.php	php-engine --lib compat::functions::pending_call_growth	php-8.5
+functions/pending_entry.php	php-engine --lib compat::functions::pending_entry	php-8.5
+functions/positional_entry.php	php-engine --lib compat::functions::positional_entry	php-8.5
+functions/positional_sources.php	php-engine --lib compat::functions::positional_sources	php-8.5
+functions/positional_value_prefix.php	php-engine --lib compat::functions::positional_value_prefix	php-8.5
+functions/prepared_builtin_results.php	php-engine --lib compat::functions::prepared_builtin_results	php-8.5
+functions/property_builtin_arguments.php	php-engine --lib compat::functions::property_builtin_arguments	php-8.5
+functions/protected_temporaries.php	php-engine --lib compat::functions::protected_temporaries	php-8.5
+functions/recycled_call_slots.php	php-engine --lib compat::functions::recycled_call_slots	php-8.5
+functions/reference_location_reentry.php	php-engine --lib compat::functions::reference_location_reentry	php-8.5
+functions/resolved_builtin_paths.php	php-engine --lib compat::functions::resolved_builtin_paths	php-8.5
+functions/resolved_namespace_builtin.php	php-engine --lib compat::functions::resolved_namespace_builtin	php-8.5
+functions/resolved_prefix_guards.php	php-engine --lib compat::functions::resolved_prefix_guards	php-8.5
+functions/return_argument.php	php-engine --lib compat::functions::return_argument	php-8.5
+functions/return_assignment.php	php-engine --lib compat::functions::return_assignment	php-8.5
+functions/return_conversion_exception.php	php-engine --lib compat::functions::return_conversion_exception	php-8.5
+functions/return_local_transitions.php	php-engine --lib compat::functions::return_local_transitions	php-8.5
+functions/scalar_array_dimension_elision.php	php-engine --lib compat::functions::scalar_array_dimension_elision	php-8.5
+functions/scalar_array_return.php	php-engine --lib compat::functions::scalar_array_return	php-8.5
+functions/stack_argument_reservations.php	php-engine --lib compat::functions::stack_argument_reservations	php-8.5
+functions/static_global.php	php-engine --lib compat::functions::static_global	php-8.5
+functions/strlen_opcode.php	php-engine --lib compat::functions::strlen_opcode	php-8.5
+functions/temporary_branch_order.php	php-engine --lib compat::functions::temporary_branch_order	php-8.5
+functions/type_predicate_opcodes.php	php-engine --lib compat::functions::type_predicate_opcodes	php-8.5
+functions/typed_call_values.php	php-engine --lib compat::functions::typed_call_values	php-8.5
+functions/unpack_argument_aliases.php	php-engine --lib compat::functions::unpack_argument_aliases	php-8.5
+functions/unset_local.php	php-engine --lib compat::functions::unset_local	php-8.5
+functions/variable_array_keys.php	php-engine --lib compat::functions::variable_array_keys	php-8.5
+functions/variadic_arg_error_names.php	php-engine --lib compat::functions::variadic_arg_error_names	php-8.5
+functions/variadic_storage.php	php-engine --lib compat::functions::variadic_storage	php-8.5
+functions/variadics.php	php-engine --lib compat::functions::variadics	php-8.5
+functions/verified_return_sources.php	php-engine --lib compat::functions::verified_return_sources	php-8.5
+functions/wide_positional_args.php	php-engine --lib compat::functions::wide_positional_args	php-8.5
+gc/cast_to_object.php	php-engine --lib compat::gc::cast_to_object	php-8.5
+gc/collection_identity.php	php-engine --lib compat::gc::collection_identity	php-8.5
+gc/collector_array_reentry.php	php-engine --lib compat::gc::collector_array_reentry	php-8.5
+gc/cyclic_doubly_linked_list.php	php-engine --lib compat::gc::cyclic_doubly_linked_list	php-8.5
+gc/foreach_reference_cache_unwind.php	php-engine --lib compat::gc::foreach_reference_cache_unwind	php-8.5
+gc/foreach_reference_observers.php	php-engine --lib compat::gc::foreach_reference_observers	php-8.5
+gc/foreach_reference_roots.php	php-engine --lib compat::gc::foreach_reference_roots	php-8.5
+gc/foreach_scalar_overwrite.php	php-engine --lib compat::gc::foreach_scalar_overwrite	php-8.5
+gc/graph_release_order.php	php-engine --lib compat::gc::graph_release_order	php-8.5
+gc/identity_read_roots.php	php-engine --lib compat::gc::identity_read_roots	php-8.5
+gc/leaf_method_roots.php	php-engine --lib compat::gc::leaf_method_roots	php-8.5
+gc/property_read_roots.php	php-engine --lib compat::gc::property_read_roots	php-8.5
+gc/root_buffer_reuse.php	php-engine --lib compat::gc::root_buffer_reuse	php-8.5
+gc/setter_argument_roots.php	php-engine --lib compat::gc::setter_argument_roots	php-8.5
+gc/shared_cycle_handles.php	php-engine --lib compat::gc::shared_cycle_handles	php-8.5
+gc/threshold_holes.php	php-engine --lib compat::gc::threshold_holes	php-8.5
+gc/typed_property_read_pin.php	php-engine --lib compat::gc::typed_property_read_pin	php-8.5
+gd/codecs.php	php-cli --test compat gd::codecs	php-8.5
+gd/creation_and_info.php	php-engine --lib compat::gd::creation_and_info	php-8.5
+gd/drawing.php	php-engine --lib compat::gd::drawing	php-8.5
+gd/getimagesize.php	php-cli --test compat gd::getimagesize	php-8.5
+gd/palette_color_count_bounds.php	php-engine --lib compat::gd::palette_color_count_bounds	php-8.5
+gd/text_and_font.php	php-cli --test compat gd::text_and_font	php-8.5
+gd/transforms_and_filters.php	php-engine --lib compat::gd::transforms_and_filters	php-8.5
+general_functions/assert_options.php	php-engine --lib compat::general_functions::assert_options	php-8.5
+general_functions/callable_forms.php	php-engine --lib compat::general_functions::callable_forms	php-8.5
+general_functions/class_introspection_edges.php	php-engine --lib compat::general_functions::class_introspection_edges	php-8.5
+general_functions/debug_zval_dump_refcounts.php	php-engine --lib compat::general_functions::debug_zval_dump_refcounts	php-8.5
+general_functions/debug_zval_dump_shared_values.php	php-engine --lib compat::general_functions::debug_zval_dump_shared_values	php-8.5
+general_functions/dl_checks.php	php-cli --test compat general_functions::dl_checks	php-8.5
+general_functions/error_log_directives.php	php-cli --test compat general_functions::error_log_directives	php-8.5
+general_functions/get_cfg_var_array.php	php-engine --lib compat::general_functions::get_cfg_var_array	php-8.5
+general_functions/get_cfg_var_startup.php	php-engine --lib compat::general_functions::get_cfg_var_startup	php-8.5
+general_functions/getopt_parsing.php	php-engine --lib compat::general_functions::getopt_parsing	php-8.5
+general_functions/header_register_callback.php	php-engine --lib compat::general_functions::header_register_callback	php-8.5
+general_functions/ignore_user_abort.php	php-engine --lib compat::general_functions::ignore_user_abort	php-8.5
+general_functions/ini_get_all.php	php-engine --lib compat::general_functions::ini_get_all	php-8.5
+general_functions/iptc_and_image_sizes.php	php-cli --test compat general_functions::iptc_and_image_sizes	php-8.5
+general_functions/mail_headers.php	php-cli --test compat general_functions::mail_headers	php-8.5
+general_functions/output_add_rewrite_var.php	php-engine --lib compat::general_functions::output_add_rewrite_var	php-8.5
+general_functions/parse_ini_values.php	php-engine --lib compat::general_functions::parse_ini_values	php-8.5
+general_functions/password.php	php-engine --lib compat::general_functions::password	php-8.5
+general_functions/php_uname_invalid_mode.php	php-engine --lib compat::general_functions::php_uname_invalid_mode	php-8.5
+general_functions/phpinfo_flags.php	php-cli --test compat general_functions::phpinfo_flags	php-8.5
+general_functions/phpinfo_ini.php	php-cli --test compat general_functions::phpinfo_ini	php-8.5
+general_functions/phpinfo_modules.php	php-cli --test compat general_functions::phpinfo_modules	php-8.5
+general_functions/phpinfo_streams.php	php-cli --test compat general_functions::phpinfo_streams	php-8.5
+general_functions/phpinfo_variables.php	php-cli --test compat general_functions::phpinfo_variables	php-8.5
+general_functions/proc_open_close_pipes.php	php-cli --test compat general_functions::proc_open_close_pipes	php-8.5
+general_functions/putenv_invalid.php	php-cli --test compat general_functions::putenv_invalid	php-8.5
+general_functions/redeclare_and_last_error.php	php-engine --lib compat::general_functions::redeclare_and_last_error	php-8.5
+general_functions/settype_and_gettype.php	php-cli --test compat general_functions::settype_and_gettype	php-8.5
+general_functions/shutdown_no_call_frame.php	php-engine --lib compat::general_functions::shutdown_no_call_frame	php-8.5
+general_functions/sleep_usleep_negative.php	php-engine --lib compat::general_functions::sleep_usleep_negative	php-8.5
+general_functions/ticks.php	php-engine --lib compat::general_functions::ticks	php-8.5
+generators/delegated_call_boundaries.php	php-engine --lib compat::generators::delegated_call_boundaries	php-8.5
+generators/delegated_observers.php	php-engine --lib compat::generators::delegated_observers	php-8.5
+generators/indirect_delegation_cycle.php	php-engine --lib compat::generators::indirect_delegation_cycle	php-8.5
+generators/iterator_fetch_reentry.php	php-engine --lib compat::generators::iterator_fetch_reentry	php-8.5
+generators/lazy_caller_chain.php	php-engine --lib compat::generators::lazy_caller_chain	php-8.5
+generators/mixed_yield_resume.php	php-engine --lib compat::generators::mixed_yield_resume	php-8.5
+generators/parked_foreach.php	php-engine --lib compat::generators::parked_foreach	php-8.5
+generators/parked_integer_add.php	php-engine --lib compat::generators::parked_integer_add	php-8.5
+generators/parked_resume.php	php-engine --lib compat::generators::parked_resume	php-8.5
+generators/parked_scalar_prefix.php	php-engine --lib compat::generators::parked_scalar_prefix	php-8.5
+generators/resume_running_delegate.php	php-engine --lib compat::generators::resume_running_delegate	php-8.5
+generators/shared_parked_chain.php	php-engine --lib compat::generators::shared_parked_chain	php-8.5
+generators/yield_by_ref_nullsafe.php	php-engine --lib compat::generators::yield_by_ref_nullsafe	php-8.5
+generators/yield_from_deep_chain.php	php-cli --test compat generators::yield_from_deep_chain	php-8.5
+generators/yield_from_exit_bailout.php	php-engine --lib compat::generators::yield_from_exit_bailout	php-8.5
+generators/yield_from_shared_delegate.php	php-engine --lib compat::generators::yield_from_shared_delegate	php-8.5
+gettext/catalog_lookup.php	php-cli --test compat gettext::catalog_lookup	php-8.5
+gettext/errors.php	php-cli --test compat gettext::errors	php-8.5
+gettext/extension.php	php-cli --test compat gettext::extension	php-8.5
+gettext/locale_switch.php	php-cli --test compat gettext::locale_switch	php-8.5
+gmp/arithmetic.php	php-engine --lib compat::gmp::arithmetic	php-8.5
+gmp/arithmetic_argument_parsing.php	php-engine --lib compat::gmp::arithmetic_argument_parsing	php-8.5
+gmp/arithmetic_argument_strict.php	php-engine --lib compat::gmp::arithmetic_argument_strict	php-8.5
+gmp/bitops.php	php-engine --lib compat::gmp::bitops	php-8.5
+gmp/errors.php	php-engine --lib compat::gmp::errors	php-8.5
+gmp/init_strval.php	php-engine --lib compat::gmp::init_strval	php-8.5
+gmp/object.php	php-engine --lib compat::gmp::object	php-8.5
+gmp/operators.php	php-engine --lib compat::gmp::operators	php-8.5
+gmp/random.php	php-engine --lib compat::gmp::random	php-8.5
+hash/basic.php	php-engine --lib compat::hash::basic	php-8.5
+hash/hashcontext_unserialize_bad_memsize.php	php-engine --lib compat::hash::hashcontext_unserialize_bad_memsize	php-8.5
+hash/mhash_compat.php	php-engine --lib compat::hash::mhash_compat	php-8.5
+iconv/basics.php	php-engine --lib compat::iconv::basics	php-8.5
+iconv/mime.php	php-engine --lib compat::iconv::mime	php-8.5
+iconv/mime_encode_empty.php	php-engine --lib compat::iconv::mime_encode_empty	php-8.5
+iconv/target_repertoire.php	php-cli --test compat iconv::target_repertoire	php-8.5
+iconv/utf7_mime.php	php-engine --lib compat::iconv::utf7_mime	php-8.5
+image/jpc_jp2.php	php-cli --test compat image::jpc_jp2	php-8.5
+image/svg.php	php-cli --test compat image::svg	php-8.5
+imap/compose.php	php-cli --test compat imap::compose	php-8.5
+imap/encoding.php	php-cli --test compat imap::encoding	php-8.5
+imap/imap_real_server.php	php-cli --test compat imap::imap_real_server	php-8.5
+imap/metadata.php	php-cli --test compat imap::metadata	php-8.5
+imap/rfc822.php	php-cli --test compat imap::rfc822	php-8.5
+ini/auto_script_settings.php	php-cli --test compat ini::auto_script_settings	php-8.5
+ini/parse_ini_cfg_var_colon.php	php-cli --test compat ini::parse_ini_cfg_var_colon	php-8.5
+ini/parse_ini_nul.php	php-engine --lib compat::ini::parse_ini_nul	php-8.5
+ini/raw_label_leading_space.php	php-engine --lib compat::ini::raw_label_leading_space	php-8.5
+integration/kitchen_sink.php	php-engine --lib compat::integration::kitchen_sink	php-8.5
+integration/php85_features.php	php-engine --lib compat::integration::php85_features	php-8.5
+interpreter/argument_paths.php	php-engine --lib compat::interpreter::argument_paths	php-8.5
+interpreter/array_iteration_snapshots.php	php-engine --lib compat::interpreter::array_iteration_snapshots	php-8.5
+interpreter/array_key_exists.php	php-engine --lib compat::interpreter::array_key_exists	php-8.5
+interpreter/assignment_values.php	php-engine --lib compat::interpreter::assignment_values	php-8.5
+interpreter/assoc_array_ops.php	php-engine --lib compat::interpreter::assoc_array_ops	php-8.5
+interpreter/branch_and_dimension_send.php	php-engine --lib compat::interpreter::branch_and_dimension_send	php-8.5
+interpreter/branching_functions.php	php-engine --lib compat::interpreter::branching_functions	php-8.5
+interpreter/builtin_arguments.php	php-engine --lib compat::interpreter::builtin_arguments	php-8.5
+interpreter/builtin_type_checks.php	php-engine --lib compat::interpreter::builtin_type_checks	php-8.5
+interpreter/cross_function_calls.php	php-engine --lib compat::interpreter::cross_function_calls	php-8.5
+interpreter/declared_properties.php	php-engine --lib compat::interpreter::declared_properties	php-8.5
+interpreter/double_incdec.php	php-engine --lib compat::interpreter::double_incdec	php-8.5
+interpreter/dynamic_leaf_calls.php	php-engine --lib compat::interpreter::dynamic_leaf_calls	php-8.5
+interpreter/float_functions.php	php-engine --lib compat::interpreter::float_functions	php-8.5
+interpreter/float_loops.php	php-engine --lib compat::interpreter::float_loops	php-8.5
+interpreter/foreach_cursor.php	php-engine --lib compat::interpreter::foreach_cursor	php-8.5
+interpreter/frame_lifetimes.php	php-engine --lib compat::interpreter::frame_lifetimes	php-8.5
+interpreter/function_literals.php	php-engine --lib compat::interpreter::function_literals	php-8.5
+interpreter/function_method_calls.php	php-engine --lib compat::interpreter::function_method_calls	php-8.5
+interpreter/fused_loop_edges.php	php-engine --lib compat::interpreter::fused_loop_edges	php-8.5
+interpreter/helper_arguments.php	php-engine --lib compat::interpreter::helper_arguments	php-8.5
+interpreter/inferred_method_returns.php	php-engine --lib compat::interpreter::inferred_method_returns	php-8.5
+interpreter/integer_bitwise.php	php-engine --lib compat::interpreter::integer_bitwise	php-8.5
+interpreter/integer_branch_loop.php	php-engine --lib compat::interpreter::integer_branch_loop	php-8.5
+interpreter/integer_call_chain.php	php-engine --lib compat::interpreter::integer_call_chain	php-8.5
+interpreter/integer_cv_loop.php	php-engine --lib compat::interpreter::integer_cv_loop	php-8.5
+interpreter/integer_forward_blocks.php	php-engine --lib compat::interpreter::integer_forward_blocks	php-8.5
+interpreter/integer_function_counter.php	php-engine --lib compat::interpreter::integer_function_counter	php-8.5
+interpreter/integer_loop_state.php	php-engine --lib compat::interpreter::integer_loop_state	php-8.5
+interpreter/integer_operators.php	php-engine --lib compat::interpreter::integer_operators	php-8.5
+interpreter/integer_overflow.php	php-engine --lib compat::interpreter::integer_overflow	php-8.5
+interpreter/isset_and_strings.php	php-engine --lib compat::interpreter::isset_and_strings	php-8.5
+interpreter/method_overflow.php	php-engine --lib compat::interpreter::method_overflow	php-8.5
+interpreter/method_updates.php	php-engine --lib compat::interpreter::method_updates	php-8.5
+interpreter/mixed_numeric.php	php-engine --lib compat::interpreter::mixed_numeric	php-8.5
+interpreter/mixed_objects.php	php-engine --lib compat::interpreter::mixed_objects	php-8.5
+interpreter/nested_call_overflow.php	php-engine --lib compat::interpreter::nested_call_overflow	php-8.5
+interpreter/nested_calls_array_append.php	php-engine --lib compat::interpreter::nested_calls_array_append	php-8.5
+interpreter/nested_foreach_cursor.php	php-engine --lib compat::interpreter::nested_foreach_cursor	php-8.5
+interpreter/numeric_builtins.php	php-engine --lib compat::interpreter::numeric_builtins	php-8.5
+interpreter/numeric_dispatch.php	php-engine --lib compat::interpreter::numeric_dispatch	php-8.5
+interpreter/numeric_errors.php	php-engine --lib compat::interpreter::numeric_errors	php-8.5
+interpreter/numeric_intrinsics.php	php-engine --lib compat::interpreter::numeric_intrinsics	php-8.5
+interpreter/object_string_operations.php	php-engine --lib compat::interpreter::object_string_operations	php-8.5
+interpreter/owned_integer_branch.php	php-engine --lib compat::interpreter::owned_integer_branch	php-8.5
+interpreter/owned_mutable_strings.php	php-engine --lib compat::interpreter::owned_mutable_strings	php-8.5
+interpreter/owned_string_inspection.php	php-engine --lib compat::interpreter::owned_string_inspection	php-8.5
+interpreter/packed_array_writes.php	php-engine --lib compat::interpreter::packed_array_writes	php-8.5
+interpreter/packed_arrays.php	php-engine --lib compat::interpreter::packed_arrays	php-8.5
+interpreter/packed_foreach.php	php-engine --lib compat::interpreter::packed_foreach	php-8.5
+interpreter/property_index.php	php-engine --lib compat::interpreter::property_index	php-8.5
+interpreter/read_only_arrays.php	php-engine --lib compat::interpreter::read_only_arrays	php-8.5
+interpreter/read_only_methods.php	php-engine --lib compat::interpreter::read_only_methods	php-8.5
+interpreter/read_only_strings.php	php-engine --lib compat::interpreter::read_only_strings	php-8.5
+interpreter/recursion_and_aliases.php	php-engine --lib compat::interpreter::recursion_and_aliases	php-8.5
+interpreter/referenced_offsets.php	php-engine --lib compat::interpreter::referenced_offsets	php-8.5
+interpreter/rope_interpolation.php	php-engine --lib compat::interpreter::rope_interpolation	php-8.5
+interpreter/scalar_branch_blocks.php	php-engine --lib compat::interpreter::scalar_branch_blocks	php-8.5
+interpreter/scalar_functions.php	php-engine --lib compat::interpreter::scalar_functions	php-8.5
+interpreter/scalar_helpers.php	php-engine --lib compat::interpreter::scalar_helpers	php-8.5
+interpreter/scalar_kernels.php	php-engine --lib compat::interpreter::scalar_kernels	php-8.5
+interpreter/scalar_recursion.php	php-engine --lib compat::interpreter::scalar_recursion	php-8.5
+interpreter/sequential_exception_exit.php	php-engine --lib compat::interpreter::sequential_exception_exit	php-8.5
+interpreter/string_append.php	php-engine --lib compat::interpreter::string_append	php-8.5
+interpreter/string_concat.php	php-engine --lib compat::interpreter::string_concat	php-8.5
+interpreter/string_helpers_assoc.php	php-engine --lib compat::interpreter::string_helpers_assoc	php-8.5
+interpreter/string_lifetimes.php	php-engine --lib compat::interpreter::string_lifetimes	php-8.5
+interpreter/string_properties_switch.php	php-engine --lib compat::interpreter::string_properties_switch	php-8.5
+interpreter/string_queries.php	php-engine --lib compat::interpreter::string_queries	php-8.5
+interpreter/string_ropes.php	php-engine --lib compat::interpreter::string_ropes	php-8.5
+interpreter/strings_assoc.php	php-engine --lib compat::interpreter::strings_assoc	php-8.5
+interpreter/typed_objects_and_methods.php	php-engine --lib compat::interpreter::typed_objects_and_methods	php-8.5
+interpreter/whole_foreach.php	php-engine --lib compat::interpreter::whole_foreach	php-8.5
+interpreter/wide_calls.php	php-engine --lib compat::interpreter::wide_calls	php-8.5
+intl/calendar_preferences.php	php-engine --lib compat::intl::calendar_preferences	php-8.5
+intl/calendar_weekend.php	php-cli --test compat intl::calendar_weekend	php-8.5
+intl/character_break_navigation.php	php-cli --test compat intl::character_break_navigation	php-8.5
+intl/converter_callback_clone.php	php-engine --lib compat::intl::converter_callback_clone	php-8.5
+intl/converter_legacy_single_byte.php	php-engine --lib compat::intl::converter_legacy_single_byte	php-8.5
+intl/converter_metadata.php	php-engine --lib compat::intl::converter_metadata	php-8.5
+intl/converter_native_encodings.php	php-engine --lib compat::intl::converter_native_encodings	php-8.5
+intl/converter_unicode_byte_order.php	php-engine --lib compat::intl::converter_unicode_byte_order	php-8.5
+intl/dateformat_failed_parse_offsets.php	php-engine --lib compat::intl::dateformat_failed_parse_offsets	php-8.5
+intl/error_names.php	php-engine --lib compat::intl::error_names	php-8.5
+intl/grapheme_boundaries.php	php-engine --lib compat::intl::grapheme_boundaries	php-8.5
+intl/grapheme_collation.php	php-engine --lib compat::intl::grapheme_collation	php-8.5
+intl/grapheme_search_offsets.php	php-engine --lib compat::intl::grapheme_search_offsets	php-8.5
+intl/idna_ascii.php	php-engine --lib compat::intl::idna_ascii	php-8.5
+intl/idna_unicode.php	php-cli --test compat intl::idna_unicode	php-8.5
+intl/intlchar_character_names.php	php-cli --test compat intl::intlchar_character_names	php-8.5
+intl/intlchar_metadata.php	php-cli --test compat intl::intlchar_metadata	php-8.5
+intl/intlchar_numeric.php	php-cli --test compat intl::intlchar_numeric	php-8.5
+intl/intlchar_properties.php	php-cli --test compat intl::intlchar_properties	php-8.5
+intl/intlchar_property_aliases.php	php-cli --test compat intl::intlchar_property_aliases	php-8.5
+intl/intlchar_property_values.php	php-cli --test compat intl::intlchar_property_values	php-8.5
+intl/list_formatter_locales.php	php-cli --test compat intl::list_formatter_locales	php-8.5
+intl/locale_default_state.php	php-cli --test compat intl::locale_default_state	php-8.5
+intl/locale_direction.php	php-cli --test compat intl::locale_direction	php-8.5
+intl/locale_keywords.php	php-cli --test compat intl::locale_keywords	php-8.5
+intl/locale_language_tags.php	php-cli --test compat intl::locale_language_tags	php-8.5
+intl/locale_likely_subtags.php	php-cli --test compat intl::locale_likely_subtags	php-8.5
+intl/locale_normalization.php	php-cli --test compat intl::locale_normalization	php-8.5
+intl/locale_primary_language.php	php-cli --test compat intl::locale_primary_language	php-8.5
+intl/locale_script_region.php	php-cli --test compat intl::locale_script_region	php-8.5
+intl/locale_variants.php	php-cli --test compat intl::locale_variants	php-8.5
+intl/localized_gmt_offsets.php	php-cli --test compat intl::localized_gmt_offsets	php-8.5
+intl/normalizer_forms.php	php-engine --lib compat::intl::normalizer_forms	php-8.5
+intl/resourcebundle_builtin_locales.php	php-cli --test compat intl::resourcebundle_builtin_locales	php-8.5
+intl/timezone_canonical_cache.php	php-cli --test compat intl::timezone_canonical_cache	php-8.5
+intl/timezone_construction.php	php-cli --test compat intl::timezone_construction	php-8.5
+intl/timezone_fixed_display.php	php-cli --test compat intl::timezone_fixed_display	php-8.5
+intl/timezone_host_default.php	php-cli --test compat intl::timezone_host_default	php-8.5
+intl/timezone_host_default_cache.php	php-cli --test compat intl::timezone_host_default_cache	php-8.5
+intl/timezone_offsets.php	php-cli --test compat intl::timezone_offsets	php-8.5
+intl/transliterator_case.php	php-engine --lib compat::intl::transliterator_case	php-8.5
+intl/transliterator_hex.php	php-engine --lib compat::intl::transliterator_hex	php-8.5
+intl/transliterator_kana.php	php-engine --lib compat::intl::transliterator_kana	php-8.5
+intl/transliterator_keyboard.php	php-engine --lib compat::intl::transliterator_keyboard	php-8.5
+intl/transliterator_latin_ascii.php	php-engine --lib compat::intl::transliterator_latin_ascii	php-8.5
+intl/transliterator_name.php	php-engine --lib compat::intl::transliterator_name	php-8.5
+intl/transliterator_normalization.php	php-engine --lib compat::intl::transliterator_normalization	php-8.5
+intl/transliterator_width.php	php-engine --lib compat::intl::transliterator_width	php-8.5
+intl/utf_conversions.php	php-engine --lib compat::intl::utf_conversions	php-8.5
+intl/windows_timezone_mapping.php	php-cli --test compat intl::windows_timezone_mapping	php-8.5
+json/decode_errors.php	php-engine --lib compat::json::decode_errors	php-8.5
+json/encode.php	php-engine --lib compat::json::encode	php-8.5
+json/encode_array_reentry.php	php-engine --lib compat::json::encode_array_reentry	php-8.5
+json/encode_errors.php	php-engine --lib compat::json::encode_errors	php-8.5
+json/encode_resource.php	php-cli --test compat json::encode_resource	php-8.5
+json/encode_validation.php	php-engine --lib compat::json::encode_validation	php-8.5
+lang/cast_with_whitespace.php	php-engine --lib compat::lang::cast_with_whitespace	php-8.5
+lang/compare_dynamic_props_stack.php	php-engine --lib compat::lang::compare_dynamic_props_stack	php-8.5
+lang/many_args.php	php-engine --lib compat::lang::many_args	php-8.5
+lang/namespace_relative_keyword_case.php	php-engine --lib compat::lang::namespace_relative_keyword_case	php-8.5
+lazy_objects/gc_during_realize.php	php-engine --lib compat::lazy_objects::gc_during_realize	php-8.5
+lazy_objects/reflection_is_initialized.php	php-engine --lib compat::lazy_objects::reflection_is_initialized	php-8.5
+lazy_objects/released_during_init.php	php-engine --lib compat::lazy_objects::released_during_init	php-8.5
+lazy_objects/reset_dynamic_props.php	php-engine --lib compat::lazy_objects::reset_dynamic_props	php-8.5
+lazy_objects/stale_property_table.php	php-engine --lib compat::lazy_objects::stale_property_table	php-8.5
+ldap/constants.php	php-engine --lib compat::ldap::constants	php-8.5
+ldap/err2str.php	php-engine --lib compat::ldap::err2str	php-8.5
+ldap/escape.php	php-engine --lib compat::ldap::escape	php-8.5
+ldap/explode_dn.php	php-engine --lib compat::ldap::explode_dn	php-8.5
+ldap/registration.php	php-cli --test compat ldap::registration	php-8.5
+libxml/entity_loader.php	php-engine --lib compat::libxml::entity_loader	php-8.5
+libxml/errors.php	php-engine --lib compat::libxml::errors	php-8.5
+libxml/no_internal_errors.php	php-engine --lib compat::libxml::no_internal_errors	php-8.5
+libxml/registration.php	php-engine --lib compat::libxml::registration	php-8.5
+libxml/registry_reentrant_loader.php	php-engine --lib compat::libxml::registry_reentrant_loader	php-8.5
+libxml/xsl_errors.php	php-engine --lib compat::libxml::xsl_errors	php-8.5
+locale/ctype_non_string_fallback.php	php-cli --test compat locale::ctype_non_string_fallback	php-8.5
+locale/setlocale.php	php-cli --test compat locale::setlocale	php-8.5
+math/basic.php	php-engine --lib compat::math::basic	php-8.5
+math/number_format_convert.php	php-engine --lib compat::math::number_format_convert	php-8.5
+mbstring/armscii_big5.php	php-engine --lib compat::mbstring::armscii_big5	php-8.5
+mbstring/ascii_case_dispatch.php	php-engine --lib compat::mbstring::ascii_case_dispatch	php-8.5
+mbstring/assorted.php	php-engine --lib compat::mbstring::assorted	php-8.5
+mbstring/basic.php	php-engine --lib compat::mbstring::basic	php-8.5
+mbstring/cjk_legacy.php	php-engine --lib compat::mbstring::cjk_legacy	php-8.5
+mbstring/convert.php	php-engine --lib compat::mbstring::convert	php-8.5
+mbstring/convert_kana.php	php-engine --lib compat::mbstring::convert_kana	php-8.5
+mbstring/encoding_list_object_owner.php	php-engine --lib compat::mbstring::encoding_list_object_owner	php-8.5
+mbstring/fixes.php	php-engine --lib compat::mbstring::fixes	php-8.5
+mbstring/japanese_legacy.php	php-engine --lib compat::mbstring::japanese_legacy	php-8.5
+mbstring/mb_output_handler.php	php-engine --lib compat::mbstring::mb_output_handler	php-8.5
+mbstring/mobile_emoji.php	php-engine --lib compat::mbstring::mobile_emoji	php-8.5
+mbstring/parse_str.php	php-engine --lib compat::mbstring::parse_str	php-8.5
+mbstring/sjis_mac.php	php-engine --lib compat::mbstring::sjis_mac	php-8.5
+mbstring/stateful_strcut.php	php-engine --lib compat::mbstring::stateful_strcut	php-8.5
+mbstring/utf32_bom.php	php-engine --lib compat::mbstring::utf32_bom	php-8.5
+mbstring/utf7.php	php-engine --lib compat::mbstring::utf7	php-8.5
+mbstring/utf8_length_slice.php	php-engine --lib compat::mbstring::utf8_length_slice	php-8.5
+mbstring/utf8_overlong.php	php-engine --lib compat::mbstring::utf8_overlong	php-8.5
+memory/array_fill_presize.php	php-cli --test compat memory::array_fill_presize	php-8.5
+memory/array_pad_presize.php	php-cli --test compat memory::array_pad_presize	php-8.5
+memory/chunk_split_huge_request.php	php-cli --test compat memory::chunk_split_huge_request	php-8.5
+memory/declared_append_limit.php	php-cli --test compat memory::declared_append_limit	php-8.5
+memory/fast_replacement_limit.php	php-cli --test compat memory::fast_replacement_limit	php-8.5
+memory/fatal.php	php-cli --test compat memory::fatal	php-8.5
+memory/first_output.php	php-cli --test compat memory::first_output	php-8.5
+memory/fused_scalar_limit.php	php-cli --test compat memory::fused_scalar_limit	php-8.5
+memory/gc_ini_sync.php	php-cli --test compat memory::gc_ini_sync	php-8.5
+memory/just_fits.php	php-cli --test compat memory::just_fits	php-8.5
+memory/lower_below_usage.php	php-cli --test compat memory::lower_below_usage	php-8.5
+memory/native_gc_curl.php	php-cli --test compat memory::native_gc_curl	php-8.5
+memory/native_gc_opaque.php	php-cli --test compat memory::native_gc_opaque	php-8.5
+memory/native_gc_reflection.php	php-cli --test compat memory::native_gc_reflection	php-8.5
+memory/native_gc_sqlite.php	php-cli --test compat memory::native_gc_sqlite	php-8.5
+memory/nested_trace.php	php-cli --test compat memory::nested_trace	php-8.5
+memory/no_backtrace.php	php-cli --test compat memory::no_backtrace	php-8.5
+memory/object_churn.php	php-cli --test compat memory::object_churn	php-8.5
+memory/oom_report_includes_header.php	php-cli --test compat memory::oom_report_includes_header	php-8.5
+memory/overflow_in_loop.php	php-cli --test compat memory::overflow_in_loop	php-8.5
+memory/pending_oom_jump.php	php-cli --test compat memory::pending_oom_jump	php-8.5
+memory/raise_limit.php	php-cli --test compat memory::raise_limit	php-8.5
+memory/range_presize.php	php-cli --test compat memory::range_presize	php-8.5
+memory/replacement_count.php	php-cli --test compat memory::replacement_count	php-8.5
+memory/request_accounting.php	php-cli --test compat memory::request_accounting	php-8.5
+memory/shutdown_destructor_oom.php	php-cli --test compat memory::shutdown_destructor_oom	php-8.5
+memory/shutdown_gc_oom.php	php-cli --test compat memory::shutdown_gc_oom	php-8.5
+memory/string_transfer.php	php-cli --test compat memory::string_transfer	php-8.5
+memory/unlimited.php	php-cli --test compat memory::unlimited	php-8.5
+memory/usage.php	php-cli --test compat memory::usage	php-8.5
+mongodb/bson_codec.php	php-cli --test compat mongodb::bson_codec	php-8.5
+mongodb/bson_types.php	php-cli --test compat mongodb::bson_types	php-8.5
+mongodb/driver_options.php	php-cli --test compat mongodb::driver_options	php-8.5
+mongodb/live_crud_tx_apm.php	php-cli --test compat mongodb::live_crud_tx_apm	php-8.5
+network/context.php	php-cli --test compat network::context	php-8.5
+network/cookie_wrapper.php	php-cli --test compat network::cookie_wrapper	php-8.5
+network/fsockopen.php	php-cli --test compat network::fsockopen	php-8.5
+network/http.php	php-cli --test compat network::http	php-8.5
+network/http_wrapper_edges.php	php-cli --test compat network::http_wrapper_edges	php-8.5
+network/netfuncs.php	php-cli --test compat network::netfuncs	php-8.5
+network/sendmsg.php	php-cli --test compat network::sendmsg	php-8.5
+network/sendto_repeat.php	php-cli --test compat network::sendto_repeat	php-8.5
+network/socket_null_defaults.php	php-cli --test compat network::socket_null_defaults	php-8.5
+network/syslog_ifaces.php	php-cli --test compat network::syslog_ifaces	php-8.5
+network/tcp.php	php-cli --test compat network::tcp	php-8.5
+network/tls.php	php-cli --test compat network::tls	php-8.5
+network/udp_unix.php	php-cli --test compat network::udp_unix	php-8.5
+obj/dtor_return_value.php	php-engine --lib compat::obj::dtor_return_value	php-8.5
+obj/foreach_by_ref_this.php	php-engine --lib compat::obj::foreach_by_ref_this	php-8.5
+oop/adjacent_property_writes.php	php-engine --lib compat::oop::adjacent_property_writes	php-8.5
+oop/anon_class_abstract_method.php	php-engine --lib compat::oop::anon_class_abstract_method	php-8.5
+oop/assign_ref_call_result.php	php-engine --lib compat::oop::assign_ref_call_result	php-8.5
+oop/assign_ref_overloaded_prop.php	php-engine --lib compat::oop::assign_ref_overloaded_prop	php-8.5
+oop/asymmetric_visibility.php	php-engine --lib compat::oop::asymmetric_visibility	php-8.5
+oop/borrowed_array_property_consumers.php	php-engine --lib compat::oop::borrowed_array_property_consumers	php-8.5
+oop/borrowed_string_property_consumers.php	php-engine --lib compat::oop::borrowed_string_property_consumers	php-8.5
+oop/builtin_result_write_context.php	php-engine --lib compat::oop::builtin_result_write_context	php-8.5
+oop/cached_integer_property_reads.php	php-engine --lib compat::oop::cached_integer_property_reads	php-8.5
+oop/cached_property_references.php	php-engine --lib compat::oop::cached_property_references	php-8.5
+oop/class_alias_internal.php	php-engine --lib compat::oop::class_alias_internal	php-8.5
+oop/class_const_dynamic_class_name.php	php-engine --lib compat::oop::class_const_dynamic_class_name	php-8.5
+oop/class_const_parent_const_ref.php	php-engine --lib compat::oop::class_const_parent_const_ref	php-8.5
+oop/class_const_parent_no_parent.php	php-engine --lib compat::oop::class_const_parent_no_parent	php-8.5
+oop/class_constant_strings.php	php-engine --lib compat::oop::class_constant_strings	php-8.5
+oop/class_name_on_expression.php	php-engine --lib compat::oop::class_name_on_expression	php-8.5
+oop/clone_with.php	php-engine --lib compat::oop::clone_with	php-8.5
+oop/clone_with_visibility.php	php-engine --lib compat::oop::clone_with_visibility	php-8.5
+oop/closure_binding.php	php-engine --lib compat::oop::closure_binding	php-8.5
+oop/closure_rebinding.php	php-engine --lib compat::oop::closure_rebinding	php-8.5
+oop/constructor_entry.php	php-engine --lib compat::oop::constructor_entry	php-8.5
+oop/constructor_promotion.php	php-engine --lib compat::oop::constructor_promotion	php-8.5
+oop/constructor_receiver.php	php-engine --lib compat::oop::constructor_receiver	php-8.5
+oop/ctor_abstract_class_concrete_ctor.php	php-engine --lib compat::oop::ctor_abstract_class_concrete_ctor	php-8.5
+oop/ctor_exception.php	php-engine --lib compat::oop::ctor_exception	php-8.5
+oop/ctor_failure_object_handle.php	php-engine --lib compat::oop::ctor_failure_object_handle	php-8.5
+oop/declared_append_transitions.php	php-engine --lib compat::oop::declared_append_transitions	php-8.5
+oop/declared_location_reentry.php	php-engine --lib compat::oop::declared_location_reentry	php-8.5
+oop/declared_property_append_guards.php	php-engine --lib compat::oop::declared_property_append_guards	php-8.5
+oop/declared_property_cache.php	php-engine --lib compat::oop::declared_property_cache	php-8.5
+oop/declared_property_write_cache.php	php-engine --lib compat::oop::declared_property_write_cache	php-8.5
+oop/declared_row_transfer.php	php-engine --lib compat::oop::declared_row_transfer	php-8.5
+oop/deprecated_trait.php	php-engine --lib compat::oop::deprecated_trait	php-8.5
+oop/destructors.php	php-engine --lib compat::oop::destructors	php-8.5
+oop/direct_property_paths.php	php-engine --lib compat::oop::direct_property_paths	php-8.5
+oop/dynamic_location_reentry.php	php-engine --lib compat::oop::dynamic_location_reentry	php-8.5
+oop/dynamic_property_reads.php	php-engine --lib compat::oop::dynamic_property_reads	php-8.5
+oop/dynamic_scalar_overwrite.php	php-engine --lib compat::oop::dynamic_scalar_overwrite	php-8.5
+oop/early_binding_type_resolution.php	php-engine --lib compat::oop::early_binding_type_resolution	php-8.5
+oop/empty_property_return.php	php-engine --lib compat::oop::empty_property_return	php-8.5
+oop/exceptions.php	php-engine --lib compat::oop::exceptions	php-8.5
+oop/final_promoted_param.php	php-engine --lib compat::oop::final_promoted_param	php-8.5
+oop/finally.php	php-engine --lib compat::oop::finally	php-8.5
+oop/hot_clone_property_references.php	php-engine --lib compat::oop::hot_clone_property_references	php-8.5
+oop/iface_const_visibility_narrowed.php	php-engine --lib compat::oop::iface_const_visibility_narrowed	php-8.5
+oop/inheritance.php	php-engine --lib compat::oop::inheritance	php-8.5
+oop/instance_defaults.php	php-engine --lib compat::oop::instance_defaults	php-8.5
+oop/instance_method_cache.php	php-engine --lib compat::oop::instance_method_cache	php-8.5
+oop/instanceof_scope_and_literal.php	php-engine --lib compat::oop::instanceof_scope_and_literal	php-8.5
+oop/interfaces_static.php	php-engine --lib compat::oop::interfaces_static	php-8.5
+oop/introspection.php	php-engine --lib compat::oop::introspection	php-8.5
+oop/iterator_both_interfaces.php	php-engine --lib compat::oop::iterator_both_interfaces	php-8.5
+oop/iterator_interface_both_allowed.php	php-engine --lib compat::oop::iterator_interface_both_allowed	php-8.5
+oop/late_scope_lookup.php	php-engine --lib compat::oop::late_scope_lookup	php-8.5
+oop/lazy_ghost_retry_storage.php	php-engine --lib compat::oop::lazy_ghost_retry_storage	php-8.5
+oop/lexical_class_constant_cache.php	php-engine --lib compat::oop::lexical_class_constant_cache	php-8.5
+oop/linked_member_order.php	php-engine --lib compat::oop::linked_member_order	php-8.5
+oop/list_assign_mixed_keys_line.php	php-engine --lib compat::oop::list_assign_mixed_keys_line	php-8.5
+oop/list_ref_nullsafe.php	php-engine --lib compat::oop::list_ref_nullsafe	php-8.5
+oop/magic_get_write_through.php	php-engine --lib compat::oop::magic_get_write_through	php-8.5
+oop/magic_method_declaration_errors.php	php-engine --lib compat::oop::magic_method_declaration_errors	php-8.5
+oop/magic_method_visibility.php	php-engine --lib compat::oop::magic_method_visibility	php-8.5
+oop/magic_methods.php	php-engine --lib compat::oop::magic_methods	php-8.5
+oop/magic_property_incdec.php	php-engine --lib compat::oop::magic_property_incdec	php-8.5
+oop/method_argument_dispatch.php	php-engine --lib compat::oop::method_argument_dispatch	php-8.5
+oop/method_cache_eviction.php	php-engine --lib compat::oop::method_cache_eviction	php-8.5
+oop/method_name_not_string.php	php-engine --lib compat::oop::method_name_not_string	php-8.5
+oop/method_receiver_gc.php	php-engine --lib compat::oop::method_receiver_gc	php-8.5
+oop/method_result_lifetime.php	php-engine --lib compat::oop::method_result_lifetime	php-8.5
+oop/modifier_errors.php	php-engine --lib compat::oop::modifier_errors	php-8.5
+oop/new_static_prop_chain.php	php-engine --lib compat::oop::new_static_prop_chain	php-8.5
+oop/nul_property_name.php	php-engine --lib compat::oop::nul_property_name	php-8.5
+oop/nullsafe.php	php-engine --lib compat::oop::nullsafe	php-8.5
+oop/nullsafe_return_by_ref.php	php-engine --lib compat::oop::nullsafe_return_by_ref	php-8.5
+oop/private_shadowing.php	php-engine --lib compat::oop::private_shadowing	php-8.5
+oop/property_branch_reads.php	php-engine --lib compat::oop::property_branch_reads	php-8.5
+oop/property_comparison_guards.php	php-engine --lib compat::oop::property_comparison_guards	php-8.5
+oop/property_dimension_values.php	php-engine --lib compat::oop::property_dimension_values	php-8.5
+oop/property_hooks.php	php-engine --lib compat::oop::property_hooks	php-8.5
+oop/property_hooks_by_ref_get_error.php	php-engine --lib compat::oop::property_hooks_by_ref_get_error	php-8.5
+oop/property_hooks_iteration.php	php-engine --lib compat::oop::property_hooks_iteration	php-8.5
+oop/property_hooks_refs.php	php-engine --lib compat::oop::property_hooks_refs	php-8.5
+oop/property_hooks_set_param_variance.php	php-engine --lib compat::oop::property_hooks_set_param_variance	php-8.5
+oop/property_hooks_set_type_error.php	php-engine --lib compat::oop::property_hooks_set_type_error	php-8.5
+oop/property_hooks_short.php	php-engine --lib compat::oop::property_hooks_short	php-8.5
+oop/property_hooks_variance.php	php-engine --lib compat::oop::property_hooks_variance	php-8.5
+oop/property_integer_operands.php	php-engine --lib compat::oop::property_integer_operands	php-8.5
+oop/property_integer_updates.php	php-engine --lib compat::oop::property_integer_updates	php-8.5
+oop/property_literal_paths.php	php-cli --test compat oop::property_literal_paths	php-8.5
+oop/property_object_types.php	php-engine --lib compat::oop::property_object_types	php-8.5
+oop/property_reference_release.php	php-engine --lib compat::oop::property_reference_release	php-8.5
+oop/property_return_types.php	php-engine --lib compat::oop::property_return_types	php-8.5
+oop/property_rhs_exception.php	php-engine --lib compat::oop::property_rhs_exception	php-8.5
+oop/property_source_owners.php	php-engine --lib compat::oop::property_source_owners	php-8.5
+oop/pure_property_dimension_write.php	php-engine --lib compat::oop::pure_property_dimension_write	php-8.5
+oop/request_class_lifetime.php	php-engine --lib compat::oop::request_class_lifetime	php-8.5
+oop/restrict_globals_assign_ref.php	php-engine --lib compat::oop::restrict_globals_assign_ref	php-8.5
+oop/restrict_globals_foreach.php	php-engine --lib compat::oop::restrict_globals_foreach	php-8.5
+oop/restrict_globals_foreach_ref.php	php-engine --lib compat::oop::restrict_globals_foreach_ref	php-8.5
+oop/restrict_globals_unset.php	php-engine --lib compat::oop::restrict_globals_unset	php-8.5
+oop/static_cell_location_reentry.php	php-engine --lib compat::oop::static_cell_location_reentry	php-8.5
+oop/static_property_cache.php	php-engine --lib compat::oop::static_property_cache	php-8.5
+oop/static_trait_method_deprecated.php	php-engine --lib compat::oop::static_trait_method_deprecated	php-8.5
+oop/temporary_location_cleanup.php	php-engine --lib compat::oop::temporary_location_cleanup	php-8.5
+oop/temporary_property_assignment.php	php-engine --lib compat::oop::temporary_property_assignment	php-8.5
+oop/tostring_by_ref_return.php	php-engine --lib compat::oop::tostring_by_ref_return	php-8.5
+oop/tostring_implicit_return.php	php-engine --lib compat::oop::tostring_implicit_return	php-8.5
+oop/trait_abstract_requirement.php	php-engine --lib compat::oop::trait_abstract_requirement	php-8.5
+oop/trait_abstract_satisfied.php	php-engine --lib compat::oop::trait_abstract_satisfied	php-8.5
+oop/trait_abstract_signature.php	php-engine --lib compat::oop::trait_abstract_signature	php-8.5
+oop/trait_autoload_order.php	php-engine --lib compat::oop::trait_autoload_order	php-8.5
+oop/trait_member_conflicts.php	php-engine --lib compat::oop::trait_member_conflicts	php-8.5
+oop/trait_rule_errors.php	php-engine --lib compat::oop::trait_rule_errors	php-8.5
+oop/traits.php	php-engine --lib compat::oop::traits	php-8.5
+oop/typed_getter_values.php	php-engine --lib compat::oop::typed_getter_values	php-8.5
+oop/typed_magic_get.php	php-engine --lib compat::oop::typed_magic_get	php-8.5
+oop/typed_method_receivers.php	php-engine --lib compat::oop::typed_method_receivers	php-8.5
+oop/typed_prop_ref.php	php-engine --lib compat::oop::typed_prop_ref	php-8.5
+oop/typed_property_append_matrix.php	php-engine --lib compat::oop::typed_property_append_matrix	php-8.5
+oop/typed_property_comparisons.php	php-engine --lib compat::oop::typed_property_comparisons	php-8.5
+oop/typed_property_uninitialized_append.php	php-engine --lib compat::oop::typed_property_uninitialized_append	php-8.5
+oop/undefined_var_property_write.php	php-engine --lib compat::oop::undefined_var_property_write	php-8.5
+oop/unset_cast_const_expr.php	php-engine --lib compat::oop::unset_cast_const_expr	php-8.5
+oop/unset_declared_property.php	php-engine --lib compat::oop::unset_declared_property	php-8.5
+oop/variadic_compat_byref.php	php-engine --lib compat::oop::variadic_compat_byref	php-8.5
+oop/variadic_compat_type.php	php-engine --lib compat::oop::variadic_compat_type	php-8.5
+oop/variance_linking.php	php-engine --lib compat::oop::variance_linking	php-8.5
+oop/visibility.php	php-engine --lib compat::oop::visibility	php-8.5
+openssl/ciphers.php	php-engine --lib compat::openssl::ciphers	php-8.5
+openssl/csr.php	php-engine --lib compat::openssl::csr	php-8.5
+openssl/csr_attribs.php	php-cli --test compat openssl::csr_attribs	php-8.5
+openssl/digest.php	php-engine --lib compat::openssl::digest	php-8.5
+openssl/errors.php	php-engine --lib compat::openssl::errors	php-8.5
+openssl/export_to_file.php	php-engine --lib compat::openssl::export_to_file	php-8.5
+openssl/objects.php	php-engine --lib compat::openssl::objects	php-8.5
+openssl/oid_file.php	php-cli --test compat openssl::oid_file	php-8.5
+openssl/pkcs12.php	php-cli --test compat openssl::pkcs12	php-8.5
+openssl/pkey.php	php-cli --test compat openssl::pkey	php-8.5
+openssl/pkey_derive.php	php-engine --lib compat::openssl::pkey_derive	php-8.5
+openssl/rsa_encrypt.php	php-engine --lib compat::openssl::rsa_encrypt	php-8.5
+openssl/seal_open.php	php-engine --lib compat::openssl::seal_open	php-8.5
+openssl/spki.php	php-engine --lib compat::openssl::spki	php-8.5
+openssl/x509_parse.php	php-engine --lib compat::openssl::x509_parse	php-8.5
+openssl/x509_read.php	php-cli --test compat openssl::x509_read	php-8.5
+operators/adjacent_predicate_branch.php	php-engine --lib compat::operators::adjacent_predicate_branch	php-8.5
+operators/array_empty_element_line.php	php-engine --lib compat::operators::array_empty_element_line	php-8.5
+operators/array_offset_capture.php	php-engine --lib compat::operators::array_offset_capture	php-8.5
+operators/array_unpack_const_invalid.php	php-engine --lib compat::operators::array_unpack_const_invalid	php-8.5
+operators/checked_scalar_assign.php	php-engine --lib compat::operators::checked_scalar_assign	php-8.5
+operators/commutative_operand_order.php	php-engine --lib compat::operators::commutative_operand_order	php-8.5
+operators/composed_chain_numeric.php	php-engine --lib compat::operators::composed_chain_numeric	php-8.5
+operators/composed_numeric_leaf.php	php-engine --lib compat::operators::composed_numeric_leaf	php-8.5
+operators/compound_integer_lifetime.php	php-engine --lib compat::operators::compound_integer_lifetime	php-8.5
+operators/count_return_leaf.php	php-engine --lib compat::operators::count_return_leaf	php-8.5
+operators/final_method_numeric_chain.php	php-engine --lib compat::operators::final_method_numeric_chain	php-8.5
+operators/final_method_scalar_leaf.php	php-engine --lib compat::operators::final_method_scalar_leaf	php-8.5
+operators/incdec_string_deprecation.php	php-engine --lib compat::operators::incdec_string_deprecation	php-8.5
+operators/int_operand_conversions.php	php-engine --lib compat::operators::int_operand_conversions	php-8.5
+operators/integer_accum_loop.php	php-engine --lib compat::operators::integer_accum_loop	php-8.5
+operators/integer_loop_bounds.php	php-engine --lib compat::operators::integer_loop_bounds	php-8.5
+operators/integer_operand_fast_paths.php	php-engine --lib compat::operators::integer_operand_fast_paths	php-8.5
+operators/local_chain_numeric.php	php-engine --lib compat::operators::local_chain_numeric	php-8.5
+operators/nan_compare.php	php-engine --lib compat::operators::nan_compare	php-8.5
+operators/null_coalesce.php	php-engine --lib compat::operators::null_coalesce	php-8.5
+operators/numeric_chain.php	php-engine --lib compat::operators::numeric_chain	php-8.5
+operators/numeric_string_scanning.php	php-engine --lib compat::operators::numeric_string_scanning	php-8.5
+operators/pipe_arrow_parenthesized.php	php-engine --lib compat::operators::pipe_arrow_parenthesized	php-8.5
+operators/pipe_in_write_context.php	php-engine --lib compat::operators::pipe_in_write_context	php-8.5
+operators/pow.php	php-engine --lib compat::operators::pow	php-8.5
+operators/pure_numeric_call.php	php-engine --lib compat::operators::pure_numeric_call	php-8.5
+operators/readonly_incdec_previous.php	php-engine --lib compat::operators::readonly_incdec_previous	php-8.5
+operators/reused_binary_inputs.php	php-engine --lib compat::operators::reused_binary_inputs	php-8.5
+operators/semantics.php	php-engine --lib compat::operators::semantics	php-8.5
+operators/short_circuit.php	php-engine --lib compat::operators::short_circuit	php-8.5
+operators/strict_identity_values.php	php-engine --lib compat::operators::strict_identity_values	php-8.5
+operators/string_binary_leaf.php	php-engine --lib compat::operators::string_binary_leaf	php-8.5
+operators/string_length_leaf.php	php-engine --lib compat::operators::string_length_leaf	php-8.5
+operators/temporary_slot_lifetimes.php	php-engine --lib compat::operators::temporary_slot_lifetimes	php-8.5
+operators/ternary_associativity.php	php-engine --lib compat::operators::ternary_associativity	php-8.5
+operators/ternary_associativity_mixed.php	php-engine --lib compat::operators::ternary_associativity_mixed	php-8.5
+operators/ternary_associativity_shorthand.php	php-engine --lib compat::operators::ternary_associativity_shorthand	php-8.5
+operators/type_predicate_leaf.php	php-engine --lib compat::operators::type_predicate_leaf	php-8.5
+operators/unary_numeric_leaf.php	php-engine --lib compat::operators::unary_numeric_leaf	php-8.5
+output/buffering.php	php-engine --lib compat::output::buffering	php-8.5
+output/cli_info_server.php	php-cli --test compat output::cli_info_server	php-8.5
+output/cli_lint_buffer.php	php-cli --test compat output::cli_lint_buffer	php-8.5
+output/error_handling.php	php-engine --lib compat::output::error_handling	php-8.5
+output/get_error_handler.php	php-engine --lib compat::output::get_error_handler	php-8.5
+output/ob_get_status_growth.php	php-engine --lib compat::output::ob_get_status_growth	php-8.5
+output/ob_handler_destruct.php	php-engine --lib compat::output::ob_handler_destruct	php-8.5
+output/ob_locked.php	php-engine --lib compat::output::ob_locked	php-8.5
+output/ob_locked_and_unerasable.php	php-engine --lib compat::output::ob_locked_and_unerasable	php-8.5
+output/ob_memory_limit.php	php-cli --test compat output::ob_memory_limit	php-8.5
+output/ob_unerasable.php	php-engine --lib compat::output::ob_unerasable	php-8.5
+output/owned_buffer_lifecycle.php	php-engine --lib compat::output::owned_buffer_lifecycle	php-8.5
+output/rewrite_var_memory.php	php-cli --test compat output::rewrite_var_memory	php-8.5
+output/server_closed_stdout.php	php-cli --test compat output::server_closed_stdout	php-8.5
+parallel/hash_pipeline.php	php-cli --test compat parallel::hash_pipeline	php-8.5
+parallel/runtime_state.php	php-cli --test compat parallel::runtime_state	php-8.5
+parallel/sync_cancel.php	php-cli --test compat parallel::sync_cancel	php-8.5
+parallel/transfer_graph.php	php-cli --test compat parallel::transfer_graph	php-8.5
+parser/bad_character.php	php-engine --lib compat::parser::bad_character	php-8.5
+parser/case_insensitive_keywords.php	php-engine --lib compat::parser::case_insensitive_keywords	php-8.5
+parser/eof_line.php	php-cli --test compat parser::eof_line	php-8.5
+parser/expecting_clause.php	php-engine --lib compat::parser::expecting_clause	php-8.5
+parser/lexer_errors.php	php-engine --lib compat::parser::lexer_errors	php-8.5
+parser/nesting_errors.php	php-engine --lib compat::parser::nesting_errors	php-8.5
+parser/real_cast_removed.php	php-engine --lib compat::parser::real_cast_removed	php-8.5
+parser/token_lines.php	php-engine --lib compat::parser::token_lines	php-8.5
+pcntl/alarm_exec.php	php-cli --test compat pcntl::alarm_exec	php-8.5
+pcntl/async_signals.php	php-cli --test compat pcntl::async_signals	php-8.5
+pcntl/errors.php	php-cli --test compat pcntl::errors	php-8.5
+pcntl/exec_env.php	php-cli --test compat pcntl::exec_env	php-8.5
+pcntl/fork_socket.php	php-cli --test compat pcntl::fork_socket	php-8.5
+pcntl/fork_state.php	php-cli --test compat pcntl::fork_state	php-8.5
+pcntl/fork_wait.php	php-cli --test compat pcntl::fork_wait	php-8.5
+pcntl/inherited_functions_fork.php	php-cli --test compat pcntl::inherited_functions_fork	php-8.5
+pcntl/priority.php	php-cli --test compat pcntl::priority	php-8.5
+pcntl/qos.php	php-cli --test compat pcntl::qos	php-8.5
+pcntl/signal_queue.php	php-cli --test compat pcntl::signal_queue	php-8.5
+pcntl/sigprocmask.php	php-cli --test compat pcntl::sigprocmask	php-8.5
+pcov/line_coverage.php	php-cli --test compat pcov::line_coverage	php-8.5
+pcre/basic.php	php-engine --lib compat::pcre::basic	php-8.5
+pcre/callbacks_split.php	php-engine --lib compat::pcre::callbacks_split	php-8.5
+pcre/capture_storage.php	php-cli --test compat pcre::capture_storage	php-8.5
+pcre/captures.php	php-engine --lib compat::pcre::captures	php-8.5
+pcre/delimiters_modifiers.php	php-engine --lib compat::pcre::delimiters_modifiers	php-8.5
+pcre/locale_tables.php	php-cli --test compat pcre::locale_tables	php-8.5
+pcre/match_flags.php	php-engine --lib compat::pcre::match_flags	php-8.5
+pcre/matches_destructor.php	php-engine --lib compat::pcre::matches_destructor	php-8.5
+pcre/named_capture_shutdown.php	php-engine --lib compat::pcre::named_capture_shutdown	php-8.5
+pcre/preg_replace_arrays.php	php-engine --lib compat::pcre::preg_replace_arrays	php-8.5
+pcre/replace_refs.php	php-engine --lib compat::pcre::replace_refs	php-8.5
+pcre/utf_backslash_c_overflow.php	php-engine --lib compat::pcre::utf_backslash_c_overflow	php-8.5
+pdo/api.php	php-cli --test compat pdo::api	php-8.5
+pdo/basic.php	php-cli --test compat pdo::basic	php-8.5
+pdo/callbacks.php	php-cli --test compat pdo::callbacks	php-8.5
+pdo/dblib_registration.php	php-engine --lib compat::pdo::dblib_registration	php-8.5
+pdo/driver_methods.php	php-engine --lib compat::pdo::driver_methods	php-8.5
+pdo/dsn_uri.php	php-cli --test compat pdo::dsn_uri	php-8.5
+pdo/error_handler_fiber.php	php-engine --lib compat::pdo::error_handler_fiber	php-8.5
+pdo/errors.php	php-engine --lib compat::pdo::errors	php-8.5
+pdo/fetch_modes.php	php-cli --test compat pdo::fetch_modes	php-8.5
+pdo/fetch_override_preserves_default.php	php-engine --lib compat::pdo::fetch_override_preserves_default	php-8.5
+pdo/lob.php	php-cli --test compat pdo::lob	php-8.5
+pdo/mysql_constants.php	php-engine --lib compat::pdo::mysql_constants	php-8.5
+pdo/persistent_reuse.php	php-cli --test compat pdo::persistent_reuse	php-8.5
+pdo/reentrant_bind.php	php-engine --lib compat::pdo::reentrant_bind	php-8.5
+pdo/rows.php	php-cli --test compat pdo::rows	php-8.5
+pdo/sqlite_callback_int64.php	php-cli --test compat pdo::sqlite_callback_int64	php-8.5
+pdo/statement.php	php-cli --test compat pdo::statement	php-8.5
+phar/build_from_sources.php	php-cli --test compat phar::build_from_sources	php-8.5
+phar/decompress_extension.php	php-cli --test compat phar::decompress_extension	php-8.5
+phar/directory_entry_lookup.php	php-cli --test compat phar::directory_entry_lookup	php-8.5
+phar/directory_wrapper_errors.php	php-cli --test compat phar::directory_wrapper_errors	php-8.5
+phar/entry_attributes.php	php-cli --test compat phar::entry_attributes	php-8.5
+phar/extract_directory.php	php-cli --test compat phar::extract_directory	php-8.5
+phar/fileinfo_entry_state.php	php-cli --test compat phar::fileinfo_entry_state	php-8.5
+phar/halt_marker_scan.php	php-cli --test compat phar::halt_marker_scan	php-8.5
+phar/intercept_file_funcs.php	php-cli --test compat phar::intercept_file_funcs	php-8.5
+phar/mount.php	php-cli --test compat phar::mount	php-8.5
+phar/rename.php	php-cli --test compat phar::rename	php-8.5
+phar/resource_ids.php	php-cli --test compat phar::resource_ids	php-8.5
+phar/seek.php	php-cli --test compat phar::seek	php-8.5
+phar/tar_entry_checksum.php	php-cli --test compat phar::tar_entry_checksum	php-8.5
+phar/tar_links.php	php-cli --test compat phar::tar_links	php-8.5
+phar/truncated_manifest_diagnostics.php	php-cli --test compat phar::truncated_manifest_diagnostics	php-8.5
+phar/web_controller.php	php-cli --test compat phar::web_controller	php-8.5
+phar/whole_archive_compression.php	php-cli --test compat phar::whole_archive_compression	php-8.5
+phar/wrapper_write.php	php-cli --test compat phar::wrapper_write	php-8.5
+php_src_lang/030.php	php-engine --lib compat::php_src_lang::case_030	php-8.5
+php_src_lang/038.php	php-engine --lib compat::php_src_lang::case_038	php-8.5
+php_src_lang/039.php	php-engine --lib compat::php_src_lang::case_039	php-8.5
+php_src_lang/bcmath_gh17398.php	php-cli --test compat php_src_lang::bcmath_gh17398	php-8.5
+php_src_lang/branch_subject_order.php	php-engine --lib compat::php_src_lang::branch_subject_order	php-8.5
+php_src_lang/bug24783.php	php-engine --lib compat::php_src_lang::bug24783	php-8.5
+php_src_lang/bug24951.php	php-engine --lib compat::php_src_lang::bug24951	php-8.5
+php_src_lang/bug79792.php	php-engine --lib compat::php_src_lang::bug79792	php-8.5
+php_src_lang/builtin_method_variance_binding.php	php-engine --lib compat::php_src_lang::builtin_method_variance_binding	php-8.5
+php_src_lang/compare_objects_basic2.php	php-engine --lib compat::php_src_lang::compare_objects_basic2	php-8.5
+php_src_lang/compiler_dispatch_probes.php	php-engine --lib compat::php_src_lang::compiler_dispatch_probes	php-8.5
+php_src_lang/concat_temporary_memory.php	php-cli --test compat php_src_lang::concat_temporary_memory	php-8.5
+php_src_lang/date_interval_json_gh20503.php	php-engine --lib compat::php_src_lang::date_interval_json_gh20503	php-8.5
+php_src_lang/date_parse_diagnostic_limit.php	php-cli --test compat php_src_lang::date_parse_diagnostic_limit	php-8.5
+php_src_lang/dense_case_dispatch.php	php-cli --test compat php_src_lang::dense_case_dispatch	php-8.5
+php_src_lang/dispatch_poll_edges.php	php-cli --test compat php_src_lang::dispatch_poll_edges	php-8.5
+php_src_lang/dom_adopted_subtree_lifetime.php	php-engine --lib compat::php_src_lang::dom_adopted_subtree_lifetime	php-8.5
+php_src_lang/dom_attribute_id.php	php-engine --lib compat::php_src_lang::dom_attribute_id	php-8.5
+php_src_lang/dom_attribute_namespaces.php	php-engine --lib compat::php_src_lang::dom_attribute_namespaces	php-8.5
+php_src_lang/dom_c14n_subtree_xpath.php	php-engine --lib compat::php_src_lang::dom_c14n_subtree_xpath	php-8.5
+php_src_lang/dom_dtd_native_nodes.php	php-engine --lib compat::php_src_lang::dom_dtd_native_nodes	php-8.5
+php_src_lang/dom_element_traversal_entity.php	php-engine --lib compat::php_src_lang::dom_element_traversal_entity	php-8.5
+php_src_lang/dom_html_encoding_prescan.php	php-engine --lib compat::php_src_lang::dom_html_encoding_prescan	php-8.5
+php_src_lang/dom_html_fragment_mutation.php	php-engine --lib compat::php_src_lang::dom_html_fragment_mutation	php-8.5
+php_src_lang/dom_html_implementation.php	php-engine --lib compat::php_src_lang::dom_html_implementation	php-8.5
+php_src_lang/dom_html_no_implied.php	php-engine --lib compat::php_src_lang::dom_html_no_implied	php-8.5
+php_src_lang/dom_html_save_xml_nodes.php	php-engine --lib compat::php_src_lang::dom_html_save_xml_nodes	php-8.5
+php_src_lang/dom_html_serialization.php	php-engine --lib compat::php_src_lang::dom_html_serialization	php-8.5
+php_src_lang/dom_live_attribute_children.php	php-engine --lib compat::php_src_lang::dom_live_attribute_children	php-8.5
+php_src_lang/dom_modern_attribute_lookup.php	php-engine --lib compat::php_src_lang::dom_modern_attribute_lookup	php-8.5
+php_src_lang/dom_modern_html5_parser.php	php-engine --lib compat::php_src_lang::dom_modern_html5_parser	php-8.5
+php_src_lang/dom_namespace_clone_xinclude.php	php-cli --test compat php_src_lang::dom_namespace_clone_xinclude	php-8.5
+php_src_lang/dom_normalize_live_text.php	php-engine --lib compat::php_src_lang::dom_normalize_live_text	php-8.5
+php_src_lang/dom_predefined_entity_release.php	php-engine --lib compat::php_src_lang::dom_predefined_entity_release	php-8.5
+php_src_lang/dom_query_selector_all_lists.php	php-engine --lib compat::php_src_lang::dom_query_selector_all_lists	php-8.5
+php_src_lang/dom_serialization_overrides.php	php-engine --lib compat::php_src_lang::dom_serialization_overrides	php-8.5
+php_src_lang/dom_template_id_lookup.php	php-engine --lib compat::php_src_lang::dom_template_id_lookup	php-8.5
+php_src_lang/dom_text_content_replacement.php	php-engine --lib compat::php_src_lang::dom_text_content_replacement	php-8.5
+php_src_lang/dom_token_list_live.php	php-engine --lib compat::php_src_lang::dom_token_list_live	php-8.5
+php_src_lang/dom_xml_document_child_serialization.php	php-engine --lib compat::php_src_lang::dom_xml_document_child_serialization	php-8.5
+php_src_lang/dom_xpath_callbacks_reentry.php	php-engine --lib compat::php_src_lang::dom_xpath_callbacks_reentry	php-8.5
+php_src_lang/exception_default_code.php	php-engine --lib compat::php_src_lang::exception_default_code	php-8.5
+php_src_lang/fiber_generator_finally_resumes_delegate.php	php-engine --lib compat::php_src_lang::fiber_generator_finally_resumes_delegate	php-8.5
+php_src_lang/fiber_nested_generator_cycle.php	php-engine --lib compat::php_src_lang::fiber_nested_generator_cycle	php-8.5
+php_src_lang/fiber_nested_generator_finally.php	php-engine --lib compat::php_src_lang::fiber_nested_generator_finally	php-8.5
+php_src_lang/fiber_resume_state.php	php-engine --lib compat::php_src_lang::fiber_resume_state	php-8.5
+php_src_lang/filter_filter_input_array_001.php	php-engine --lib compat::php_src_lang::filter_filter_input_array_001	php-8.5
+php_src_lang/foreach_reference_array_values.php	php-engine --lib compat::php_src_lang::foreach_reference_array_values	php-8.5
+php_src_lang/generator_delegate_destructor_exception.php	php-engine --lib compat::php_src_lang::generator_delegate_destructor_exception	php-8.5
+php_src_lang/generator_return_destructor_backtrace.php	php-engine --lib compat::php_src_lang::generator_return_destructor_backtrace	php-8.5
+php_src_lang/generator_shared_delegate_backtrace.php	php-engine --lib compat::php_src_lang::generator_shared_delegate_backtrace	php-8.5
+php_src_lang/generator_shared_delegate_exception.php	php-engine --lib compat::php_src_lang::generator_shared_delegate_exception	php-8.5
+php_src_lang/indexed_case_limits.php	php-cli --test compat php_src_lang::indexed_case_limits	php-8.5
+php_src_lang/initial_chunk_limit.php	php-cli --test compat php_src_lang::initial_chunk_limit	php-8.5
+php_src_lang/match_literal_undefined.php	php-engine --lib compat::php_src_lang::match_literal_undefined	php-8.5
+php_src_lang/match_live_subject.php	php-engine --lib compat::php_src_lang::match_live_subject	php-8.5
+php_src_lang/match_subject_lifetime.php	php-engine --lib compat::php_src_lang::match_subject_lifetime	php-8.5
+php_src_lang/match_subject_matrix.php	php-engine --lib compat::php_src_lang::match_subject_matrix	php-8.5
+php_src_lang/mb_encoding_recursive_stack_limit.php	php-cli --test compat php_src_lang::mb_encoding_recursive_stack_limit	php-8.5
+php_src_lang/nan_cast_dispatch.php	php-engine --lib compat::php_src_lang::nan_cast_dispatch	php-8.5
+php_src_lang/oom_array_chunk.php	php-cli --test compat php_src_lang::oom_array_chunk	php-8.5
+php_src_lang/oom_array_map_zip.php	php-cli --test compat php_src_lang::oom_array_map_zip	php-8.5
+php_src_lang/oom_unserialize_uppercase_class.php	php-cli --test compat php_src_lang::oom_unserialize_uppercase_class	php-8.5
+php_src_lang/pcre_bug81243.php	php-cli --test compat php_src_lang::pcre_bug81243	php-8.5
+php_src_lang/pdo_regression_bug_34630.php	php-cli --test compat php_src_lang::pdo_regression_bug_34630	php-8.5
+php_src_lang/pdo_regression_bug_38253.php	php-cli --test compat php_src_lang::pdo_regression_bug_38253	php-8.5
+php_src_lang/pdo_regression_bug_44173.php	php-cli --test compat php_src_lang::pdo_regression_bug_44173	php-8.5
+php_src_lang/pdo_regression_bug_46292.php	php-cli --test compat php_src_lang::pdo_regression_bug_46292	php-8.5
+php_src_lang/pdo_regression_bug_79106_collision.php	php-cli --test compat php_src_lang::pdo_regression_bug_79106_collision	php-8.5
+php_src_lang/pdo_regression_get_gc_bound_params.php	php-cli --test compat php_src_lang::pdo_regression_get_gc_bound_params	php-8.5
+php_src_lang/pdo_regression_pdo_007.php	php-cli --test compat php_src_lang::pdo_regression_pdo_007	php-8.5
+php_src_lang/pdo_regression_pdo_010.php	php-cli --test compat php_src_lang::pdo_regression_pdo_010	php-8.5
+php_src_lang/pdo_regression_pdo_014.php	php-cli --test compat php_src_lang::pdo_regression_pdo_014	php-8.5
+php_src_lang/pdo_regression_pdo_030.php	php-cli --test compat php_src_lang::pdo_regression_pdo_030	php-8.5
+php_src_lang/pdo_regression_pdo_035.php	php-cli --test compat php_src_lang::pdo_regression_pdo_035	php-8.5
+php_src_lang/pdo_regression_pdo_constructor_option_argnum.php	php-cli --test compat php_src_lang::pdo_regression_pdo_constructor_option_argnum	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_class_ctor_with_named_arguments.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_class_ctor_with_named_arguments	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_class_ctor_with_named_arguments_positional_after_named.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_class_ctor_with_named_arguments_positional_after_named	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_class_opaque_object.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_class_opaque_object	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_func_001.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_func_001	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_function_incorrect_callables.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_function_incorrect_callables	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_function_with_grouping.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_function_with_grouping	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_function_with_unique_and_grouping.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_function_with_unique_and_grouping	php-8.5
+php_src_lang/pdo_regression_pdo_fetch_lazy_as_not_default.php	php-cli --test compat php_src_lang::pdo_regression_pdo_fetch_lazy_as_not_default	php-8.5
+php_src_lang/pdo_regression_pdo_setfetchmode_atomic.php	php-cli --test compat php_src_lang::pdo_regression_pdo_setfetchmode_atomic	php-8.5
+php_src_lang/pdo_regression_pdo_stmt_fetchobject_ctor_args.php	php-cli --test compat php_src_lang::pdo_regression_pdo_stmt_fetchobject_ctor_args	php-8.5
+php_src_lang/phar_extract_permissions.php	php-cli --test compat php_src_lang::phar_extract_permissions	php-8.5
+php_src_lang/session_regenerate_id_handler_closes_session.php	php-cli --test compat php_src_lang::session_regenerate_id_handler_closes_session	php-8.5
+php_src_lang/session_regenerate_id_handler_destroys_session.php	php-cli --test compat php_src_lang::session_regenerate_id_handler_destroys_session	php-8.5
+php_src_lang/spl_fixedarray_legacy_wakeup.php	php-engine --lib compat::php_src_lang::spl_fixedarray_legacy_wakeup	php-8.5
+php_src_lang/spl_get_children_fiber_exit.php	php-engine --lib compat::php_src_lang::spl_get_children_fiber_exit	php-8.5
+php_src_lang/standard_8514___unserialize_malformed.php	php-engine --lib compat::php_src_lang::standard_8514_unserialize_malformed	php-8.5
+php_src_lang/standard_8514___wakeup_malformed.php	php-engine --lib compat::php_src_lang::standard_8514_wakeup_malformed	php-8.5
+php_src_lang/standard_8514_ftp_mdtm.php	php-cli --test compat php_src_lang::standard_8514_ftp_mdtm	php-8.5
+php_src_lang/standard_8514_gh22063.php	php-engine --lib compat::php_src_lang::standard_8514_gh22063	php-8.5
+php_src_lang/standard_8514_gh22063_wrapper.php	php-engine --lib compat::php_src_lang::standard_8514_gh22063_wrapper	php-8.5
+php_src_lang/standard_8514_gh24605_var_export_stack_guard.php	php-cli --test compat php_src_lang::standard_8514_gh24605_var_export_stack_guard	php-8.5
+php_src_lang/standard_8514_gh24616.php	php-cli --test compat php_src_lang::standard_8514_gh24616	php-8.5
+php_src_lang/standard_8514_glob_bracket_negation.php	php-cli --test compat php_src_lang::standard_8514_glob_bracket_negation	php-8.5
+php_src_lang/standard_8514_http_userinfo.php	php-cli --test compat php_src_lang::standard_8514_http_userinfo	php-8.5
+php_src_lang/standard_8514_password_get_info.php	php-engine --lib compat::php_src_lang::standard_8514_password_get_info	php-8.5
+php_src_lang/standard_8514_password_needs_rehash.php	php-engine --lib compat::php_src_lang::standard_8514_password_needs_rehash	php-8.5
+php_src_lang/standard_8514_shutdown_oom.php	php-cli --test compat php_src_lang::standard_8514_shutdown_oom	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_across_reads.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_across_reads	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_chained.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_chained	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_closing_warning.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_closing_warning	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_keeps_input.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_keeps_input	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_read_closing.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_read_closing	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_untouched_input.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_untouched_input	php-8.5
+php_src_lang/standard_8514_user_filter_feed_me_write.php	php-cli --test compat php_src_lang::standard_8514_user_filter_feed_me_write	php-8.5
+php_src_lang/standard_8514_version.php	php-cli --test compat php_src_lang::standard_8514_version	php-8.5
+php_src_lang/standard_array_sum_objects_operation_no_cast_FFI.php	php-cli --test compat php_src_lang::standard_array_sum_objects_operation_no_cast_ffi	php-8.5
+php_src_lang/standard_browscap.php	php-cli --test compat php_src_lang::standard_browscap	php-8.5
+php_src_lang/standard_bug70219.php	php-cli --test compat php_src_lang::standard_bug70219	php-8.5
+php_src_lang/standard_bug70219_1.php	php-cli --test compat php_src_lang::standard_bug70219_1	php-8.5
+php_src_lang/standard_bug77638_2.php	php-cli --test compat php_src_lang::standard_bug77638_2	php-8.5
+php_src_lang/standard_bug81142.php	php-cli --test compat php_src_lang::standard_bug81142	php-8.5
+php_src_lang/standard_cli_ini.php	php-cli --test compat php_src_lang::standard_cli_ini	php-8.5
+php_src_lang/standard_ffi_integer_views.php	php-cli --test compat php_src_lang::standard_ffi_integer_views	php-8.5
+php_src_lang/standard_stream_boundaries.php	php-cli --test compat php_src_lang::standard_stream_boundaries	php-8.5
+php_src_lang/standard_user_filter_no_consume_leak.php	php-cli --test compat php_src_lang::standard_user_filter_no_consume_leak	php-8.5
+php_src_lang/standard_user_filter_unprocessed_buckets_reentrant.php	php-engine --lib compat::php_src_lang::standard_user_filter_unprocessed_buckets_reentrant	php-8.5
+php_src_lang/trait_closure_type_lifetime.php	php-engine --lib compat::php_src_lang::trait_closure_type_lifetime	php-8.5
+php_src_lang/trait_direct_static_member_access.php	php-engine --lib compat::php_src_lang::trait_direct_static_member_access	php-8.5
+php_src_lang/version_compare_wide_components.php	php-engine --lib compat::php_src_lang::version_compare_wide_components	php-8.5
+php_src_lang/weakmap_replace_key_value.php	php-engine --lib compat::php_src_lang::weakmap_replace_key_value	php-8.5
+php_src_lang/xml_name_validation.php	php-engine --lib compat::php_src_lang::xml_name_validation	php-8.5
+php_src_lang/xsl_namespace_callback_clone.php	php-engine --lib compat::php_src_lang::xsl_namespace_callback_clone	php-8.5
+posix/getcwd_deleted.php	php-cli --test compat posix::getcwd_deleted	php-8.5
+posix/proc_ids.php	php-cli --test compat posix::proc_ids	php-8.5
+posix/sysconf_paths.php	php-cli --test compat posix::sysconf_paths	php-8.5
+posix/tty_streams.php	php-cli --test compat posix::tty_streams	php-8.5
+posix/user_group.php	php-cli --test compat posix::user_group	php-8.5
+random/engines.php	php-cli --test compat random::engines	php-8.5
+random/mt_rand.php	php-engine --lib compat::random::mt_rand	php-8.5
+random/owned_shuffle_snapshot.php	php-engine --lib compat::random::owned_shuffle_snapshot	php-8.5
+random/randomizer.php	php-engine --lib compat::random::randomizer	php-8.5
+readline/surface.php	php-cli --test compat readline::surface	php-8.5
+recursion/json_encode_depth.php	php-cli --test compat recursion::json_encode_depth	php-8.5
+recursion/serialize_depth.php	php-cli --test compat recursion::serialize_depth	php-8.5
+recursion/var_dump_depth.php	php-cli --test compat recursion::var_dump_depth	php-8.5
+redis/admin.php	php-cli --test compat redis::admin	php-8.5
+redis/array.php	php-cli --test compat redis::array	php-8.5
+redis/array_rehash.php	php-cli --test compat redis::array_rehash	php-8.5
+redis/binary_serializers.php	php-cli --test compat redis::binary_serializers	php-8.5
+redis/blocking_pop.php	php-cli --test compat redis::blocking_pop	php-8.5
+redis/cluster.php	php-cli --test compat redis::cluster	php-8.5
+redis/cluster_collections.php	php-cli --test compat redis::cluster_collections	php-8.5
+redis/cluster_config.php	php-cli --test compat redis::cluster_config	php-8.5
+redis/cluster_pubsub.php	php-cli --test compat redis::cluster_pubsub	php-8.5
+redis/cluster_replica.php	php-cli --test compat redis::cluster_replica	php-8.5
+redis/cluster_scan.php	php-cli --test compat redis::cluster_scan	php-8.5
+redis/cluster_session.php	php-cli --test compat redis::cluster_session	php-8.5
+redis/cluster_transaction.php	php-cli --test compat redis::cluster_transaction	php-8.5
+redis/commands.php	php-cli --test compat redis::commands	php-8.5
+redis/compression.php	php-cli --test compat redis::compression	php-8.5
+redis/geo.php	php-cli --test compat redis::geo	php-8.5
+redis/hash_fields.php	php-cli --test compat redis::hash_fields	php-8.5
+redis/key_ops.php	php-cli --test compat redis::key_ops	php-8.5
+redis/metadata.php	php-cli --test compat redis::metadata	php-8.5
+redis/persistent.php	php-cli --test compat redis::persistent	php-8.5
+redis/pipeline.php	php-cli --test compat redis::pipeline	php-8.5
+redis/pubsub.php	php-cli --test compat redis::pubsub	php-8.5
+redis/reconnect.php	php-cli --test compat redis::reconnect	php-8.5
+redis/sentinel.php	php-cli --test compat redis::sentinel	php-8.5
+redis/session.php	php-cli --test compat redis::session	php-8.5
+redis/sort_and_meta.php	php-cli --test compat redis::sort_and_meta	php-8.5
+redis/standalone.php	php-cli --test compat redis::standalone	php-8.5
+redis/streams.php	php-cli --test compat redis::streams	php-8.5
+redis/tls.php	php-cli --test compat redis::tls	php-8.5
+redis/vector.php	php-cli --test compat redis::vector	php-8.5
+reflection/attribute_filters.php	php-engine --lib compat::reflection::attribute_filters	php-8.5
+reflection/attribute_named_arguments.php	php-engine --lib compat::reflection::attribute_named_arguments	php-8.5
+reflection/attribute_new_instance.php	php-engine --lib compat::reflection::attribute_new_instance	php-8.5
+reflection/attribute_new_is_lazy.php	php-engine --lib compat::reflection::attribute_new_is_lazy	php-8.5
+reflection/attribute_to_string_args.php	php-engine --lib compat::reflection::attribute_to_string_args	php-8.5
+reflection/autoload_exception_propagates.php	php-cli --test compat reflection::autoload_exception_propagates	php-8.5
+reflection/basics.php	php-engine --lib compat::reflection::basics	php-8.5
+reflection/class_const_undefined_message.php	php-engine --lib compat::reflection::class_const_undefined_message	php-8.5
+reflection/class_constant.php	php-engine --lib compat::reflection::class_constant	php-8.5
+reflection/class_constant_declaring.php	php-engine --lib compat::reflection::class_constant_declaring	php-8.5
+reflection/class_constants.php	php-engine --lib compat::reflection::class_constants	php-8.5
+reflection/cloneable.php	php-engine --lib compat::reflection::cloneable	php-8.5
+reflection/closure_and_params.php	php-engine --lib compat::reflection::closure_and_params	php-8.5
+reflection/closure_and_reserved_classes.php	php-engine --lib compat::reflection::closure_and_reserved_classes	php-8.5
+reflection/closure_getmethod_handle.php	php-engine --lib compat::reflection::closure_getmethod_handle	php-8.5
+reflection/closure_invoke_in_get_methods.php	php-engine --lib compat::reflection::closure_invoke_in_get_methods	php-8.5
+reflection/closure_invoke_method.php	php-engine --lib compat::reflection::closure_invoke_method	php-8.5
+reflection/closure_invoke_this.php	php-engine --lib compat::reflection::closure_invoke_this	php-8.5
+reflection/closure_used_variables.php	php-engine --lib compat::reflection::closure_used_variables	php-8.5
+reflection/composer_extensions.php	php-cli --test compat reflection::composer_extensions	php-8.5
+reflection/constant_metadata.php	php-cli --test compat reflection::constant_metadata	php-8.5
+reflection/constant_table_order.php	php-engine --lib compat::reflection::constant_table_order	php-8.5
+reflection/constant_to_string.php	php-engine --lib compat::reflection::constant_to_string	php-8.5
+reflection/declared_materialized.php	php-engine --lib compat::reflection::declared_materialized	php-8.5
+reflection/declared_registry.php	php-cli --test compat reflection::declared_registry	php-8.5
+reflection/default_value_format.php	php-engine --lib compat::reflection::default_value_format	php-8.5
+reflection/dnf_types.php	php-engine --lib compat::reflection::dnf_types	php-8.5
+reflection/doc_comment_closure.php	php-engine --lib compat::reflection::doc_comment_closure	php-8.5
+reflection/doc_comment_scopes.php	php-engine --lib compat::reflection::doc_comment_scopes	php-8.5
+reflection/doc_comments.php	php-engine --lib compat::reflection::doc_comments	php-8.5
+reflection/dynamic_property_and_default_scope.php	php-engine --lib compat::reflection::dynamic_property_and_default_scope	php-8.5
+reflection/dynamic_property_set_value.php	php-engine --lib compat::reflection::dynamic_property_set_value	php-8.5
+reflection/enum_case_objects.php	php-engine --lib compat::reflection::enum_case_objects	php-8.5
+reflection/enum_reflection.php	php-engine --lib compat::reflection::enum_reflection	php-8.5
+reflection/eval_line.php	php-engine --lib compat::reflection::eval_line	php-8.5
+reflection/exception_handler_trace.php	php-engine --lib compat::reflection::exception_handler_trace	php-8.5
+reflection/extension_dependencies.php	php-cli --test compat reflection::extension_dependencies	php-8.5
+reflection/extension_function_metadata.php	php-cli --test compat reflection::extension_function_metadata	php-8.5
+reflection/extension_modules_cli.php	php-cli --test compat reflection::extension_modules_cli	php-8.5
+reflection/extension_registry.php	php-cli --test compat reflection::extension_registry	php-8.5
+reflection/extension_surface.php	php-cli --test compat reflection::extension_surface	php-8.5
+reflection/function_is_anonymous.php	php-engine --lib compat::reflection::function_is_anonymous	php-8.5
+reflection/generator_fiber_reflection.php	php-engine --lib compat::reflection::generator_fiber_reflection	php-8.5
+reflection/generator_yield_from_line.php	php-engine --lib compat::reflection::generator_yield_from_line	php-8.5
+reflection/get_extension.php	php-engine --lib compat::reflection::get_extension	php-8.5
+reflection/include_parse_error.php	php-cli --test compat reflection::include_parse_error	php-8.5
+reflection/inline_callable_doc_comment.php	php-engine --lib compat::reflection::inline_callable_doc_comment	php-8.5
+reflection/interface_order.php	php-engine --lib compat::reflection::interface_order	php-8.5
+reflection/invoke_args_by_ref.php	php-engine --lib compat::reflection::invoke_args_by_ref	php-8.5
+reflection/magic_closure_attributes.php	php-engine --lib compat::reflection::magic_closure_attributes	php-8.5
+reflection/method_constructor_temp_object.php	php-engine --lib compat::reflection::method_constructor_temp_object	php-8.5
+reflection/method_invoke.php	php-engine --lib compat::reflection::method_invoke	php-8.5
+reflection/method_invoke_args.php	php-engine --lib compat::reflection::method_invoke_args	php-8.5
+reflection/new_instance.php	php-engine --lib compat::reflection::new_instance	php-8.5
+reflection/owned_constructor_arguments.php	php-engine --lib compat::reflection::owned_constructor_arguments	php-8.5
+reflection/owned_invocation_snapshots.php	php-engine --lib compat::reflection::owned_invocation_snapshots	php-8.5
+reflection/param_default_export.php	php-engine --lib compat::reflection::param_default_export	php-8.5
+reflection/param_default_missing.php	php-engine --lib compat::reflection::param_default_missing	php-8.5
+reflection/param_get_class_errors.php	php-engine --lib compat::reflection::param_get_class_errors	php-8.5
+reflection/param_nullable_deprecation_line.php	php-engine --lib compat::reflection::param_nullable_deprecation_line	php-8.5
+reflection/parent_property_hooks.php	php-engine --lib compat::reflection::parent_property_hooks	php-8.5
+reflection/pdo_driver_ownership.php	php-engine --lib compat::reflection::pdo_driver_ownership	php-8.5
+reflection/property_defaults.php	php-engine --lib compat::reflection::property_defaults	php-8.5
+reflection/property_exists.php	php-engine --lib compat::reflection::property_exists	php-8.5
+reflection/property_flags.php	php-engine --lib compat::reflection::property_flags	php-8.5
+reflection/property_get_value.php	php-engine --lib compat::reflection::property_get_value	php-8.5
+reflection/property_hooks.php	php-engine --lib compat::reflection::property_hooks	php-8.5
+reflection/property_is_initialized.php	php-engine --lib compat::reflection::property_is_initialized	php-8.5
+reflection/property_lookup.php	php-engine --lib compat::reflection::property_lookup	php-8.5
+reflection/property_private_parent.php	php-engine --lib compat::reflection::property_private_parent	php-8.5
+reflection/property_set_value.php	php-engine --lib compat::reflection::property_set_value	php-8.5
+reflection/prototype_inheritance.php	php-engine --lib compat::reflection::prototype_inheritance	php-8.5
+reflection/readonly_and_ini.php	php-cli --test compat reflection::readonly_and_ini	php-8.5
+reflection/reference.php	php-engine --lib compat::reflection::reference	php-8.5
+reflection/reflection_ctor_handle_reuse.php	php-engine --lib compat::reflection::reflection_ctor_handle_reuse	php-8.5
+reflection/reflection_method_reconstruct_closure.php	php-cli --test compat reflection::reflection_method_reconstruct_closure	php-8.5
+reflection/reflection_object_dynamic_props.php	php-engine --lib compat::reflection::reflection_object_dynamic_props	php-8.5
+reflection/static_property_defaults.php	php-cli --test compat reflection::static_property_defaults	php-8.5
+reflection/static_property_types.php	php-engine --lib compat::reflection::static_property_types	php-8.5
+reflection/static_var_not_run.php	php-engine --lib compat::reflection::static_var_not_run	php-8.5
+reflection/static_variables.php	php-engine --lib compat::reflection::static_variables	php-8.5
+reflection/static_variables_reference.php	php-engine --lib compat::reflection::static_variables_reference	php-8.5
+reflection/toString_defaults_and_arginfo.php	php-engine --lib compat::reflection::to_string_defaults_and_arginfo	php-8.5
+reflection/trait_aliases.php	php-engine --lib compat::reflection::trait_aliases	php-8.5
+reflection/types.php	php-engine --lib compat::reflection::types	php-8.5
+reflection/virtual_property_dump.php	php-engine --lib compat::reflection::virtual_property_dump	php-8.5
+reflection/zend_extension.php	php-engine --lib compat::reflection::zend_extension	php-8.5
+resource/ids.php	php-cli --test compat resource::ids	php-8.5
+serialize/basics.php	php-engine --lib compat::serialize::basics	php-8.5
+serialize/edge_cases.php	php-engine --lib compat::serialize::edge_cases	php-8.5
+serialize/incomplete_and_export.php	php-engine --lib compat::serialize::incomplete_and_export	php-8.5
+serialize/interning.php	php-engine --lib compat::serialize::interning	php-8.5
+serialize/nested_contexts.php	php-engine --lib compat::serialize::nested_contexts	php-8.5
+serialize/references_magic.php	php-engine --lib compat::serialize::references_magic	php-8.5
+serialize/roundtrip.php	php-engine --lib compat::serialize::roundtrip	php-8.5
+serialize/string_memory_limit.php	php-cli --test compat serialize::string_memory_limit	php-8.5
+serialize/unserialize_hash.php	php-engine --lib compat::serialize::unserialize_hash	php-8.5
+session/destroy.php	php-cli --test compat session::destroy	php-8.5
+session/encode_decode.php	php-cli --test compat session::encode_decode	php-8.5
+session/files_repeated_write.php	php-cli --test compat session::files_repeated_write	php-8.5
+session/gh12504_autoload_fatal.php	php-cli --test compat session::gh12504_autoload_fatal	php-8.5
+session/ini_deactivate.php	php-cli --test compat session::ini_deactivate	php-8.5
+session/module_shutdown.php	php-cli --test compat session::module_shutdown	php-8.5
+session/owned_snapshot_options.php	php-cli --test compat session::owned_snapshot_options	php-8.5
+session/roundtrip.php	php-cli --test compat session::roundtrip	php-8.5
+session/trans_sid.php	php-cli --test compat session::trans_sid	php-8.5
+shmop/basic.php	php-cli --test compat shmop::basic	php-8.5
+snmp/session_properties.php	php-cli --test compat snmp::session_properties	php-8.5
+soap/classmap.php	php-cli --test compat soap::classmap	php-8.5
+soap/encoded_matrix.php	php-cli --test compat soap::encoded_matrix	php-8.5
+soap/fault_detail.php	php-cli --test compat soap::fault_detail	php-8.5
+soap/http_array_items.php	php-cli --test compat soap::http_array_items	php-8.5
+soap/http_compression.php	php-cli --test compat soap::http_compression	php-8.5
+soap/http_digest.php	php-cli --test compat soap::http_digest	php-8.5
+soap/http_encoded_rpc.php	php-cli --test compat soap::http_encoded_rpc	php-8.5
+soap/http_encoding.php	php-cli --test compat soap::http_encoding	php-8.5
+soap/http_header_fault.php	php-cli --test compat soap::http_header_fault	php-8.5
+soap/http_keep_alive.php	php-cli --test compat soap::http_keep_alive	php-8.5
+soap/http_literal_schema.php	php-cli --test compat soap::http_literal_schema	php-8.5
+soap/http_rpc_binding.php	php-cli --test compat soap::http_rpc_binding	php-8.5
+soap/http_transport.php	php-cli --test compat soap::http_transport	php-8.5
+soap/missing_method.php	php-engine --lib compat::soap::missing_method	php-8.5
+soap/non_wsdl_rpc.php	php-cli --test compat soap::non_wsdl_rpc	php-8.5
+soap/schema_attributes.php	php-cli --test compat soap::schema_attributes	php-8.5
+soap/schema_particles.php	php-cli --test compat soap::schema_particles	php-8.5
+soap/server_envelope.php	php-engine --lib compat::soap::server_envelope	php-8.5
+soap/server_headers.php	php-cli --test compat soap::server_headers	php-8.5
+soap/simple_types.php	php-cli --test compat soap::simple_types	php-8.5
+soap/single_element_arrays.php	php-cli --test compat soap::single_element_arrays	php-8.5
+soap/soap_var.php	php-engine --lib compat::soap::soap_var	php-8.5
+soap/soap_var_wsdl.php	php-cli --test compat soap::soap_var_wsdl	php-8.5
+soap/typemap.php	php-cli --test compat soap::typemap	php-8.5
+soap/typemap_fragment.php	php-engine --lib compat::soap::typemap_fragment	php-8.5
+soap/typemap_strings.php	php-engine --lib compat::soap::typemap_strings	php-8.5
+soap/wire_references.php	php-cli --test compat soap::wire_references	php-8.5
+soap/wsdl_document.php	php-cli --test compat soap::wsdl_document	php-8.5
+soap/wsdl_document_nested.php	php-cli --test compat soap::wsdl_document_nested	php-8.5
+soap/wsdl_document_parts.php	php-cli --test compat soap::wsdl_document_parts	php-8.5
+soap/wsdl_imports.php	php-cli --test compat soap::wsdl_imports	php-8.5
+soap/wsdl_rpc.php	php-cli --test compat soap::wsdl_rpc	php-8.5
+soap/wsdl_rpc_encoded.php	php-cli --test compat soap::wsdl_rpc_encoded	php-8.5
+sockets/setopt_linger_arrayobject.php	php-engine --lib compat::sockets::setopt_linger_arrayobject	php-8.5
+sodium/crypto.php	php-engine --lib compat::sodium::crypto	php-8.5
+sodium/pwhash_errors.php	php-engine --lib compat::sodium::pwhash_errors	php-8.5
+sodium/stream_kx.php	php-engine --lib compat::sodium::stream_kx	php-8.5
+sodium/utils.php	php-engine --lib compat::sodium::utils	php-8.5
+spl/array_as_props_override.php	php-engine --lib compat::spl::array_as_props_override	php-8.5
+spl/array_iterator_cursor_after_end.php	php-engine --lib compat::spl::array_iterator_cursor_after_end	php-8.5
+spl/array_iterator_cursor_initialization.php	php-engine --lib compat::spl::array_iterator_cursor_initialization	php-8.5
+spl/array_iterator_cursor_matrix.php	php-engine --lib compat::spl::array_iterator_cursor_matrix	php-8.5
+spl/array_iterator_cursor_observers.php	php-engine --lib compat::spl::array_iterator_cursor_observers	php-8.5
+spl/array_iterator_cursor_unwind.php	php-engine --lib compat::spl::array_iterator_cursor_unwind	php-8.5
+spl/array_iterator_holes.php	php-engine --lib compat::spl::array_iterator_holes	php-8.5
+spl/array_object.php	php-engine --lib compat::spl::array_object	php-8.5
+spl/array_object_assign_ref_dim.php	php-engine --lib compat::spl::array_object_assign_ref_dim	php-8.5
+spl/array_object_empty_offsetget_override.php	php-engine --lib compat::spl::array_object_empty_offsetget_override	php-8.5
+spl/array_object_foreach.php	php-engine --lib compat::spl::array_object_foreach	php-8.5
+spl/array_object_illegal_offset.php	php-engine --lib compat::spl::array_object_illegal_offset	php-8.5
+spl/array_object_incdec_missing_key.php	php-engine --lib compat::spl::array_object_incdec_missing_key	php-8.5
+spl/array_object_props.php	php-engine --lib compat::spl::array_object_props	php-8.5
+spl/array_object_sort_object_backing.php	php-engine --lib compat::spl::array_object_sort_object_backing	php-8.5
+spl/array_object_subclass_append.php	php-engine --lib compat::spl::array_object_subclass_append	php-8.5
+spl/arrayobject_declared_reference.php	php-engine --lib compat::spl::arrayobject_declared_reference	php-8.5
+spl/arrayobject_storage_copy.php	php-engine --lib compat::spl::arrayobject_storage_copy	php-8.5
+spl/autoload_register_resolves_scope.php	php-engine --lib compat::spl::autoload_register_resolves_scope	php-8.5
+spl/caching_iterator_offset_key_type.php	php-engine --lib compat::spl::caching_iterator_offset_key_type	php-8.5
+spl/callback_byref_arg_warning.php	php-engine --lib compat::spl::callback_byref_arg_warning	php-8.5
+spl/callback_reason_default.php	php-engine --lib compat::spl::callback_reason_default	php-8.5
+spl/count_cast_warning.php	php-engine --lib compat::spl::count_cast_warning	php-8.5
+spl/ctor_throw_releases_object.php	php-engine --lib compat::spl::ctor_throw_releases_object	php-8.5
+spl/dllist.php	php-engine --lib compat::spl::dllist	php-8.5
+spl/dllist_iteration.php	php-engine --lib compat::spl::dllist_iteration	php-8.5
+spl/dllist_serialize.php	php-engine --lib compat::spl::dllist_serialize	php-8.5
+spl/exceptions.php	php-engine --lib compat::spl::exceptions	php-8.5
+spl/fileobject_include_path.php	php-cli --test compat spl::fileobject_include_path	php-8.5
+spl/filesystem_uninitialized_methods.php	php-cli --test compat spl::filesystem_uninitialized_methods	php-8.5
+spl/fixed_array_unserialize_refs.php	php-engine --lib compat::spl::fixed_array_unserialize_refs	php-8.5
+spl/fixedarray_setsize_dtor.php	php-engine --lib compat::spl::fixedarray_setsize_dtor	php-8.5
+spl/fputcsv_array_field_warning.php	php-cli --test compat spl::fputcsv_array_field_warning	php-8.5
+spl/gc_cycles.php	php-cli --test compat spl::gc_cycles	php-8.5
+spl/generator_closed_iterator.php	php-engine --lib compat::spl::generator_closed_iterator	php-8.5
+spl/get_resources_spl_streams.php	php-cli --test compat spl::get_resources_spl_streams	php-8.5
+spl/glob_iterator_debuginfo_filename.php	php-cli --test compat spl::glob_iterator_debuginfo_filename	php-8.5
+spl/heap.php	php-engine --lib compat::spl::heap	php-8.5
+spl/heap_corruption.php	php-engine --lib compat::spl::heap_corruption	php-8.5
+spl/iterator_handles.php	php-engine --lib compat::spl::iterator_handles	php-8.5
+spl/iterator_to_array_nonscalar_keys.php	php-engine --lib compat::spl::iterator_to_array_nonscalar_keys	php-8.5
+spl/lazy_proxy_store.php	php-engine --lib compat::spl::lazy_proxy_store	php-8.5
+spl/norewind_inner_current_cache.php	php-engine --lib compat::spl::norewind_inner_current_cache	php-8.5
+spl/object_storage.php	php-engine --lib compat::spl::object_storage	php-8.5
+spl/object_vars_purpose.php	php-engine --lib compat::spl::object_vars_purpose	php-8.5
+spl/parent_iterator_alias.php	php-engine --lib compat::spl::parent_iterator_alias	php-8.5
+spl/pqueue.php	php-engine --lib compat::spl::pqueue	php-8.5
+spl/recursive_it_ctor_arg_types.php	php-engine --lib compat::spl::recursive_it_ctor_arg_types	php-8.5
+spl/recursive_iterator_classes.php	php-engine --lib compat::spl::recursive_iterator_classes	php-8.5
+spl/reflection_new_instance_without_ctor.php	php-cli --test compat spl::reflection_new_instance_without_ctor	php-8.5
+spl/reflection_parameter_dump_getconstructor.php	php-engine --lib compat::spl::reflection_parameter_dump_getconstructor	php-8.5
+spl/rii_endchildren_reentrant_rewind.php	php-engine --lib compat::spl::rii_endchildren_reentrant_rewind	php-8.5
+spl/rii_iterator_trace.php	php-engine --lib compat::spl::rii_iterator_trace	php-8.5
+spl/spl_autoload_self_and_live_list.php	php-engine --lib compat::spl::spl_autoload_self_and_live_list	php-8.5
+spl/spl_file_object_dtor_stream.php	php-engine --lib compat::spl::spl_file_object_dtor_stream	php-8.5
+spl/spl_object_storage_cursor_regression.php	php-engine --lib compat::spl::spl_object_storage_cursor_regression	php-8.5
+spl/spl_object_storage_reentrant.php	php-engine --lib compat::spl::spl_object_storage_reentrant	php-8.5
+spl/storage_and_interval_unserialize.php	php-engine --lib compat::spl::storage_and_interval_unserialize	php-8.5
+spl/storage_reentrant_walk.php	php-engine --lib compat::spl::storage_reentrant_walk	php-8.5
+spl/storage_walk_observers.php	php-engine --lib compat::spl::storage_walk_observers	php-8.5
+spl/temp_file_eof.php	php-engine --lib compat::spl::temp_file_eof	php-8.5
+sqlite3/authorizer.php	php-cli --test compat sqlite3::authorizer	php-8.5
+sqlite3/basic.php	php-cli --test compat sqlite3::basic	php-8.5
+sqlite3/blob_backup.php	php-cli --test compat sqlite3::blob_backup	php-8.5
+sqlite3/callbacks.php	php-cli --test compat sqlite3::callbacks	php-8.5
+sqlite3/errors.php	php-cli --test compat sqlite3::errors	php-8.5
+sqlite3/ext_metadata.php	php-cli --test compat sqlite3::ext_metadata	php-8.5
+sqlite3/prepare.php	php-cli --test compat sqlite3::prepare	php-8.5
+sqlsrv/extension_info.php	php-cli --test compat sqlsrv::extension_info	php-8.5
+sqlsrv/live_integration.php	php-cli --test compat sqlsrv::live_integration	php-8.5
+statements/declare_encoding_after_nop.php	php-engine --lib compat::statements::declare_encoding_after_nop	php-8.5
+streams/append_position.php	php-cli --test compat streams::append_position	php-8.5
+streams/basic.php	php-cli --test compat streams::basic	php-8.5
+streams/cast_buffered_warning.php	php-cli --test compat streams::cast_buffered_warning	php-8.5
+streams/chunk_size.php	php-cli --test compat streams::chunk_size	php-8.5
+streams/const_expr_error_location.php	php-engine --lib compat::streams::const_expr_error_location	php-8.5
+streams/copy_wrappers.php	php-cli --test compat streams::copy_wrappers	php-8.5
+streams/csv.php	php-engine --lib compat::streams::csv	php-8.5
+streams/data_mediatype.php	php-engine --lib compat::streams::data_mediatype	php-8.5
+streams/data_readonly.php	php-cli --test compat streams::data_readonly	php-8.5
+streams/data_seek_fail.php	php-engine --lib compat::streams::data_seek_fail	php-8.5
+streams/file_uri_open_basedir.php	php-cli --test compat streams::file_uri_open_basedir	php-8.5
+streams/filter_fatal_copy.php	php-engine --lib compat::streams::filter_fatal_copy	php-8.5
+streams/filter_read_flush.php	php-engine --lib compat::streams::filter_read_flush	php-8.5
+streams/filter_register.php	php-engine --lib compat::streams::filter_register	php-8.5
+streams/filter_write_fatal.php	php-engine --lib compat::streams::filter_write_fatal	php-8.5
+streams/filters.php	php-cli --test compat streams::filters	php-8.5
+streams/get_contents_length.php	php-cli --test compat streams::get_contents_length	php-8.5
+streams/get_resources.php	php-cli --test compat streams::get_resources	php-8.5
+streams/glob_wrapper_open_basedir.php	php-cli --test compat streams::glob_wrapper_open_basedir	php-8.5
+streams/iconv_filter.php	php-engine --lib compat::streams::iconv_filter	php-8.5
+streams/include_realpath_cache.php	php-cli --test compat streams::include_realpath_cache	php-8.5
+streams/include_stream_close.php	php-cli --test compat streams::include_stream_close	php-8.5
+streams/is_local.php	php-engine --lib compat::streams::is_local	php-8.5
+streams/meta_data.php	php-cli --test compat streams::meta_data	php-8.5
+streams/no_fclose.php	php-engine --lib compat::streams::no_fclose	php-8.5
+streams/non_finite_timeout.php	php-cli --test compat streams::non_finite_timeout	php-8.5
+streams/nonblock_pipe_read.php	php-cli --test compat streams::nonblock_pipe_read	php-8.5
+streams/nonblock_write.php	php-cli --test compat streams::nonblock_write	php-8.5
+streams/owned_get_contents.php	php-engine --lib compat::streams::owned_get_contents	php-8.5
+streams/persistent_ids.php	php-cli --test compat streams::persistent_ids	php-8.5
+streams/php_fd.php	php-cli --test compat streams::php_fd	php-8.5
+streams/php_filter.php	php-engine --lib compat::streams::php_filter	php-8.5
+streams/proc_blocked_meta.php	php-cli --test compat streams::proc_blocked_meta	php-8.5
+streams/proc_open_env.php	php-cli --test compat streams::proc_open_env	php-8.5
+streams/read_failure.php	php-cli --test compat streams::read_failure	php-8.5
+streams/realpath_cache.php	php-cli --test compat streams::realpath_cache	php-8.5
+streams/realpath_cached_parent.php	php-cli --test compat streams::realpath_cached_parent	php-8.5
+streams/select.php	php-cli --test compat streams::select	php-8.5
+streams/set_buffer.php	php-cli --test compat streams::set_buffer	php-8.5
+streams/socket_default_timeout.php	php-cli --test compat streams::socket_default_timeout	php-8.5
+streams/socket_set_blocking_alias.php	php-cli --test compat streams::socket_set_blocking_alias	php-8.5
+streams/stat_cache_slots.php	php-cli --test compat streams::stat_cache_slots	php-8.5
+streams/std.php	php-cli --test compat streams::std	php-8.5
+streams/stdio_redirected.php	php-cli --test compat streams::stdio_redirected	php-8.5
+streams/tcp_nodelay.php	php-cli --test compat streams::tcp_nodelay	php-8.5
+streams/temp_inner_resource.php	php-engine --lib compat::streams::temp_inner_resource	php-8.5
+streams/tmpfile_read.php	php-cli --test compat streams::tmpfile_read	php-8.5
+streams/types.php	php-cli --test compat streams::types	php-8.5
+streams/unix_path_truncate.php	php-cli --test compat streams::unix_path_truncate	php-8.5
+streams/unknown_wrapper_dotdot.php	php-cli --test compat streams::unknown_wrapper_dotdot	php-8.5
+streams/user_chunk_write.php	php-engine --lib compat::streams::user_chunk_write	php-8.5
+streams/user_filter.php	php-engine --lib compat::streams::user_filter	php-8.5
+streams/user_filter_lifecycle.php	php-engine --lib compat::streams::user_filter_lifecycle	php-8.5
+streams/user_stream_stat.php	php-engine --lib compat::streams::user_stream_stat	php-8.5
+streams/user_wrapper_callbacks.php	php-engine --lib compat::streams::user_wrapper_callbacks	php-8.5
+streams/user_wrapper_cast.php	php-engine --lib compat::streams::user_wrapper_cast	php-8.5
+streams/user_wrapper_meta.php	php-cli --test compat streams::user_wrapper_meta	php-8.5
+streams/user_wrapper_mode.php	php-engine --lib compat::streams::user_wrapper_mode	php-8.5
+streams/user_wrapper_rename_stat.php	php-engine --lib compat::streams::user_wrapper_rename_stat	php-8.5
+streams/user_wrapper_url_gate.php	php-cli --test compat streams::user_wrapper_url_gate	php-8.5
+streams/user_zero_write.php	php-engine --lib compat::streams::user_zero_write	php-8.5
+streams/wrapper_scheme_case.php	php-engine --lib compat::streams::wrapper_scheme_case	php-8.5
+streams/wrapper_unregister_file.php	php-cli --test compat streams::wrapper_unregister_file	php-8.5
+streams/wrappers.php	php-cli --test compat streams::wrappers	php-8.5
+streams/write_failure.php	php-cli --test compat streams::write_failure	php-8.5
+strings/binary_heredoc.php	php-engine --lib compat::strings::binary_heredoc	php-8.5
+strings/buffer_capacity_growth.php	php-engine --lib compat::strings::buffer_capacity_growth	php-8.5
+strings/builtins.php	php-engine --lib compat::strings::builtins	php-8.5
+strings/error_args.php	php-engine --lib compat::strings::error_args	php-8.5
+strings/get_meta_tags.php	php-cli --test compat strings::get_meta_tags	php-8.5
+strings/heredoc_indentation.php	php-engine --lib compat::strings::heredoc_indentation	php-8.5
+strings/html_charset_boundaries.php	php-cli --test compat strings::html_charset_boundaries	php-8.5
+strings/html_escape_dispatch.php	php-cli --test compat strings::html_escape_dispatch	php-8.5
+strings/http_build_query.php	php-cli --test compat strings::http_build_query	php-8.5
+strings/iconv_trailing_lead_byte.php	php-engine --lib compat::strings::iconv_trailing_lead_byte	php-8.5
+strings/iconv_windows_1258.php	php-engine --lib compat::strings::iconv_windows_1258	php-8.5
+strings/iconv_windows_1258_locale.php	php-cli --test compat strings::iconv_windows_1258_locale	php-8.5
+strings/increment_storage.php	php-engine --lib compat::strings::increment_storage	php-8.5
+strings/locale_numeric.php	php-cli --test compat strings::locale_numeric	php-8.5
+strings/offset_write_ownership.php	php-cli --test compat strings::offset_write_ownership	php-8.5
+strings/owned_argument_buffers.php	php-engine --lib compat::strings::owned_argument_buffers	php-8.5
+strings/owned_operator_producers.php	php-engine --lib compat::strings::owned_operator_producers	php-8.5
+strings/owned_producers.php	php-engine --lib compat::strings::owned_producers	php-8.5
+strings/pack64.php	php-engine --lib compat::strings::pack64	php-8.5
+strings/parse_str.php	php-engine --lib compat::strings::parse_str	php-8.5
+strings/parse_url.php	php-engine --lib compat::strings::parse_url	php-8.5
+strings/php_strip_whitespace.php	php-cli --test compat strings::php_strip_whitespace	php-8.5
+strings/plain_concat.php	php-engine --lib compat::strings::plain_concat	php-8.5
+strings/replacement_order.php	php-engine --lib compat::strings::replacement_order	php-8.5
+strings/search_replace.php	php-engine --lib compat::strings::search_replace	php-8.5
+strings/shared_storage_transfer.php	php-engine --lib compat::strings::shared_storage_transfer	php-8.5
+strings/slice_dispatch.php	php-engine --lib compat::strings::slice_dispatch	php-8.5
+strings/span_length_overflow.php	php-engine --lib compat::strings::span_length_overflow	php-8.5
+strings/sprintf.php	php-engine --lib compat::strings::sprintf	php-8.5
+strings/sprintf_rope.php	php-engine --lib compat::strings::sprintf_rope	php-8.5
+strings/str_repeat_overflow.php	php-engine --lib compat::strings::str_repeat_overflow	php-8.5
+strings/str_replace_oom_size.php	php-cli --test compat strings::str_replace_oom_size	php-8.5
+strings/strcmp_sprintf_scanf.php	php-engine --lib compat::strings::strcmp_sprintf_scanf	php-8.5
+strings/string_offset_diagnostics.php	php-engine --lib compat::strings::string_offset_diagnostics	php-8.5
+strings/strncmp_three_way.php	php-engine --lib compat::strings::strncmp_three_way	php-8.5
+strings/translation_order.php	php-engine --lib compat::strings::translation_order	php-8.5
+strings/url_highlight.php	php-engine --lib compat::strings::url_highlight	php-8.5
+strings/url_rewriter_form.php	php-engine --lib compat::strings::url_rewriter_form	php-8.5
+strings/wordwrap_memory_limit.php	php-engine --lib compat::strings::wordwrap_memory_limit	php-8.5
+tidy/html_cleanup.php	php-cli --test compat tidy::html_cleanup	php-8.5
+tidy/repair_file_empty_path.php	php-engine --lib compat::tidy::repair_file_empty_path	php-8.5
+tokenizer/api.php	php-engine --lib compat::tokenizer::api	php-8.5
+tokenizer/bad_character.php	php-engine --lib compat::tokenizer::bad_character	php-8.5
+tokenizer/php_token_errors.php	php-engine --lib compat::tokenizer::php_token_errors	php-8.5
+tokenizer/php_token_property_cache.php	php-engine --lib compat::tokenizer::php_token_property_cache	php-8.5
+tokenizer/token_parse_feedback.php	php-engine --lib compat::tokenizer::token_parse_feedback	php-8.5
+uri/exceptions.php	php-engine --lib compat::uri::exceptions	php-8.5
+uri/extension.php	php-engine --lib compat::uri::extension	php-8.5
+uri/ipv4_error_context.php	php-engine --lib compat::uri::ipv4_error_context	php-8.5
+uri/rfc3986_compatibility.php	php-engine --lib compat::uri::rfc3986_compatibility	php-8.5
+uri/rfc3986_object.php	php-engine --lib compat::uri::rfc3986_object	php-8.5
+uri/rfc3986_read.php	php-engine --lib compat::uri::rfc3986_read	php-8.5
+uri/rfc3986_write.php	php-engine --lib compat::uri::rfc3986_write	php-8.5
+uri/whatwg_parse.php	php-engine --lib compat::uri::whatwg_parse	php-8.5
+uri/whatwg_write.php	php-engine --lib compat::uri::whatwg_write	php-8.5
+vars/array_self_ref.php	php-engine --lib compat::vars::array_self_ref	php-8.5
+vars/constants.php	php-engine --lib compat::vars::constants	php-8.5
+vars/debug_zval_dump_debug_info.php	php-engine --lib compat::vars::debug_zval_dump_debug_info	php-8.5
+vars/get_defined_vars.php	php-engine --lib compat::vars::get_defined_vars	php-8.5
+vars/json_decode.php	php-engine --lib compat::vars::json_decode	php-8.5
+vars/nested_call_symbol_table.php	php-engine --lib compat::vars::nested_call_symbol_table	php-8.5
+vars/ref_assign_dim.php	php-engine --lib compat::vars::ref_assign_dim	php-8.5
+vars/types.php	php-engine --lib compat::vars::types	php-8.5
+weakmap/clone_ephemeron_ownership.php	php-engine --lib compat::weakmap::clone_ephemeron_ownership	php-8.5
+weakmap/native_reference_locations.php	php-engine --lib compat::weakmap::native_reference_locations	php-8.5
+weakmap/registered_map_lifetimes.php	php-engine --lib compat::weakmap::registered_map_lifetimes	php-8.5
+weakmap/replacement_cleanup_reentry.php	php-engine --lib compat::weakmap::replacement_cleanup_reentry	php-8.5
+weakmap/warning_bucket_offsets.php	php-engine --lib compat::weakmap::warning_bucket_offsets	php-8.5
+weakmap/warning_bucket_reuse.php	php-engine --lib compat::weakmap::warning_bucket_reuse	php-8.5
+xdebug/line_coverage.php	php-cli --test compat xdebug::line_coverage	php-8.5
+xml/errors.php	php-engine --lib compat::xml::errors	php-8.5
+xml/into_struct.php	php-engine --lib compat::xml::into_struct	php-8.5
+xml/namespaces.php	php-engine --lib compat::xml::namespaces	php-8.5
+xml/options.php	php-engine --lib compat::xml::options	php-8.5
+xml/parse.php	php-engine --lib compat::xml::parse	php-8.5
+xml/simplexml_empty_namespace.php	php-engine --lib compat::xml::simplexml_empty_namespace	php-8.5
+xml/simplexml_handles.php	php-engine --lib compat::xml::simplexml_handles	php-8.5
+xml/strict_types.php	php-engine --lib compat::xml::strict_types	php-8.5
+xmlreader/construct.php	php-cli --test compat xmlreader::construct	php-8.5
+xmlreader/fiber_stream_callbacks.php	php-engine --lib compat::xmlreader::fiber_stream_callbacks	php-8.5
+xmlreader/read.php	php-cli --test compat xmlreader::read	php-8.5
+xmlwriter/writer.php	php-cli --test compat xmlwriter::writer	php-8.5
+xsl/callbacks.php	php-engine --lib compat::xsl::callbacks	php-8.5
+xsl/fiber_callbacks.php	php-engine --lib compat::xsl::fiber_callbacks	php-8.5
+xsl/fiber_diagnostics.php	php-engine --lib compat::xsl::fiber_diagnostics	php-8.5
+xsl/native_document.php	php-cli --test compat xsl::native_document	php-8.5
+xsl/native_html_output.php	php-engine --lib compat::xsl::native_html_output	php-8.5
+xsl/native_import.php	php-cli --test compat xsl::native_import	php-8.5
+xsl/native_include.php	php-cli --test compat xsl::native_include	php-8.5
+xsl/native_named_templates.php	php-engine --lib compat::xsl::native_named_templates	php-8.5
+xsl/native_transform.php	php-engine --lib compat::xsl::native_transform	php-8.5
+xsl/properties.php	php-engine --lib compat::xsl::properties	php-8.5
+xsl/registration.php	php-engine --lib compat::xsl::registration	php-8.5
+xsl/transform.php	php-engine --lib compat::xsl::transform	php-8.5
+xsl/transform_to_uri.php	php-engine --lib compat::xsl::transform_to_uri	php-8.5
+yaml/emit.php	php-cli --test compat yaml::emit	php-8.5
+yaml/parse.php	php-cli --test compat yaml::parse	php-8.5
+zip/addfile.php	php-cli --test compat zip::addfile	php-8.5
+zip/archive.php	php-cli --test compat zip::archive	php-8.5
+zip/close_reentry.php	php-cli --test compat zip::close_reentry	php-8.5
+zip/close_semantics.php	php-cli --test compat zip::close_semantics	php-8.5
+zip/errors.php	php-cli --test compat zip::errors	php-8.5
+zip/extract.php	php-cli --test compat zip::extract	php-8.5
+zip/fiber_callback_release.php	php-cli --test compat zip::fiber_callback_release	php-8.5
+zip/glob.php	php-cli --test compat zip::glob	php-8.5
+zip/progress.php	php-cli --test compat zip::progress	php-8.5
+zip/weakref.php	php-cli --test compat zip::weakref	php-8.5
+zip/zip_stream.php	php-cli --test compat zip::zip_stream	php-8.5
+zlib/encode_decode.php	php-engine --lib compat::zlib::encode_decode	php-8.5
+zlib/filters.php	php-cli --test compat zlib::filters	php-8.5
+zlib/gz_handles.php	php-cli --test compat zlib::gz_handles	php-8.5
+zlib/gzip_reader_members.php	php-cli --test compat zlib::gzip_reader_members	php-8.5
+zlib/inflate_deflate_api.php	php-engine --lib compat::zlib::inflate_deflate_api	php-8.5
+zlib/output_handler.php	php-engine --lib compat::zlib::output_handler	php-8.5
+zlib/wrapper.php	php-cli --test compat zlib::wrapper	php-8.5

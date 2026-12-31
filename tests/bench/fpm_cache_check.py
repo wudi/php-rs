@@ -4,8 +4,11 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fpm import ROOT, request, server
+from rust_fixtures import case_source
 
 
 def check(candidate, reference):
@@ -107,7 +110,7 @@ var_dump($child instanceof Contract, (new ArrayIterator([42]))->current());
                      "oop/request_class_lifetime.php", "arrays/sparse_literal_cache.php",
                      "strings/replacement_order.php", "strings/translation_order.php"):
             script = folder / Path(case).name
-            script.write_bytes((ROOT / "tests/cases" / case).read_bytes())
+            script.write_bytes(case_source(case))
             compare(script)
 
         # Sparse literals reuse compiler output but must still instantiate

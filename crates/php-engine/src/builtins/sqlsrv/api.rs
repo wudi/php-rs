@@ -1122,9 +1122,7 @@ fn sqlsrv_get_config(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     clear_errors(vm);
     let setting = String::from_utf8_lossy(&vm.zval_to_bytes_silent(&arg(args, 0))).into_owned();
     match setting.to_ascii_lowercase().as_str() {
-        "warningsreturnaserrors" => {
-            Zval::Long(i64::from(vm.ext.sqlsrv_mut().warnings_return_as_errors))
-        }
+        "warningsreturnaserrors" => Zval::Bool(vm.ext.sqlsrv_mut().warnings_return_as_errors),
         "logseverity" => Zval::Long(vm.ext.sqlsrv_mut().log_severity),
         "logsubsystems" => Zval::Long(vm.ext.sqlsrv_mut().log_subsystems),
         "clientbuffermaxkbsize" => Zval::Long(vm.ext.sqlsrv_mut().client_buffer_max_kb_size),

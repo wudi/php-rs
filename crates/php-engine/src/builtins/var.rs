@@ -998,11 +998,11 @@ fn get_debug_type(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     crate::resource::ResourceKind::ZipEntry(_) => "resource (Zip Entry)",
                     #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
                     crate::resource::ResourceKind::SqlsrvConnection(_) => {
-                        "resource (SQLSRV Connection)"
+                        "resource (SQL Server Connection)"
                     }
                     #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
                     crate::resource::ResourceKind::SqlsrvStatement(_) => {
-                        "resource (SQLSRV Statement)"
+                        "resource (SQL Server Statement)"
                     }
                     crate::resource::ResourceKind::Closed => "resource (closed)",
                 });

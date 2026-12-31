@@ -10,6 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rust_fixtures import exported
+
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = re.compile(r"^\[php-rs vm\] (.*)$", re.M)
 TIMED = re.compile(r"(?P<prefix>.*?)(?:\s+)(?:[0-9]+(?:\.[0-9]+)?)$", re.M)
@@ -142,16 +145,18 @@ def main() -> int:
             stats = record["counters"]
             assert stats["parked_prefix_yields"] == expected, (record["args"], stats)
         assert mul_first["counters"]["parked_other_numeric"] == expected
-    observer = ROOT / "tests/cases/generators/lazy_caller_chain.php"
-    ref_rc, ref_out, ref_err = run(args.ref_php, observer, [])
-    rs_rc, rs_out, rs_err = run(args.php_rs, observer, [], True)
+    case = "generators/lazy_caller_chain.php"
+    with exported("crates/php-engine/src/compat/shared.rs") as directory:
+        observer = directory / case
+        ref_rc, ref_out, ref_err = run(args.ref_php, observer, [])
+        rs_rc, rs_out, rs_err = run(args.php_rs, observer, [], True)
     assert ref_rc == rs_rc == 0 and not ref_err and ref_out == rs_out
     profile = counters(rs_err)
     check(profile)
     assert profile["trace_requests"] == 3
     if "lazy_resumes" in profile:
         assert profile["lazy_resumes"] == 6
-    records.append({"script": str(observer.relative_to(ROOT)), "args": [],
+    records.append({"script": "tests/cases/" + case, "args": [],
                     "payload": rs_out, "counters": profile})
     twig = ROOT / "tests/bench/frameworks/twig3_render.php"
     if args.corpora and (args.corpora / "composer-demo/vendor/autoload.php").is_file():

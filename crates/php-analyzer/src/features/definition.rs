@@ -1742,7 +1742,8 @@ class Bag implements \Countable { public function count(): int { return 0; } }
 
     #[test]
     fn closed_file_definition_uses_its_indexed_range() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
+        let project = crate::fixtures::project();
+        let root = project.path().canonicalize().unwrap();
         let target = root.join("src/Controller/UserController.php");
         let source = "<?php new \\App\\Controller\\UserController();";
         let caller = Path::new("/caller.php");

@@ -102,7 +102,7 @@ Run the Rust integration tests (offline helpers and loopback IMAP protocol):
 cargo test -p php-engine --features ext-imap --test ext_imap
 ```
 
-To run the PHP scenario suite in `tests/cases/imap/` against a live IMAP/POP3
+To run the Rust IMAP scenarios against a disposable IMAP/POP3
 server (such as Dovecot in Docker), set `PHP_RS_IMAP_HOST`,
 `PHP_RS_IMAP_PORT`, `PHP_RS_IMAP_TLS_PORT`, `PHP_RS_POP3_PORT`,
 `PHP_RS_IMAP_USER`, and `PHP_RS_IMAP_PASS`. See the

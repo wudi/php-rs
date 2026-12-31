@@ -20,9 +20,9 @@ extension and library selection, and builds the CLI without installing it.
 Pass `--php-config` to select a different Homebrew PHP configuration. Build
 logs and the selected flags live in the worktree.
 
-`tests/run.sh` and `scripts/phpt.py` use the resulting
+`scripts/phpt.py` uses the resulting
 `target/php-reference-8.5.14-dev/sapi/cli/php` by default. Set `REF_PHP` to point
-them to an alternate CLI. The PHPT runner also accepts `PHP_RS` when using a
+it to an alternate CLI. The PHPT runner also accepts `PHP_RS` when using a
 different php-rs binary. See [Linux testing](linux-testing.md) for the test
 container and its matching reference.
 

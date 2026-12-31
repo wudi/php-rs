@@ -615,7 +615,7 @@ fn decode_document(
     }
 }
 
-fn decode_array(vm: &mut Vm, raw: &[u8], tm: &TypeMap, path: &str) -> Result<Zval, ()> {
+pub(super) fn decode_array(vm: &mut Vm, raw: &[u8], tm: &TypeMap, path: &str) -> Result<Zval, ()> {
     let target = resolve_field_target(tm, path, &tm.array);
     if matches!(target, TargetType::Bson) {
         return Ok(make_document(vm, raw.to_vec(), true));

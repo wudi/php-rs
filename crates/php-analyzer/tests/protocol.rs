@@ -1,3 +1,5 @@
+mod fixtures;
+
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId};
 use lsp_types::notification::Notification as _;
 use lsp_types::{InitializeResult, PositionEncodingKind};
@@ -977,36 +979,23 @@ $obj=new \ Vendor /* 😀 \\ in a comment */ \
     );
 }
 
-/// Every fixture file must parse with the workspace front end.
 #[test]
 fn fixture_project_parses() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
-    let mut checked = 0;
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "php") {
-                let source = std::fs::read(&path).unwrap();
-                let analysis = php_analyzer::analysis::analyze(&source, true);
-                assert!(
-                    analysis.parse_error.is_none(),
-                    "{}: {:?}",
-                    path.display(),
-                    analysis.parse_error
-                );
-                checked += 1;
-            }
-        }
+    assert_eq!(fixtures::FILES.len(), 9);
+    for (path, source) in fixtures::FILES {
+        let analysis = php_analyzer::analysis::analyze(source.as_bytes(), true);
+        assert!(
+            analysis.parse_error.is_none(),
+            "{path}: {:?}",
+            analysis.parse_error
+        );
     }
-    assert_eq!(checked, 9);
 }
 
 #[test]
 fn fixture_project_indexes_across_files() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
+    let project = fixtures::project();
+    let root = project.path().canonicalize().unwrap();
     let config = php_analyzer::config::Config::default();
     let mut index = php_analyzer::analysis::index::WorkspaceIndex::with_root(root, &config);
     while index.pending_count() > 0 {

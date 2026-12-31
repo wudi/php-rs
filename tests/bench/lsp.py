@@ -16,13 +16,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rust_fixtures import exported
 from lsp_frameworks import installed_packages, locations_match, position_at
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "crates/php-analyzer/tests/fixtures/project"
 DEFAULT_COMMAND = shlex.join([str(ROOT / "target/release/php-analyzer"), "--stdio"])
 
 CORPORA = {
@@ -761,7 +762,7 @@ def command_identity(command, version):
     return {"entrypoint": str(path), "sha256": file_digest(path), "version": version}
 
 
-async def main():
+async def main(stack):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--command", action="append", help="stdio command, repeat to compare")
     parser.add_argument("--command-version", action="append",
@@ -815,7 +816,7 @@ async def main():
     }
     passed = True
     budget_passed = True
-    for kind, path in args.corpus or [(None, FIXTURE)]:
+    for kind, path in args.corpus or [(None, stack.enter_context(exported("crates/php-analyzer/tests/fixtures/mod.rs")))]:
         if args.workload == "composer":
             if kind not in (*CORPORA, "composer"):
                 parser.error("--workload composer requires --corpus NAME ROOT for an installed framework or composer")
@@ -947,6 +948,7 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(asyncio.run(main()))
+        with ExitStack() as stack:
+            sys.exit(asyncio.run(main(stack)))
     except (RuntimeError, OSError) as error:
         raise SystemExit(str(error)) from error
