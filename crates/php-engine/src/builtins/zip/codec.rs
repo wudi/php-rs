@@ -130,10 +130,12 @@ impl Reader {
                                     .map_err(|_| (31, 0))?;
                                 Input::Decoder(Box::new(r))
                             }
-                            93 => Input::Decoder(Box::new(
-                                ruzstd::decoding::StreamingDecoder::new(raw)
-                                    .map_err(|_| (31, 0))?,
-                            )),
+                            93 => {
+                                let mut decoder =
+                                    zstd::stream::read::Decoder::new(raw).map_err(|_| (31, 0))?;
+                                decoder.window_log_max(27).map_err(|_| (31, 0))?;
+                                Input::Decoder(Box::new(decoder))
+                            }
                             95 => Input::Decoder(Box::new(XzReader::new_mem_limit(
                                 raw,
                                 true,
@@ -351,7 +353,16 @@ fn compress(entry: &mut Entry, input: &mut Reader, out: &mut dyn Write) -> io::R
             io::copy(input, &mut w)?;
             w.finish()?;
         }
-        93 => zstd(input, out)?,
+        93 => {
+            // A zero or out-of-range ZIP level selects Zstandard's default.
+            let level = match entry.level {
+                1..=22 => entry.level as i32,
+                _ => 0,
+            };
+            let mut w = zstd::stream::write::Encoder::new(out, level)?;
+            io::copy(input, &mut w)?;
+            w.finish()?;
+        }
         95 => {
             let mut w = XzWriter::new(out, XzOptions::with_preset(level))?;
             io::copy(input, &mut w)?;
@@ -360,44 +371,4 @@ fn compress(entry: &mut Entry, input: &mut Reader, out: &mut dyn Write) -> io::R
         _ => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(())
-}
-
-// ruzstd's encoder expects infallible I/O. Capture errors and signal EOF
-// instead of letting a missing source or a full disk panic inside it.
-fn zstd(input: &mut Reader, out: &mut dyn Write) -> io::Result<()> {
-    struct Source<'a>(&'a mut Reader, Option<io::Error>);
-    impl Read for Source<'_> {
-        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-            if self.1.is_some() {
-                return Ok(0);
-            }
-            match self.0.read(b) {
-                Ok(n) => Ok(n),
-                Err(e) => {
-                    self.1 = Some(e);
-                    Ok(0)
-                }
-            }
-        }
-    }
-    struct Sink<'a>(&'a mut dyn Write, Option<io::Error>);
-    impl Write for Sink<'_> {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            if self.1.is_none() {
-                self.1 = self.0.write_all(b).err();
-            }
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut src = Source(input, None);
-    let mut dst = Sink(out, None);
-    ruzstd::encoding::compress(
-        &mut src,
-        &mut dst,
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
-    src.1.or(dst.1).map_or(Ok(()), Err)
 }

@@ -16,7 +16,7 @@ ext-redis = ["dep:crc", "dep:redis", "dep:socket2"]
 ext-redis-igbinary = ["ext-redis"]
 ext-redis-msgpack = ["ext-redis", "dep:rmp"]
 ext-redis-lzf = ["ext-redis", "dep:lzf"]
-ext-redis-lz4 = ["ext-redis", "dep:lz4"]
+ext-redis-lz4 = ["ext-redis", "dep:rs-lz4"]
 ext-redis-zstd = ["ext-redis", "dep:zstd"]
 ext-imap = ["native-openssl"]
 ext-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
@@ -77,7 +77,7 @@ ext-xsl = ["ext-dom"]
 ext-curl = ["dep:curl", "dep:curl-sys"]
 # Composer can write ZIPs independently of PHP's ZipArchive provider.
 zip-writer = ["dep:zlib-historic"]
-ext-zip = ["zip-writer", "dep:tempfile", "dep:zip", "dep:flate2", "dep:bzip2", "dep:lzma-rust2", "dep:ruzstd"]
+ext-zip = ["zip-writer", "dep:tempfile", "dep:zip", "dep:flate2", "dep:bzip2", "dep:lzma-rust2", "dep:zstd"]
 ext-tidy = []
 ext-intl = []
 ext-gd = []
@@ -137,7 +137,8 @@ crc32fast = "1.5.3"
 zip = { version = "=9.10.1", default-features = false, features = ["aes-crypto"], optional = true }
 bzip2 = { version = "0.6.1", optional = true }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"], optional = true }
-ruzstd = { version = "0.9.1", optional = true }
+# ZIP streams and Redis frames share the Rust implementation behind zstd-sys.
+zstd = { version = "0.14.6", default-features = false, features = ["rust-backend"], optional = true }
 tempfile = { version = "3", optional = true }
 md2 = "0.11.0"
 allthehashes = "0.1.3"
@@ -168,8 +169,7 @@ libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional =
 crc = { version = "3", optional = true }
 redis = { version = "1.7", default-features = false, optional = true }
 lzf = { version = "1", optional = true }
-lz4 = { version = "1", optional = true }
-zstd = { version = "0.13", default-features = false, optional = true }
+rs-lz4 = { version = "0.1.2", optional = true }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "time", "rust_decimal"], optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }

@@ -41,17 +41,23 @@ pub(super) fn compress(kind: i64, _level: i64, _bytes: &[u8]) -> Option<Vec<u8>>
             if length == 0 {
                 return None;
             }
-            let level = if (1..=12).contains(&_level) {
-                lz4::block::CompressionMode::HIGHCOMPRESSION(_level as i32)
+            let bound = rs_lz4::compress_bound(length);
+            if bound <= 0 {
+                return None;
+            }
+            let mut packed = vec![0; 5 + bound as usize];
+            let n = if (1..=12).contains(&_level) {
+                rs_lz4::hc::compress_hc(_bytes, &mut packed[5..], _level as i32)
             } else {
-                lz4::block::CompressionMode::DEFAULT
+                rs_lz4::block::compress_default(_bytes, &mut packed[5..])
             };
-            let block = lz4::block::compress(_bytes, Some(level), false).ok()?;
-            let mut packed = Vec::with_capacity(5 + block.len());
+            if n <= 0 {
+                return None;
+            }
+            packed.truncate(5 + n as usize);
             let length = length.to_ne_bytes();
-            packed.push(LZ4_CRC.checksum(&length));
-            packed.extend_from_slice(&length);
-            packed.extend(block);
+            packed[0] = LZ4_CRC.checksum(&length);
+            packed[1..5].copy_from_slice(&length);
             Some(packed)
         }
         _ => None,
@@ -104,8 +110,52 @@ pub(super) fn decompress(kind: i64, _bytes: &[u8]) -> Option<Vec<u8>> {
             if length <= 0 || length as usize > block.len().saturating_mul(255) {
                 return None;
             }
-            lz4::block::decompress(block, Some(length)).ok()
+            let mut decoded = vec![0; length as usize];
+            let n = rs_lz4::decode::decompress_safe(block, &mut decoded);
+            (n == length).then_some(decoded)
         }
         _ => None,
     }
+}
+
+// Frames written by phpredis 6.3.0, including its private LZ4 header.
+#[cfg(all(test, feature = "ext-redis-lz4"))]
+#[test]
+fn phpredis_lz4_blocks() {
+    let data = b"abc".repeat(20);
+    let length = 60_i32.to_ne_bytes();
+    let mut frame = vec![LZ4_CRC.checksum(&length)];
+    frame.extend_from_slice(&length);
+    frame.extend_from_slice(b"\x3fabc\x03\x00\x21\x50bcabc");
+    if cfg!(target_endian = "little") {
+        assert_eq!(frame[0], 0x8d);
+    }
+    assert_eq!(decompress(3, &frame).unwrap(), data);
+    for level in [0, 1, 9, 12, 13] {
+        let encoded = compress(3, level, &data).unwrap();
+        assert_eq!(&encoded[..5], &frame[..5]);
+        assert_eq!(decompress(3, &encoded).unwrap(), data);
+    }
+    frame[0] ^= 1;
+    assert!(decompress(3, &frame).is_none());
+    let length = i32::MAX.to_ne_bytes();
+    frame[0] = LZ4_CRC.checksum(&length);
+    frame[1..5].copy_from_slice(&length);
+    assert!(decompress(3, &frame).is_none());
+}
+
+#[cfg(all(test, feature = "ext-redis-zstd"))]
+#[test]
+fn phpredis_zstd_frames() {
+    let frame = b"\x28\xb5\x2f\xfd\x20\x3c\x4d\x00\x00\x18abc\x01\x00\xf6\x74\x43";
+    let data = b"abc".repeat(20);
+    assert_eq!(decompress(2, frame).unwrap(), data);
+    for level in [-1, 0, 1, 12, 22, 23] {
+        let encoded = compress(2, level, &data).unwrap();
+        assert_eq!(decompress(2, &encoded).unwrap(), data);
+    }
+    assert!(decompress(2, &frame[..frame.len() - 1]).is_none());
+    // phpredis requires the content size, unlike a streaming ZIP reader.
+    let streaming = b"\x28\xb5\x2f\xfd\x00\x58\x4d\x00\x00\x18abc\x01\x00\xf6\x74\x43";
+    assert!(decompress(2, streaming).is_none());
 }
