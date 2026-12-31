@@ -110,6 +110,8 @@ module=target/wasm32-wasip1/release/php-rs-wasi.wasm
 python3 tests/wasi/smoke.py "$module"
 ```
 
+Both scripts use `rustc` to export the same in-memory inputs as the native
+Rust tests into temporary directories. The smoke test runs without PHP.
 Pass `--reference /path/to/php` to the smoke test to compare CLI behavior with
 the [pinned reference PHP](php-8.5.14-upgrade.md). For the differential cases,
 run `python3 tests/wasi/compat.py "$module" --reference /path/to/php`.

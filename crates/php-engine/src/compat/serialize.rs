@@ -526,13 +526,7 @@ Stack trace:
 #[test]
 fn roundtrip() {
     super::assert_php(
-        r#"<?php
-echo serialize(1), "|", serialize(1.5), "|", serialize("hi"), "|", serialize(true), "|", serialize(null), "\n";
-echo serialize([1, "two", 3.5]), "\n";
-echo serialize(["a" => 1, "b" => [2, 3]]), "\n";
-var_dump(unserialize('i:42;'), unserialize('s:2:"hi";'), unserialize('a:2:{i:0;i:1;s:1:"a";i:2;}'));
-echo unserialize(serialize(["x" => [1, 2]]))["x"][1], "\n";
-"#,
+        super::shared::SERIALIZE_ROUNDTRIP,
         r#"i:1;|d:1.5;|s:2:"hi";|b:1;|N;
 a:3:{i:0;i:1;i:1;s:3:"two";i:2;d:3.5;}
 a:2:{s:1:"a";i:1;s:1:"b";a:2:{i:0;i:2;i:1;i:3;}}

@@ -32,30 +32,7 @@ unlink($file);
 
 #[test]
 fn basic() {
-    super::Case::new("streams/basic.php", r#"<?php
-$p = __DIR__ . "/basic_tmp.txt";
-$f = fopen($p, "w+");
-var_dump(fwrite($f, "hello\nworld\0!"));
-var_dump(ftell($f));
-var_dump(rewind($f));
-var_dump(fread($f, 6));
-var_dump(fgets($f));
-var_dump(feof($f));
-var_dump(fgets($f));
-var_dump(feof($f));
-var_dump(fread($f, 4));
-var_dump(fseek($f, 0));
-var_dump(feof($f));
-var_dump(fgetc($f), fgetc($f));
-var_dump(fgets($f, 3));
-var_dump(fwrite($f, "AB", 1));
-rewind($f);
-var_dump(fread($f, 100));
-var_dump(fclose($f));
-var_dump(get_resource_type($f), is_resource($f), get_debug_type($f));
-try { fread($f, 5); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
-var_dump(fopen(__DIR__ . "/no_such_stream_file", "r"));
-"#)
+    super::Case::new("streams/basic.php", super::shared::STREAMS_BASIC)
         .with_script()
         .fixture("streams/basic_tmp.txt", include_bytes!("../../../../tests/cases/streams/basic_tmp.txt"))
         .check(b"int(13)\nint(13)\nbool(true)\nstring(6) \"hello\n\"\nstring(7) \"world\0!\"\nbool(true)\nbool(false)\nbool(true)\nstring(0) \"\"\nint(0)\nbool(false)\nstring(1) \"h\"\nstring(1) \"e\"\nstring(2) \"ll\"\nint(1)\nstring(13) \"hellA\nworld\0!\"\nbool(true)\nstring(7) \"Unknown\"\nbool(false)\nstring(17) \"resource (closed)\"\nfread(): Argument #1 ($stream) must be an open stream resource\n\nWarning: fopen(@ROOT@/tests/cases/streams/no_such_stream_file): Failed to open stream: No such file or directory in @SCRIPT@ on line 23\nbool(false)\n", 0);

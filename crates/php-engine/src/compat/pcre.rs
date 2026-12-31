@@ -1,13 +1,7 @@
 #[test]
 fn basic() {
     super::assert_php(
-        r#"<?php
-echo preg_replace("/world/", "php", "hello world"), "\n";
-echo preg_replace("/[aeiou]/i", "*", "Hello"), "\n";
-echo preg_replace("/\\s+/", "-", "a  b   c"), "\n";
-print_r(preg_split("/,\\s*/", "a, b ,c"));
-echo preg_match("/^\\d+$/", "123") ? "num" : "no", "|", preg_match("/^\\d+$/", "12a") ? "num" : "no", "\n";
-"#,
+        super::shared::PCRE_BASIC,
         b"hello php\nH*ll*\na-b-c\nArray\n(\n    [0] => a\n    [1] => b \n    [2] => c\n)\nnum|no\n",
         0,
     );

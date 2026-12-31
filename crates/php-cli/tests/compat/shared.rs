@@ -1,4 +1,4 @@
-//! Inputs reused by the optional HTTP, FPM and profiling checks.
+//! Inputs reused by the optional HTTP, FPM, WASI and profiling checks.
 //! Compiling this module standalone exports the very same source bytes.
 macro_rules! sources {
     ($($(#[$attr:meta])* $name:ident, $path:literal, $source:literal;)*) => {
@@ -961,5 +961,63 @@ ini_set('html_errors', '1');
 set_error_handler(function ($level, $message) { echo $level, " ", $message, "\n"; });
 htmlspecialchars('ok', ENT_QUOTES, '<unknown>');
 restore_error_handler();
+"#;
+    GENERAL_FUNCTIONS_PHPINFO_STREAMS, "general_functions/phpinfo_streams.php", r#"<?php
+ob_start();
+$result = phpinfo();
+$info = ob_get_clean();
+
+$transports = function_exists('stream_get_transports') ? stream_get_transports() : [];
+var_dump(
+    $result,
+    str_contains($info, "\nRegistered PHP Streams => " . implode(', ', stream_get_wrappers()) . "\n"),
+    str_contains($info, "\nRegistered Stream Socket Transports => " . ($transports ? implode(', ', $transports) : 'none registered') . "\n"),
+    str_contains($info, "\nRegistered Stream Filters => " . implode(', ', stream_get_filters()) . "\n"),
+);
+"#;
+    STREAMS_BASIC, "streams/basic.php", r#"<?php
+$p = __DIR__ . "/basic_tmp.txt";
+$f = fopen($p, "w+");
+var_dump(fwrite($f, "hello\nworld\0!"));
+var_dump(ftell($f));
+var_dump(rewind($f));
+var_dump(fread($f, 6));
+var_dump(fgets($f));
+var_dump(feof($f));
+var_dump(fgets($f));
+var_dump(feof($f));
+var_dump(fread($f, 4));
+var_dump(fseek($f, 0));
+var_dump(feof($f));
+var_dump(fgetc($f), fgetc($f));
+var_dump(fgets($f, 3));
+var_dump(fwrite($f, "AB", 1));
+rewind($f);
+var_dump(fread($f, 100));
+var_dump(fclose($f));
+var_dump(get_resource_type($f), is_resource($f), get_debug_type($f));
+try { fread($f, 5); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+var_dump(fopen(__DIR__ . "/no_such_stream_file", "r"));
+"#;
+    EXEC_TIMEOUT_RESET, "exec/timeout_reset.php", r#"<?php
+set_time_limit(1);
+ini_set('max_execution_time', '3');
+$end = hrtime(true) + 1_200_000_000;
+while (hrtime(true) < $end) {
+}
+echo ini_get('max_execution_time'), " seconds\n";
+"#;
+    EXEC_TIMEOUT_DISABLED, "exec/timeout_disabled.php", r#"<?php
+// max_execution_time: set_time_limit(0) means unlimited and also resets the
+// clock, so a script that outlives its old deadline still finishes
+// (main.c:OnUpdateTimeout).
+set_time_limit(1);
+$t = microtime(true);
+while (microtime(true) - $t < 0.2);
+set_time_limit(0);
+var_dump(ini_get('max_execution_time'));
+$t = microtime(true);
+while (microtime(true) - $t < 1.5);
+echo "survived\n";
 "#;
 }

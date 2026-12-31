@@ -6,7 +6,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from rust_fixtures import case_source
 
 
 # Fixtures run against both interpreters in fresh, independent directories.
@@ -25,9 +29,9 @@ CASES = (
 )
 
 
-def run(command, script, case, directory):
+def run(command, script, source, directory):
     directory.mkdir()
-    shutil.copyfile(case, directory / case.name)
+    (directory / Path(script).name).write_bytes(source)
     result = subprocess.run(
         [*command, script],
         cwd=directory,
@@ -58,23 +62,23 @@ def main():
     print(version, flush=True)
     subprocess.run([wasmtime, "--version"], check=True)
 
-    fixtures = Path(__file__).resolve().parents[1] / "cases"
     failures = 0
     for name in CASES:
         with tempfile.TemporaryDirectory(prefix="php-rs-wasi-compat-") as tmp:
             root = Path(tmp).resolve()
-            case = fixtures / name
+            filename = Path(name).name
+            source = case_source(name)
             native_dir = root / "php"
             guest_dir = "/work"
-            status, output = run([reference, "-n"], case.name, case, native_dir)
+            status, output = run([reference, "-n"], filename, source, native_dir)
             # PHP diagnostics may include absolute paths to the fixture.
             expected = status, output.replace(
                 os.fsencode(native_dir) + b"/", os.fsencode(guest_dir) + b"/"
             )
             actual = run(
                 [wasmtime, "run", f"--dir=.::{guest_dir}", module],
-                f"{guest_dir}/{case.name}",
-                case,
+                f"{guest_dir}/{filename}",
+                source,
                 root / "wasi",
             )
             if expected == actual:

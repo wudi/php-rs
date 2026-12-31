@@ -783,19 +783,7 @@ var_dump($l2, $c3);
 fn timeout_disabled() {
     super::Case::new(
         "exec/timeout_disabled.php",
-        r#"<?php
-// max_execution_time: set_time_limit(0) means unlimited and also resets the
-// clock, so a script that outlives its old deadline still finishes
-// (main.c:OnUpdateTimeout).
-set_time_limit(1);
-$t = microtime(true);
-while (microtime(true) - $t < 0.2);
-set_time_limit(0);
-var_dump(ini_get('max_execution_time'));
-$t = microtime(true);
-while (microtime(true) - $t < 1.5);
-echo "survived\n";
-"#,
+        super::shared::EXEC_TIMEOUT_DISABLED,
     )
     .check(b"string(1) \"0\"\nsurvived\n", 0);
 }
@@ -837,18 +825,8 @@ Stack trace:
 
 #[test]
 fn timeout_reset() {
-    super::Case::new(
-        "exec/timeout_reset.php",
-        r#"<?php
-set_time_limit(1);
-ini_set('max_execution_time', '3');
-$end = hrtime(true) + 1_200_000_000;
-while (hrtime(true) < $end) {
-}
-echo ini_get('max_execution_time'), " seconds\n";
-"#,
-    )
-    .check(b"3 seconds\n", 0);
+    super::Case::new("exec/timeout_reset.php", super::shared::EXEC_TIMEOUT_RESET)
+        .check(b"3 seconds\n", 0);
 }
 
 #[test]

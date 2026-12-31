@@ -1,17 +1,7 @@
 #[test]
 fn basic() {
     super::assert_php(
-        r#"<?php
-$ts = 1700000000; // 2023-11-14 22:13:20 UTC
-echo date("Y-m-d H:i:s", $ts), "\n";
-echo date("l jS F Y", $ts), "\n";
-echo date("D M n j y g:i:a", $ts), "\n";
-echo date("N w z L U", $ts), "\n";
-echo date("c", $ts), "\n";
-echo strtotime("2023-11-14 22:13:20"), "|", strtotime("2023-11-14"), "\n";
-echo mktime(22, 13, 20, 11, 14, 2023), "\n";
-echo date("t", $ts), "|", date("t", strtotime("2024-02-10")), "\n";
-"#,
+        super::shared::DATETIME_BASIC,
         r#"2023-11-14 22:13:20
 Tuesday 14th November 2023
 Tue Nov 11 14 23 10:13:pm

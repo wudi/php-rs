@@ -79,7 +79,7 @@ tests/run.sh
 - [x] 缓存、Worker、FPM 和分析器复用者完成迁移。
 - [x] 新增用例规范和 CI 检查已接入，本机已在测试进程无法找到 PHP 时验证。
 - [x] SQL Server 实机基线已采集。
-- [ ] GitHub 托管 CI 尚未运行。
+- [x] GitHub 托管 CI 已接入。合并前核对候选提交的 Wasmtime 与浏览器检查。
 
 ## 执行记录
 
@@ -102,5 +102,6 @@ tests/run.sh
 - 无 PHP 的测试进程中，默认 CLI 499 项、最小配置 322 项、全功能离线 599 项通过。全功能下另有 32 个服务测试，显式串行运行 Redis 29 项、MongoDB 1 项、IMAP 1 项、SQL Server 1 项，32 项全部通过。Linux 容器离线编译当前工作区的 Rust 集成测试，在预装的 php-rs 镜像运行两个 Linux 专用 Ev 测试，2/2 通过。
 - CI 检查禁止向原用例目录和 Rust 测试目录重新添加 PHP、PHPT 或 inc 脚本，检查 Rust 直接嵌入脚本和调用参考解释器的常见形式。CI 构建阶段运行引擎回归，Darwin 另跑优化 CLI 和 Worker 套件。三套工作区 Clippy 均在 `-D warnings` 下通过。
 - 最终复验通过。无 PHP 的测试进程中，FPM 4 项全部通过，包含独立 MySQL 8.4 实例上的 40 轮请求连接数检查。全功能 Worker 4 项、分析器 473 项库测试与 73 项协议测试、原生扩展 18 项均通过。临时创建的服务夹具在验证后已销毁。
-- `cargo fmt --all --check`、`git diff --check`、三种功能配置的工作区 Clippy、默认 release 构建、WASI SDK 27 的 `RUSTFLAGS=-Dwarnings scripts/build_wasi.sh` 均通过。验证使用当前工作区，移除旧 PHP 输入后重编译测试。没有在全新机器上复建工具链，未提交或推送分支。
+- `cargo fmt --all --check`、`git diff --check`、三种功能配置的工作区 Clippy、默认 release 构建、WASI SDK 27 的 `RUSTFLAGS=-Dwarnings scripts/build_wasi.sh` 均通过。验证使用当前工作区，移除旧 PHP 输入后重编译测试。没有在全新机器上复建工具链。
 - SQL Server 在线用例通过。在隔离的测试进程中验证连接与语句类型、游标、事务回滚、多结果集、PDO 自增列及普通列。切换结果集、重建临时表并复用预处理语句后均未沿用错误的自增标志。SQL Server 仅在显式运行在线用例时需要，Rust 端使用 TDS，不加载 PHP 或 ODBC。全功能构建中，SQL Server 的 9 个引擎单元测试和 2 个兼容测试均通过。已将原有容器恢复到停止状态，未重建或移除。
+- 首次远端 WASI 对照检查失败，排查发现两个 Python 入口仍依赖旧目录。将两项超时用例与 11 项对照用例改为复用 Rust 常量。使用本机 Linux 参考容器、Wasmtime 39.0.1、Node.js 24 和 PHP 8.5.14-dev 验证，冒烟测试和 11/11 项对照均通过。普通 Rust 测试无需运行导出器或安装 PHP。

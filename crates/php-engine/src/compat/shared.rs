@@ -1,4 +1,4 @@
-//! Inputs reused by the optional HTTP, FPM and profiling checks.
+//! Inputs reused by the optional HTTP, FPM, WASI and profiling checks.
 //! Compiling this module standalone exports the very same source bytes.
 macro_rules! sources {
     ($($(#[$attr:meta])* $name:ident, $path:literal, $source:literal;)*) => {
@@ -12987,5 +12987,214 @@ $a->resume('answer-a');
 echo $a->getReturn(), "\n";
 $b->resume('answer-b');
 echo $b->getReturn(), "\n";
+"#;
+    ARRAYS_FOREACH_REF_CURSOR_MID_LOOP, "arrays/foreach_ref_cursor_mid_loop.php", r#"<?php
+// A by-reference foreach cursor follows the *array variable*: a plain copy or
+// an element unset mid-loop keeps its position in the same table, while
+// array_splice swaps the table out and the cursor re-seeds from the new
+// table's internal pointer (hash_iterator_pos_ex, php_splice).
+$a = [1 => 1, 3 => 3];
+foreach ($a as $k => &$v) {
+    echo "a:$k\n";
+    $a[0] = 0;
+    unset($a[0]);
+}
+unset($v);
+
+$b = [1, 2, 3];
+foreach ($b as $k => &$v) {
+    echo "b:$k=$v\n";
+    $copy = $b;
+}
+unset($v);
+
+$c = [1];
+$i = 0;
+foreach ($c as &$v) {
+    echo "c:$v\n";
+    $c = array_splice($c, 0);
+    if (++$i == 2) {
+        break;
+    }
+}
+unset($v);
+
+$d = [1, 2, 3, 4];
+$i = 0;
+foreach ($d as &$v) {
+    echo "d:$v\n";
+    if ($i++ == 0) {
+        $d = array_splice($d, 1);
+    }
+}
+unset($v);
+
+$e = [1, 2, 3, 4, 5, 0];
+foreach ($e as &$v) {
+    echo "e:$v\n";
+    if ($v == 3) {
+        rsort($e);
+    }
+}
+"#;
+    DATETIME_BASIC, "datetime/basic.php", r#"<?php
+$ts = 1700000000; // 2023-11-14 22:13:20 UTC
+echo date("Y-m-d H:i:s", $ts), "\n";
+echo date("l jS F Y", $ts), "\n";
+echo date("D M n j y g:i:a", $ts), "\n";
+echo date("N w z L U", $ts), "\n";
+echo date("c", $ts), "\n";
+echo strtotime("2023-11-14 22:13:20"), "|", strtotime("2023-11-14"), "\n";
+echo mktime(22, 13, 20, 11, 14, 2023), "\n";
+echo date("t", $ts), "|", date("t", strtotime("2024-02-10")), "\n";
+"#;
+    JSON_ENCODE, "json/encode.php", r#"<?php
+// scalars and floats (serialize_precision = -1)
+foreach ([null, true, false, 0, -1, PHP_INT_MAX, PHP_INT_MIN, 1.0, 0.1, -0.0, 1e25, 1.5e-10, 123456789012345.678, 0.30000000000000004] as $v) {
+    echo json_encode($v), " ", json_encode($v, JSON_PRESERVE_ZERO_FRACTION), "\n";
+}
+ini_set('serialize_precision', 5);
+echo json_encode(3.14159265), "\n";
+ini_set('serialize_precision', -1);
+
+// strings and escaping flags
+$s = "a/b\"c\\d\x08\x0c\n\r\t\x01\x1f<tag>&'amp' é €😀 \u{2028}\u{2029}";
+echo json_encode($s), "\n";
+echo json_encode($s, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), "\n";
+echo json_encode($s, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS), "\n";
+echo json_encode($s, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), "\n";
+echo json_encode(""), json_encode("0"), "\n";
+
+// numeric check
+echo json_encode(["1", "1.5", "-3", " 12", "12 ", "1e3", "0x1A", "abc", "1e999", "99999999999999999999", ""], JSON_NUMERIC_CHECK), "\n";
+echo json_encode(["12" => "34"], JSON_NUMERIC_CHECK | JSON_FORCE_OBJECT), "\n";
+
+// arrays: list vs map, force object
+echo json_encode([]), json_encode([], JSON_FORCE_OBJECT), json_encode([1, 2, 3]), json_encode([1 => 1, 2 => 2]), "\n";
+$a = [1, 2, 3];
+unset($a[1]);
+echo json_encode($a), json_encode(array_values($a)), "\n";
+echo json_encode(["a" => 1, "b" => [1, 2], "c" => [], "d" => new stdClass, 5 => null]), "\n";
+
+// pretty print
+echo json_encode(["a" => 1, "b" => [1, [2, []], new stdClass], "c" => ["x" => ["y" => "z"]]], JSON_PRETTY_PRINT), "\n";
+echo json_encode([[]], JSON_PRETTY_PRINT), "\n";
+echo json_encode([], JSON_PRETTY_PRINT | JSON_FORCE_OBJECT), "\n";
+
+// objects: only public, initialized properties
+class P {
+    public $a = 1;
+    protected $b = 2;
+    private $c = 3;
+    public int $typed;
+    public ?int $nullable = null;
+    public $arr = ['k' => 'v'];
+    function enc() { return json_encode($this); }
+}
+$p = new P;
+echo json_encode($p), "\n";
+echo $p->enc(), "\n";
+$p->dyn = "dynamic";
+$p->{"0"} = "zero";
+$p->{""} = "empty";
+echo json_encode($p), "\n";
+unset($p->a);
+echo json_encode($p), "\n";
+echo json_encode((object)['x' => 1, 'y' => (object)[]]), "\n";
+echo json_encode((object)[1, 2]), "\n";
+
+// JsonSerializable
+class J implements JsonSerializable {
+    function __construct(private $v) {}
+    function jsonSerialize(): mixed { return $this->v; }
+}
+echo json_encode([new J(1), new J("s"), new J([1, 2]), new J(new J(['n' => true])), new J(null)]), "\n";
+class Self_ implements JsonSerializable {
+    public $pub = 'p';
+    private $priv = 'q';
+    function jsonSerialize(): mixed { return $this; }
+}
+echo json_encode(new Self_), "\n";
+
+// enums
+enum Suit: string { case Hearts = 'H'; case Spades = 'S'; }
+enum Num: int { case One = 1; }
+enum Pure { case A; }
+echo json_encode([Suit::Hearts, Num::One, 'k' => Suit::Spades]), "\n";
+var_dump(json_encode(Pure::A), json_last_error(), json_last_error_msg());
+var_dump(json_encode([1, Pure::A], JSON_PARTIAL_OUTPUT_ON_ERROR));
+
+// references
+$x = 1;
+$arr = [&$x, &$x];
+echo json_encode($arr), "\n";
+
+// closures and other objects
+echo json_encode(function () {}), "\n";
+
+// property hooks: virtual props without get are skipped, get hooks are called
+class Hooked {
+    public int $backed = 1 { set => $value * 2; }
+    public $virt { get => "virtual:" . $this->backed; }
+    private $hidden { get => "no"; }
+    public readonly int $ro;
+    function __construct() { $this->ro = 7; }
+}
+$h = new Hooked;
+$h->backed = 5;
+echo json_encode($h), "\n";
+
+// inheritance: parent private props are not exposed, order is declaration order
+class Base { public $b1 = 'b1'; private $bp = 'bp'; protected $bq = 'bq'; }
+class Child extends Base { public $c1 = 'c1'; public $b1 = 'override'; }
+echo json_encode(new Child), "\n";
+echo json_encode([new Child], JSON_PRETTY_PRINT), "\n";
+"#;
+    OOP_EXCEPTIONS, "oop/exceptions.php", r#"<?php
+try {
+    throw new Exception("boom");
+    echo "not reached\n";
+} catch (Exception $e) {
+    echo "caught: ", $e->getMessage(), "\n";
+}
+try {
+    throw new RuntimeException("rt");
+} catch (RuntimeException $e) {
+    echo "rt caught: ", $e->getMessage(), "\n";
+}
+try {
+    try {
+        throw new Exception("inner");
+    } finally {
+        echo "finally1\n";
+    }
+} catch (Exception $e) {
+    echo "outer caught: ", $e->getMessage(), "\n";
+}
+function f() { throw new Exception("from fn"); }
+try { f(); } catch (Exception $e) { echo "fn caught: ", $e->getMessage(), "\n"; }
+echo "done\n";
+"#;
+    PCRE_BASIC, "pcre/basic.php", r#"<?php
+echo preg_replace("/world/", "php", "hello world"), "\n";
+echo preg_replace("/[aeiou]/i", "*", "Hello"), "\n";
+echo preg_replace("/\\s+/", "-", "a  b   c"), "\n";
+print_r(preg_split("/,\\s*/", "a, b ,c"));
+echo preg_match("/^\\d+$/", "123") ? "num" : "no", "|", preg_match("/^\\d+$/", "12a") ? "num" : "no", "\n";
+"#;
+    SERIALIZE_ROUNDTRIP, "serialize/roundtrip.php", r#"<?php
+echo serialize(1), "|", serialize(1.5), "|", serialize("hi"), "|", serialize(true), "|", serialize(null), "\n";
+echo serialize([1, "two", 3.5]), "\n";
+echo serialize(["a" => 1, "b" => [2, 3]]), "\n";
+var_dump(unserialize('i:42;'), unserialize('s:2:"hi";'), unserialize('a:2:{i:0;i:1;s:1:"a";i:2;}'));
+echo unserialize(serialize(["x" => [1, 2]]))["x"][1], "\n";
+"#;
+    STRINGS_SEARCH_REPLACE, "strings/search_replace.php", r#"<?php
+echo strpos("hello world", "o"), "|", (strpos("hello", "z") === false ? "f" : "t"), "\n";
+echo str_replace("world", "php", "hello world"), "|", str_replace(["a","b"], "x", "abc"), "\n";
+echo substr_count("aaa", "a"), "|", str_contains("abc", "b") ? "y" : "n", str_starts_with("abc", "ab") ? "y" : "n", str_ends_with("abc", "c") ? "y" : "n", "\n";
+print_r(array_merge([1, 2], [3], ["k" => 4]));
+echo json_encode([1, "two", 3.5, true, null]), "|", json_encode(["a" => 1, "b" => [2]]), "|", json_encode("q\"\\\n"), "\n";
+echo json_encode(1.0), "|", json_encode(0.5), "\n";
 "#;
 }

@@ -6,7 +6,11 @@ import errno
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from rust_fixtures import case_source
 
 
 def main():
@@ -147,12 +151,11 @@ def main():
             assert result.returncode == 1 and not result.stderr, result
             assert result.stdout.startswith(timeout_message) and b"completed" not in result.stdout, result
 
-        execution_cases = Path(__file__).resolve().parents[1] / "cases" / "exec"
         for filename, expected in [
             ("timeout_reset.php", b"3 seconds\n"),
             ("timeout_disabled.php", b'string(1) "0"\nsurvived\n'),
         ]:
-            (app / filename).write_bytes((execution_cases / filename).read_bytes())
+            (app / filename).write_bytes(case_source(f"exec/{filename}"))
             expect([filename], (0, expected, b""))
 
         for code, diagnostic in [

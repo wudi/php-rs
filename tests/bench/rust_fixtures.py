@@ -1,4 +1,4 @@
-"""Materialize shared Rust inputs for the optional process benchmarks."""
+"""Materialize shared Rust inputs for the optional benchmarks and WASI checks."""
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
