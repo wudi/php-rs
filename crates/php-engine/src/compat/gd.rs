@@ -308,7 +308,8 @@ fn palette_color_count_bounds() {
 // requires: gd
 
 $image = imagecreatetruecolor(2, 2);
-$red = imagecolorallocate($image, 255, 0, 0);
+// Use the center of a palette bin so both GD quantizers return the same RGB.
+$red = imagecolorallocate($image, 252, 2, 4);
 imagefill($image, 0, 0, $red);
 
 foreach ([0, -1, 2147483648] as $colors) {

@@ -795,98 +795,10 @@ bool(false)
 #[cfg(feature = "ext-openssl")]
 #[test]
 fn x509_parse() {
-    // The OpenSSL 3 reference has nine purposes and prints the authority
-    // serial in hexadecimal. OpenSSL 4 also lists the code-signing purpose.
-    let (purposes, short, long, key_len, serial) =
-        if crate::builtins::phpinfo::openssl_library_version().starts_with("OpenSSL 3.") {
-            ("9", "", "", "124", "10:00")
-        } else {
-            (
-                "10",
-                r#"  [10]=>
-  array(3) {
-    [0]=>
-    bool(false)
-    [1]=>
-    bool(false)
-    [2]=>
-    string(8) "codesign"
-  }
-"#,
-                r#"    [10]=>
-    array(3) {
-      [0]=>
-      bool(false)
-      [1]=>
-      bool(false)
-      [2]=>
-      string(12) "Code signing"
-    }
-"#,
-                "123",
-                "4096",
-            )
-        };
-    super::assert_php(
-        r#"<?php
-// requires: openssl
-// openssl_x509_parse on a fixed certificate (php-src ext/openssl/tests/sni_server.pem)
-$cert = <<<'PEM'
------BEGIN CERTIFICATE-----
-MIIFIjCCAwqgAwIBAgICEAMwDQYJKoZIhvcNAQELBQAwVTELMAkGA1UEBhMCR0Ix
-EDAOBgNVBAgMB0VuZ2xhbmQxEDAOBgNVBAoMB1BIUC5uZXQxEDAOBgNVBAsMB29w
-ZW5zc2wxEDAOBgNVBAMMB3BocC5uZXQwHhcNMTgwMTE0MTgzNjMyWhcNMjYwNDAy
-MTgzNjMyWjBGMQswCQYDVQQGEwJHQjEQMA4GA1UECAwHRW5nbGFuZDEQMA4GA1UE
-CgwHUEhQLm5ldDETMBEGA1UEAwwKdWsucGhwLm5ldDCCASIwDQYJKoZIhvcNAQEB
-BQADggEPADCCAQoCggEBAKzKRXj0jVBzRwolFn7Ej0MR2kE6Q36IBCEiDLhquSYR
-Lh1spR0XudSVmRot/Wvz2PawApX4P6qj57scBQ6KL4ULKvSndCZ7F1tdQjEqogYp
-n/L8oBhP1dgyDonsewG/PucxC+3Aqzcl3w5Pg7qE+zad42khP7t9TjFAMxc+PxC+
-2as5ZCDJBwfxksCyCQfFWx7eB7p39vGy63k3Izv+UKTZEhbSdT721kb91oXkecpE
-EFhihfVYMGMEtC7u2JLSxdkRhWYSMqVCvI2syYsLAUUNH2kgqQF00j2Iddhg3oMA
-IiqhpC/n2slHVhp56WE1TsrGC/JgqIvQK9AT4LRxFb8CAwEAAaOCAQkwggEFMAkG
-A1UdEwQCMAAwEQYJYIZIAYb4QgEBBAQDAgZAMDMGCWCGSAGG+EIBDQQmFiRPcGVu
-U1NMIEdlbmVyYXRlZCBTZXJ2ZXIgQ2VydGlmaWNhdGUwHQYDVR0OBBYEFJK58uJe
-Lv8WDOR8TTLUcSxO1zCyMGwGA1UdIwRlMGOAFOPK44Eacedv7HbR2Igcbew+4kUa
-oUekRTBDMQswCQYDVQQGEwJHQjEQMA4GA1UECAwHRW5nbGFuZDEQMA4GA1UECgwH
-UEhQLm5ldDEQMA4GA1UEAwwHcGhwLm5ldIICEAAwDgYDVR0PAQH/BAQDAgWgMBMG
-A1UdJQQMMAoGCCsGAQUFBwMBMA0GCSqGSIb3DQEBCwUAA4ICAQDHayU795hFnQNj
-fuYV21sEmkSjgtp6X4rV9JfoCp8U2gieL4mizoCPx9Q8HYaAf98hPYTofGUaCSd+
-Xlzd8lhLt9GCU+BsCxGtJocrjOQDhyhkioN8iirQRTtJpRVC6a4RCBGpenOD7Z7C
-Z32uGXohzFuigP/J8/SXBdHrlpNSa03iEkkisPR46mbGj06lFVOFHJDNKA3CnQwM
-3VfqvZt0ksZi/gAOol8dtrAd3k5JBfJ2BtqsPbycEGAhsGrTK/MeqiFcO8QZiXpN
-qf0wZzOMFZJ4HqTiHs4TMMQaDK8c4qfR0l1OE224ijcB5NlqMjGAZabMfHgNZcl7
-fYPX+POsOMaqubv98uoC0PCK8NCTyfB4V/el72EEoVfwKYOxm3eYXBEE2ZNyIci6
-YKYhNa9e2k+cFueYMztV06HTGgkcHcSJATP+3ISTRx3tj1BPmc4O4WAMEMx1E0gg
-PaVrBVAylGzt8kaMaOQMBImpsALSfutq6+KtQiu0OTGS3yVUGamV4AyRjuwF1/ZA
-kZbjmNEGsf9d2rzS89ckds24QUx0zrfJ56p7lRvyVK/pML7iadv8dUH3fKDDDerD
-oocLjOjNxFGN9Woz+kfidA8Siu0zsfQ6CLPlaQrVAVQH4iMuCZraqMc3TqAiUKRj
-iHKp6FFrRZmY8W8HEKHv98uGofn+3g==
------END CERTIFICATE-----
-PEM;
-
-$info = openssl_x509_parse($cert);
-var_dump($info['version'], $info['serialNumber'], $info['serialNumberHex']);
-var_dump($info['name']);
-var_dump($info['subject'], $info['issuer']);
-var_dump($info['validFrom'], $info['validTo']);
-var_dump($info['validFrom_time_t'], $info['validTo_time_t']);
-var_dump($info['signatureTypeSN'], $info['signatureTypeLN'], $info['signatureTypeNID']);
-var_dump($info['purposes']);
-var_dump($info['extensions']);
-var_dump(array_keys($info));
-var_dump(openssl_x509_parse($cert, false));
-var_dump(openssl_x509_fingerprint($cert, 'sha256'));
-var_dump(openssl_x509_fingerprint($cert, 'sha1'));
-var_dump(strlen(openssl_x509_fingerprint($cert, 'sha256', true)));
-var_dump(openssl_x509_fingerprint($cert, 'md5', false, ['fingerprint_hash' => 'nope']));
-var_dump(@openssl_x509_parse('not a cert'));
-var_dump(@openssl_x509_parse(''));
-while (openssl_error_string() !== false);
-var_dump(openssl_x509_read($cert) instanceof OpenSSLCertificate);
-var_dump(get_class(openssl_x509_read($cert)));
-"#,
-        [
-r#"int(2)
+    // Code signing is present on the 3.5 and 4.1 reference builds. The
+    // authority serial remains hexadecimal throughout the 3.x series.
+    let version = crate::builtins::phpinfo::openssl_library_version();
+    let mut expected = r#"int(2)
 string(4) "4099"
 string(4) "1003"
 string(40) "/C=GB/ST=England/O=PHP.net/CN=uk.php.net"
@@ -919,9 +831,7 @@ int(1775154992)
 string(10) "RSA-SHA256"
 string(23) "sha256WithRSAEncryption"
 int(668)
-"#,
-"array(", purposes, ") {",
-r#"
+array(10) {
   [1]=>
   array(3) {
     [0]=>
@@ -1003,9 +913,16 @@ r#"
     [2]=>
     string(13) "timestampsign"
   }
-"#,
-short,
-r#"}
+  [10]=>
+  array(3) {
+    [0]=>
+    bool(false)
+    [1]=>
+    bool(false)
+    [2]=>
+    string(8) "codesign"
+  }
+}
 array(7) {
   ["basicConstraints"]=>
   string(8) "CA:FALSE"
@@ -1016,13 +933,9 @@ array(7) {
   ["subjectKeyIdentifier"]=>
   string(59) "92:B9:F2:E2:5E:2E:FF:16:0C:E4:7C:4D:32:D4:71:2C:4E:D7:30:B2"
   ["authorityKeyIdentifier"]=>
-  "#,
-"string(", key_len, ") \"keyid:",
-r#"E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
+  string(123) "keyid:E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
 DirName:/C=GB/ST=England/O=PHP.net/CN=php.net
-"#,
-"serial:", serial,
-r#""
+serial:4096"
   ["keyUsage"]=>
   string(35) "Digital Signature, Key Encipherment"
   ["extendedKeyUsage"]=>
@@ -1112,9 +1025,7 @@ array(16) {
   ["signatureTypeNID"]=>
   int(668)
   ["purposes"]=>
-  "#,
-"array(", purposes, ") {",
-r#"
+  array(10) {
     [1]=>
     array(3) {
       [0]=>
@@ -1196,9 +1107,16 @@ r#"
       [2]=>
       string(18) "Time Stamp signing"
     }
-"#,
-long,
-r#"  }
+    [10]=>
+    array(3) {
+      [0]=>
+      bool(false)
+      [1]=>
+      bool(false)
+      [2]=>
+      string(12) "Code signing"
+    }
+  }
   ["extensions"]=>
   array(7) {
     ["basicConstraints"]=>
@@ -1210,13 +1128,9 @@ r#"  }
     ["subjectKeyIdentifier"]=>
     string(59) "92:B9:F2:E2:5E:2E:FF:16:0C:E4:7C:4D:32:D4:71:2C:4E:D7:30:B2"
     ["authorityKeyIdentifier"]=>
-    "#,
-"string(", key_len, ") \"keyid:",
-r#"E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
+    string(123) "keyid:E3:CA:E3:81:1A:71:E7:6F:EC:76:D1:D8:88:1C:6D:EC:3E:E2:45:1A
 DirName:/C=GB/ST=England/O=PHP.net/CN=php.net
-"#,
-"serial:", serial,
-r#""
+serial:4096"
     ["keyUsage"]=>
     string(35) "Digital Signature, Key Encipherment"
     ["extendedKeyUsage"]=>
@@ -1232,8 +1146,101 @@ Stack trace:
 #0 /case.php(51): openssl_x509_fingerprint('-----BEGIN CERT...', 'md5', false, Array)
 #1 {main}
   thrown in /case.php on line 51
-"#
-].concat().as_bytes(),
+"#.to_owned();
+    if version.starts_with("OpenSSL 3.") {
+        expected = expected
+            .replace("string(123) \"keyid:", "string(124) \"keyid:")
+            .replace("serial:4096", "serial:10:00");
+    }
+    if version.starts_with("OpenSSL 3.0.") {
+        expected = expected
+            .replace("array(10) {", "array(9) {")
+            .replace(
+                r#"  [10]=>
+  array(3) {
+    [0]=>
+    bool(false)
+    [1]=>
+    bool(false)
+    [2]=>
+    string(8) "codesign"
+  }
+"#,
+                "",
+            )
+            .replace(
+                r#"    [10]=>
+    array(3) {
+      [0]=>
+      bool(false)
+      [1]=>
+      bool(false)
+      [2]=>
+      string(12) "Code signing"
+    }
+"#,
+                "",
+            );
+    }
+    super::assert_php(
+        r#"<?php
+// requires: openssl
+// openssl_x509_parse on a fixed certificate (php-src ext/openssl/tests/sni_server.pem)
+$cert = <<<'PEM'
+-----BEGIN CERTIFICATE-----
+MIIFIjCCAwqgAwIBAgICEAMwDQYJKoZIhvcNAQELBQAwVTELMAkGA1UEBhMCR0Ix
+EDAOBgNVBAgMB0VuZ2xhbmQxEDAOBgNVBAoMB1BIUC5uZXQxEDAOBgNVBAsMB29w
+ZW5zc2wxEDAOBgNVBAMMB3BocC5uZXQwHhcNMTgwMTE0MTgzNjMyWhcNMjYwNDAy
+MTgzNjMyWjBGMQswCQYDVQQGEwJHQjEQMA4GA1UECAwHRW5nbGFuZDEQMA4GA1UE
+CgwHUEhQLm5ldDETMBEGA1UEAwwKdWsucGhwLm5ldDCCASIwDQYJKoZIhvcNAQEB
+BQADggEPADCCAQoCggEBAKzKRXj0jVBzRwolFn7Ej0MR2kE6Q36IBCEiDLhquSYR
+Lh1spR0XudSVmRot/Wvz2PawApX4P6qj57scBQ6KL4ULKvSndCZ7F1tdQjEqogYp
+n/L8oBhP1dgyDonsewG/PucxC+3Aqzcl3w5Pg7qE+zad42khP7t9TjFAMxc+PxC+
+2as5ZCDJBwfxksCyCQfFWx7eB7p39vGy63k3Izv+UKTZEhbSdT721kb91oXkecpE
+EFhihfVYMGMEtC7u2JLSxdkRhWYSMqVCvI2syYsLAUUNH2kgqQF00j2Iddhg3oMA
+IiqhpC/n2slHVhp56WE1TsrGC/JgqIvQK9AT4LRxFb8CAwEAAaOCAQkwggEFMAkG
+A1UdEwQCMAAwEQYJYIZIAYb4QgEBBAQDAgZAMDMGCWCGSAGG+EIBDQQmFiRPcGVu
+U1NMIEdlbmVyYXRlZCBTZXJ2ZXIgQ2VydGlmaWNhdGUwHQYDVR0OBBYEFJK58uJe
+Lv8WDOR8TTLUcSxO1zCyMGwGA1UdIwRlMGOAFOPK44Eacedv7HbR2Igcbew+4kUa
+oUekRTBDMQswCQYDVQQGEwJHQjEQMA4GA1UECAwHRW5nbGFuZDEQMA4GA1UECgwH
+UEhQLm5ldDEQMA4GA1UEAwwHcGhwLm5ldIICEAAwDgYDVR0PAQH/BAQDAgWgMBMG
+A1UdJQQMMAoGCCsGAQUFBwMBMA0GCSqGSIb3DQEBCwUAA4ICAQDHayU795hFnQNj
+fuYV21sEmkSjgtp6X4rV9JfoCp8U2gieL4mizoCPx9Q8HYaAf98hPYTofGUaCSd+
+Xlzd8lhLt9GCU+BsCxGtJocrjOQDhyhkioN8iirQRTtJpRVC6a4RCBGpenOD7Z7C
+Z32uGXohzFuigP/J8/SXBdHrlpNSa03iEkkisPR46mbGj06lFVOFHJDNKA3CnQwM
+3VfqvZt0ksZi/gAOol8dtrAd3k5JBfJ2BtqsPbycEGAhsGrTK/MeqiFcO8QZiXpN
+qf0wZzOMFZJ4HqTiHs4TMMQaDK8c4qfR0l1OE224ijcB5NlqMjGAZabMfHgNZcl7
+fYPX+POsOMaqubv98uoC0PCK8NCTyfB4V/el72EEoVfwKYOxm3eYXBEE2ZNyIci6
+YKYhNa9e2k+cFueYMztV06HTGgkcHcSJATP+3ISTRx3tj1BPmc4O4WAMEMx1E0gg
+PaVrBVAylGzt8kaMaOQMBImpsALSfutq6+KtQiu0OTGS3yVUGamV4AyRjuwF1/ZA
+kZbjmNEGsf9d2rzS89ckds24QUx0zrfJ56p7lRvyVK/pML7iadv8dUH3fKDDDerD
+oocLjOjNxFGN9Woz+kfidA8Siu0zsfQ6CLPlaQrVAVQH4iMuCZraqMc3TqAiUKRj
+iHKp6FFrRZmY8W8HEKHv98uGofn+3g==
+-----END CERTIFICATE-----
+PEM;
+
+$info = openssl_x509_parse($cert);
+var_dump($info['version'], $info['serialNumber'], $info['serialNumberHex']);
+var_dump($info['name']);
+var_dump($info['subject'], $info['issuer']);
+var_dump($info['validFrom'], $info['validTo']);
+var_dump($info['validFrom_time_t'], $info['validTo_time_t']);
+var_dump($info['signatureTypeSN'], $info['signatureTypeLN'], $info['signatureTypeNID']);
+var_dump($info['purposes']);
+var_dump($info['extensions']);
+var_dump(array_keys($info));
+var_dump(openssl_x509_parse($cert, false));
+var_dump(openssl_x509_fingerprint($cert, 'sha256'));
+var_dump(openssl_x509_fingerprint($cert, 'sha1'));
+var_dump(strlen(openssl_x509_fingerprint($cert, 'sha256', true)));
+var_dump(openssl_x509_fingerprint($cert, 'md5', false, ['fingerprint_hash' => 'nope']));
+var_dump(@openssl_x509_parse('not a cert'));
+var_dump(@openssl_x509_parse(''));
+while (openssl_error_string() !== false);
+var_dump(openssl_x509_read($cert) instanceof OpenSSLCertificate);
+var_dump(get_class(openssl_x509_read($cert)));
+"#,
+        expected.as_bytes(),
         255,
     );
 }
