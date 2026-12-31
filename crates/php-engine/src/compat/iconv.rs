@@ -241,3 +241,65 @@ foreach (["UCS2", "UCS-2", "csUnicode11UTF7"] as $cs) {
         0,
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn iso2022jp_character_buffers() {
+    super::assert_php(
+        r#"<?php
+$enc = 'ISO-2022-JP';
+foreach (['あいうえお', 'Aあいうえお', 'あいAうえお', 'こんにちは ISO-2022-JP'] as $text) {
+    $s = iconv('UTF-8', $enc, $text);
+    var_dump(iconv_strlen($s, $enc), iconv_strpos($s, '$', 0, $enc),
+             iconv_strrpos($s, '$', $enc));
+    foreach ([[0, null], [3, 8], [-3, 2]] as [$start, $len]) {
+        echo bin2hex(iconv_substr($s, $start, $len, $enc)), "\n";
+    }
+    var_dump(iconv($enc, 'UTF-8', $s) === $text);
+}
+foreach ([0, 1, 2, 3] as $gap) {
+    $part = str_repeat('あいうえお', 60);
+    $s = iconv('UTF-8', $enc, $part.str_repeat('$', $gap).$part);
+    var_dump(iconv_strlen($s, $enc), iconv_strrpos($s, '$', $enc));
+}
+"#,
+        br#"int(8)
+int(1)
+int(7)
+1b244224221b284224242426242824
+2426242824
+2428
+bool(true)
+int(10)
+int(2)
+int(8)
+411b244224221b2842242424262428242a
+2424262428242a
+2824
+bool(true)
+int(8)
+int(1)
+int(7)
+1b244224221b28422424411b244224261b2842242824
+411b244224261b2842242824
+2428
+bool(true)
+int(20)
+int(1)
+int(7)
+1b244224331b28422473244b2441244f2049534f2d323032322d4a
+244b2441244f2049
+322d
+bool(true)
+int(1198)
+int(1197)
+int(1184)
+int(569)
+int(1184)
+int(1184)
+int(1186)
+int(571)
+"#,
+        0,
+    );
+}

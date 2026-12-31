@@ -6,6 +6,8 @@
 //! header functions and `ob_iconv_handler`.
 
 mod codepages;
+#[cfg(target_os = "macos")]
+mod iso2022jp_macos;
 
 use super::mb_tables::{Info, Kind};
 use super::mbstring::{self, Enc};
@@ -555,11 +557,8 @@ fn first_ini(vm: &Vm, own: &[u8], core: &[u8]) -> Vec<u8> {
 }
 
 /// Decode `input`, turning the first bad unit into the matching error.
-fn decode_ok(enc: &[u8], input: &[u8]) -> Result<(Enc, Vec<Ch>), IErr> {
-    let Some(e) = lookup_iconv(enc) else {
-        return Err(IErr::WrongCharset);
-    };
-    let chs = decode(e, input);
+fn decode_ok(enc: Enc, input: &[u8]) -> Result<Vec<Ch>, IErr> {
+    let chs = decode(enc, input);
     for c in &chs {
         if c.incomplete {
             return Err(IErr::IllegalChar);
@@ -568,19 +567,17 @@ fn decode_ok(enc: &[u8], input: &[u8]) -> Result<(Enc, Vec<Ch>), IErr> {
             return Err(IErr::IllegalSeq);
         }
     }
-    Ok((e, chs))
+    Ok(chs)
 }
 
 /// `_php_iconv_strlen`.
-///
-/// shortcut: libiconv 1.11 loses the shift state whenever its 2-character
-/// output buffer fills, so iconv_strlen/strpos/strrpos over a long
-/// ISO-2022-JP string report byte-ish counts (1184 for 601 characters).
-/// Counting real characters is the sane answer; the three tests that pin the
-/// quirk stay red until someone models libiconv's buffer boundaries
 fn strlen_impl(input: &[u8], enc: &[u8]) -> Result<usize, IErr> {
-    let (e, chars) = decode_ok(enc, input)?;
-    Ok(char_count(e, &chars))
+    let e = lookup_iconv(enc).ok_or(IErr::WrongCharset)?;
+    #[cfg(target_os = "macos")]
+    if let Some(mut chars) = iso2022jp_macos::read(e, input, 2) {
+        return chars.try_fold(0, |n, cp| cp.map(|_| n + 1));
+    }
+    Ok(char_count(e, &decode_ok(e, input)?))
 }
 
 fn char_count(enc: Enc, chars: &[Ch]) -> usize {
@@ -595,11 +592,7 @@ fn char_count(enc: Enc, chars: &[Ch]) -> usize {
     chars.len()
 }
 
-/// `_php_iconv_substr`: the slice is re-encoded, so a stateful target gets
-/// its shift sequences back
-fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8>, IErr> {
-    let (e, chs) = decode_ok(enc, input)?;
-    let total = char_count(e, &chs) as i64;
+fn substring_range(total: i64, offset: i64, len: i64) -> std::ops::Range<usize> {
     let offset = if offset < 0 {
         (offset + total).max(0)
     } else {
@@ -613,11 +606,33 @@ fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8
     if offset + len > total {
         len = total - offset;
     }
-    if len == 0 {
+    offset as usize..(offset + len) as usize
+}
+
+/// `_php_iconv_substr` re-encodes the slice to restore its shift sequences.
+fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8>, IErr> {
+    let e = lookup_iconv(enc).ok_or(IErr::WrongCharset)?;
+    #[cfg(target_os = "macos")]
+    if let Some(chars) = iso2022jp_macos::read(e, input, 1) {
+        let range = substring_range(strlen_impl(input, enc)? as i64, offset, len);
+        let mut cps = Vec::new();
+        if !range.is_empty() {
+            for (i, cp) in chars.take(range.end).enumerate() {
+                let cp = cp?;
+                if i >= range.start {
+                    cps.push(cp);
+                }
+            }
+        }
+        return encode_substring(e, &cps);
+    }
+    let chs = decode_ok(e, input)?;
+    let range = substring_range(char_count(e, &chs) as i64, offset, len);
+    if range.is_empty() {
         return Ok(Vec::new());
     }
-    let end = (offset + len) as usize;
-    let mut cps: Vec<u32> = chs[offset as usize..end].iter().map(|c| c.cp).collect();
+    let end = range.end;
+    let mut cps: Vec<u32> = chs[range].iter().map(|c| c.cp).collect();
     if end < chs.len()
         && let Some(page) = codepages::for_encoding(e)
     {
@@ -631,11 +646,28 @@ fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8
             cps.push(point);
         }
     }
-    let (out, ok) = encode_cps(e, &cps, false);
+    encode_substring(e, &cps)
+}
+
+fn encode_substring(e: Enc, cps: &[u32]) -> Result<Vec<u8>, IErr> {
+    let (out, ok) = encode_cps(e, cps, false);
     if !ok {
         return Err(IErr::IllegalSeq);
     }
     Ok(out)
+}
+
+fn search_haystack(e: Enc, input: &[u8]) -> Result<Vec<u32>, IErr> {
+    #[cfg(target_os = "macos")]
+    if let Some(chars) = iso2022jp_macos::read(e, input, 1) {
+        // Search stops when conversion returns no output, even on an error.
+        return Ok(chars.map_while(Result::ok).collect());
+    }
+    let chars = decode_ok(e, input)?;
+    Ok(chars[..char_count(e, &chars)]
+        .iter()
+        .map(|c| c.cp)
+        .collect())
 }
 
 /// `_php_iconv_strpos`
@@ -646,9 +678,9 @@ fn strpos_impl(
     enc: &[u8],
     reverse: bool,
 ) -> Result<Option<usize>, IErr> {
-    let (e, hc) = decode_ok(enc, haystack)?;
-    let (_, nc) = decode_ok(enc, needle)?;
-    let hay: Vec<u32> = hc[..char_count(e, &hc)].iter().map(|c| c.cp).collect();
+    let e = lookup_iconv(enc).ok_or(IErr::WrongCharset)?;
+    let nc = decode_ok(e, needle)?;
+    let hay = search_haystack(e, haystack)?;
     let ndl: Vec<u32> = nc.iter().map(|c| c.cp).collect();
     if offset > hay.len() {
         return Err(IErr::OutByBounds);

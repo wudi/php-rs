@@ -301,7 +301,7 @@ impl Unit {
 
 // ---------------------------------------------------------------- decoding
 
-fn jis0208(row: u32, cell: u32) -> u32 {
+pub(super) fn jis0208(row: u32, cell: u32) -> u32 {
     if !(0x21..=0x7E).contains(&row) || !(0x21..=0x7E).contains(&cell) {
         return BAD;
     }

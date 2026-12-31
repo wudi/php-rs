@@ -26,8 +26,9 @@ On GNU/Linux the ASCII and Windows-1258 encoders read the active locale's
 [LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)
 through `nl_langinfo`. They match the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
 and encode each replacement in Rust. `ICONV_VERSION` follows the running
-glibc, as it does in PHP. Run the native `iconv` and `strings` regressions with
-`tests/run.sh`. For additional locale checks, exercise language-specific rules
+glibc, as it does in PHP. Run the native regressions with
+`cargo test --release --locked -p php-engine --lib -- compat::iconv:: compat::strings::`.
+For additional locale checks, exercise language-specific rules
 with those locales installed. Run both interpreters with the same glibc and
 locale data. For example, in `C.UTF-8` the Windows-1258 transliteration
 of U+1F642 is `?` on glibc 2.36 and `:-)` on glibc 2.43. The reference PHP
@@ -41,6 +42,17 @@ The tested Homebrew builds of libcurl, FreeTDS, GD and unixODBC still
 load libiconv into the full CLI and FPM processes. On the same machine
 the minimal runtime links only PCRE2 and libSystem, though dyld also
 lists libiconv among the system's delayed loads.
+
+For ISO-2022-JP, PHP measures length in pairs of UCS-4 characters and
+reads one character at a time for searches and substrings. On macOS the
+[converter](https://github.com/apple-oss-distributions/libiconv/blob/f96c1fcdbb308374e39290676b5fea40a3859d17/libiconv_modules/iconv_std/citrus_iconv_std.c)
+can resume in a different shift state after a short write. The
+[Rust reader](../crates/php-engine/src/builtins/iconv/iso2022jp_macos.rs)
+models these boundaries for ASCII and JIS X 0208 runs. Whole-string
+conversion and mbstring use their usual decoders. Compare the upstream
+`iconv_strpos.phpt`, `iconv_strrpos.phpt` and `iconv_substr.phpt` with a
+reference PHP built on the same platform.
+
 The macOS reference can produce different ASCII transliterations for the
 same text depending on previous conversions. For example, after converting
 four copies of `ñ`, `éöß` can end in `~n` instead of `?`. The Rust table
