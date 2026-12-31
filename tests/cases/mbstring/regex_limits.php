@@ -26,3 +26,15 @@ for ($i = 0; $i < 75; $i++) {
 }
 mb_ereg($pattern, str_repeat('a', 75), $m);
 echo implode(',', array_filter(array_keys($m), 'is_string')), "\n";
+foreach ([499, 500, 501, 999, 1000, 1001, 1002, 1003] as $limit) {
+    ini_set('mbstring.regex_stack_limit', $limit);
+    foreach ([' \s+$', '\s+(?=$)', '(?:\s|(?!)x)+$', '( )+', '(  )*', '(?<g> )+'] as $pattern) {
+        var_dump(mb_ereg($pattern, str_repeat(' ', 500)));
+    }
+}
+ini_set('mbstring.regex_stack_limit', 999);
+var_dump(mb_ereg('(x){2,}', str_repeat('x', 500)));
+ini_set('mbstring.regex_stack_limit', 100000);
+foreach (['[[:alpha:]0]|[[:digit:]]+', '[a[b]c]+', '[\\s]+', '(?x:\s+)', '\\\\s+', '(?=\d+)\w+'] as $pattern) {
+    var_dump(mb_ereg_replace($pattern, '!', 'ab 123\ss'));
+}

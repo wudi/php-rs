@@ -414,12 +414,16 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
     } else {
         pat
     };
-    let reg = match regcomp::onig_new(
-        pattern,
-        Options::from_bits_retain(opts),
-        ENC_MAP[ei].1,
-        SYNTAXES[syntax].1,
-    ) {
+    let enc = ENC_MAP[ei].1;
+    let compile = |bytes: &[u8]| {
+        regcomp::onig_new(
+            bytes,
+            Options::from_bits_retain(opts),
+            enc,
+            SYNTAXES[syntax].1,
+        )
+    };
+    let mut reg = match compile(pattern) {
         Ok(reg) => reg,
         Err(err) => {
             let message = match err {
@@ -442,9 +446,17 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         vm.ext.mb_regex.search_re_key = None;
         vm.ext.mb_regex.search_regs = None;
     }
-    let enc = ENC_MAP[ei].1;
     let run = if syntax == SYNTAX_RUBY && opts & EXTEND == 0 {
-        limits::Run::parse(pattern, enc)
+        let run = limits::Run::parse(pattern, enc);
+        // Compile the original first for diagnostics and fall back to it
+        // if the additional grouping exceeds the compiler's depth limit.
+        if run.is_none()
+            && let Some(expanded) = limits::expand_classes(pattern)
+            && let Ok(explicit) = compile(&expanded)
+        {
+            reg = explicit;
+        }
+        run
     } else {
         None
     };

@@ -190,8 +190,17 @@ Run `tests/run.sh tests/cases/mbstring` and the upstream `ext/mbstring`
 PHPT suite. Include `mbregex_stack_limit.phpt`, `mbregex_stack_limit2.phpt`
 and `retry_limit.phpt` when updating the matcher. A compressed backtrack
 record can represent many choices in a greedy run. The adapter accounts
-for these choices for a single repeated character or class. Complex
-expressions still depend on the matcher's own stack accounting.
+for literal runs and character classes. Where a class is part of a
+compound Ruby expression, the adapter can group it to retain individual
+backtrack records. Other syntax modes and complex expressions still
+depend on the matcher's own stack accounting.
+
+A remaining difference is the stack threshold for consecutive repetitions.
+With `mbstring.regex_stack_limit=499`, `mb_ereg('x+x', str_repeat('x', 500))`
+returns false in the pinned PHP and true with Ferroni 2.9.2. With a limit
+of 1001 and the same subject, `(x)+(x)+` succeeds in PHP and fails with
+Ferroni. The final capture spans do not identify the peak number of choices
+across several loops. Retest these cases when updating the matcher.
 
 ## Remaining direct links
 
