@@ -77,7 +77,7 @@ ext-xsl = ["ext-dom"]
 ext-curl = ["dep:curl", "dep:curl-sys"]
 # Composer can write ZIPs independently of PHP's ZipArchive provider.
 zip-writer = ["dep:zlib-historic"]
-ext-zip = ["zip-writer", "dep:tempfile"]
+ext-zip = ["zip-writer", "dep:tempfile", "dep:zip", "dep:flate2", "dep:bzip2", "dep:lzma-rust2", "dep:ruzstd"]
 ext-tidy = []
 ext-intl = []
 ext-gd = []
@@ -133,6 +133,11 @@ sha1 = "0.11.0"
 sha2 = "0.11.1"
 base64 = "0.23.1"
 crc32fast = "1.5.3"
+# Pin the unstable duplicate-entry reader and ZipCrypto writer API used for EM_TRAD_PKWARE.
+zip = { version = "=9.10.1", default-features = false, features = ["aes-crypto"], optional = true }
+bzip2 = { version = "0.6.1", optional = true }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"], optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 tempfile = { version = "3", optional = true }
 md2 = "0.11.0"
 allthehashes = "0.1.3"

@@ -601,31 +601,6 @@ fn main() {
         println!("cargo:rustc-link-lib=tidy");
     }
 
-    if std::env::var_os("CARGO_FEATURE_EXT_ZIP").is_some() {
-        println!("cargo:rerun-if-env-changed=ZIP_LIB_DIR");
-        // libzip is not a system library on macOS; the reference PHP links
-        // Homebrew's. shortcut: only /opt/homebrew is checked; set ZIP_LIB_DIR for
-        // any other install.
-        let zip_lib = std::env::var("ZIP_LIB_DIR")
-            .ok()
-            .filter(|p| {
-                Path::new(p)
-                    .join(if linux { "libzip.so" } else { "libzip.dylib" })
-                    .exists()
-            })
-            .or_else(|| {
-                let brew = "/opt/homebrew/lib";
-                Path::new(brew)
-                    .join("libzip.dylib")
-                    .exists()
-                    .then(|| brew.to_string())
-            });
-        if let Some(dir) = zip_lib {
-            println!("cargo:rustc-link-search=native={dir}");
-        }
-        println!("cargo:rustc-link-lib=zip");
-    }
-
     if std::env::var_os("CARGO_FEATURE_EXT_SQLITE3").is_some()
         || std::env::var_os("CARGO_FEATURE_EXT_PDO_SQLITE").is_some()
     {

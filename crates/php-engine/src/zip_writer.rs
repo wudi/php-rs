@@ -23,7 +23,7 @@ struct Member<'a> {
     deflated: bool,
 }
 
-fn dos_timestamp(time: libc::time_t) -> io::Result<u32> {
+pub(crate) fn dos_timestamp(time: libc::time_t) -> io::Result<u32> {
     let mut tm = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r initializes the caller's tm on success.
     let tm = unsafe {
@@ -143,7 +143,13 @@ impl Member<'_> {
     }
 }
 
-fn finish(out: &mut impl Write, count: u64, offset: u64, size: u64) -> io::Result<()> {
+pub(crate) fn finish(
+    out: &mut impl Write,
+    count: u64,
+    offset: u64,
+    size: u64,
+    comment: &[u8],
+) -> io::Result<()> {
     if count > u16::MAX as u64 || size > LIMIT || offset > LIMIT {
         out.write_all(b"PK\x06\x06")?;
         out.write_all(&44u64.to_le_bytes())?;
@@ -164,7 +170,9 @@ fn finish(out: &mut impl Write, count: u64, offset: u64, size: u64) -> io::Resul
     out.write_all(&count.to_le_bytes())?;
     out.write_all(&(size.min(LIMIT) as u32).to_le_bytes())?;
     out.write_all(&(offset.min(LIMIT) as u32).to_le_bytes())?;
-    out.write_all(&[0; 2])
+    let len = u16::try_from(comment.len()).map_err(io::Error::other)?;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(comment)
 }
 
 /// Write a new ZIP to an empty staging file. Each item supplies an archive
@@ -234,7 +242,7 @@ pub fn write_to<'a>(
     }
     let offset = out.stream_position()?;
     out.write_all(&directory)?;
-    finish(out, names.len() as u64, offset, directory.len() as u64)
+    finish(out, names.len() as u64, offset, directory.len() as u64, &[])
 }
 
 #[cfg(test)]
@@ -274,11 +282,11 @@ mod tests {
     #[test]
     fn end_records_cover_empty_archives_and_large_entry_counts() {
         let mut end = vec![];
-        finish(&mut end, 0, 0, 0).unwrap();
+        finish(&mut end, 0, 0, 0, &[]).unwrap();
         assert_eq!(&end[..4], b"PK\x05\x06");
         assert_eq!(&end[4..], &[0; 18]);
         end.clear();
-        finish(&mut end, 65536, 100, 300).unwrap();
+        finish(&mut end, 65536, 100, 300, &[]).unwrap();
         assert_eq!(&end[..4], b"PK\x06\x06");
         assert_eq!(&end[32..40], &65536u64.to_le_bytes());
         assert_eq!(&end[56..60], b"PK\x06\x07");

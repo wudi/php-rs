@@ -1,15 +1,16 @@
 //! ext/zip (`ext/zip/php_zip.c`, `ext/zip/zip_stream.c`).
-//!
-//! ZipArchive uses libzip for updates, including byte-identical rewrites
-//! after `unchange*` and native diagnostics. Creating a fresh archive from a
-//! list of files uses the independent Rust writer.
 
-#![allow(non_camel_case_types, non_snake_case, dead_code)]
+mod backend;
+mod codec;
+mod format;
 
 use crate::args::Arguments as CallArgs;
-use std::cell::RefCell;
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_double, c_int, c_void};
+use backend::{Stat, State, c_bytes, message};
+use codec::Reader;
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
@@ -22,253 +23,14 @@ use crate::zval::{ZStr, Zval};
 /// `MAXPATHLEN` (main/php.h: PATH_MAX).
 const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 
-/// libzip 1.12 bindings (`<zip.h>`). Only what php_zip.c calls.
-mod ffi {
-    use std::os::raw::{c_char, c_double, c_int, c_void};
+const ZIP_CREATE: i32 = 1;
+const ZIP_EXCL: i32 = 2;
+const ZIP_CHECKCONS: i32 = 4;
+const ZIP_TRUNCATE: i32 = 8;
+const ZIP_RDONLY: i32 = 16;
 
-    pub type zip_uint8_t = u8;
-    pub type zip_uint16_t = u16;
-    pub type zip_uint32_t = u32;
-    pub type zip_uint64_t = u64;
-    pub type zip_int8_t = i8;
-    pub type zip_int32_t = i32;
-    pub type zip_int64_t = i64;
-    pub type zip_flags_t = u32;
-
-    #[repr(C)]
-    pub struct zip_t {
-        _p: [u8; 0],
-    }
-    #[repr(C)]
-    pub struct zip_file_t {
-        _p: [u8; 0],
-    }
-    #[repr(C)]
-    pub struct zip_source_t {
-        _p: [u8; 0],
-    }
-    /// `struct zip_error` (zip.h:373) — sized: `getStatusString` builds one by
-    /// hand from the saved codes.
-    #[repr(C)]
-    pub struct zip_error_t {
-        pub zip_err: c_int,
-        pub sys_err: c_int,
-        pub str_: *mut c_char,
-    }
-
-    /// `struct zip_stat` (zip.h), layout checked against the linked library.
-    #[repr(C)]
-    pub struct zip_stat {
-        pub valid: zip_uint64_t,
-        pub name: *const c_char,
-        pub index: zip_uint64_t,
-        pub size: zip_uint64_t,
-        pub comp_size: zip_uint64_t,
-        pub mtime: i64,
-        pub crc: zip_uint32_t,
-        pub comp_method: zip_uint16_t,
-        pub encryption_method: zip_uint16_t,
-        pub flags: zip_uint32_t,
-    }
-
-    pub type zip_progress_cb = extern "C" fn(*mut zip_t, c_double, *mut c_void);
-    pub type zip_cancel_cb = extern "C" fn(*mut zip_t, *mut c_void) -> c_int;
-    pub type zip_free_cb = extern "C" fn(*mut c_void);
-
-    unsafe extern "C" {
-        pub safe fn zip_open(path: *const c_char, flags: c_int, errp: *mut c_int) -> *mut zip_t;
-        pub fn zip_close(za: *mut zip_t) -> c_int;
-        pub fn zip_discard(za: *mut zip_t);
-        pub fn zip_get_error(za: *mut zip_t) -> *mut zip_error_t;
-        pub fn zip_error_init(err: *mut zip_error_t);
-        pub fn zip_error_fini(err: *mut zip_error_t);
-        pub fn zip_error_set(err: *mut zip_error_t, ze: c_int, se: c_int);
-        pub fn zip_error_code_zip(err: *const zip_error_t) -> c_int;
-        pub fn zip_error_code_system(err: *const zip_error_t) -> c_int;
-        pub fn zip_error_strerror(err: *mut zip_error_t) -> *const c_char;
-        pub fn zip_strerror(za: *mut zip_t) -> *const c_char;
-        pub fn zip_error_clear(za: *mut zip_t);
-        pub fn zip_get_num_entries(za: *mut zip_t, flags: zip_flags_t) -> zip_int64_t;
-        pub fn zip_stat(
-            za: *mut zip_t,
-            name: *const c_char,
-            flags: zip_flags_t,
-            sb: *mut zip_stat,
-        ) -> c_int;
-        pub fn zip_stat_index(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            flags: zip_flags_t,
-            sb: *mut zip_stat,
-        ) -> c_int;
-        pub fn zip_name_locate(
-            za: *mut zip_t,
-            name: *const c_char,
-            flags: zip_flags_t,
-        ) -> zip_int64_t;
-        pub fn zip_get_name(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            flags: zip_flags_t,
-        ) -> *const c_char;
-        pub fn zip_fopen(
-            za: *mut zip_t,
-            name: *const c_char,
-            flags: zip_flags_t,
-        ) -> *mut zip_file_t;
-        pub fn zip_fopen_index(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            flags: zip_flags_t,
-        ) -> *mut zip_file_t;
-        pub fn zip_fread(zf: *mut zip_file_t, buf: *mut c_void, n: zip_uint64_t) -> zip_int64_t;
-        pub fn zip_fseek(zf: *mut zip_file_t, off: zip_int64_t, whence: c_int) -> zip_int8_t;
-        pub fn zip_ftell(zf: *mut zip_file_t) -> zip_int64_t;
-        pub fn zip_fclose(zf: *mut zip_file_t) -> c_int;
-        pub fn zip_file_is_seekable(zf: *mut zip_file_t) -> c_int;
-        pub fn zip_file_get_error(zf: *mut zip_file_t) -> *mut zip_error_t;
-        pub fn zip_file_add(
-            za: *mut zip_t,
-            name: *const c_char,
-            src: *mut zip_source_t,
-            flags: zip_flags_t,
-        ) -> zip_int64_t;
-        pub fn zip_dir_add(za: *mut zip_t, name: *const c_char, flags: zip_flags_t) -> zip_int64_t;
-        pub fn zip_file_replace(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            src: *mut zip_source_t,
-            flags: zip_flags_t,
-        ) -> c_int;
-        pub fn zip_source_buffer(
-            za: *mut zip_t,
-            data: *const c_void,
-            len: zip_uint64_t,
-            freep: c_int,
-        ) -> *mut zip_source_t;
-        pub fn zip_source_file(
-            za: *mut zip_t,
-            name: *const c_char,
-            start: zip_uint64_t,
-            len: zip_int64_t,
-        ) -> *mut zip_source_t;
-        pub fn zip_source_filep(
-            za: *mut zip_t,
-            f: *mut libc::FILE,
-            start: zip_uint64_t,
-            len: zip_int64_t,
-        ) -> *mut zip_source_t;
-        pub fn zip_source_free(src: *mut zip_source_t);
-        pub fn zip_delete(za: *mut zip_t, index: zip_uint64_t) -> c_int;
-        pub fn zip_file_rename(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            name: *const c_char,
-            flags: zip_flags_t,
-        ) -> c_int;
-        pub fn zip_unchange(za: *mut zip_t, index: zip_uint64_t) -> c_int;
-        pub fn zip_unchange_all(za: *mut zip_t) -> c_int;
-        pub fn zip_unchange_archive(za: *mut zip_t) -> c_int;
-        pub fn zip_set_archive_comment(
-            za: *mut zip_t,
-            comment: *const c_char,
-            len: zip_uint16_t,
-        ) -> c_int;
-        pub fn zip_get_archive_comment(
-            za: *mut zip_t,
-            lenp: *mut c_int,
-            flags: zip_flags_t,
-        ) -> *const c_char;
-        pub fn zip_set_archive_flag(za: *mut zip_t, flag: zip_flags_t, value: c_int) -> c_int;
-        pub fn zip_get_archive_flag(za: *mut zip_t, flag: zip_flags_t, flags: zip_flags_t)
-        -> c_int;
-        pub fn zip_file_get_comment(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            lenp: *mut zip_uint32_t,
-            flags: zip_flags_t,
-        ) -> *const c_char;
-        pub fn zip_file_set_comment(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            comment: *const c_char,
-            len: zip_uint16_t,
-            flags: zip_flags_t,
-        ) -> c_int;
-        pub fn zip_file_set_mtime(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            mtime: i64,
-            flags: zip_flags_t,
-        ) -> c_int;
-        pub fn zip_file_get_external_attributes(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            flags: zip_flags_t,
-            opsys: *mut zip_uint8_t,
-            attr: *mut zip_uint32_t,
-        ) -> c_int;
-        pub fn zip_file_set_external_attributes(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            flags: zip_flags_t,
-            opsys: zip_uint8_t,
-            attr: zip_uint32_t,
-        ) -> c_int;
-        pub fn zip_set_file_compression(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            method: zip_int32_t,
-            flags: zip_uint32_t,
-        ) -> c_int;
-        pub fn zip_file_set_encryption(
-            za: *mut zip_t,
-            index: zip_uint64_t,
-            method: zip_uint16_t,
-            password: *const c_char,
-        ) -> c_int;
-        pub fn zip_set_default_password(za: *mut zip_t, password: *const c_char) -> c_int;
-        pub fn zip_register_progress_callback_with_state(
-            za: *mut zip_t,
-            precision: c_double,
-            cb: Option<zip_progress_cb>,
-            ud_free: Option<zip_free_cb>,
-            ud: *mut c_void,
-        ) -> c_int;
-        pub fn zip_register_cancel_callback_with_state(
-            za: *mut zip_t,
-            cb: Option<zip_cancel_cb>,
-            ud_free: Option<zip_free_cb>,
-            ud: *mut c_void,
-        ) -> c_int;
-        pub fn zip_compression_method_supported(method: zip_int32_t, compress: c_int) -> c_int;
-        pub fn zip_encryption_method_supported(method: zip_uint16_t, encode: c_int) -> c_int;
-        pub fn zip_libzip_version() -> *const c_char;
-    }
-}
-
-use ffi::*;
-
-// libzip flags (zip.h).
-const ZIP_CREATE: c_int = 1;
-const ZIP_EXCL: c_int = 2;
-const ZIP_CHECKCONS: c_int = 4;
-const ZIP_TRUNCATE: c_int = 8;
-const ZIP_RDONLY: c_int = 16;
-/// libzip reads a buffer source until the archive is closed, so php_zip keeps
-/// every `addFromString` payload alive on the archive.
-const ZIP_FL_ENC_RAW: zip_flags_t = 64;
 /// php_zip.h's own flag: `addFile` opens the file now instead of at close.
-const ZIP_FL_OPEN_FILE_NOW: zip_flags_t = 1 << 30;
-const ZIP_EM_NONE: u16 = 0;
-
-/// `zip_stat.name` as bytes.
-fn stat_name(sb: &zip_stat) -> Option<Vec<u8>> {
-    if sb.name.is_null() {
-        return None;
-    }
-    Some(unsafe { CStr::from_ptr(sb.name) }.to_bytes().to_vec())
-}
+const ZIP_FL_OPEN_FILE_NOW: u32 = 1 << 30;
 
 /// A NUL-terminated copy of a PHP string, as C sees it: an embedded NUL ends it.
 fn cstr(b: &[u8]) -> CString {
@@ -281,84 +43,46 @@ fn cstr(b: &[u8]) -> CString {
     .unwrap_or_default()
 }
 
-fn to_str(p: *const c_char) -> String {
-    if p.is_null() {
-        String::new()
-    } else {
-        String::from_utf8_lossy(unsafe { CStr::from_ptr(p) }.to_bytes()).into_owned()
-    }
+struct Archive {
+    data: RefCell<State>,
+    closing: Cell<bool>,
+    closed: Cell<bool>,
+    cb: RefCell<Callbacks>,
 }
 
-fn bytes_at(p: *const c_char, len: usize) -> Vec<u8> {
-    if p.is_null() {
-        return Vec::new();
-    }
-    unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }.to_vec()
-}
-
-// ---- archive state -----------------------------------------------------------
-
-/// `php_zip_archive` (php_zip.h:56): shared by a ZipArchive and the streams it
-/// hands out, so a stream keeps the `zip_t` alive past the object.
-pub struct Archive {
-    za: *mut zip_t,
-    /// The archive is inside libzip close or is reporting its close error.
-    closing: bool,
-    /// payloads `addFromString` handed to libzip; never moved while the archive
-    /// lives (a `Box<[u8]>` keeps its address)
-    buffers: Vec<Box<[u8]>>,
-    cb: Box<CbState>,
-}
-
-/// State libzip hands back to the progress/cancel trampolines. The `Box` never
-/// moves, so `&mut *cb` stays a valid callback state for the archive's life;
-/// libzip's own free callback is a no-op (PHP does the same and frees at
-/// archive release).
-pub struct CbState {
-    vm: *mut c_void,
+#[derive(Default)]
+struct Callbacks {
+    rate: f64,
     progress: Option<Zval>,
     cancel: Option<Zval>,
 }
 
-extern "C" fn progress_trampoline(_za: *mut zip_t, state: c_double, ud: *mut c_void) {
-    let cb = unsafe { &mut *(ud as *mut CbState) };
-    if cb.vm.is_null() {
-        return;
-    }
-    let vm = unsafe { &mut *cb.vm.cast::<Vm<'_>>() };
-    if let Some(f) = cb.progress.clone() {
-        let _ = vm.call_value(&f, vec![Zval::Double(state)]);
-    }
-}
-
-extern "C" fn cancel_trampoline(_za: *mut zip_t, ud: *mut c_void) -> c_int {
-    let cb = unsafe { &mut *(ud as *mut CbState) };
-    if cb.vm.is_null() {
-        return 0;
-    }
-    let vm = unsafe { &mut *cb.vm.cast::<Vm<'_>>() };
-    let Some(f) = cb.cancel.clone() else {
-        return 0;
-    };
-    let Some(ret) = vm.call_value(&f, Vec::new()) else {
-        // an exception was thrown: cancel
-        return -1;
-    };
-    let ret = ret.deref();
-    match try_long(&ret) {
-        Some(n) => n as c_int,
-        None => {
-            vm.type_error(format!(
-                "Return value of callback provided to ZipArchive::registerCancelCallback() \
-                 must be of type int, {} returned",
-                ret.value_name()
-            ));
-            -1
+impl Callbacks {
+    fn proceed(&self, vm: &mut Vm, rate: f64, last: &mut Option<f64>) -> bool {
+        if let Some(f) = &self.progress
+            && (rate == 1.0 || last.is_none_or(|previous| rate - previous > self.rate))
+        {
+            *last = Some(rate);
+            let _ = vm.call_value(f, vec![Zval::Double(rate)]);
+        }
+        let Some(f) = &self.cancel else { return true };
+        let Some(ret) = vm.call_value(f, Vec::new()) else {
+            return false;
+        };
+        let ret = ret.deref();
+        match try_long(&ret) {
+            Some(n) => n as i32 == 0,
+            None => {
+                vm.type_error(format!(
+                    "Return value of callback provided to ZipArchive::registerCancelCallback() \
+                     must be of type int, {} returned",
+                    ret.value_name()
+                ));
+                false
+            }
         }
     }
 }
-
-extern "C" fn no_free(_ud: *mut c_void) {}
 
 /// `zval_try_get_long`
 fn try_long(v: &Zval) -> Option<i64> {
@@ -376,55 +100,54 @@ fn try_long(v: &Zval) -> Option<i64> {
 }
 
 impl Archive {
-    fn new(za: *mut zip_t) -> Archive {
-        Archive {
-            za,
-            closing: false,
-            buffers: Vec::new(),
-            cb: Box::new(CbState {
-                vm: std::ptr::null_mut(),
-                progress: None,
-                cancel: None,
-            }),
+    fn new(data: State) -> Self {
+        Self {
+            data: RefCell::new(data),
+            closing: Cell::new(false),
+            closed: Cell::new(false),
+            cb: RefCell::default(),
         }
     }
-    fn za(&self) -> *mut zip_t {
-        self.za
+
+    // Callbacks may read properties, report errors or suspend a fiber. Keep
+    // only shared borrows across VM calls and reject mutations until release.
+    fn finish(&self, vm: &mut Vm) -> backend::Result<()> {
+        self.closing.set(true);
+        let mut last = None;
+        let result = self
+            .data
+            .borrow()
+            .write(|rate| self.cb.borrow().proceed(vm, rate, &mut last));
+        if let Err(err) = result {
+            self.data.borrow().error.set(err);
+        }
+        result
     }
 
-    fn release(&mut self, mut vm: Option<&mut Vm>) {
-        if !self.za.is_null() {
-            self.closing = true;
-            if let Some(vm) = vm.as_deref_mut() {
-                self.cb.vm = std::ptr::from_mut(vm).cast();
+    fn release(&self, vm: &mut Vm) {
+        if !self.closed.get() && !self.closing.get() {
+            if let Err(err) = self.finish(vm) {
+                vm.warn(format!("Cannot destroy the zip context: {}", message(err)));
             }
-            // php_zip_archive_release: a failing close discards the archive
-            if unsafe { zip_close(self.za) } != 0 {
-                if let Some(vm) = vm {
-                    let msg = to_str(unsafe { zip_strerror(self.za) });
-                    vm.warn(format!("Cannot destroy the zip context: {msg}"));
-                }
-                unsafe { zip_discard(self.za) };
-            }
-            self.za = std::ptr::null_mut();
-            self.cb.vm = std::ptr::null_mut();
+            self.closed.set(true);
         }
     }
 }
-
 impl Drop for Archive {
     fn drop(&mut self) {
-        self.release(None);
+        if !self.closed.get() && !self.closing.get() {
+            let _ = self.data.get_mut().write(|_| true);
+        }
     }
 }
 
 /// `ze_zip_object`.
 pub struct ZipObj {
-    archive: Option<Rc<RefCell<Archive>>>,
+    archive: Option<Rc<Archive>>,
     filename: Option<Vec<u8>>,
     last_id: i64,
-    err_zip: c_int,
-    err_sys: c_int,
+    err_zip: i32,
+    err_sys: i32,
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
@@ -441,83 +164,27 @@ fn with_obj<R>(o: &ZObj, f: impl FnOnce(&mut ZipObj) -> R) -> Option<R> {
     o.native::<ZipObj, R>(f)
 }
 
-/// The object's archive, plus the VM pointer the callbacks need. `None` when the
-/// object holds no archive, which every caller turns into the ValueError.
-fn with_za<R>(vm: &mut Vm, o: &ZObj, f: impl FnOnce(&mut Vm, *mut zip_t) -> R) -> Option<R> {
-    with_obj(o, |d| {
-        let a = d.archive.clone()?;
-        let za = a.borrow().za();
-        if za.is_null() {
-            return None;
-        }
-        a.borrow_mut().cb.vm = std::ptr::from_mut(vm).cast();
-        let r = f(vm, za);
-        a.borrow_mut().cb.vm = std::ptr::null_mut();
-        Some(r)
-    })
-    .flatten()
-}
-
-fn archive_for_mutation(vm: &mut Vm, o: &ZObj) -> Option<Rc<RefCell<Archive>>> {
-    let archive = with_obj(o, |d| d.archive.clone()).flatten();
-    let Some(archive) = archive.filter(|a| !a.borrow().za().is_null()) else {
+fn za_or_err(vm: &mut Vm, o: &ZObj) -> Option<Rc<Archive>> {
+    let archive = with_obj(o, |d| d.archive.clone())
+        .flatten()
+        .filter(|a| !a.closed.get());
+    if archive.is_none() {
         vm.value_error("Invalid or uninitialized Zip object");
-        return None;
-    };
-    if archive.borrow().closing {
+    }
+    archive
+}
+fn za_for_mutation(vm: &mut Vm, o: &ZObj) -> Option<Rc<Archive>> {
+    let archive = za_or_err(vm, o)?;
+    if archive.closing.get() {
         vm.throw_error("Error", "Already being closed");
         return None;
     }
     Some(archive)
 }
-
-fn za_for_mutation(vm: &mut Vm, o: &ZObj) -> Option<*mut zip_t> {
-    archive_for_mutation(vm, o).map(|archive| archive.borrow().za())
-}
-
-/// The `ZIP_FROM_OBJECT` macro: missing archive means this ValueError.
-fn za_or_err(vm: &mut Vm, o: &ZObj) -> Option<*mut zip_t> {
-    let za = with_obj(o, |d| d.archive.clone())
-        .flatten()
-        .map(|a| a.borrow().za());
-    match za {
-        Some(p) if !p.is_null() => Some(p),
-        _ => {
-            vm.value_error("Invalid or uninitialized Zip object");
-            None
-        }
-    }
-}
-
-/// `php_zip_status`: the open archive's error, or the codes saved by `close()`.
-fn zip_status(d: &ZipObj) -> i64 {
-    match &d.archive {
-        Some(a) if !a.borrow().za().is_null() => {
-            let za = a.borrow().za();
-            unsafe {
-                let e = zip_get_error(za);
-                let c = zip_error_code_zip(e);
-                zip_error_fini(e);
-                c as i64
-            }
-        }
-        _ => d.err_zip as i64,
-    }
-}
-
-fn zip_status_sys(d: &ZipObj) -> i64 {
-    match &d.archive {
-        Some(a) if !a.borrow().za().is_null() => {
-            let za = a.borrow().za();
-            unsafe {
-                let e = zip_get_error(za);
-                let c = zip_error_code_system(e);
-                zip_error_fini(e);
-                c as i64
-            }
-        }
-        _ => d.err_sys as i64,
-    }
+fn status(d: &ZipObj) -> backend::Error {
+    d.archive
+        .as_ref()
+        .map_or((d.err_zip, d.err_sys), |a| a.data.borrow().error.get())
 }
 
 // ---- virtual property handlers (php_zip.c:790) --------------------------------
@@ -534,14 +201,10 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
         b"lastId" | b"status" | b"statusSys" | b"numFiles" => Some(Zval::Long(
             with_obj(o, |d| match n {
                 b"lastId" => d.last_id,
-                b"status" => zip_status(d),
-                b"statusSys" => zip_status_sys(d),
+                b"status" => status(d).0 as i64,
+                b"statusSys" => status(d).1 as i64,
                 _ => match &d.archive {
-                    Some(a) if !a.borrow().za().is_null() => unsafe {
-                        let za = a.borrow().za();
-
-                        zip_get_num_entries(za, 0)
-                    },
+                    Some(a) if !a.closed.get() => a.data.borrow().count(),
                     _ => 0,
                 },
             })
@@ -552,24 +215,11 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
         ))),
         b"comment" => {
             let c = with_obj(o, |d| {
-                let a = d.archive.clone()?;
-                let za = a.borrow().za();
-                if za.is_null() {
-                    return Some(Vec::new());
-                }
-                let mut len: c_int = 0;
-                let p = unsafe { zip_get_archive_comment(za, &mut len, 0) };
-                if p.is_null() {
-                    return None;
-                }
-                Some(bytes_at(p, len.max(0) as usize))
+                d.archive.as_ref().map(|a| a.data.borrow().comment(0))
             })
-            .flatten();
-            match c {
-                Some(b) => Some(Zval::Str(ZStr::from_slice(&b))),
-                // a NULL comment reads as the empty string (php_zip_property_reader)
-                None => Some(Zval::Str(ZStr::from(""))),
-            }
+            .flatten()
+            .unwrap_or_default();
+            Some(Zval::Str(ZStr::from_slice(&c)))
         }
         _ => None,
     }
@@ -813,11 +463,10 @@ fn dirname(path: &[u8]) -> Vec<u8> {
 
 // ---- php_zip.c:149 php_zip_extract_file --------------------------------------
 
-fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64) -> bool {
+fn extract_file(vm: &mut Vm, za: &Archive, dest: &[u8], file: &[u8], idx: i64) -> bool {
     let mut idx = idx;
-    let name = cstr(file);
     if idx < 0 {
-        idx = unsafe { zip_name_locate(za, name.as_ptr(), 0) };
+        idx = za.data.borrow().locate(file, 0);
         if idx < 0 {
             return false;
         }
@@ -838,10 +487,9 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     if cleaned.len() >= MAXPATHLEN {
         return false;
     }
-    let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-    if unsafe { zip_stat_index(za, idx as u64, 0, &mut sb) } != 0 {
+    let Some(sb) = za.data.borrow().stat(idx as u64, 0) else {
         return false;
-    }
+    };
 
     let is_dir_only = cleaned.len() > 1 && is_slash(cleaned[cleaned.len() - 1]);
 
@@ -891,10 +539,9 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         return false;
     }
 
-    let zf = unsafe { zip_fopen_index(za, idx as u64, 0) };
-    if zf.is_null() {
+    let Some(mut zf) = za.data.borrow().reader(idx as u64, 0) else {
         return false;
-    }
+    };
     // php_stream_open_wrapper(fullpath, "w+b", REPORT_ERRORS) (php_zip.c:269):
     // a user wrapper's stream_open answers, and only plain files hit the disk
     let ctx = Some(super::context::default_context(vm));
@@ -909,7 +556,6 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     ) {
         Some(o) => o.into_stream(vm, &fullpath, true, true, "ZipArchive::extractTo"),
         None => {
-            unsafe { zip_fclose(zf) };
             return false;
         }
     };
@@ -919,39 +565,28 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     let mut out = match crate::resource::stream_of_resource(vm, &res) {
         Some(s) => s,
         None => {
-            unsafe { zip_fclose(zf) };
             return false;
         }
     };
-    // n < 0 covers both a zip_fread error (CRC) and a failed write; the
-    // "Cannot extract" warning only when libzip has an error code set
-    // (php_zip.c:298)
-    let mut n: i64;
-    loop {
-        let mut b = [0u8; 8192];
-        n = unsafe { zip_fread(zf, b.as_mut_ptr() as *mut c_void, 8192) };
-        if n <= 0 {
-            break;
+    let mut buf = [0; 8192];
+    let result = loop {
+        match zf.read(&mut buf) {
+            Ok(0) => break Ok(true),
+            Ok(n) => {
+                if out.write(&buf[..n], vm).is_none() {
+                    break Ok(false);
+                }
+            }
+            Err(err) => break Err(err),
         }
-        if out.write(&b[..n as usize], vm).is_none() {
-            n = -1;
-            break;
-        }
-    }
+    };
     drop(out);
     super::streams::close_stream(vm, &res, false);
-    if n < 0 {
-        let msg = unsafe {
-            let e = zip_file_get_error(zf);
-            to_str(zip_error_strerror(e))
-        };
-        if !msg.is_empty() && msg != "No error" {
-            vm.warn(format!(
-                "ZipArchive::extractTo(): Cannot extract \"{}\": \"{}\"",
-                String::from_utf8_lossy(file),
-                msg
-            ));
-        }
+    if let Err(err) = &result {
+        vm.warn(format!(
+            "ZipArchive::extractTo(): Cannot extract \"{}\": \"{err}\"",
+            String::from_utf8_lossy(file)
+        ));
     }
     // restore the entry's mtime on the extracted file
     let c = cstr(&fullpath);
@@ -966,8 +601,7 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         },
     ];
     unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) };
-    let close = unsafe { zip_fclose(zf) };
-    n >= 0 && close == 0
+    result.unwrap_or(false)
 }
 
 // ---- php_zip.c:335 php_zip_add_file ------------------------------------------
@@ -977,14 +611,14 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     reason = "Keep ZipArchive inputs and operating flags explicit"
 )]
 fn add_file(
-    za: *mut zip_t,
+    za: &Archive,
     vm: &mut Vm,
     filename: &[u8],
     entry_name: Option<&[u8]>,
     start: u64,
     len: i64,
     replace: i64,
-    mut flags: zip_flags_t,
+    flags: u32,
 ) -> i64 {
     let Some(resolved) = crate::builtins::fs::expand_filepath(vm, filename, None) else {
         vm.warn("ZipArchive::addFile(): No such file or directory");
@@ -994,41 +628,14 @@ fn add_file(
         vm.warn("ZipArchive::addFile(): No such file or directory");
         return -1;
     }
-    let path = cstr(&resolved);
-    let zs;
-    if flags & ZIP_FL_OPEN_FILE_NOW != 0 {
-        flags ^= ZIP_FL_OPEN_FILE_NOW;
-        let mode = cstr(b"rb");
-        let fd = unsafe { libc::fopen(path.as_ptr(), mode.as_ptr()) };
-        if fd.is_null() {
-            return -1;
-        }
-        zs = unsafe { zip_source_filep(za, fd, start, len) };
-        if zs.is_null() {
-            unsafe { libc::fclose(fd) };
-            return -1;
-        }
-    } else {
-        zs = unsafe { zip_source_file(za, path.as_ptr(), start, len) };
-        if zs.is_null() {
-            return -1;
-        }
-    }
-    if replace >= 0 {
-        if unsafe { zip_file_replace(za, replace as u64, zs, flags) } < 0 {
-            unsafe { zip_source_free(zs) };
-            return -1;
-        }
-        unsafe { zip_error_clear(za) };
-        return 1;
-    }
-    let id = unsafe { zip_file_add(za, cstr(entry_name.unwrap_or(b"")).as_ptr(), zs, flags) };
-    if id < 0 {
-        unsafe { zip_source_free(zs) };
-        return -1;
-    }
-    unsafe { zip_error_clear(za) };
-    id
+    za.data.borrow_mut().add_file(
+        Path::new(super::fs::os_path(&resolved)),
+        entry_name.unwrap_or_default(),
+        start,
+        len,
+        replace,
+        flags,
+    )
 }
 
 // ---- zip_options (php_zip.c:384) ---------------------------------------------
@@ -1038,7 +645,7 @@ struct ZipOptions {
     remove_all_path: bool,
     remove_path: Option<Vec<u8>>,
     add_path: Option<Vec<u8>>,
-    flags: zip_flags_t,
+    flags: u32,
     comp_method: i32,
     comp_flags: u32,
     enc_method: i32,
@@ -1149,12 +756,9 @@ fn parse_options(vm: &mut Vm, opts_z: &Zval) -> Result<ZipOptions, ()> {
 
 // ---- RETURN_SB (php_zip.c:511) -----------------------------------------------
 
-fn return_sb(sb: &zip_stat) -> Zval {
+fn return_sb(sb: &Stat) -> Zval {
     let mut a = ZArray::new();
-    a.set(
-        Key::from("name"),
-        Zval::Str(ZStr::from_slice(&stat_name(sb).unwrap_or_default())),
-    );
+    a.set(Key::from("name"), Zval::Str(ZStr::from_slice(&sb.name)));
     a.set(Key::from("index"), Zval::Long(sb.index as i64));
     a.set(Key::from("crc"), Zval::Long(sb.crc as i64));
     a.set(Key::from("size"), Zval::Long(sb.size as i64));
@@ -1168,7 +772,7 @@ fn return_sb(sb: &zip_stat) -> Zval {
     Zval::arr(a)
 }
 
-const ZIP_FL_OVERWRITE: zip_flags_t = 8192;
+const ZIP_FL_OVERWRITE: u32 = 8192;
 
 // ---- ZipArchive methods -------------------------------------------------------
 
@@ -1177,7 +781,7 @@ fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let filename = vm.zval_to_bytes_silent(&arg(args, 0));
-    let mut flags = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let mut flags = crate::vm::ops::to_long(&arg(args, 1)) as i32;
     if filename.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -1191,31 +795,21 @@ fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // close succeeds, so a callback's close()/open() sees "Already being
     // closed" exactly as php_zip.c:1538 does
     if let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() {
-        if a.borrow().closing {
+        if a.closing.get() {
             vm.throw_error("Error", "Already being closed");
             return Zval::Null;
         }
-        let za = a.borrow().za;
-        if !za.is_null() {
-            {
-                let mut a = a.borrow_mut();
-                a.closing = true;
-                a.cb.vm = std::ptr::from_mut(vm).cast();
-            }
-            let err = unsafe { zip_close(za) };
-            a.borrow_mut().cb.vm = std::ptr::null_mut();
-            a.borrow_mut().closing = false;
-            if err != 0 {
-                vm.warn("ZipArchive::open(): Empty string as source");
-                return Zval::Bool(false);
-            }
-            a.borrow_mut().za = std::ptr::null_mut();
-            with_obj(&o, |d| d.archive = None);
+        if a.finish(vm).is_err() {
+            a.closing.set(false);
+            vm.warn("ZipArchive::open(): Empty string as source");
+            return Zval::Bool(false);
         }
+        a.closed.set(true);
+        with_obj(&o, |d| d.archive = None);
     }
     with_obj(&o, |d| d.filename = None);
 
-    // libzip >= 1.6 refuses an empty file as an archive; PHP flips the flag
+    // PHP treats an existing empty file as an archive to overwrite.
     if flags & (ZIP_TRUNCATE | ZIP_RDONLY) == 0
         && let Ok(m) = std::fs::metadata(crate::builtins::fs::os_path(&resolved))
         && m.len() == 0
@@ -1224,15 +818,13 @@ fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         flags |= ZIP_TRUNCATE;
     }
 
-    let c = cstr(&resolved);
-    let mut err: c_int = 0;
-    let za = zip_open(c.as_ptr(), flags, &mut err);
-    if za.is_null() || err != 0 {
-        return Zval::Long(err as i64);
-    }
+    let za = match State::open(Path::new(super::fs::os_path(&resolved)), flags) {
+        Ok(state) => state,
+        Err((err, _)) => return Zval::Long(err as i64),
+    };
     with_obj(&o, |d| {
         d.filename = Some(resolved.clone());
-        d.archive = Some(Rc::new(RefCell::new(Archive::new(za))));
+        d.archive = Some(Rc::new(Archive::new(za)));
     });
     o.set_flag(crate::object::oflags::NATIVE_DTOR);
     Zval::Bool(true)
@@ -1249,51 +841,35 @@ fn z_set_password(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if pw.is_empty() {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe { zip_set_default_password(za, cstr(&pw).as_ptr()) } == 0)
+    za.data.borrow_mut().password = Some(c_bytes(&pw).to_vec());
+    Zval::Bool(true)
 }
 
 fn z_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(archive) = archive_for_mutation(vm, &o) else {
+    let Some(archive) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(close_archive(vm, &o, &archive, false))
 }
 
-fn close_archive(vm: &mut Vm, o: &ZObj, archive: &RefCell<Archive>, destroying: bool) -> bool {
-    // Keep the guard set while reporting a close failure. The error handler
-    // can also call into this object, before libzip's handle is discarded.
-    let za = {
-        let mut a = archive.borrow_mut();
-        a.closing = true;
-        a.cb.vm = std::ptr::from_mut(vm).cast();
-        a.za()
-    };
-    let err = unsafe { zip_close(za) };
-    let (err_zip, err_sys) = if err != 0 {
-        let msg = to_str(unsafe { zip_strerror(za) });
+fn close_archive(vm: &mut Vm, o: &ZObj, archive: &Archive, destroying: bool) -> bool {
+    let result = archive.finish(vm);
+    // Keep the guard in place while the error handler can re-enter close().
+    let (err_zip, err_sys) = if let Err(err) = result {
+        let msg = message(err);
         if destroying {
             vm.warn(format!("Cannot destroy the zip context: {msg}"));
         } else {
             vm.warn(format!("ZipArchive::close(): {msg}"));
         }
-        let codes = unsafe {
-            let e = zip_get_error(za);
-            (zip_error_code_zip(e), zip_error_code_system(e))
-        };
-        unsafe { zip_discard(za) };
-        codes
+        err
     } else {
         (0, 0)
     };
-    {
-        let mut a = archive.borrow_mut();
-        a.za = std::ptr::null_mut();
-        a.cb.vm = std::ptr::null_mut();
-        a.closing = false;
-    }
+    archive.closed.set(true);
     with_obj(o, |d| {
         d.err_zip = err_zip;
         d.err_sys = err_sys;
@@ -1301,10 +877,9 @@ fn close_archive(vm: &mut Vm, o: &ZObj, archive: &RefCell<Archive>, destroying: 
         d.filename = None;
     });
     if !destroying {
-        // An empty ZIP can be removed during close, invalidating cached stat data.
         vm.ext.stat_cache.clear();
     }
-    err == 0
+    result.is_ok()
 }
 
 fn destroy_object(vm: &mut Vm, o: &ZObj) {
@@ -1315,7 +890,8 @@ fn destroy_object(vm: &mut Vm, o: &ZObj) {
     }
     if let Some(archive) = with_obj(o, |d| d.archive.clone()).flatten()
         && Rc::strong_count(&archive) == 2
-        && !archive.borrow().za().is_null()
+        && !archive.closed.get()
+        && !archive.closing.get()
     {
         close_archive(vm, o, &archive, true);
     }
@@ -1328,7 +904,7 @@ fn z_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    let n = unsafe { zip_get_num_entries(za, 0) };
+    let n = za.data.borrow().count();
     Zval::Long(n)
 }
 
@@ -1336,19 +912,14 @@ fn z_clear_error(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let za = with_obj(&o, |d| d.archive.clone())
-        .flatten()
-        .map(|a| a.borrow().za())
-        .filter(|p| !p.is_null());
-    match za {
-        Some(p) => unsafe { zip_error_clear(p) },
-        None => {
-            with_obj(&o, |d| {
-                d.err_zip = 0;
-                d.err_sys = 0;
-            });
+    with_obj(&o, |d| {
+        if let Some(a) = &d.archive {
+            a.data.borrow().error.set((0, 0));
+        } else {
+            d.err_zip = 0;
+            d.err_sys = 0;
         }
-    }
+    });
     Zval::Null
 }
 
@@ -1356,33 +927,8 @@ fn z_get_status_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let za = with_obj(&o, |d| d.archive.clone())
-        .flatten()
-        .map(|a| a.borrow().za())
-        .filter(|p| !p.is_null());
-    match za {
-        Some(p) => {
-            let s = unsafe {
-                let e = zip_get_error(p);
-                let s = to_str(zip_error_strerror(e));
-                zip_error_fini(e);
-                s
-            };
-            Zval::Str(ZStr::from(s))
-        }
-        None => {
-            let (ze, se) = with_obj(&o, |d| (d.err_zip, d.err_sys)).unwrap_or((0, 0));
-            let s = unsafe {
-                let mut e: zip_error_t = std::mem::zeroed();
-                zip_error_init(&mut e);
-                zip_error_set(&mut e, ze, se);
-                let s = to_str(zip_error_strerror(&mut e));
-                zip_error_fini(&mut e);
-                s
-            };
-            Zval::Str(ZStr::from(s))
-        }
-    }
+    let err = with_obj(&o, |d| status(d)).unwrap_or_default();
+    Zval::Str(ZStr::from(message(err)))
 }
 
 fn z_add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1390,7 +936,7 @@ fn z_add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let dirname = vm.zval_to_bytes_silent(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
@@ -1401,14 +947,9 @@ fn z_add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !is_slash(*s.last().unwrap()) {
         s.push(b'/');
     }
-    let id = unsafe { zip_dir_add(za, cstr(&s).as_ptr(), flags) };
+    let id = za.data.borrow_mut().add_bytes(&s, vec![], true, flags);
     with_obj(&o, |d| d.last_id = id);
-    if id == -1 {
-        Zval::Bool(false)
-    } else {
-        unsafe { zip_error_clear(za) };
-        Zval::Bool(true)
-    }
+    Zval::Bool(id >= 0)
 }
 
 fn z_add_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1417,33 +958,13 @@ fn z_add_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let content = vm.zval_to_bytes_silent(&arg(args, 1));
-    let flags = crate::vm::ops::to_long(&arg(args, 2)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 2)) as u32;
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() else {
-        return Zval::Null;
-    };
-    // libzip keeps the pointer until the archive is closed
-    let (ptr, len) = {
-        let mut a = a.borrow_mut();
-        a.buffers.push(content.into_boxed_slice());
-        let b = a.buffers.last().unwrap();
-        (b.as_ptr() as *const c_void, b.len())
-    };
-    let zs = unsafe { zip_source_buffer(za, ptr, len as u64, 0) };
-    if zs.is_null() {
-        return Zval::Bool(false);
-    }
-    let id = unsafe { zip_file_add(za, cstr(&name).as_ptr(), zs, flags) };
+    let id = za.data.borrow_mut().add_bytes(&name, content, false, flags);
     with_obj(&o, |d| d.last_id = id);
-    if id == -1 {
-        unsafe { zip_source_free(zs) };
-        Zval::Bool(false)
-    } else {
-        unsafe { zip_error_clear(za) };
-        Zval::Bool(true)
-    }
+    Zval::Bool(id >= 0)
 }
 
 fn z_add_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1454,7 +975,7 @@ fn z_add_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let entry = vm.zval_to_bytes_silent(&arg(args, 1));
     let start = crate::vm::ops::to_long(&arg(args, 2)) as u64;
     let len = crate::vm::ops::to_long(&arg(args, 3));
-    let flags = crate::vm::ops::to_long(&arg(args, 4)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 4)) as u32;
     if filename.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -1467,7 +988,7 @@ fn z_add_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let id = add_file(za, vm, &filename, Some(&entry), start, len, -1, flags);
+    let id = add_file(&za, vm, &filename, Some(&entry), start, len, -1, flags);
     with_obj(&o, |d| d.last_id = id);
     Zval::Bool(id >= 0)
 }
@@ -1480,7 +1001,7 @@ fn z_replace_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 1));
     let start = crate::vm::ops::to_long(&arg(args, 2)) as u64;
     let len = crate::vm::ops::to_long(&arg(args, 3));
-    let flags = crate::vm::ops::to_long(&arg(args, 4)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 4)) as u32;
     if filename.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -1492,7 +1013,7 @@ fn z_replace_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(add_file(za, vm, &filename, None, start, len, index, flags) >= 0)
+    Zval::Bool(add_file(&za, vm, &filename, None, start, len, index, flags) >= 0)
 }
 
 /// `php_zip_glob` (php_zip.c:626).
@@ -1693,28 +1214,27 @@ fn add_from_pattern(vm: &mut Vm, args: &mut CallArgs, pcre: bool) -> Zval {
             }
             None => stripped,
         };
-        let id = add_file(za, vm, &file, Some(&entry), 0, 0, -1, opts.flags);
+        let id = add_file(&za, vm, &file, Some(&entry), 0, 0, -1, opts.flags);
         if id < 0 {
             return Zval::Bool(false);
         }
         with_obj(&o, |d| d.last_id = id);
         if opts.comp_method >= 0
-            && unsafe { zip_set_file_compression(za, id as u64, opts.comp_method, opts.comp_flags) }
-                != 0
+            && !za
+                .data
+                .borrow_mut()
+                .set_compression(id as u64, opts.comp_method, opts.comp_flags)
         {
             return Zval::Bool(false);
         }
-        if opts.enc_method >= 0 {
-            if unsafe { zip_file_set_encryption(za, id as u64, ZIP_EM_NONE, std::ptr::null()) } < 0
-            {
-                vm.warn("ZipArchive::addGlob(): password reset failed");
-                return Zval::Bool(false);
-            }
-            let pw = opts.enc_password.clone().map(|p| cstr(&p));
-            let p = pw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-            if unsafe { zip_file_set_encryption(za, id as u64, opts.enc_method as u16, p) } != 0 {
-                return Zval::Bool(false);
-            }
+        if opts.enc_method >= 0
+            && !za.data.borrow_mut().set_encryption(
+                id as u64,
+                opts.enc_method as u16,
+                opts.enc_password.clone(),
+            )
+        {
+            return Zval::Bool(false);
         }
     }
     Zval::arr(found_arr)
@@ -1728,28 +1248,12 @@ fn z_add_pattern(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     add_from_pattern(vm, args, true)
 }
 
-fn stat_or_none(za: *mut zip_t, name: &[u8], flags: zip_flags_t) -> Option<zip_stat> {
-    let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-    if unsafe { zip_stat(za, cstr(name).as_ptr(), flags, &mut sb) } != 0 {
-        return None;
-    }
-    Some(sb)
-}
-
-fn stat_index_or_none(za: *mut zip_t, index: i64, flags: zip_flags_t) -> Option<zip_stat> {
-    let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-    if unsafe { zip_stat_index(za, index as u64, flags, &mut sb) } != 0 {
-        return None;
-    }
-    Some(sb)
-}
-
 fn z_stat_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
@@ -1757,7 +1261,7 @@ fn z_stat_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    match stat_or_none(za, &name, flags) {
+    match za.data.borrow().stat_name(&name, flags) {
         Some(sb) => return_sb(&sb),
         None => Zval::Bool(false),
     }
@@ -1768,11 +1272,11 @@ fn z_stat_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    match stat_index_or_none(za, index, flags) {
+    match za.data.borrow().stat(index as u64, flags) {
         Some(sb) => return_sb(&sb),
         None => Zval::Bool(false),
     }
@@ -1783,14 +1287,14 @@ fn z_locate_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
     if name.is_empty() {
         return Zval::Bool(false);
     }
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), flags) };
+    let idx = za.data.borrow().locate(&name, flags);
     if idx >= 0 {
         Zval::Long(idx)
     } else {
@@ -1803,15 +1307,13 @@ fn z_get_name_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    let p = unsafe { zip_get_name(za, index as u64, flags) };
-    if p.is_null() {
-        Zval::Bool(false)
-    } else {
-        Zval::Str(ZStr::from_slice(unsafe { CStr::from_ptr(p) }.to_bytes()))
+    match za.data.borrow().stat(index as u64, flags) {
+        Some(sb) => Zval::Str(ZStr::from_slice(&sb.name)),
+        None => Zval::Bool(false),
     }
 }
 
@@ -1827,69 +1329,42 @@ fn z_set_archive_comment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must be less than 65535 bytes");
         return Zval::Null;
     }
-    Zval::Bool(
-        unsafe { zip_set_archive_comment(za, cstr(&comment).as_ptr(), comment.len() as u16) } == 0,
-    )
+    Zval::Bool(za.data.borrow_mut().set_comment(comment))
 }
 
 fn z_get_archive_comment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let flags = crate::vm::ops::to_long(&arg(args, 0)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 0)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    let mut len: c_int = 0;
-    let p = unsafe { zip_get_archive_comment(za, &mut len, flags) };
-    if p.is_null() {
-        Zval::Bool(false)
-    } else {
-        Zval::Str(ZStr::from_slice(&bytes_at(p, len.max(0) as usize)))
-    }
+    Zval::Str(ZStr::from_slice(&za.data.borrow().comment(flags)))
 }
 
 fn z_set_archive_flag(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let flag = crate::vm::ops::to_long(&arg(args, 0)) as zip_flags_t;
-    let value = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let flag = crate::vm::ops::to_long(&arg(args, 0)) as u32;
+    let value = crate::vm::ops::to_long(&arg(args, 1)) as i32;
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_set_archive_flag(za, flag, value) } == 0)
+    Zval::Bool(za.data.borrow_mut().set_flag(flag, value))
 }
 
 fn z_get_archive_flag(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let flag = crate::vm::ops::to_long(&arg(args, 0)) as zip_flags_t;
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flag = crate::vm::ops::to_long(&arg(args, 0)) as u32;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Long(unsafe { zip_get_archive_flag(za, flag, flags) } as i64)
-}
-
-/// `php_zip_set_file_comment` (php_zip.c:73): skips an unchanged comment, which
-/// would otherwise be a libzip use-after-free.
-fn set_file_comment(za: *mut zip_t, idx: u64, comment: &[u8]) -> bool {
-    let mut cur_len: u32 = 0;
-    let cur = unsafe { zip_file_get_comment(za, idx, &mut cur_len, ZIP_FL_ENC_RAW) };
-    let cur_bytes = if cur.is_null() {
-        None
-    } else {
-        Some(bytes_at(cur, cur_len as usize))
-    };
-    if cur_bytes.as_deref() == Some(comment) {
-        return true;
-    }
-    if comment.is_empty() {
-        return unsafe { zip_file_set_comment(za, idx, std::ptr::null(), 0, 0) } == 0;
-    }
-    unsafe { zip_file_set_comment(za, idx, cstr(comment).as_ptr(), comment.len() as u16, 0) == 0 }
+    Zval::Long(za.data.borrow().flag(flag, flags) as i64)
 }
 
 fn z_set_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1909,11 +1384,11 @@ fn z_set_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(2, "must be less than 65535 bytes");
         return Zval::Null;
     }
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
-    Zval::Bool(set_file_comment(za, idx as u64, &comment))
+    Zval::Bool(za.data.borrow_mut().set_file_comment(idx as u64, comment))
 }
 
 fn z_set_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1929,10 +1404,10 @@ fn z_set_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(2, "must be less than 65535 bytes");
         return Zval::Null;
     }
-    if stat_index_or_none(za, index, 0).is_none() {
+    if za.data.borrow().stat(index as u64, 0).is_none() {
         return Zval::Bool(false);
     }
-    Zval::Bool(set_file_comment(za, index as u64, &comment))
+    Zval::Bool(za.data.borrow_mut().set_file_comment(index as u64, comment))
 }
 
 fn z_set_external_attributes_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1942,7 +1417,7 @@ fn z_set_external_attributes_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let opsys = crate::vm::ops::to_long(&arg(args, 1));
     let attr = crate::vm::ops::to_long(&arg(args, 2));
-    let flags = crate::vm::ops::to_long(&arg(args, 3)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 3)) as u32;
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -1950,14 +1425,14 @@ fn z_set_external_attributes_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
     Zval::Bool(
-        unsafe {
-            zip_file_set_external_attributes(za, idx as u64, flags, opsys as u8, attr as u32)
-        } >= 0,
+        za.data
+            .borrow_mut()
+            .set_attributes(idx as u64, flags, opsys as u8, attr as u32),
     )
 }
 
@@ -1968,17 +1443,17 @@ fn z_set_external_attributes_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let opsys = crate::vm::ops::to_long(&arg(args, 1));
     let attr = crate::vm::ops::to_long(&arg(args, 2));
-    let flags = crate::vm::ops::to_long(&arg(args, 3)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 3)) as u32;
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    if stat_index_or_none(za, index, 0).is_none() {
+    if za.data.borrow().stat(index as u64, 0).is_none() {
         return Zval::Bool(false);
     }
     Zval::Bool(
-        unsafe {
-            zip_file_set_external_attributes(za, index as u64, flags, opsys as u8, attr as u32)
-        } >= 0,
+        za.data
+            .borrow_mut()
+            .set_attributes(index as u64, flags, opsys as u8, attr as u32),
     )
 }
 
@@ -2001,27 +1476,23 @@ fn get_external_attributes(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Z
             vm.arg_value_error(1, "must not be empty");
             return Zval::Null;
         }
-        let i = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+        let i = za.data.borrow().locate(&name, 0);
         if i < 0 {
             return Zval::Bool(false);
         }
         i
     } else {
         let i = crate::vm::ops::to_long(&arg(args, 0));
-        if stat_index_or_none(za, i, 0).is_none() {
+        if za.data.borrow().stat(i as u64, 0).is_none() {
             return Zval::Bool(false);
         }
         i
     };
     let _ = (opsys_i, attr_i, flags_i);
-    let flags = crate::vm::ops::to_long(&arg(args, 3)) as zip_flags_t;
-    let mut opsys: u8 = 0;
-    let mut attr: u32 = 0;
-    if unsafe { zip_file_get_external_attributes(za, index as u64, flags, &mut opsys, &mut attr) }
-        < 0
-    {
+    let flags = crate::vm::ops::to_long(&arg(args, 3)) as u32;
+    let Some((opsys, attr)) = za.data.borrow().attributes(index as u64, flags) else {
         return Zval::Bool(false);
-    }
+    };
     let op = args.get(1).as_deref().cloned();
     let at = args.get(2).as_deref().cloned();
     if let Some(Zval::Ref(r)) = op {
@@ -2058,17 +1529,19 @@ fn z_set_encryption_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
-    if unsafe { zip_file_set_encryption(za, idx as u64, ZIP_EM_NONE, std::ptr::null()) } < 0 {
+    if !za.data.borrow_mut().set_encryption(idx as u64, 0, None) {
         vm.warn("ZipArchive::setEncryptionName(): password reset failed");
         return Zval::Bool(false);
     }
-    let pw = password.as_deref().map(cstr);
-    let p = pw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-    Zval::Bool(unsafe { zip_file_set_encryption(za, idx as u64, method, p) } == 0)
+    Zval::Bool(
+        za.data
+            .borrow_mut()
+            .set_encryption(idx as u64, method, password),
+    )
 }
 
 fn z_set_encryption_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2084,13 +1557,15 @@ fn z_set_encryption_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    if unsafe { zip_file_set_encryption(za, index as u64, ZIP_EM_NONE, std::ptr::null()) } < 0 {
+    if !za.data.borrow_mut().set_encryption(index as u64, 0, None) {
         vm.warn("ZipArchive::setEncryptionIndex(): password reset failed");
         return Zval::Bool(false);
     }
-    let pw = password.as_deref().map(cstr);
-    let p = pw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-    Zval::Bool(unsafe { zip_file_set_encryption(za, index as u64, method, p) } == 0)
+    Zval::Bool(
+        za.data
+            .borrow_mut()
+            .set_encryption(index as u64, method, password),
+    )
 }
 
 fn z_get_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2098,7 +1573,7 @@ fn z_get_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -2106,13 +1581,13 @@ fn z_get_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
-    let mut len: u32 = 0;
-    let p = unsafe { zip_file_get_comment(za, idx as u64, &mut len, flags) };
-    Zval::Str(ZStr::from_slice(&bytes_at(p, len as usize)))
+    Zval::Str(ZStr::from_slice(
+        &za.data.borrow().file_comment(idx as u64, flags),
+    ))
 }
 
 fn z_get_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2120,16 +1595,16 @@ fn z_get_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
-    if stat_index_or_none(za, index, 0).is_none() {
+    if za.data.borrow().stat(index as u64, 0).is_none() {
         return Zval::Bool(false);
     }
-    let mut len: u32 = 0;
-    let p = unsafe { zip_file_get_comment(za, index as u64, &mut len, flags) };
-    Zval::Str(ZStr::from_slice(&bytes_at(p, len as usize)))
+    Zval::Str(ZStr::from_slice(
+        &za.data.borrow().file_comment(index as u64, flags),
+    ))
 }
 
 fn z_set_compression_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2146,11 +1621,15 @@ fn z_set_compression_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe { zip_set_file_compression(za, idx as u64, method, compflags) } == 0)
+    Zval::Bool(
+        za.data
+            .borrow_mut()
+            .set_compression(idx as u64, method, compflags),
+    )
 }
 
 fn z_set_compression_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2163,7 +1642,11 @@ fn z_set_compression_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_set_file_compression(za, index as u64, method, compflags) } == 0)
+    Zval::Bool(
+        za.data
+            .borrow_mut()
+            .set_compression(index as u64, method, compflags),
+    )
 }
 
 fn z_set_mtime_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2172,7 +1655,7 @@ fn z_set_mtime_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let mtime = crate::vm::ops::to_long(&arg(args, 1));
-    let flags = crate::vm::ops::to_long(&arg(args, 2)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 2)) as u32;
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -2180,11 +1663,11 @@ fn z_set_mtime_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
+    let idx = za.data.borrow().locate(&name, 0);
     if idx < 0 {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe { zip_file_set_mtime(za, idx as u64, mtime, flags) } == 0)
+    Zval::Bool(za.data.borrow_mut().set_mtime(idx as u64, mtime, flags))
 }
 
 fn z_set_mtime_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2193,11 +1676,11 @@ fn z_set_mtime_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let mtime = crate::vm::ops::to_long(&arg(args, 1));
-    let flags = crate::vm::ops::to_long(&arg(args, 2)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 2)) as u32;
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_file_set_mtime(za, index as u64, mtime, flags) } == 0)
+    Zval::Bool(za.data.borrow_mut().set_mtime(index as u64, mtime, flags))
 }
 
 fn z_delete_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2211,7 +1694,7 @@ fn z_delete_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if index < 0 {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe { zip_delete(za, index as u64) } >= 0)
+    Zval::Bool(za.data.borrow_mut().delete(index as u64))
 }
 
 fn z_delete_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2225,10 +1708,10 @@ fn z_delete_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if name.is_empty() {
         return Zval::Bool(false);
     }
-    let Some(sb) = stat_or_none(za, &name, 0) else {
+    let Some(sb) = za.data.borrow().stat_name(&name, 0) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(unsafe { zip_delete(za, sb.index) } == 0)
+    Zval::Bool(za.data.borrow_mut().delete(sb.index))
 }
 
 fn z_rename_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2247,7 +1730,7 @@ fn z_rename_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_file_rename(za, index as u64, cstr(&new_name).as_ptr(), 0) } == 0)
+    Zval::Bool(za.data.borrow_mut().rename(index as u64, &new_name))
 }
 
 fn z_rename_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2263,10 +1746,10 @@ fn z_rename_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let Some(sb) = stat_or_none(za, &name, 0) else {
+    let Some(sb) = za.data.borrow().stat_name(&name, 0) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(unsafe { zip_file_rename(za, sb.index, cstr(&new_name).as_ptr(), 0) } == 0)
+    Zval::Bool(za.data.borrow_mut().rename(sb.index, &new_name))
 }
 
 fn z_unchange_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2280,7 +1763,7 @@ fn z_unchange_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_unchange(za, index as u64) } == 0)
+    Zval::Bool(za.data.borrow_mut().undo(index as u64))
 }
 
 fn z_unchange_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2294,10 +1777,10 @@ fn z_unchange_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if name.is_empty() {
         return Zval::Bool(false);
     }
-    let Some(sb) = stat_or_none(za, &name, 0) else {
+    let Some(sb) = za.data.borrow().stat_name(&name, 0) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(unsafe { zip_unchange(za, sb.index) } == 0)
+    Zval::Bool(za.data.borrow_mut().undo(sb.index))
 }
 
 fn z_unchange_all(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -2307,7 +1790,7 @@ fn z_unchange_all(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_unchange_all(za) } == 0)
+    Zval::Bool(za.data.borrow_mut().undo_all())
 }
 
 fn z_unchange_archive(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -2317,7 +1800,7 @@ fn z_unchange_archive(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    Zval::Bool(unsafe { zip_unchange_archive(za) } == 0)
+    Zval::Bool(za.data.borrow_mut().undo_archive())
 }
 
 fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2347,7 +1830,7 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let files = arg(args, 1);
     match files.deref() {
         Zval::Str(s) => {
-            if !extract_file(vm, za, &pathto, s.as_bytes(), -1) {
+            if !extract_file(vm, &za, &pathto, s.as_bytes(), -1) {
                 return Zval::Bool(false);
             }
         }
@@ -2358,25 +1841,24 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let list: ArraySnapshot<Zval> = a.map_entries_owned(|_, v| v.deref());
             for v in list {
                 if let Zval::Str(s) = v
-                    && !extract_file(vm, za, &pathto, s.as_bytes(), -1)
+                    && !extract_file(vm, &za, &pathto, s.as_bytes(), -1)
                 {
                     return Zval::Bool(false);
                 }
             }
         }
         _ => {
-            let filecount = unsafe { zip_get_num_entries(za, 0) };
+            let filecount = za.data.borrow().count();
             if filecount == -1 {
                 vm.warn("ZipArchive::extractTo(): Illegal archive");
                 return Zval::Bool(false);
             }
             for i in 0..filecount {
-                let p = unsafe { zip_get_name(za, i as u64, ZIP_FL_UNCHANGED) };
-                if p.is_null() {
+                let Some(sb) = za.data.borrow().stat(i as u64, ZIP_FL_UNCHANGED) else {
                     return Zval::Bool(false);
-                }
-                let name = unsafe { CStr::from_ptr(p) }.to_bytes().to_vec();
-                if !extract_file(vm, za, &pathto, &name, i) {
+                };
+                let name = sb.name;
+                if !extract_file(vm, &za, &pathto, &name, i) {
                     return Zval::Bool(false);
                 }
             }
@@ -2385,7 +1867,7 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-const ZIP_FL_UNCHANGED: zip_flags_t = 8;
+const ZIP_FL_UNCHANGED: u32 = 8;
 
 /// `php_zip_get_from` (php_zip.c:3011).
 fn get_from(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
@@ -2397,7 +1879,7 @@ fn get_from(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     } else {
         (usize::MAX, 1usize, 2usize)
     };
-    let flags = crate::vm::ops::to_long(&arg(args, flags_arg)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, flags_arg)) as u32;
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
@@ -2412,9 +1894,9 @@ fn get_from(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
         crate::vm::ops::to_long(&arg(args, 0))
     };
     let found = if by_name {
-        stat_or_none(za, &name, flags)
+        za.data.borrow().stat_name(&name, flags)
     } else {
-        stat_index_or_none(za, index, flags)
+        za.data.borrow().stat(index as u64, flags)
     };
     let Some(sb) = found else {
         return Zval::Bool(false);
@@ -2424,59 +1906,25 @@ fn get_from(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     if len < 1 {
         len = sb.size.min(i64::MAX as u64) as i64;
     }
-    let zf = if index >= 0 {
-        unsafe { zip_fopen_index(za, index as u64, flags) }
-    } else {
-        unsafe { zip_fopen(za, cstr(&name).as_ptr(), flags) }
+    let Some(mut zf) = za.data.borrow().reader(sb.index, flags) else {
+        return Zval::Bool(false);
     };
-    if zf.is_null() {
-        return Zval::Bool(false);
-    }
-    let cap = len.max(0) as usize;
-    let mut buf = vec![0u8; cap];
-    let mut n: i64 = 0;
-    while (n as usize) < cap {
-        let rd = unsafe {
-            zip_fread(
-                zf,
-                buf.as_mut_ptr().add(n as usize) as *mut c_void,
-                (cap - n as usize) as u64,
-            )
-        };
-        if rd < 0 {
-            n = -1;
-            break;
+    let result = zf.read_bytes(len as u64).and_then(|v| {
+        if v.len() as u64 == sb.size {
+            let _ = zf.read(&mut [0])?;
         }
-        if rd == 0 {
-            break;
-        }
-        n += rd;
-    }
-    if n >= 0 && n as u64 == sb.size {
-        // read past the last byte so libzip validates the CRC
-        let mut tmp = [0u8; 1];
-        if unsafe { zip_fread(zf, tmp.as_mut_ptr() as *mut c_void, 1) } < 0 {
-            n = -1;
+        Ok(v)
+    });
+    match result {
+        Ok(bytes) => Zval::Str(ZStr::from_slice(&bytes)),
+        Err(err) => {
+            vm.warn(format!(
+                "{}(): Cannot read entry: {err}",
+                vm.current_function_name()
+            ));
+            Zval::Bool(false)
         }
     }
-    if n < 0 {
-        // php_zip_file_error: read the message while zf is still open —
-        // zip_fclose clears it (php_error_docref prints "func(): ...")
-        let msg = unsafe {
-            let e = zip_file_get_error(zf);
-            zip_error_strerror(e)
-        };
-        let msg = to_str(msg);
-        unsafe { zip_fclose(zf) };
-        vm.warn(format!(
-            "{}(): Cannot read entry: {msg}",
-            vm.current_function_name()
-        ));
-        return Zval::Bool(false);
-    }
-    unsafe { zip_fclose(zf) };
-    buf.truncate(n as usize);
-    Zval::Str(ZStr::from_slice(&buf))
 }
 
 fn z_get_from_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2493,7 +1941,7 @@ fn get_stream(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     let (filename, za_opt) = (
         with_obj(&o, |d| d.filename.clone()).flatten(),
         za_for_mutation(vm, &o),
@@ -2503,10 +1951,10 @@ fn get_stream(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     };
     let sb = if by_name {
         let name = vm.zval_to_bytes_silent(&arg(args, 0));
-        stat_or_none(za, &name, flags)
+        za.data.borrow().stat_name(&name, flags)
     } else {
         let index = crate::vm::ops::to_long(&arg(args, 0));
-        stat_index_or_none(za, index, flags)
+        za.data.borrow().stat(index as u64, flags)
     };
     let Some(sb) = sb else {
         return Zval::Bool(false);
@@ -2515,17 +1963,14 @@ fn get_stream(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
         return Zval::Bool(false);
     };
 
-    let zf = unsafe { zip_fopen_index(za, sb.index, flags) };
-    if zf.is_null() {
+    let Some(zf) = za.data.borrow().reader(sb.index, flags) else {
         return Zval::Bool(false);
-    }
-    let archive = with_obj(&o, |d| d.archive.clone()).flatten();
-    let seekable = unsafe { zip_file_is_seekable(zf) } > 0;
-    let name = stat_name(&sb).unwrap_or_default();
+    };
+    let seekable = zf.seekable();
+    let name = sb.name;
     let data = StreamData::Zip(Box::new(ZipStream {
-        za: std::ptr::null_mut(),
         zf,
-        archive,
+        archive: Some(za),
         seekable,
     }));
     let mut op = super::streams::Opened::new(data, None, "zip", b"rb");
@@ -2551,70 +1996,43 @@ fn z_register_progress_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let rate = vm.to_double_cast(&arg(args, 0));
-    let Some(cb) = archive_for_mutation(vm, &o) else {
+    let Some(cb) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let za = cb.borrow().za();
-    let f = arg(args, 1);
-    let ret = {
-        let mut a = cb.borrow_mut();
-        let ud = &mut *a.cb as *mut CbState as *mut c_void;
-        let r = unsafe {
-            zip_register_progress_callback_with_state(
-                za,
-                rate,
-                Some(progress_trampoline),
-                Some(no_free),
-                ud,
-            )
-        };
-        if r == 0 {
-            a.cb.progress = Some(f);
-        }
-        r
-    };
-    Zval::Bool(ret == 0)
+    let mut callbacks = cb.cb.borrow_mut();
+    callbacks.rate = rate;
+    callbacks.progress = Some(arg(args, 1));
+    Zval::Bool(true)
 }
 
 fn z_register_cancel_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(cb) = archive_for_mutation(vm, &o) else {
+    let Some(cb) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let za = cb.borrow().za();
-    let f = arg(args, 0);
-    let ret = {
-        let mut a = cb.borrow_mut();
-        let ud = &mut *a.cb as *mut CbState as *mut c_void;
-        let r = unsafe {
-            zip_register_cancel_callback_with_state(za, Some(cancel_trampoline), Some(no_free), ud)
-        };
-        if r == 0 {
-            a.cb.cancel = Some(f);
-        }
-        r
-    };
-    Zval::Bool(ret == 0)
+    cb.cb.borrow_mut().cancel = Some(arg(args, 0));
+    Zval::Bool(true)
+}
+
+pub(super) fn compression_supported(method: i32) -> bool {
+    matches!(method, -1 | 0 | 8 | 12 | 14 | 93 | 95)
+}
+pub(super) fn encryption_supported(method: u16) -> bool {
+    matches!(method, 0 | 1 | 257..=259)
 }
 
 fn z_is_compression_method_supported(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let method = crate::vm::ops::to_long(&arg(args, 0)) as i32;
-    let enc = match arg(args, 1).deref() {
-        Zval::Bool(b) => b,
-        _ => true,
-    };
-    Zval::Bool(unsafe { zip_compression_method_supported(method, enc as c_int) } != 0)
+    Zval::Bool(compression_supported(
+        crate::vm::ops::to_long(&arg(args, 0)) as i32,
+    ))
 }
 
 fn z_is_encryption_method_supported(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let method = crate::vm::ops::to_long(&arg(args, 0)) as u16;
-    let enc = match arg(args, 1).deref() {
-        Zval::Bool(b) => b,
-        _ => true,
-    };
-    Zval::Bool(unsafe { zip_encryption_method_supported(method, enc as c_int) } != 0)
+    Zval::Bool(encryption_supported(
+        crate::vm::ops::to_long(&arg(args, 0)) as u16
+    ))
 }
 
 pub static ZIP_ARCHIVE: BuiltinClass = BuiltinClass {
@@ -2695,88 +2113,50 @@ pub static ZIP_ARCHIVE: BuiltinClass = BuiltinClass {
 
 // ---- the `zip://` stream (zip_stream.c) --------------------------------------
 
-/// `struct php_zip_stream_data_t`.
 pub struct ZipStream {
-    /// owned unless `archive` holds the `zip_t` alive instead
-    za: *mut zip_t,
-    zf: *mut zip_file_t,
-    archive: Option<Rc<RefCell<Archive>>>,
+    zf: Reader,
+    archive: Option<Rc<Archive>>,
     pub seekable: bool,
-}
-
-impl Drop for ZipStream {
-    fn drop(&mut self) {
-        if !self.zf.is_null() {
-            unsafe { zip_fclose(self.zf) };
-            self.zf = std::ptr::null_mut();
-        }
-        if !self.za.is_null() {
-            unsafe { zip_close(self.za) };
-            self.za = std::ptr::null_mut();
-        }
-    }
 }
 
 impl ZipStream {
     pub(crate) fn needs_vm_to_close(&self) -> bool {
-        self.archive.as_ref().is_some_and(|archive| {
-            archive.try_borrow().map_or(true, |archive| {
-                archive.cb.progress.is_some() || archive.cb.cancel.is_some()
-            })
+        self.archive.as_ref().is_some_and(|a| {
+            let cb = a.cb.borrow();
+            cb.progress.is_some() || cb.cancel.is_some()
         })
     }
-
     pub(crate) fn close(&mut self, vm: &mut Vm) {
-        let Some(archive) = self.archive.take() else {
-            return;
-        };
-        if !self.zf.is_null() {
-            unsafe { zip_fclose(self.zf) };
-            self.zf = std::ptr::null_mut();
-        }
-        if let Ok(archive) = Rc::try_unwrap(archive) {
-            archive.into_inner().release(Some(vm));
+        if let Some(a) = self.archive.take()
+            && let Ok(archive) = Rc::try_unwrap(a)
+        {
+            archive.release(vm);
         }
     }
+    fn closed(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| a.closed.get())
+    }
 
-    /// `php_zip_ops_read`: a short read or a 0 sets eof; an error warns and
-    /// fails hard.
     pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
-        if self.zf.is_null() {
-            return Some(Vec::new());
+        let result = if self.closed() {
+            Err(std::io::Error::other("Containing zip archive was closed"))
+        } else {
+            self.zf.read_bytes(n as u64)
+        };
+        match result {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                let fname = vm.current_function_name();
+                vm.warn(format!("{fname}(): Zip stream error: {err}"));
+                None
+            }
         }
-        let mut buf = vec![0u8; n];
-        let got = unsafe { zip_fread(self.zf, buf.as_mut_ptr() as *mut c_void, n as u64) };
-        if got < 0 {
-            let msg = unsafe {
-                let e = zip_file_get_error(self.zf);
-                let s = to_str(zip_error_strerror(e));
-                zip_error_fini(e);
-                s
-            };
-            // php_error_docref inside the op names the reading function
-            let fname = vm.current_function_name();
-            vm.warn(format!("{fname}(): Zip stream error: {msg}"));
-            return None;
-        }
-        buf.truncate(got as usize);
-        Some(buf)
     }
-
-    /// `php_zip_ops_seek`: zip_fseek + zip_ftell give the new offset.
     pub fn seek(&mut self, offset: i64, whence: i64) -> bool {
-        if self.zf.is_null() {
-            return false;
-        }
-        unsafe { zip_fseek(self.zf, offset, whence as c_int) == 0 }
+        !self.closed() && self.zf.seek(offset, whence)
     }
-
     pub fn tell(&self) -> Option<i64> {
-        if self.zf.is_null() {
-            return None;
-        }
-        let p = unsafe { zip_ftell(self.zf) };
-        if p < 0 { None } else { Some(p) }
+        (!self.closed()).then_some(self.zf.pos as i64)
     }
 
     /// php_zip_ops_stat re-reads the archive: `stream->orig_path` carries the
@@ -2795,18 +2175,8 @@ impl ZipStream {
         if dir.len() >= MAXPATHLEN {
             return None;
         }
-        let cd = cstr(dir);
-        let za = zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut());
-        if za.is_null() {
-            return None;
-        }
-        let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-        let cf = cstr(fragment);
-        let rc = unsafe { zip_stat(za, cf.as_ptr(), ZIP_FL_NOCASE, &mut sb) };
-        unsafe { zip_close(za) };
-        if rc != 0 {
-            return None;
-        }
+        let za = State::open(Path::new(super::fs::os_path(dir)), ZIP_RDONLY).ok()?;
+        let sb = za.stat_name(fragment, ZIP_FL_NOCASE)?;
         Some(ZipStat {
             size: sb.size,
             mtime: sb.mtime,
@@ -2821,7 +2191,7 @@ pub struct ZipStat {
     pub is_dir: bool,
 }
 
-const ZIP_FL_NOCASE: zip_flags_t = 1;
+const ZIP_FL_NOCASE: u32 = 1;
 
 /// `php_stream_zip_opener` (zip_stream.c:288).
 pub fn open_zip_url(
@@ -2843,33 +2213,22 @@ pub fn open_zip_url(
         return None;
     }
     let dir = &p[..hash];
-    let cd = cstr(dir);
-    let za = zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut());
-    if za.is_null() {
-        return None;
-    }
+    let mut za = State::open(Path::new(super::fs::os_path(dir)), ZIP_RDONLY).ok()?;
     if let Some(pw) = ctx
         .as_ref()
         .and_then(|c| super::context::get_option_deref(c, "zip", "password"))
     {
         match pw.deref() {
             Zval::Str(s) => {
-                if unsafe { zip_set_default_password(za, cstr(s.as_bytes()).as_ptr()) } != 0 {
-                    vm.warn("Can't set zip password");
-                }
+                za.password = Some(c_bytes(s.as_bytes()).to_vec());
             }
             _ => vm.warn("Can't set zip password"),
         }
     }
-    let cf = cstr(fragment);
-    let zf = unsafe { zip_fopen(za, cf.as_ptr(), 0) };
-    if zf.is_null() {
-        unsafe { zip_close(za) };
-        return None;
-    }
-    let seekable = unsafe { zip_file_is_seekable(zf) } > 0;
+    let sb = za.stat_name(fragment, 0)?;
+    let zf = za.reader(sb.index, 0)?;
+    let seekable = zf.seekable();
     let data = StreamData::Zip(Box::new(ZipStream {
-        za,
         zf,
         archive: None,
         seekable,
@@ -2884,38 +2243,14 @@ pub fn open_zip_url(
 
 /// `zip_rsrc`.
 pub struct ZipDir {
-    za: *mut zip_t,
+    za: State,
     index_current: u64,
     num_files: i64,
 }
-
-impl Drop for ZipDir {
-    fn drop(&mut self) {
-        if !self.za.is_null() {
-            // php_zip_free_dir warns when the implicit close fails
-            if unsafe { zip_close(self.za) } != 0 {
-                unsafe { zip_discard(self.za) };
-            }
-            self.za = std::ptr::null_mut();
-        }
-    }
-}
-
-/// `zip_read_rsrc`.
 pub struct ZipEntry {
-    zf: *mut zip_file_t,
-    sb: zip_stat,
-    name: Vec<u8>,
+    zf: RefCell<Reader>,
+    sb: Stat,
     zip_rsrc_id: i64,
-}
-
-impl Drop for ZipEntry {
-    fn drop(&mut self) {
-        if !self.zf.is_null() {
-            unsafe { zip_fclose(self.zf) };
-            self.zf = std::ptr::null_mut();
-        }
-    }
 }
 
 fn res_kind<'a>(
@@ -2958,12 +2293,11 @@ fn zip_open_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.warn("zip_open(): No such file or directory");
         return Zval::Bool(false);
     };
-    let mut err: c_int = 0;
-    let za = zip_open(cstr(&resolved).as_ptr(), 0, &mut err);
-    if za.is_null() {
-        return Zval::Long(err as i64);
-    }
-    let num = unsafe { zip_get_num_entries(za, 0) };
+    let za = match State::open(Path::new(super::fs::os_path(&resolved)), 0) {
+        Ok(state) => state,
+        Err((err, _)) => return Zval::Long(err as i64),
+    };
+    let num = za.count();
     make_resource(
         vm,
         ResourceKind::ZipDir(Box::new(ZipDir {
@@ -2999,40 +2333,34 @@ fn zip_read_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ResourceKind::ZipDir(d) = &*kind else {
         return Zval::Bool(false);
     };
-    if d.za.is_null() {
-        return Zval::Bool(false);
-    }
+
     if d.index_current as i64 >= d.num_files {
         return Zval::Bool(false);
     }
     let idx = d.index_current;
-    let za = d.za;
+    let Some(sb) = d.za.stat(idx, 0) else {
+        return Zval::Bool(false);
+    };
+    let Some(zf) = d.za.reader(idx, 0) else {
+        return Zval::Bool(false);
+    };
     let Zval::Resource(rr) = &v else {
         return Zval::Bool(false);
     };
     let handle = rr.id;
     drop(kind);
 
-    let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-    if unsafe { zip_stat_index(za, idx, 0, &mut sb) } != 0 {
-        return Zval::Bool(false);
-    }
-    let zf = unsafe { zip_fopen_index(za, idx, 0) };
-    if zf.is_null() {
-        return Zval::Bool(false);
-    }
     if let Ok(mut k) = rr.kind.try_borrow_mut()
         && let ResourceKind::ZipDir(d) = &mut *k
     {
         d.index_current += 1;
     }
-    let name = stat_name(&sb).unwrap_or_default();
+
     make_resource(
         vm,
         ResourceKind::ZipEntry(Box::new(ZipEntry {
-            zf,
+            zf: RefCell::new(zf),
             sb,
-            name,
             zip_rsrc_id: handle,
         })),
     )
@@ -3043,16 +2371,13 @@ fn zip_entry_open_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(kind) = res_kind(vm, &entry, false) else {
         return Zval::Null;
     };
-    let ResourceKind::ZipEntry(e) = &*kind else {
-        return Zval::Null;
-    };
-    let open = !e.zf.is_null();
+
     drop(kind);
     let zip_v = arg(args, 0);
     if res_kind(vm, &zip_v, true).is_none() {
         return Zval::Null;
     }
-    Zval::Bool(open)
+    Zval::Bool(true)
 }
 
 fn zip_entry_close_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3080,17 +2405,8 @@ fn zip_entry_read_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ResourceKind::ZipEntry(e) = &*kind else {
         return Zval::Null;
     };
-    if e.zf.is_null() {
-        return Zval::Bool(false);
-    }
-    let mut buf = vec![0u8; len as usize];
-    let n = unsafe { zip_fread(e.zf, buf.as_mut_ptr() as *mut c_void, len as u64) };
-    if n > 0 {
-        buf.truncate(n as usize);
-        Zval::Str(ZStr::from_slice(&buf))
-    } else {
-        Zval::Str(ZStr::from(""))
-    }
+    let buf = e.zf.borrow_mut().read_bytes(len as u64).unwrap_or_default();
+    Zval::Str(ZStr::from_slice(&buf))
 }
 
 fn zip_entry_info(vm: &mut Vm, args: &mut CallArgs, opt: u8) -> Zval {
@@ -3103,11 +2419,11 @@ fn zip_entry_info(vm: &mut Vm, args: &mut CallArgs, opt: u8) -> Zval {
     };
     // the archive resource must still exist (php_zip_entry_get_info)
     let alive = with_resource_exists(vm, e.zip_rsrc_id);
-    if e.zf.is_null() || !alive {
+    if !alive {
         return Zval::Bool(false);
     }
     match opt {
-        0 => Zval::Str(ZStr::from_slice(&e.name)),
+        0 => Zval::Str(ZStr::from_slice(&e.sb.name)),
         1 => Zval::Long(e.sb.comp_size as i64),
         2 => Zval::Long(e.sb.size as i64),
         _ => match e.sb.comp_method {
@@ -3196,8 +2512,8 @@ impl crate::object::NativeData for ZipObj {
             // Streams can independently keep the archive and its callbacks
             // alive. Do not subtract their references as this object's edges.
             if Rc::strong_count(a) == 1 {
-                let a = a.borrow();
-                for v in [&a.cb.progress, &a.cb.cancel].into_iter().flatten() {
+                let cb = a.cb.borrow();
+                for v in [&cb.progress, &cb.cancel].into_iter().flatten() {
                     visit(v);
                 }
             }

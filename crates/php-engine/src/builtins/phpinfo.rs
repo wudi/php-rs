@@ -15,18 +15,11 @@
 //!   reference build (`build_identity`, generated per platform). php-rs has no
 //!   install of its own, and the comparison is against that build.
 //! * General information identifies php-rs. The HTML head omits logo data URIs.
-//! * `libzip` is one version here (headers 1.12 == library 1.12), so the
-//!   reference's two libzip rows collapse into `Libzip version`.
 //! * `GMP version` reports 6.3.0, the GMP release `ext/gmp`'s behaviour is
 //!   modelled on; php-rs uses `num_bigint`, which has no version to report.
 
 use crate::args::Arguments as CallArgs;
-#[cfg(any(
-    feature = "ext-curl",
-    feature = "ext-pgsql",
-    feature = "ext-pdo-pgsql",
-    feature = "ext-zip"
-))]
+#[cfg(any(feature = "ext-curl", feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
 use std::ffi::c_int;
 use std::ffi::{CStr, c_void};
 
@@ -1036,9 +1029,19 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
         #[cfg(feature = "ext-zip")]
         (
             "lib-zip-libzip",
-            unsafe { CStr::from_ptr(zip_libzip_version()) }
-                .to_string_lossy()
-                .into_owned(),
+            crate::builtins::stub_consts::CLASS_CONSTANTS
+                .iter()
+                .find_map(|(class, key, value)| {
+                    if *class == "ziparchive"
+                        && *key == "LIBZIP_VERSION"
+                        && let crate::builtins::stub_consts::ConstVal::Str(v) = value
+                    {
+                        Some((*v).to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default(),
         ),
         #[cfg(feature = "ext-zlib")]
         ("lib-zlib", reference_constant_string("ZLIB_VERSION")),
@@ -1393,21 +1396,16 @@ fn xsl_rows() -> Vec<Vec<String>> {
     ]
 }
 
-/// `PHP_MINFO_FUNCTION(zip)` (ext/zip/php_zip.c). php-src prints both libzip
-/// versions only when the headers differ from the linked library; here they
-/// are the same release, so a single row is printed.
 #[cfg(feature = "ext-zip")]
 fn zip_rows() -> Vec<Vec<String>> {
-    let lib = unsafe { CStr::from_ptr(zip_libzip_version()) }
-        .to_string_lossy()
-        .into_owned();
+    use crate::builtins::zip::{
+        compression_supported as supported, encryption_supported as encrypted,
+    };
     let yes_no = |b: bool| if b { "Yes" } else { "No" }.to_string();
-    let supported = |m: i32| unsafe { zip_compression_method_supported(m, 1) } != 0;
-    let encrypted = |m: u16| unsafe { zip_encryption_method_supported(m, 1) } != 0;
     vec![
         row(&["Zip", "enabled"]),
         row(&["Zip version", crate::builtins::zip::VERSION]),
-        row(&["Libzip version", &lib]),
+        row(&["Zip implementation", "Rust"]),
         // zip.h: ZIP_CM_BZIP2 / ZIP_CM_XZ / ZIP_CM_ZSTD
         row(&["BZIP2 compression", &yes_no(supported(12))]),
         row(&["XZ compression", &yes_no(supported(95))]),
@@ -2669,12 +2667,6 @@ unsafe extern "C" {
     fn sqlite3_libversion() -> *const libc::c_char;
     #[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
     fn PQlibVersion() -> c_int;
-    #[cfg(feature = "ext-zip")]
-    fn zip_libzip_version() -> *const libc::c_char;
-    #[cfg(feature = "ext-zip")]
-    fn zip_compression_method_supported(method: i32, compress: c_int) -> c_int;
-    #[cfg(feature = "ext-zip")]
-    fn zip_encryption_method_supported(method: u16, encode: c_int) -> c_int;
     #[cfg(feature = "ext-gd")]
     fn gdVersionString() -> *const libc::c_char;
     #[cfg(feature = "ext-sodium")]

@@ -3236,8 +3236,7 @@ fn is_seekable(s: &Stream) -> bool {
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
         StreamData::UserDir(_) => false,
-        // php_stream_gzio_ops has php_gziop_seek; zip_stream.c picks the seek
-        // ops when zip_file_is_seekable said so
+        // ZIP streams expose seek only for directly addressable payloads.
         #[cfg(feature = "ext-zlib")]
         StreamData::Gz(_) => true,
         #[cfg(feature = "ext-zip")]
