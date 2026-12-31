@@ -92,6 +92,9 @@ fn decode(s: &[u8], flags: u32, utf8: bool) -> Vec<u8> {
 
 #[derive(Clone)]
 pub(super) enum Source {
+    // A compression or encryption setter can create directory metadata
+    // for an undone addition without supplying a replacement payload.
+    Missing,
     Packed {
         file: Rc<File>,
         offset: u64,
@@ -204,9 +207,22 @@ impl Slot {
         }
     }
     fn dirty(&self) -> bool {
+        if self.deleted {
+            return true;
+        }
         match (&self.original, &self.current) {
-            (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
-            (None, None) => self.deleted,
+            // Renaming a member or editing its comment or attributes can
+            // be undone by setting the original value. A replacement
+            // source, explicit time or codec request still requires a write.
+            (Some(a), Some(b)) => {
+                !Rc::ptr_eq(a, b)
+                    && (b.recode
+                        || b.dos_time != a.dos_time
+                        || b.attributes_set
+                        || b.name != a.name
+                        || b.comment != a.comment)
+            }
+            (None, None) => false,
             _ => true,
         }
     }
@@ -229,6 +245,8 @@ const READONLY: u32 = 2;
 const TORRENT: u32 = 4;
 pub(super) const WANT_TORRENT: u32 = 8;
 const KEEP_EMPTY: u32 = 16;
+// NOCASE, NODIR, ENC_RAW and ENC_STRICT force a directory scan.
+const SCAN_NAME: u32 = 1 | 2 | 64 | 128;
 
 impl State {
     pub fn open(path: &Path, flags: i32) -> Result<Self> {
@@ -312,19 +330,42 @@ impl State {
         e
     }
     fn edit(&mut self, index: u64) -> Option<&mut Entry> {
+        self.entry(index, 0)?;
         if !self.writable() {
             return None;
         }
-        self.entry(index, 0)?;
         self.slots[index as usize]
             .current
             .as_mut()
             .map(Rc::make_mut)
     }
+    // Codec setters address an allocated slot, even after deletion. The
+    // metadata remains accessible by index without reviving the name or
+    // including the deleted member in the archive written at close.
+    fn edit_codec(&mut self, index: u64, unsupported: Option<i32>) -> Option<&mut Entry> {
+        if self.slots.get(index as usize).is_none() {
+            self.fail(18);
+            return None;
+        }
+        if !self.writable() {
+            return None;
+        }
+        if let Some(code) = unsupported {
+            self.fail(code);
+            return None;
+        }
+        let slot = &mut self.slots[index as usize];
+        let entry = slot.current.get_or_insert_with(|| {
+            slot.original
+                .clone()
+                .unwrap_or_else(|| Rc::new(Entry::new(Source::Missing, 0, 0, 0o100666)))
+        });
+        Some(Rc::make_mut(entry))
+    }
     fn find(&self, name: &[u8], flags: u32) -> Option<usize> {
         let name = c_bytes(name);
         // Exact lookups are also used to check every insertion for duplicates.
-        if flags & (1 | 2 | ZIP_FL_UNCHANGED | 64 | 128 | 4096) == 0 {
+        if flags & (SCAN_NAME | ZIP_FL_UNCHANGED) == 0 {
             return self.names.get(name).copied();
         }
         self.slots.iter().position(|slot| {
@@ -350,7 +391,14 @@ impl State {
     }
     pub fn locate(&self, name: &[u8], flags: u32) -> i64 {
         match self.find(name, flags) {
-            Some(i) => i as i64,
+            Some(i) => {
+                // A successful linear scan clears the previous archive
+                // error. Exact hash lookups leave it in place.
+                if flags & SCAN_NAME != 0 {
+                    self.error.set((0, 0));
+                }
+                i as i64
+            }
             None => {
                 self.fail(9);
                 -1
@@ -366,7 +414,7 @@ impl State {
     }
     pub fn stat(&self, index: u64, flags: u32) -> Option<Stat> {
         let e = self.entry(index, flags)?;
-        let enc = if matches!(e.source, Source::Packed { .. }) {
+        let enc = if matches!(e.source, Source::Packed { .. } | Source::Missing) {
             e.encryption
         } else {
             0
@@ -382,13 +430,18 @@ impl State {
             } else {
                 e.compressed
             },
-            comp_method: e.method.max(0) as u16,
+            comp_method: if matches!(e.source, Source::Missing) {
+                e.method as u16
+            } else {
+                e.method.max(0) as u16
+            },
             encryption_method: enc,
         })
     }
     pub fn reader(&self, index: u64, flags: u32) -> Option<codec::Reader> {
         let e = self.entry(index, flags)?;
-        if matches!(e.source, Source::Path { .. })
+        if (flags & ZIP_FL_UNCHANGED == 0 && self.slots[index as usize].deleted)
+            || matches!(e.source, Source::Path { .. })
             || (flags & (4 | 32) != 0 && matches!(e.source, Source::Bytes(_)))
         {
             self.fail(15);
@@ -462,14 +515,11 @@ impl State {
         self.add(name, e, usize::try_from(replace).ok(), flags)
     }
     fn add(&mut self, name: &[u8], mut entry: Entry, replace: Option<usize>, flags: u32) -> i64 {
-        if !self.writable() {
+        if replace.is_some_and(|i| self.entry(i as u64, 0).is_none()) || !self.writable() {
             return -1;
         }
         let name = c_bytes(name);
         let index = if let Some(i) = replace {
-            if self.entry(i as u64, 0).is_none() {
-                return -1;
-            }
             i
         } else {
             if name.len() > 65535
@@ -560,8 +610,16 @@ impl State {
         f & flag != 0
     }
     pub fn set_flag(&mut self, flag: u32, value: i32) -> bool {
-        if flag & TORRENT != 0 {
+        if flag == TORRENT {
             return self.fail(18);
+        }
+        let next = if value != 0 {
+            self.flags | flag
+        } else {
+            self.flags & !flag
+        };
+        if next == self.flags {
+            return true;
         }
         if flag != READONLY && !self.writable() {
             return false;
@@ -572,11 +630,7 @@ impl State {
         if flag == READONLY && value != 0 && self.changed() {
             return self.fail(15);
         }
-        if value != 0 {
-            self.flags |= flag;
-        } else {
-            self.flags &= !flag;
-        }
+        self.flags = next;
         true
     }
     pub fn attributes(&self, i: u64, flags: u32) -> Option<(u8, u32)> {
@@ -584,10 +638,15 @@ impl State {
         Some((e.opsys, e.attributes))
     }
     pub fn set_attributes(&mut self, i: u64, _flags: u32, opsys: u8, attr: u32) -> bool {
+        let original = self
+            .slots
+            .get(i as usize)
+            .and_then(|slot| slot.original.as_ref())
+            .map(|entry| (entry.opsys, entry.attributes));
         let Some(e) = self.edit(i) else { return false };
         e.opsys = opsys;
         e.attributes = attr;
-        e.attributes_set = true;
+        e.attributes_set = original != Some((opsys, attr));
         true
     }
     pub fn set_mtime(&mut self, i: u64, mtime: i64, _flags: u32) -> bool {
@@ -605,10 +664,10 @@ impl State {
         true
     }
     pub fn set_compression(&mut self, i: u64, method: i32, level: u32) -> bool {
-        if !super::compression_supported(method) {
-            return self.fail(16);
-        }
-        let Some(e) = self.edit(i) else { return false };
+        let unsupported = (!super::compression_supported(method)).then_some(16);
+        let Some(e) = self.edit_codec(i, unsupported) else {
+            return false;
+        };
         e.method = method;
         e.compression_set = true;
         e.level = level;
@@ -616,17 +675,17 @@ impl State {
         true
     }
     pub fn set_encryption(&mut self, i: u64, method: u16, password: Option<Vec<u8>>) -> bool {
-        if !super::encryption_supported(method) {
-            return self.fail(24);
-        }
-        let Some(e) = self.edit(i) else { return false };
+        let unsupported = (!super::encryption_supported(method)).then_some(24);
+        let Some(e) = self.edit_codec(i, unsupported) else {
+            return false;
+        };
         e.encryption = method;
         e.password = password.map(|p| c_bytes(&p).to_vec());
         e.recode = true;
         true
     }
     pub fn delete(&mut self, i: u64) -> bool {
-        if !self.writable() || self.entry(i, 0).is_none() {
+        if self.entry(i, 0).is_none() || !self.writable() {
             return false;
         }
         let slot = &mut self.slots[i as usize];
@@ -638,17 +697,24 @@ impl State {
     }
     pub fn rename(&mut self, i: u64, name: &[u8]) -> bool {
         let name = c_bytes(name);
-        if name.len() > 65535 || name.is_empty() {
+        let Some(old) = self.entry(i, 0) else {
+            return false;
+        };
+        if !self.writable() {
+            return false;
+        }
+        if name.len() > 65535 || name.is_empty() || old.name.ends_with(b"/") != name.ends_with(b"/")
+        {
             return self.fail(18);
         }
         if self.find(name, 0).is_some_and(|other| other as u64 != i) {
             return self.fail(10);
         }
-        let Some(e) = self.edit(i) else { return false };
-        if e.name.ends_with(b"/") != name.ends_with(b"/") {
-            return self.fail(18);
+        if old.name == name {
+            return true;
         }
-        let old_name = e.name(0);
+        let old_name = old.name(0);
+        let Some(e) = self.edit(i) else { return false };
         e.name = name.to_vec();
         e.cp437 = false;
         e.utf8 = !name.is_ascii() && std::str::from_utf8(name).is_ok();
@@ -669,7 +735,10 @@ impl State {
             return self.fail(10);
         }
         if let Some(e) = &slot.current {
-            self.names.remove(&e.name(0));
+            let name = e.name(0);
+            if self.names.get(&name) == Some(&(i as usize)) {
+                self.names.remove(&name);
+            }
         }
         if let Some(e) = &slot.original {
             self.names.insert(e.name(0), i as usize);

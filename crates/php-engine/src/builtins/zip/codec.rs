@@ -65,6 +65,7 @@ impl Reader {
         let mut length = entry.size;
         let mut checksum = None;
         let input = match &entry.source {
+            Source::Missing => return Err((20, 0)),
             Source::Bytes(data) => Input::Direct(Box::new(Cursor::new(data.clone()))),
             Source::Path {
                 path,
