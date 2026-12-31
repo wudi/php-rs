@@ -41,7 +41,9 @@ foreach ([0, 9] as $i) {
     var_dump($z->deleteIndex($i), $z->status);
 }
 $z->clearError();
-var_dump($z->setArchiveFlag(ZipArchive::AFL_WANT_TORRENTZIP, 0), $z->status);
+// Clearing an unset flag is a no-op even on a read-only archive.
+// The Linux reference does not name flag 8 (AFL_WANT_TORRENTZIP).
+var_dump($z->setArchiveFlag(8, 0), $z->status);
 foreach ([0, ZipArchive::FL_UNCHANGED, ZipArchive::FL_NOCASE, ZipArchive::FL_NODIR,
           ZipArchive::FL_ENC_RAW, ZipArchive::FL_ENC_STRICT] as $flag) {
     $z->statIndex(9);
@@ -60,7 +62,7 @@ var_dump($z->close(), $z->open($file), $z->numFiles, $z->getNameIndex(0));
 $z->addFromString('new', 'test');
 $z->unchangeIndex(1);
 var_dump($z->setEncryptionIndex(1, ZipArchive::EM_NONE), $z->getNameIndex(1));
-var_dump($z->statIndex(1)['comp_method'], $z->getFromIndex(1), $z->status);
+var_dump($z->statIndex(1)['comp_method'] ?? false, $z->getFromIndex(1), $z->status);
 var_dump(@$z->close(), $z->status);
 unlink($source);
 unlink($file);

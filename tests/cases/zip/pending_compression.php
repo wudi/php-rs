@@ -17,8 +17,12 @@ foreach ([8, 12, 14, 93, 95] as $method) {
     var_dump($z->getFromName('a') === substr($text, 0, strlen($packed)));
     var_dump($z->getFromIndex(0, 20000) === $text);
     $s = $z->getStreamName('a');
-    var_dump(stream_get_meta_data($s)['seekable'], stream_get_contents($s) === $text);
-    fclose($s);
+    if ($s === false) {
+        var_dump($s, $z->status);
+    } else {
+        var_dump(stream_get_meta_data($s)['seekable'], stream_get_contents($s) === $text);
+        fclose($s);
+    }
     var_dump($z->getFromIndex(0, 0, ZipArchive::FL_UNCHANGED) === $text);
     var_dump($z->getFromIndex(0, 0, ZipArchive::FL_COMPRESSED), $z->status);
     $z->close();
@@ -38,8 +42,12 @@ foreach ([[8, "x"], [8, "not compressed"], [12, "!"], [14, "bad header"],
     $z->setCompressionName('new', $method);
     var_dump($z->getFromName('new'), $z->status);
     $s = $z->getStreamIndex(1);
-    var_dump(stream_get_meta_data($s)['seekable'], stream_get_contents($s));
-    fclose($s);
+    if ($s === false) {
+        var_dump($s, $z->status);
+    } else {
+        var_dump(stream_get_meta_data($s)['seekable'], stream_get_contents($s));
+        fclose($s);
+    }
 }
 restore_error_handler();
 $z->setCompressionIndex(1, ZipArchive::CM_STORE);

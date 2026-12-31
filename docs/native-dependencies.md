@@ -136,6 +136,13 @@ leaves the new data unencrypted. Unchanged members retain their encryption.
 Composer's `lib-zip-libzip` describe the PHP compatibility target.
 `phpinfo()` reports the Rust implementation.
 
+For differential tests of pending reads, metadata rollback and replacement
+encryption, use the pinned PHP CLI built with libzip 1.12.1. The Debian
+reference image with libzip 1.7.3 rejects reads of pending strings, handles
+deleted entries differently and can retain encryption on replacement. It also
+lacks LZMA, Zstandard and XZ support. php-rs uses the same Rust ZIP behavior on
+both platforms. The generated constants still reflect platform headers.
+
 Run `tests/run.sh tests/cases/zip` and the reference `ext/zip/tests` PHPTs.
 Test cross-reading with the reference CLI as well as round trips. Check
 password errors, CRC failures, file comments, attributes, duplicate names,
