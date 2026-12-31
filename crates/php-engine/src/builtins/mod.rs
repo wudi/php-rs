@@ -33,16 +33,21 @@ optional_extensions! {
         feature = "ext-lz4",
         feature = "ext-lzf",
         feature = "ext-brotli",
+        feature = "ext-snappy",
     )) => pub(crate) compression [
         feature = "ext-zstd" => ZSTD,
         feature = "ext-lz4" => LZ4,
         feature = "ext-lzf" => LZF,
         feature = "ext-brotli" => BROTLI,
+        feature = "ext-snappy" => SNAPPY,
     ];
     feature = "ext-uuid" => uuid [all() => DEFINITION];
     feature = "ext-ds" => ds [all() => DEFINITION];
     all(not(target_os = "wasi"), feature = "ext-imagick") => imagick [all() => DEFINITION];
     all(not(target_os = "wasi"), feature = "ext-enchant") => enchant [all() => DEFINITION];
+    feature = "ext-maxminddb" => maxminddb [all() => DEFINITION];
+    feature = "ext-decimal" => decimal [all() => DEFINITION];
+    all(not(target_os = "wasi"), feature = "ext-amqp") => amqp [all() => DEFINITION];
 }
 
 pub mod array;
@@ -926,73 +931,6 @@ fn zpp_arg_override_slow(
         _ => return None,
     };
     Some(TypeDecl::simple(m))
-}
-
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-pub(crate) fn redis_zpp_arg_override(
-    vm: &crate::vm::Vm,
-    func: &crate::func::Func,
-    argument: usize,
-) -> Option<crate::types::TypeDecl> {
-    use crate::types::{TypeDecl, mask};
-    let name = func.name.as_bytes();
-    let scope = crate::class::class_by_id(func.scope?);
-    if vm.extension_registry().class_owner(scope.lcname.as_bytes()) != Some("redis") {
-        return None;
-    }
-    let accepted = match argument {
-        4 | 5 if name.eq_ignore_ascii_case(b"xreadgroup") => mask::LONG | mask::NULL,
-        2 if name.eq_ignore_ascii_case(b"xtrim") => mask::STRING,
-        2 if [b"blpop".as_slice(), b"brpop", b"bzpopmin", b"bzpopmax"]
-            .iter()
-            .any(|command| name.eq_ignore_ascii_case(command)) =>
-        {
-            mask::MIXED
-        }
-        3 if name.eq_ignore_ascii_case(b"brpoplpush") => mask::DOUBLE,
-        2 if scope.lcname.as_bytes() == b"rediscluster" && name.eq_ignore_ascii_case(b"hset") => {
-            mask::MIXED
-        }
-        n if scope.lcname.as_bytes() == b"rediscluster"
-            && (n >= 2 && name.eq_ignore_ascii_case(b"zrem")
-                || n == 3
-                    && (name.eq_ignore_ascii_case(b"smove")
-                        || name.eq_ignore_ascii_case(b"zincrby"))) =>
-        {
-            mask::MIXED
-        }
-        1 if scope.lcname.as_bytes() == b"rediscluster"
-            && name.eq_ignore_ascii_case(b"punsubscribe") =>
-        {
-            mask::MIXED
-        }
-        4 if scope.lcname.as_bytes() == b"rediscluster"
-            && name.eq_ignore_ascii_case(b"zrevrangebylex") =>
-        {
-            mask::MIXED
-        }
-        _ => return None,
-    };
-    Some(TypeDecl::simple(accepted))
-}
-
-#[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
-pub(crate) fn redis_zpp_arity(
-    vm: &crate::vm::Vm,
-    func: &crate::func::Func,
-) -> Option<(usize, usize)> {
-    let name = func.name.as_bytes();
-    let arity = if name.eq_ignore_ascii_case(b"hset") {
-        (2, usize::MAX)
-    } else if name.eq_ignore_ascii_case(b"zrevrangebylex") {
-        (3, 5)
-    } else {
-        return None;
-    };
-    let scope = crate::class::class_by_id(func.scope?);
-    (scope.lcname.as_bytes() == b"rediscluster"
-        && vm.extension_registry().class_owner(scope.lcname.as_bytes()) == Some("redis"))
-    .then_some(arity)
 }
 
 /// PHP's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that

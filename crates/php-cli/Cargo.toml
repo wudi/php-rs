@@ -46,6 +46,10 @@ ext-uuid = ["php-engine/ext-uuid"]
 ext-ds = ["php-engine/ext-ds"]
 ext-imagick = ["php-engine/ext-imagick"]
 ext-enchant = ["php-engine/ext-enchant"]
+ext-snappy = ["php-engine/ext-snappy"]
+ext-maxminddb = ["php-engine/ext-maxminddb"]
+ext-decimal = ["php-engine/ext-decimal"]
+ext-amqp = ["php-engine/ext-amqp"]
 default = [
     "ext-openssl",
     "ftp-tls",

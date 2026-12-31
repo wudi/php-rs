@@ -4,7 +4,8 @@
         feature = "ext-zstd",
         feature = "ext-lz4",
         feature = "ext-lzf",
-        feature = "ext-brotli"
+        feature = "ext-brotli",
+        feature = "ext-snappy"
     )
 ))]
 
@@ -37,6 +38,9 @@ fn compression_round_trips() {
         if (extension_loaded('lzf')) {
             var_dump(lzf_decompress(lzf_compress($plain)) === $plain);
         }
+        if (extension_loaded('snappy')) {
+            var_dump(snappy_uncompress(snappy_compress($plain)) === $plain);
+        }
         if (extension_loaded('brotli')) {
             var_dump(brotli_uncompress(brotli_compress($plain)) === $plain);
         }
@@ -46,6 +50,7 @@ fn compression_round_trips() {
     assert!(!out.contains("bool(false)"), "{out}");
 }
 
+#[cfg(any(feature = "ext-zstd", feature = "ext-brotli"))]
 #[test]
 fn compression_streams_and_first_frame() {
     let out = run_php(
@@ -75,7 +80,12 @@ fn compression_streams_and_first_frame() {
 
 #[cfg(all(
     feature = "ext-apcu",
-    any(feature = "ext-zstd", feature = "ext-lz4", feature = "ext-brotli")
+    any(
+        feature = "ext-zstd",
+        feature = "ext-lz4",
+        feature = "ext-brotli",
+        feature = "ext-snappy"
+    )
 ))]
 #[test]
 fn apcu_codecs_compress_arrays() {
@@ -96,6 +106,7 @@ fn apcu_codecs_compress_arrays() {
         ("zstd", cfg!(feature = "ext-zstd")),
         ("lz4", cfg!(feature = "ext-lz4")),
         ("brotli", cfg!(feature = "ext-brotli")),
+        ("snappy", cfg!(feature = "ext-snappy")),
     ];
     for (codec, _) in codecs.into_iter().filter(|(_, built)| *built) {
         let out = run(

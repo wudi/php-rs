@@ -1,6 +1,117 @@
 //! Observations from PHP 8.5 with the ds 2.0.0 extension under -n.
 
 #[test]
+fn direct_calls() {
+    super::Case::new("ds/direct_calls.php", r#"<?php
+class Noisy {
+    function __construct(public $n) {}
+    function __destruct() { echo "dtor {$this->n}\n"; }
+}
+class K implements Ds\Key {
+    function __construct(public $v) {}
+    function hash() { return $this->v; }
+    function equals($o): bool { return $o->v === $this->v; }
+}
+function attempt($f) {
+    try { var_dump($f()); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+}
+function run() {
+    $s = new Ds\Seq;
+    var_dump($s->isEmpty(), $s->count());
+    for ($i = 0; $i < 20; $i++) { $s->push($i); $s->unshift(-$i); }
+    var_dump($s->count(), $s->get(3), $s->get('4'), $s->first(), $s->last(), $s->pop(), $s->shift(), $s->remove(2));
+    $s->push(new Noisy(1)); $s->pop();
+    $r = 5; $alias = &$r; $s->push($r); var_dump($s->pop(), $s->COUNT());
+    $s->clear();
+    attempt(fn() => $s->pop());
+    attempt(fn() => $s->get(1));
+    attempt(fn() => $s->count(1));
+
+    $m = new Ds\Map;
+    foreach ([1, '1', 1.0, true, false, null, 4294967297] as $i => $k) { $m->put($k, "v$i"); }
+    foreach ([1, '1', 1.0, true, false, null, 4294967297] as $k) { var_dump($m->get($k), $m->hasKey($k)); }
+    $m->put(new K(7), 'k');
+    var_dump($m->hasKey(7), $m->get(7, 'none'), $m->get(new K(7)));
+    $m->put('o', new Noisy(2)); $m->put('o', 3);
+    var_dump($m->remove('o'), $m->remove('o', 'gone'), $m->isEmpty(), $m->count());
+    attempt(fn() => $m->get('missing'));
+    attempt(fn() => $m->remove('missing'));
+
+    $set = new Ds\Set;
+    for ($i = 0; $i < 30; $i++) { $set->add($i); $set->add($i); }
+    for ($i = 0; $i < 30; $i += 3) { $set->remove($i); }
+    $set->reverse();
+    var_dump($set->count(), $set->contains(3), $set->contains(4), $set->get(0), $set->isEmpty());
+
+    $h = new Ds\Heap;
+    for ($i = 0; $i < 40; $i++) { $h->push(($i * 17) % 23); }
+    $h->push(10.5);
+    var_dump($h->peek(), $h->count());
+    $out = [];
+    while (!$h->isEmpty()) { $out[] = $h->pop(); }
+    echo implode(',', $out), "\n";
+    $min = new Ds\Heap([3, 1, 2], fn($a, $b) => $b <=> $a);
+    $min->push(0);
+    var_dump($min->pop(), $min->pop());
+    attempt(fn() => $h->pop());
+}
+run();
+"#)
+        .check(r#"bool(true)
+int(0)
+int(40)
+int(-16)
+int(-15)
+int(-19)
+int(19)
+int(19)
+int(-19)
+int(-16)
+dtor 1
+int(5)
+int(37)
+UnderflowException: Unexpected empty state
+OutOfRangeException: Index out of range: 1
+ArgumentCountError: Ds\Seq::count() expects exactly 0 arguments, 1 given
+string(2) "v0"
+bool(true)
+string(2) "v1"
+bool(true)
+string(2) "v2"
+bool(true)
+string(2) "v3"
+bool(true)
+string(2) "v4"
+bool(true)
+string(2) "v5"
+bool(true)
+string(2) "v6"
+bool(true)
+bool(false)
+string(4) "none"
+string(1) "k"
+dtor 2
+int(3)
+string(4) "gone"
+bool(false)
+int(8)
+OutOfBoundsException: Key not found
+OutOfBoundsException: Key not found
+int(20)
+bool(false)
+bool(true)
+int(29)
+bool(false)
+int(22)
+int(41)
+22,22,21,21,20,20,19,19,18,17,17,16,16,15,15,14,14,13,12,11,11,10.5,10,10,9,9,8,8,7,6,5,5,4,4,3,3,2,2,1,0,0
+int(0)
+int(1)
+UnderflowException: Unexpected empty state
+"#.as_bytes(), 0);
+}
+
+#[test]
 fn edges() {
     super::Case::new(
         "ds/edges.php",

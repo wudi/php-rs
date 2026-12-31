@@ -245,6 +245,21 @@ pub(super) fn uncompress_bytes(input: &[u8], dict: Option<&[u8]>) -> Result<Vec<
             .ok_or_else(|| "incomplete frame".to_string())?,
         None => input,
     };
+    // Decode a complete frame of known size straight into its output. Any
+    // unusual frame falls through to the streaming path, which owns errors.
+    if dict.is_none()
+        && finished_len.is_some()
+        && input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        && let Some(size) = declared.and_then(|size| usize::try_from(size).ok())
+        && size > 0
+        && size <= input.len().saturating_mul(32768)
+        && size <= super::common::remaining_memory()
+        && allow_bytes(size)
+        && let Ok(out) = zstd::bulk::decompress(input, size)
+        && out.len() == size
+    {
+        return Ok(out);
+    }
     let mut decoder = match dict {
         Some(dict) => Decoder::with_dictionary(dict).map_err(|e| e.to_string())?,
         None => Decoder::new().map_err(|e| e.to_string())?,
@@ -549,7 +564,11 @@ fn ob_zstd_handler(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 #[cfg(feature = "ext-apcu")]
 fn apcu_encode(vm: &mut Vm, plain: &[u8]) -> Option<Vec<u8>> {
     let level = crate::builtins::ext_kit::ini_int(vm, "zstd.apcu_compression_level");
-    let level = if level == 0 || level > max_level() { LEVEL_DEFAULT } else { level };
+    let level = if level == 0 || level > max_level() {
+        LEVEL_DEFAULT
+    } else {
+        level
+    };
     compress_bytes(plain, level, None).ok()
 }
 

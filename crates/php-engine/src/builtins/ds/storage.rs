@@ -143,6 +143,11 @@ impl Seq {
         }
     }
 
+    /// Whether one more value fits without growing.
+    pub fn has_room(&self) -> bool {
+        self.size < self.capacity as usize
+    }
+
     pub fn push(&mut self, value: Zval) -> bool {
         if !self.grow_for(1) {
             return false;
@@ -513,6 +518,36 @@ impl Table {
             .collect()
     }
 
+    /// Find a key accepted by `plain_hash`. Only a stored key of the same
+    /// type can be identical, so no comparison needs the VM.
+    /// Whether one more entry fits without growing.
+    pub fn has_room(&self) -> bool {
+        (self.next as u32) < self.capacity
+    }
+
+    pub fn find_plain(&self, hash: u32, key: &Zval) -> Option<usize> {
+        let mut cur = self.lookup[(hash & self.mask()) as usize];
+        while cur != INVALID {
+            let physical = cur as usize;
+            let bucket = &self.buckets[physical];
+            if !bucket.deleted && bucket.hash == hash {
+                let same = match (&bucket.key, key) {
+                    (Zval::Long(a), Zval::Long(b)) => a == b,
+                    (Zval::Str(a), Zval::Str(b)) => a == b,
+                    (Zval::Double(a), Zval::Double(b)) => a == b,
+                    (Zval::Bool(a), Zval::Bool(b)) => a == b,
+                    (Zval::Null | Zval::Undef, Zval::Null) => true,
+                    _ => false,
+                };
+                if same {
+                    return Some(physical);
+                }
+            }
+            cur = bucket.next;
+        }
+        None
+    }
+
     pub fn candidate_keys(&self, hash: u32) -> Vec<(usize, Zval)> {
         let mut out = Vec::new();
         let mut cur = self.lookup[(hash & self.mask()) as usize];
@@ -581,7 +616,8 @@ impl Table {
         if self.buckets.get(physical).is_none_or(|b| b.deleted) {
             return None;
         }
-        let live = self.live_pos.iter().position(|&i| i == physical)?;
+        // Live positions stay in ascending physical order.
+        let live = self.live_pos.binary_search(&physical).ok()?;
         self.unlink(physical);
         self.live_pos.remove(live);
         let bucket = &mut self.buckets[physical];
@@ -676,6 +712,82 @@ impl Heap {
         let old = std::mem::take(&mut self.nodes);
         self.capacity = MIN_CAPACITY;
         old
+    }
+
+    fn long_at(&self, i: usize) -> Option<i64> {
+        match self.nodes.get(i)? {
+            Zval::Long(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Insert an integer when every node on its path is an integer.
+    /// Mirrors `heap_push_one`; returns false without changes otherwise.
+    pub fn push_long(&mut self, value: i64) -> bool {
+        if self.nodes.len() >= self.capacity as usize {
+            return false;
+        }
+        let mut target = self.nodes.len();
+        while target > 0 {
+            let parent = (target - 1) / 2;
+            let Some(above) = self.long_at(parent) else {
+                return false;
+            };
+            if value <= above {
+                break;
+            }
+            target = parent;
+        }
+        let mut i = self.nodes.len();
+        self.nodes.push(Zval::Long(value));
+        while i > target {
+            let parent = (i - 1) / 2;
+            self.nodes.swap(i, parent);
+            i = parent;
+        }
+        true
+    }
+
+    /// Remove the top integer when every compared node is an integer.
+    /// Mirrors `heap_pop_one`; returns `None` without changes otherwise.
+    pub fn pop_long(&mut self) -> Option<Zval> {
+        let top = self.long_at(0)?;
+        let n = self.nodes.len() - 1;
+        let mut path = [0usize; 64];
+        let mut steps = 0;
+        if n > 0 {
+            let bottom = self.long_at(n)?;
+            let mut i = 0;
+            while i < n / 2 {
+                let left = i * 2 + 1;
+                let mut best = left;
+                let mut child = self.long_at(left)?;
+                if left + 1 < n {
+                    let right = self.long_at(left + 1)?;
+                    if child < right {
+                        best = left + 1;
+                        child = right;
+                    }
+                }
+                if bottom >= child {
+                    break;
+                }
+                path[steps] = best;
+                steps += 1;
+                i = best;
+            }
+        }
+        let last = self.nodes.pop()?;
+        if n > 0 {
+            self.nodes[0] = last;
+        }
+        self.shrink_if_needed();
+        let mut i = 0;
+        for &next in &path[..steps] {
+            self.nodes.swap(i, next);
+            i = next;
+        }
+        Some(Zval::Long(top))
     }
 
     pub fn peek(&self) -> Option<Zval> {

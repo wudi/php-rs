@@ -2362,6 +2362,9 @@ impl FileCopyTarget<'_> {
 
 #[cfg(all(target_os = "linux", feature = "ext-ev"))]
 fn stdio_fd_for_copy(vm: &mut Vm, stream: &mut Stream) -> Option<i32> {
+    if stream.is_select_only() {
+        return None;
+    }
     stream.synchronize_stdio_cast(vm);
     if !stream.read_filters.is_empty() || !stream.write_filters.is_empty() {
         return None;

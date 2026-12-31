@@ -1,17 +1,18 @@
-# Use zstd, LZ4, LZF and Brotli with php-rs
+# Use zstd, LZ4, LZF, Brotli and Snappy with php-rs
 
 The optional compression extensions target PECL `zstd` 0.20.0, `lz4` 0.8.2,
-`lzf` 1.7.1 and `brotli` 0.21.1. Each codec is a separate Cargo feature:
-`ext-zstd`, `ext-lz4`, `ext-lzf` and `ext-brotli`. Zstd and LZ4 use the
+`lzf` 1.7.1 and `brotli` 0.21.1, and `snappy` 0.2.3 from php-ext-snappy.
+Each codec is a separate Cargo feature: `ext-zstd`, `ext-lz4`, `ext-lzf`,
+`ext-brotli` and `ext-snappy`. Zstd and LZ4 use the
 `zstd` and `lz4` crates. LZF uses a safe Rust port of liblzf that produces
 the same compressed bytes as the library bundled with PECL LZF. Brotli uses a
 vendored copy of the C library for one-shot, incremental, dictionary and
-stream paths.
+stream paths. Snappy uses a safe Rust implementation of the raw block format.
 
 ## Enable the extensions
 
 ```sh
-cargo build --release --locked -p php-cli --features ext-zstd,ext-lz4,ext-lzf,ext-brotli
+cargo build --release --locked -p php-cli --features ext-zstd,ext-lz4,ext-lzf,ext-brotli,ext-snappy
 export PATH="$PWD/target/release:$PATH"
 php-rs -n --ri zstd
 ```
@@ -36,6 +37,9 @@ echo lzf_decompress($f), "\n";
 
 $b = brotli_compress($plain);
 echo brotli_uncompress($b), "\n";
+
+$s = snappy_compress($plain);
+echo snappy_uncompress($s), "\n";
 ```
 
 Zstd accepts an optional dictionary. `zstd_uncompress()` stops after the first
@@ -77,6 +81,9 @@ started from user code.
 
 ## Known differences
 
+- Snappy output interoperates with the upstream library, but the compressed
+  bytes can differ. A declared length that the input cannot possibly encode is
+  rejected with a data error before any allocation.
 - LZ4 reports library version `1.10.0` from the `lz4` crate; the reference
   build used `1.11.1`. Compressed sizes can differ by a few bytes when the
   libraries disagree.
@@ -84,6 +91,7 @@ started from user code.
   because the php-rs and reference binaries have different sizes.
 - `lzf.decompress` decodes the blocks written by `lzf.compress`. The upstream
   filter is unimplemented and produces no output.
-- When `ext-apcu` is also enabled, `apc.serializer` accepts `zstd`, `lz4` and
-  `brotli`. The selected codec compresses every stored array and object at
-  the level set by `<codec>.apcu_compression_level`.
+- When `ext-apcu` is also enabled, `apc.serializer` accepts `zstd`, `lz4`,
+  `brotli` and `snappy`. The selected codec compresses every stored array and
+  object. Zstd, LZ4 and Brotli use the level set by
+  `<codec>.apcu_compression_level`.

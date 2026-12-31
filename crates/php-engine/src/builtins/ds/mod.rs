@@ -1,6 +1,7 @@
 //! PECL ds 2.0.0: Seq, Map, Set, Heap, Pair and Ds\Key.
 
 mod common;
+mod direct;
 mod heap;
 mod keys;
 mod map;
@@ -926,6 +927,7 @@ static KEY: BuiltinClass = BuiltinClass::new("ds\\key", &[]);
 const BY_REF: Option<(&str, &str)> = Some(("Error", "Iterating by reference is not supported"));
 
 static SEQ_HANDLERS: ObjectHandlers = ObjectHandlers {
+    direct_methods: direct::SEQ,
     cast_bool: Some(cast_true),
     cast_string: Some(cast_seq),
     compare: Some(cmp_seq),
@@ -945,6 +947,7 @@ static SEQ_HANDLERS: ObjectHandlers = ObjectHandlers {
     ..ObjectHandlers::NONE
 };
 static MAP_HANDLERS: ObjectHandlers = ObjectHandlers {
+    direct_methods: direct::MAP,
     cast_bool: Some(cast_true),
     cast_string: Some(cast_map),
     compare: Some(cmp_map),
@@ -964,6 +967,7 @@ static MAP_HANDLERS: ObjectHandlers = ObjectHandlers {
     ..ObjectHandlers::NONE
 };
 static SET_HANDLERS: ObjectHandlers = ObjectHandlers {
+    direct_methods: direct::SET,
     cast_bool: Some(cast_true),
     cast_string: Some(cast_set),
     compare: Some(cmp_set),
@@ -983,6 +987,7 @@ static SET_HANDLERS: ObjectHandlers = ObjectHandlers {
     ..ObjectHandlers::NONE
 };
 static HEAP_HANDLERS: ObjectHandlers = ObjectHandlers {
+    direct_methods: direct::HEAP,
     cast_bool: Some(cast_true),
     cast_string: Some(cast_heap),
     compare: Some(cmp_heap),

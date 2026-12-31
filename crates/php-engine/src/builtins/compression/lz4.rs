@@ -6,7 +6,7 @@ use crate::extension::{
 };
 use crate::func::ParamInfo;
 use crate::vm::Vm;
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 use std::io::{Read, Write};
 
 use super::super::{arg, has_arg};
@@ -78,12 +78,16 @@ const INI: &[crate::extension::IniDefinition] = &[crate::extension::IniDefinitio
 pub(super) const LZ4: ExtensionDefinition = ExtensionDefinition::new("lz4")
     .with_version(|| "0.8.2")
     .with_info(|vm, _| {
-        super::common::info_rows(vm, "lz4", &[
-            ("Extension version", "0.8.2"),
-            ("LZ4 library", "external"),
-            ("LZ4 library version", "1.10.0"),
-            ("APCu serializer support", "not built"),
-        ])
+        super::common::info_rows(
+            vm,
+            "lz4",
+            &[
+                ("Extension version", "0.8.2"),
+                ("LZ4 library", "external"),
+                ("LZ4 library version", "1.10.0"),
+                ("APCu serializer support", "not built"),
+            ],
+        )
     })
     .with_constants(CONSTANTS)
     .with_ini(INI)
@@ -99,9 +103,9 @@ fn lz4_custom_arg(param: &ParamInfo) -> bool {
     param.name.as_bytes() == b"data"
 }
 
-fn data_string(vm: &mut Vm, args: &CallArgs, fname: &str) -> Option<Vec<u8>> {
+fn data_string(vm: &mut Vm, args: &CallArgs, fname: &str) -> Option<ZStr> {
     match arg(args, 0) {
-        Zval::Str(s) => Some(s.to_vec()),
+        Zval::Str(s) => Some(s),
         _ => {
             vm.warn(format!("{fname} : expects parameter to be string."));
             None
@@ -124,6 +128,18 @@ fn compress_block(input: &[u8], level: i64) -> Option<Vec<u8>> {
     lz4::block::compress(input, Some(mode), false).ok()
 }
 
+/// Compress `input` into one buffer that starts with `header`.
+fn compress_prefixed(header: &[u8], input: &[u8], level: i64) -> Option<Vec<u8>> {
+    let mode = mode(level)?;
+    let bound = lz4::block::compress_bound(input.len()).ok()?;
+    let mut out = vec![0u8; header.len() + bound];
+    out[..header.len()].copy_from_slice(header);
+    let written =
+        lz4::block::compress_to_buffer(input, Some(mode), false, &mut out[header.len()..]).ok()?;
+    out.truncate(header.len() + written);
+    Some(out)
+}
+
 fn lz4_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(input) = data_string(vm, args, "lz4_compress") else {
         return FALSE;
@@ -135,26 +151,28 @@ fn lz4_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ));
         return zs(Vec::new());
     }
-    let Some(block) = compress_block(&input, level) else {
-        vm.warn("lz4_compress : data error");
-        return zs(Vec::new());
-    };
-    let extra = if has_arg(args, 2) && !matches!(arg(args, 2), Zval::Null | Zval::Undef) {
+    let length = (input.len() as i32).to_ne_bytes();
+    let extra = if has_arg(args, 2) {
         match arg(args, 2) {
-            Zval::Str(s) => s.to_vec(),
-            other => vm.zval_to_bytes_silent(&other),
+            Zval::Null | Zval::Undef => ZStr::empty(),
+            Zval::Str(s) => s,
+            other => ZStr::new(vm.zval_to_bytes_silent(&other)),
         }
     } else {
-        Vec::new()
+        ZStr::empty()
     };
-    let mut out = Vec::with_capacity(extra.len().max(4) + block.len());
-    if extra.is_empty() {
-        out.extend_from_slice(&(input.len() as i32).to_ne_bytes());
+    let header = if extra.is_empty() {
+        &length[..]
     } else {
-        out.extend_from_slice(&extra);
+        extra.as_bytes()
+    };
+    match compress_prefixed(header, &input, level) {
+        Some(out) => zs(out),
+        None => {
+            vm.warn("lz4_compress : data error");
+            zs(Vec::new())
+        }
     }
-    out.extend_from_slice(&block);
-    zs(out)
 }
 
 fn lz4_uncompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -400,11 +418,7 @@ fn apcu_encode(vm: &mut Vm, plain: &[u8]) -> Option<Vec<u8>> {
     if mode(level).is_none() {
         level = 0;
     }
-    let block = compress_block(plain, level)?;
-    let mut out = Vec::with_capacity(4 + block.len());
-    out.extend_from_slice(&(plain.len() as i32).to_ne_bytes());
-    out.extend_from_slice(&block);
-    Some(out)
+    compress_prefixed(&(plain.len() as i32).to_ne_bytes(), plain, level)
 }
 
 #[cfg(feature = "ext-apcu")]
