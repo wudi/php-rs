@@ -208,18 +208,16 @@ pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
     if let Some(e) = codepages::lookup(name) {
         return Some(e);
     }
-    let s = std::str::from_utf8(name).ok()?;
-    // libiconv's names for encodings mbstring spells differently
+    // These additional EUC-KR and UTF-7 aliases belong to libiconv.
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     for (alias, real) in [
         ("KS_C_5601-1987", "EUC-KR"),
         ("KSC_5601", "EUC-KR"),
         ("ISO-IR-149", "EUC-KR"),
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         ("UNICODE-1-1-UTF-7", "UTF-7"),
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         ("csUnicode11UTF7", "UTF-7"),
     ] {
-        if s.eq_ignore_ascii_case(alias) {
+        if name.eq_ignore_ascii_case(alias.as_bytes()) {
             return mbstring::lookup(real.as_bytes());
         }
     }
@@ -294,6 +292,12 @@ fn short_tail(enc: Enc, tail: &[u8]) -> bool {
             0xF0..=0xF4 => 4,
             _ => return false,
         },
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        Kind::Iso2022Jp => {
+            // The decoder reports a truncated escape at ESC, and a truncated
+            // JIS pair at its first graphic byte, after the shift sequence.
+            return matches!(tail, [0x1b] | [0x1b, b'$' | b'('] | [0x21..=0x7e]);
+        }
         Kind::Utf16 | Kind::Utf16Be | Kind::Utf16Le | Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => 2,
         Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le | Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le => 4,
         _ => return false,
@@ -657,17 +661,29 @@ fn encode_substring(e: Enc, cps: &[u32]) -> Result<Vec<u8>, IErr> {
     Ok(out)
 }
 
-fn search_haystack(e: Enc, input: &[u8]) -> Result<Vec<u32>, IErr> {
+/// Search converts one character at a time. A conversion with no output
+/// stops the search silently. Otherwise an error is visible only if the
+/// search reaches the last character returned by that conversion.
+fn search_haystack(e: Enc, input: &[u8]) -> (Vec<u32>, Option<IErr>) {
     #[cfg(target_os = "macos")]
     if let Some(chars) = iso2022jp_macos::read(e, input, 1) {
-        // Search stops when conversion returns no output, even on an error.
-        return Ok(chars.map_while(Result::ok).collect());
+        return (chars.map_while(Result::ok).collect(), None);
     }
-    let chars = decode_ok(e, input)?;
-    Ok(chars[..char_count(e, &chars)]
-        .iter()
-        .map(|c| c.cp)
-        .collect())
+    let chars = decode(e, input);
+    let mut hay = Vec::with_capacity(chars.len());
+    for ch in &chars[..char_count(e, &chars)] {
+        if ch.incomplete || ch.illegal {
+            let err = if ch.incomplete {
+                IErr::IllegalChar
+            } else {
+                IErr::IllegalSeq
+            };
+            let error = (!hay.is_empty()).then_some(err);
+            return (hay, error);
+        }
+        hay.push(ch.cp);
+    }
+    (hay, None)
 }
 
 /// `_php_iconv_strpos`
@@ -680,36 +696,31 @@ fn strpos_impl(
 ) -> Result<Option<usize>, IErr> {
     let e = lookup_iconv(enc).ok_or(IErr::WrongCharset)?;
     let nc = decode_ok(e, needle)?;
-    let hay = search_haystack(e, haystack)?;
+    let (hay, error) = search_haystack(e, haystack);
     let ndl: Vec<u32> = nc.iter().map(|c| c.cp).collect();
+    if !reverse && !ndl.is_empty() {
+        let end = hay.len() - usize::from(error.is_some());
+        if let Some(index) = hay[..end]
+            .windows(ndl.len())
+            .skip(offset)
+            .position(|w| w == ndl)
+        {
+            return Ok(Some(index + offset));
+        }
+    }
+    if let Some(err) = error {
+        return Err(err);
+    }
     if offset > hay.len() {
         return Err(IErr::OutByBounds);
     }
-    if ndl.is_empty() {
-        return Ok(None);
+    if reverse && !ndl.is_empty() {
+        return Ok(hay[offset..]
+            .windows(ndl.len())
+            .rposition(|w| w == ndl)
+            .map(|i| i + offset));
     }
-    let n = ndl.len();
-    let mut found = None;
-    if reverse {
-        let mut i = hay.len();
-        while i > offset {
-            i -= 1;
-            if i + n <= hay.len() && hay[i..i + n] == ndl[..] {
-                found = Some(i);
-                break;
-            }
-        }
-    } else {
-        let mut i = offset;
-        while i + n <= hay.len() {
-            if hay[i..i + n] == ndl[..] {
-                found = Some(i);
-                break;
-            }
-            i += 1;
-        }
-    }
-    Ok(found)
+    Ok(None)
 }
 
 fn iconv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1095,7 +1106,9 @@ fn mime_decode(s: &[u8], enc: &[u8], mode: i64) -> Decoded {
                                     j += 1;
                                 }
                                 plain!(&s[w..=j]);
-                                encoded_word = None;
+                                // Keep the word boundary: whitespace between
+                                // two encoded words is elided even if this
+                                // charset was unknown (iconv.c:1447).
                                 scan = ST_NON_ENCODED;
                                 i = j;
                                 i += 1;

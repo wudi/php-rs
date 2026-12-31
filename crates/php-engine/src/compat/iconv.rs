@@ -1,5 +1,17 @@
 #[test]
 fn basics() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let (accent, implementation, version) = {
+        // PHP reports the host's glibc release, which differs between the
+        // Debian reference image and the Ubuntu release build.
+        // SAFETY: glibc returns a static NUL-terminated version string.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        ("e", "glibc", version.to_str().unwrap())
+    };
+    #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+    let (accent, implementation, version) = ("'e", "glibc", "2.36");
+    #[cfg(not(target_os = "linux"))]
+    let (accent, implementation, version) = ("'e", "libiconv", "1.11");
     super::assert_php(
         r#"<?php
 // conversion, //IGNORE, //TRANSLIT and the character functions
@@ -19,13 +31,14 @@ var_dump(iconv_strpos("abc", 'z', 0, 'UTF-8'));
 var_dump(ICONV_IMPL, ICONV_VERSION);
 var_dump(iconv_get_encoding('internal_encoding'));
 "#,
-        r#"string(10) "68e96c6c6f"
+        format!(
+            r#"string(10) "68e96c6c6f"
 string(12) "68c3a96c6c6f"
 
 Notice: iconv(): Detected an illegal character in input string in /case.php on line 5
 bool(false)
 string(2) "ab"
-string(2) "'e"
+string({}) "{accent}"
 
 Notice: iconv(): Detected an illegal character in input string in /case.php on line 8
 bool(false)
@@ -34,10 +47,14 @@ string(4) "éll"
 int(2)
 int(3)
 bool(false)
-string(8) "libiconv"
-string(4) "1.11"
+string({}) "{implementation}"
+string({}) "{version}"
 string(5) "UTF-8"
-"#
+"#,
+            accent.len(),
+            implementation.len(),
+            version.len()
+        )
         .as_bytes(),
         0,
     );
@@ -242,28 +259,11 @@ foreach (["UCS2", "UCS-2", "csUnicode11UTF7"] as $cs) {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[test]
 fn iso2022jp_character_buffers() {
-    super::assert_php(
-        r#"<?php
-$enc = 'ISO-2022-JP';
-foreach (['あいうえお', 'Aあいうえお', 'あいAうえお', 'こんにちは ISO-2022-JP'] as $text) {
-    $s = iconv('UTF-8', $enc, $text);
-    var_dump(iconv_strlen($s, $enc), iconv_strpos($s, '$', 0, $enc),
-             iconv_strrpos($s, '$', $enc));
-    foreach ([[0, null], [3, 8], [-3, 2]] as [$start, $len]) {
-        echo bin2hex(iconv_substr($s, $start, $len, $enc)), "\n";
-    }
-    var_dump(iconv($enc, 'UTF-8', $s) === $text);
-}
-foreach ([0, 1, 2, 3] as $gap) {
-    $part = str_repeat('あいうえお', 60);
-    $s = iconv('UTF-8', $enc, $part.str_repeat('$', $gap).$part);
-    var_dump(iconv_strlen($s, $enc), iconv_strrpos($s, '$', $enc));
-}
-"#,
-        br#"int(8)
+    #[cfg(target_os = "macos")]
+    let expected: &[u8] = br#"int(8)
 int(1)
 int(7)
 1b244224221b284224242426242824
@@ -299,6 +299,168 @@ int(1184)
 int(1184)
 int(1186)
 int(571)
+"#;
+    #[cfg(target_os = "linux")]
+    let expected: &[u8] = br#"int(5)
+bool(false)
+bool(false)
+1b24422422242424262428242a1b2842
+1b24422428242a1b2842
+1b2442242624281b2842
+bool(true)
+int(6)
+bool(false)
+bool(false)
+411b24422422242424262428242a1b2842
+1b244224262428242a1b2842
+1b2442242624281b2842
+bool(true)
+int(6)
+bool(false)
+bool(false)
+1b2442242224241b2842411b244224262428242a1b2842
+1b244224262428242a1b2842
+1b2442242624281b2842
+bool(true)
+int(17)
+bool(false)
+bool(false)
+1b244224332473244b2441244f1b28422049534f2d323032322d4a50
+1b24422441244f1b28422049534f2d32
+2d4a
+bool(true)
+int(600)
+bool(false)
+int(601)
+int(300)
+int(602)
+int(301)
+int(603)
+int(302)
+"#;
+    super::assert_php(
+        r#"<?php
+$enc = 'ISO-2022-JP';
+foreach (['あいうえお', 'Aあいうえお', 'あいAうえお', 'こんにちは ISO-2022-JP'] as $text) {
+    $s = iconv('UTF-8', $enc, $text);
+    var_dump(iconv_strlen($s, $enc), iconv_strpos($s, '$', 0, $enc),
+             iconv_strrpos($s, '$', $enc));
+    foreach ([[0, null], [3, 8], [-3, 2]] as [$start, $len]) {
+        echo bin2hex(iconv_substr($s, $start, $len, $enc)), "\n";
+    }
+    var_dump(iconv($enc, 'UTF-8', $s) === $text);
+}
+foreach ([0, 1, 2, 3] as $gap) {
+    $part = str_repeat('あいうえお', 60);
+    $s = iconv('UTF-8', $enc, $part.str_repeat('$', $gap).$part);
+    var_dump(iconv_strlen($s, $enc), iconv_strrpos($s, '$', $enc));
+}
+"#,
+        expected,
+        0,
+    );
+}
+
+#[test]
+fn search_stops_at_conversion_error() {
+    super::assert_php(
+        r#"<?php
+foreach (["\xff", "A\xff", "AA\xff", "AB\xc3"] as $s) {
+    var_dump(iconv_strpos($s, 'A', 0, 'UTF-8'), iconv_strrpos($s, 'A', 'UTF-8'));
+}
+var_dump(iconv_strpos("A", "\xff", 0, 'UTF-8'));
+"#,
+        br#"bool(false)
+bool(false)
+
+Notice: iconv_strpos(): Detected an illegal character in input string in /case.php on line 3
+
+Notice: iconv_strrpos(): Detected an illegal character in input string in /case.php on line 3
+bool(false)
+bool(false)
+
+Notice: iconv_strrpos(): Detected an illegal character in input string in /case.php on line 3
+int(0)
+bool(false)
+
+Notice: iconv_strrpos(): Detected an incomplete multibyte character in input string in /case.php on line 3
+int(0)
+bool(false)
+
+Notice: iconv_strpos(): Detected an illegal character in input string in /case.php on line 5
+bool(false)
+"#,
+        0,
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn gnu_iso2022jp_incomplete_input_and_aliases() {
+    super::assert_php(
+        r#"<?php
+$enc = 'ISO-2022-JP';
+foreach (["\x1b", "\x1b\$", "\x1b\$B!", "\x1b\$B$\x1b(B", "\x1b\$B\x2a\x24\x1b(B"] as $s) {
+    var_dump(iconv_strlen($s, $enc), iconv_strpos($s, '$', 0, $enc), iconv_strrpos($s, '$', $enc));
+}
+var_dump(iconv_substr("\x1b\$B!", 0, 1, $enc));
+foreach (['KS_C_5601-1987', 'KSC_5601', 'ISO-IR-149', 'EUC-KR'] as $enc) {
+    var_dump(@iconv($enc, 'UTF-8', 'ok'));
+}
+"#,
+        br#"
+Notice: iconv_strlen(): Detected an incomplete multibyte character in input string in /case.php on line 4
+bool(false)
+bool(false)
+bool(false)
+
+Notice: iconv_strlen(): Detected an incomplete multibyte character in input string in /case.php on line 4
+bool(false)
+bool(false)
+bool(false)
+
+Notice: iconv_strlen(): Detected an incomplete multibyte character in input string in /case.php on line 4
+bool(false)
+bool(false)
+bool(false)
+
+Notice: iconv_strlen(): Detected an illegal character in input string in /case.php on line 4
+bool(false)
+bool(false)
+bool(false)
+
+Notice: iconv_strlen(): Detected an illegal character in input string in /case.php on line 4
+bool(false)
+bool(false)
+bool(false)
+
+Notice: iconv_substr(): Detected an incomplete multibyte character in input string in /case.php on line 6
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+string(2) "ok"
+"#,
+        0,
+    );
+}
+
+#[test]
+fn mime_unknown_charset_word_boundary() {
+    super::assert_php(
+        r#"<?php
+foreach ([2, 3] as $flags) {
+    foreach ([' text', ' =?UTF-8?Q?text?=', "\r\n =?UTF-8?Q?more?="] as $tail) {
+        var_dump(iconv_mime_decode('=?bad-charset?Q?raw?=' . $tail, $flags, 'UTF-8'));
+    }
+}
+"#,
+        br#"string(26) "=?bad-charset?Q?raw?= text"
+string(25) "=?bad-charset?Q?raw?=text"
+string(25) "=?bad-charset?Q?raw?=more"
+string(26) "=?bad-charset?Q?raw?= text"
+string(25) "=?bad-charset?Q?raw?=text"
+string(25) "=?bad-charset?Q?raw?=more"
 "#,
         0,
     );

@@ -147,6 +147,11 @@ string(2) "[]"
 
 #[test]
 fn iconv_trailing_lead_byte() {
+    let lead = if cfg!(target_os = "linux") {
+        "illegal"
+    } else {
+        "incomplete multibyte"
+    };
     super::assert_php(
         r#"<?php
 // requires: iconv
@@ -155,11 +160,12 @@ var_dump(iconv('UTF-8', 'UTF-16LE', "\xC1"));
 var_dump(iconv('UTF-8', 'UTF-16LE', "\x80"));
 var_dump(iconv('UTF-8', 'UTF-16LE', "\xC3"));
 "#,
-        r#"
-Notice: iconv(): Detected an incomplete multibyte character in input string in /case.php on line 3
+        format!(
+            r#"
+Notice: iconv(): Detected an {lead} character in input string in /case.php on line 3
 bool(false)
 
-Notice: iconv(): Detected an incomplete multibyte character in input string in /case.php on line 4
+Notice: iconv(): Detected an {lead} character in input string in /case.php on line 4
 bool(false)
 
 Notice: iconv(): Detected an illegal character in input string in /case.php on line 5
@@ -168,6 +174,7 @@ bool(false)
 Notice: iconv(): Detected an incomplete multibyte character in input string in /case.php on line 6
 bool(false)
 "#
+        )
         .as_bytes(),
         0,
     );
@@ -175,6 +182,50 @@ bool(false)
 
 #[test]
 fn iconv_windows_1258() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let expected = r#"string(14) "Đắđơư₫"
+string(18) "d0e3ecf0f5fdfee2f2"
+bool(false)
+string(2) "Á"
+string(3) "h?i"
+string(14) "Đắđơư₫"
+string(18) "d0e3ecf0f5fdfee2f2"
+bool(false)
+string(2) "Á"
+string(3) "h?i"
+int(2)
+int(0)
+int(0)
+string(4) "21e9"
+string(6) "e3ec41"
+int(1)
+bool(false)
+string(5) "Đắ"
+string(37) "Subject: =?Windows-1258?Q?=D0=E3=EC?="
+string(3) "ắ"
+"#;
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let expected = r#"string(15) "Đắđơư₫"
+string(18) "d0e3ecf0f5fdfee2f2"
+bool(false)
+string(3) "Á"
+bool(false)
+string(15) "Đắđơư₫"
+string(18) "d0e3ecf0f5fdfee2f2"
+bool(false)
+string(3) "Á"
+bool(false)
+int(3)
+int(1)
+int(1)
+string(2) "21"
+string(2) "e3"
+int(2)
+int(0)
+string(6) "Đắ"
+string(37) "Subject: =?Windows-1258?Q?=D0=E3=EC?="
+string(4) "ắ"
+"#;
     super::assert_php(
         r#"<?php
 // requires: iconv
@@ -213,28 +264,7 @@ rewind($stream);
 var_dump(stream_get_contents($stream));
 fclose($stream);
 "#,
-        r#"string(15) "Đắđơư₫"
-string(18) "d0e3ecf0f5fdfee2f2"
-bool(false)
-string(3) "Á"
-bool(false)
-string(15) "Đắđơư₫"
-string(18) "d0e3ecf0f5fdfee2f2"
-bool(false)
-string(3) "Á"
-bool(false)
-int(3)
-int(1)
-int(1)
-string(2) "21"
-string(2) "e3"
-int(2)
-int(0)
-string(6) "Đắ"
-string(37) "Subject: =?Windows-1258?Q?=D0=E3=EC?="
-string(4) "ắ"
-"#
-        .as_bytes(),
+        expected.as_bytes(),
         0,
     );
 }
@@ -1192,6 +1222,8 @@ string(1) "1"
 
 #[test]
 fn wordwrap_memory_limit() {
+    // The allocator rounds the string and its header up to a whole OS page.
+    let allocation = (4_294_901_760u64 + 1).next_multiple_of(crate::mem::real_page() as u64);
     super::assert_php(
         r#"<?php
 // PHP_FUNCTION(wordwrap) sizes the whole result up front with
@@ -1202,12 +1234,12 @@ $str2 = str_repeat('x', 65535);
 wordwrap($str, 1, $str2);
 echo "unreachable\n";
 "#,
-        r#"
-Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 4294918144 bytes) in /case.php on line 7
+        format!(r#"
+Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate {allocation} bytes) in /case.php on line 7
 Stack trace:
 #0 /case.php(7): wordwrap('xxxxxxxxxxxxxxx...', 1, 'xxxxxxxxxxxxxxx...')
-#1 {main}
-"#.as_bytes(),
+#1 {{main}}
+"#).as_bytes(),
         255,
     );
 }
