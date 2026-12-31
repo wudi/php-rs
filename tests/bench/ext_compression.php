@@ -32,3 +32,8 @@ if (extension_loaded('brotli')) {
     $b = brotli_compress($payload, 6);
     bench('brotli_uncompress', fn() => brotli_uncompress($b), $n);
 }
+if (extension_loaded('snappy')) {
+    bench('snappy_compress', fn() => snappy_compress($payload), $n);
+    $s = snappy_compress($payload);
+    bench('snappy_uncompress', fn() => snappy_uncompress($s), $n);
+}

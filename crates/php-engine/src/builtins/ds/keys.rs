@@ -14,6 +14,19 @@ fn double_hash(d: f64) -> u32 {
     (bits ^ (bits >> 32)) as u32
 }
 
+/// Hash of a key whose lookup cannot run PHP code.
+#[inline]
+pub(super) fn plain_hash(key: &Zval) -> Option<u32> {
+    Some(match key {
+        Zval::Long(n) => *n as u32,
+        Zval::Double(d) => double_hash(*d),
+        Zval::Str(s) => s.array_hash() as u32,
+        Zval::Bool(true) => 1,
+        Zval::Bool(false) | Zval::Null => 0,
+        _ => return None,
+    })
+}
+
 fn scalar_hash(vm: &mut Vm, value: &Zval) -> Option<u32> {
     Some(match value.deref() {
         Zval::Long(n) => n as u32,
@@ -87,6 +100,14 @@ pub(super) fn keys_equal(vm: &mut Vm, stored: &Zval, lookup: &Zval) -> bool {
 }
 
 pub(super) fn find_index(vm: &mut Vm, obj: &ZObj, key: &Zval, map: bool) -> Option<usize> {
+    if let Some(hash) = plain_hash(key) {
+        return if map {
+            obj.native(|d: &mut super::MapData| d.table.find_plain(hash, key))
+        } else {
+            obj.native(|d: &mut super::SetData| d.table.find_plain(hash, key))
+        }
+        .flatten();
+    }
     let hash = key_hash(vm, key)?;
     if vm.exception.is_some() {
         return None;

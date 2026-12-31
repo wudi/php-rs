@@ -2,6 +2,7 @@
 //! values so queued replies can be converted outside the native object borrow.
 
 mod admin;
+mod arguments;
 #[cfg(any(feature = "ext-redis-igbinary", feature = "ext-redis-msgpack"))]
 mod binary;
 mod cluster;
@@ -119,6 +120,7 @@ pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("red
         },
     ])
     .with_classes(declarations::CLASSES)
+    .with_method_arguments(&arguments::RULES)
     .with_ini(&[
         ini("redis.arrays.algorithm", ""),
         ini("redis.arrays.auth", ""),

@@ -342,6 +342,11 @@ for arguments, diagnostics, INI values, request state and object payloads.
 `with_object_handlers` attaches comparison, cast, debug-info, dimension and
 native foreach callbacks to a class, and `with_custom_argument_check` lets a
 function handler validate its declared parameters itself.
+`with_method_arguments` declares method parsing adjustments such as a wider
+arity or a replacement argument type. The VM resolves these rules once per
+function and caches the result. `ObjectHandlers::direct_methods` lists hot
+methods that may run without a call frame when their arguments need no
+coercion and the call cannot fail or run PHP code.
 
 `with_deprecated_constants` attaches `ConstantDeprecation` entries to a
 module's constants, and `ConstantValue::ComputedBytes` resolves a string
@@ -354,8 +359,11 @@ falls through to the ordinary object path. `foreach` is a `NativeForeach`
 cursor: `start` prepares the object that `fetch` walks, and `by_ref` supplies
 the error used when foreach is by reference. Default builds pay only the
 `object_handlers` field check. `read_property` can answer `$obj->name` reads
-and returns `None` to fall through. Subclasses inherit the handlers of their
-parent.
+and returns `None` to fall through. `write_property`, `unset_property` and
+`isset_property` cover the other property operations, and
+`object_properties` supplies the property table used for casts and
+enumeration. `cast_number` converts an object to a number and may raise
+diagnostics through the VM. Subclasses inherit the handlers of their parent.
 
 A class declaration that contains `@strict-properties` rejects dynamic
 properties. `@not-serializable` marks a class that cannot be serialized.
@@ -394,7 +402,8 @@ include:
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
 | `ext-imagick` | ImageMagick MagickWand |
 | `ext-enchant` | Enchant 2 |
-| `ext-zstd`, `ext-lz4`, `ext-lzf`, `ext-brotli` | `zstd` and `lz4` crates; pure-Rust LZF; vendored Brotli C library |
+| `ext-zstd`, `ext-lz4`, `ext-lzf`, `ext-brotli`, `ext-snappy` | `zstd` and `lz4` crates; pure-Rust LZF and Snappy; vendored Brotli C library |
+| `ext-amqp`, `ext-decimal`, `ext-maxminddb` | none: pure-Rust implementations |
 | `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
 
 The TLS backend is selected by `native-openssl`. The public OpenSSL extension,

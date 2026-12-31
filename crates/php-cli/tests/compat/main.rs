@@ -324,6 +324,8 @@ print_r(array_keys(["a" => 1, "b" => 2]));
 echo count([]), strlen(""), "\n";
 "#;
 
+#[cfg(feature = "ext-amqp")]
+mod amqp;
 #[cfg(feature = "ext-apcu")]
 mod apcu;
 mod arrays;
@@ -335,6 +337,8 @@ mod classes;
 mod constants;
 mod curl;
 mod dba;
+#[cfg(feature = "ext-decimal")]
+mod decimal;
 mod dir;
 mod dom;
 #[cfg(feature = "ext-ds")]
@@ -369,6 +373,8 @@ mod locale;
 mod lz4;
 #[cfg(feature = "ext-lzf")]
 mod lzf;
+#[cfg(feature = "ext-maxminddb")]
+mod maxminddb;
 mod memory;
 mod mongodb;
 mod network;
@@ -394,6 +400,8 @@ mod serialize;
 mod session;
 mod shared;
 mod shmop;
+#[cfg(feature = "ext-snappy")]
+mod snappy;
 mod snmp;
 mod soap;
 mod spl;

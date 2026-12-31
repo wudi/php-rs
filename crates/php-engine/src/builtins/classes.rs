@@ -22,6 +22,11 @@ type DimWrite = fn(&mut Vm, &ZObj, Option<&Zval>, &Zval) -> bool;
 type DimIsset = fn(&mut Vm, &ZObj, &Zval, bool) -> Option<bool>;
 type DimUnset = fn(&mut Vm, &ZObj, &Zval) -> bool;
 type ReadProperty = fn(&mut Vm, &ZObj, &ZStr, bool) -> Option<Zval>;
+type WriteProperty = fn(&mut Vm, &ZObj, &ZStr, &Zval) -> Option<Option<Zval>>;
+type UnsetProperty = fn(&mut Vm, &ZObj, &ZStr) -> bool;
+type IssetProperty = fn(&mut Vm, &ZObj, &ZStr, bool) -> Option<bool>;
+type ObjectProperties = fn(&mut Vm, &ZObj, bool) -> Option<ZArray>;
+type CastNumber = fn(&mut Vm, &ZObj, NumWant) -> Option<Zval>;
 
 /// Native foreach cursor supplied by an optional extension.
 #[derive(Clone, Copy)]
@@ -33,9 +38,25 @@ pub struct NativeForeach {
     pub by_ref: Option<(&'static str, &'static str)>,
 }
 
+/// A public instance method that can run without a call frame.
+///
+/// `call` receives the exact positional arguments, none of them references or
+/// undefined. It must validate arity and types itself and return `None`
+/// without side effects whenever the call needs the ordinary path. It cannot
+/// run PHP code, raise diagnostics or release the last owner of an object.
+#[allow(dead_code, reason = "used by optional extensions")]
+pub(crate) struct DirectMethod {
+    /// The declared spelling. Other spellings take the ordinary path.
+    pub name: &'static [u8],
+    pub call: fn(&ZObj, &[&Zval]) -> Option<Zval>,
+}
+
 /// Optional callbacks supplied by a native class.
 pub(crate) struct ObjectHandlers {
-    pub cast_number: Option<fn(&ZObj, NumWant) -> Zval>,
+    /// Frameless methods; honored only on internal classes.
+    pub direct_methods: &'static [DirectMethod],
+    /// `None` falls back to the standard cast.
+    pub cast_number: Option<CastNumber>,
     pub cast_bool: Option<fn(&ZObj) -> bool>,
     pub cast_string: Option<fn(&ZObj) -> ZStr>,
     pub operation: Option<ObjectOperation>,
@@ -52,12 +73,17 @@ pub(crate) struct ObjectHandlers {
     pub dim_unset: Option<DimUnset>,
     pub foreach: Option<NativeForeach>,
     pub read_property: Option<ReadProperty>,
+    pub write_property: Option<WriteProperty>,
+    pub unset_property: Option<UnsetProperty>,
+    pub isset_property: Option<IssetProperty>,
+    pub object_properties: Option<ObjectProperties>,
 }
 
 impl ObjectHandlers {
     /// No callbacks; fill individual fields with struct update syntax.
     #[allow(dead_code, reason = "used by optional extensions")]
     pub(crate) const NONE: Self = Self {
+        direct_methods: &[],
         cast_number: None,
         cast_bool: None,
         cast_string: None,
@@ -75,6 +101,10 @@ impl ObjectHandlers {
         dim_unset: None,
         foreach: None,
         read_property: None,
+        write_property: None,
+        unset_property: None,
+        isset_property: None,
+        object_properties: None,
     };
 }
 
@@ -1011,6 +1041,11 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(write) = object_handlers(o).and_then(|handlers| handlers.write_property)
+        && let Some(result) = write(vm, o, _name, _v)
+    {
+        return Some(result);
+    }
     #[cfg(not(target_os = "wasi"))]
     if let Some(value) = super::ffi::write_property(vm, o, _name, _v) {
         return Some(value);
@@ -1090,6 +1125,11 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if let Some(unset) = object_handlers(o).and_then(|handlers| handlers.unset_property)
+        && unset(vm, o, name)
+    {
+        return true;
+    }
     #[cfg(all(unix, feature = "ext-ev"))]
     if super::ev::preserves_data_on_unset(o, name.as_bytes()) {
         return true;
@@ -1172,6 +1212,11 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(isset) = object_handlers(o).and_then(|handlers| handlers.isset_property)
+        && let Some(result) = isset(vm, o, _name, _empty)
+    {
+        return Some(result);
+    }
     #[cfg(all(unix, feature = "ext-ev"))]
     if let Some(result) = super::ev::isset_property(vm, o, _name.as_bytes(), _empty) {
         return Some(result);
@@ -1273,7 +1318,7 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
         .object_handlers
         .and_then(|handlers| handlers.cast_number)
     {
-        return Some(cast(o, want));
+        return cast(vm, o, want);
     }
     // bcmath_number_cast_object: _IS_BOOL succeeds, otherwise std tostring
     if lc == b"bcmath\\number" && want == NumWant::Bool {
@@ -1284,7 +1329,6 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::cast_number(vm, o, want);
     }
-    let _ = vm;
     None
 }
 
@@ -1558,6 +1602,11 @@ pub fn object_properties_hook(
     for_debug: bool,
     purpose_object_vars: bool,
 ) -> Option<ZArray> {
+    if let Some(properties) = object_handlers(o).and_then(|handlers| handlers.object_properties)
+        && let Some(array) = properties(vm, o, for_debug)
+    {
+        return Some(array);
+    }
     #[cfg(all(unix, feature = "ext-ev"))]
     if !(purpose_object_vars && hooked_props(o))
         && let Some(properties) = super::ev::properties(vm, o, for_debug)

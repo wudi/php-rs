@@ -49,8 +49,8 @@ See [the development workflow](../AGENTS.md) for verdicts and known limits.
 ## Opt-in extension scenarios
 
 Each opt-in extension below has a CLI compat module of the same name, gated on
-its `ext-<name>` feature: `apcu`, `brotli`, `ds`, `enchant`, `imagick`, `lz4`,
-`lzf`, `uuid` and `zstd`. The baselines come from PHP 8.5 with the matching
+its `ext-<name>` feature: `amqp`, `apcu`, `brotli`, `decimal`, `ds`, `enchant`,
+`imagick`, `lz4`, `lzf`, `maxminddb`, `snappy`, `uuid` and `zstd`. The baselines come from PHP 8.5 with the matching
 extension loaded. None of these cases needs an external service.
 
     cargo test --locked -p php-cli --features ext-ds --test compat -- ds::

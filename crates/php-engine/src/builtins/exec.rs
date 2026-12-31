@@ -486,6 +486,15 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     );
                 }
                 fd
+            } else if matches!(
+                &*r.kind.borrow(),
+                crate::resource::ResourceKind::Stream(s) if s.is_select_only()
+            ) {
+                let label = crate::resource::stream_of(vm, &v).map_or("", |s| s.stream_type);
+                vm.warn(format!(
+                    "proc_open(): Cannot represent a stream of type {label} as a File Descriptor"
+                ));
+                return Zval::Bool(false);
             } else {
                 crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd())
             };

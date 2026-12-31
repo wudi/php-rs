@@ -122,6 +122,28 @@ type ClassHandlers = (&'static BuiltinClass, &'static ObjectHandlers);
 /// Returns true when the native handler checks this parameter's type.
 type CustomArgumentCheck = fn(&ParamInfo) -> bool;
 
+type MethodArity = fn(&crate::func::Func) -> Option<(usize, usize)>;
+type MethodArgumentType = fn(&crate::func::Func, usize) -> Option<crate::types::TypeDecl>;
+
+/// Adjustments to argument parsing for the methods an in-tree module owns.
+/// `flags` is resolved once per method; the callbacks run on each call only
+/// when `flags` includes `call_policy::CALLBACKS`.
+#[cfg_attr(
+    not(any(
+        all(unix, feature = "ext-ev"),
+        all(not(target_os = "wasi"), feature = "ext-redis")
+    )),
+    allow(dead_code, reason = "used by optional extensions")
+)]
+pub(crate) struct MethodArguments {
+    /// `call_policy` flags for a lowercase class name and a method name.
+    pub flags: fn(&[u8], &[u8]) -> u32,
+    /// Accepted argument count range.
+    pub arity: Option<MethodArity>,
+    /// Replacement type for a one-based argument number.
+    pub argument_type: Option<MethodArgumentType>,
+}
+
 /// Immutable metadata and native handlers for one PHP extension.
 ///
 /// Request-owned state remains in `Vm::ext`; definitions contain no PHP values
@@ -135,6 +157,7 @@ pub struct ExtensionDefinition {
     rust_functions: &'static [&'static [signatures::Function]],
     object_handlers: &'static [ClassHandlers],
     custom_argument_check: Option<CustomArgumentCheck>,
+    method_arguments: Option<&'static MethodArguments>,
     pub function_definitions: &'static [FunctionDefinition],
     pub constants: &'static [ConstantDefinition],
     pub classes: &'static [ClassDefinition],
@@ -182,6 +205,7 @@ impl ExtensionDefinition {
             rust_functions: &[],
             object_handlers: &[],
             custom_argument_check: None,
+            method_arguments: None,
             function_definitions: &[],
             constants: &[],
             classes: &[],
@@ -227,6 +251,15 @@ impl ExtensionDefinition {
 
     pub(super) const fn with_custom_argument_check(mut self, check: CustomArgumentCheck) -> Self {
         self.custom_argument_check = Some(check);
+        self
+    }
+
+    #[cfg(any(
+        all(unix, feature = "ext-ev"),
+        all(not(target_os = "wasi"), feature = "ext-redis")
+    ))]
+    pub(super) const fn with_method_arguments(mut self, rules: &'static MethodArguments) -> Self {
+        self.method_arguments = Some(rules);
         self
     }
 
@@ -815,7 +848,9 @@ pub struct ExtensionRegistry {
     functions: Vec<NativeFunction>,
     function_index: std::collections::HashMap<String, usize>,
     custom_classes:
-        std::collections::HashMap<Vec<u8>, (&'static str, ClassDefinition, php_ast::ClassKind)>,
+        crate::array::FastHashMap<Vec<u8>, (&'static str, ClassDefinition, php_ast::ClassKind)>,
+    /// Process-unique tag for per-function call policy memos; 0 disables them.
+    call_policy_tag: u32,
     custom_constants: std::collections::HashMap<Vec<u8>, &'static str>,
     custom_ini: std::collections::HashMap<&'static [u8], (&'static str, IniDefinition)>,
 }
@@ -992,7 +1027,7 @@ impl ExtensionRegistry {
                 }
             }
         }
-        let mut custom_classes = std::collections::HashMap::new();
+        let mut custom_classes = crate::array::FastHashMap::default();
         let mut custom_constants = std::collections::HashMap::new();
         let mut custom_ini = std::collections::HashMap::new();
         for module in &definitions {
@@ -1111,6 +1146,7 @@ impl ExtensionRegistry {
             functions,
             function_index: names,
             custom_classes,
+            call_policy_tag: next_call_policy_tag(),
             custom_constants,
             custom_ini,
         };
@@ -1244,7 +1280,7 @@ impl ExtensionRegistry {
             feature = "ext-zstd",
             feature = "ext-brotli",
             feature = "ext-lzf",
-            all(feature = "ext-lz4", feature = "ext-apcu")
+            all(feature = "apcu-codec", feature = "ext-apcu")
         )),
         allow(
             dead_code,
@@ -1282,6 +1318,26 @@ impl ExtensionRegistry {
 
     pub(crate) fn class_kind(&self, lowercase: &[u8]) -> Option<php_ast::ClassKind> {
         self.custom_classes.get(lowercase).map(|(_, _, kind)| *kind)
+    }
+
+    #[inline(always)]
+    pub(crate) fn call_policy_tag(&self) -> u32 {
+        self.call_policy_tag
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_custom_callables(&self) -> bool {
+        !self.custom_functions.is_empty() || !self.custom_classes.is_empty()
+    }
+
+    pub(crate) fn is_custom_class(&self, lowercase: &[u8]) -> bool {
+        self.custom_classes.contains_key(lowercase)
+    }
+
+    /// Argument parsing adjustments declared by the owner of a custom class.
+    pub(crate) fn method_arguments(&self, lowercase: &[u8]) -> Option<&'static MethodArguments> {
+        let (owner, _, _) = self.custom_classes.get(lowercase)?;
+        self.find(owner.as_bytes())?.method_arguments
     }
 
     #[inline]
@@ -1851,6 +1907,21 @@ pub fn registry() -> &'static ExtensionRegistry {
 
 pub fn shared_registry() -> Arc<ExtensionRegistry> {
     Arc::clone(&REGISTRY)
+}
+
+fn next_call_policy_tag() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const STEP: u32 = crate::func::call_policy::MASK + 1;
+    static NEXT: AtomicU32 = AtomicU32::new(STEP);
+    let mut tag = NEXT.load(Ordering::Relaxed);
+    while tag != 0 {
+        let next = tag.checked_add(STEP).unwrap_or(0);
+        match NEXT.compare_exchange_weak(tag, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return tag,
+            Err(current) => tag = current,
+        }
+    }
+    0
 }
 
 fn add_function(

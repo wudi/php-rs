@@ -385,7 +385,37 @@ fn read_plain_file(
     Ok(count)
 }
 
+/// Label of a socket stream lent by the AMQP extension for readiness checks.
+#[cfg(all(not(target_os = "wasi"), feature = "ext-amqp"))]
+pub(crate) const SELECT_ONLY_STREAM: &str = "amqp_socket";
+
 impl Stream {
+    /// Whether the descriptor belongs to another owner and this stream may
+    /// only be used for readiness checks and address lookups.
+    #[inline]
+    pub(crate) fn is_select_only(&self) -> bool {
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-amqp"))]
+        {
+            self.stream_type == SELECT_ONLY_STREAM
+        }
+        #[cfg(not(all(not(target_os = "wasi"), feature = "ext-amqp")))]
+        {
+            false
+        }
+    }
+
+    /// Warn and return true when `self` is select-only.
+    #[inline]
+    pub(crate) fn refuse_select_only(&self, vm: &mut Vm, what: &str) -> bool {
+        if !self.is_select_only() {
+            return false;
+        }
+        let fname = vm.current_function_name();
+        let message = format!("{what} the AMQP connection stream is not allowed");
+        vm.docref_warning(&fname, message.as_bytes());
+        true
+    }
+
     pub(crate) fn is_ev_descriptor(&self) -> bool {
         #[cfg(all(unix, feature = "ext-ev"))]
         {
@@ -456,6 +486,9 @@ impl Stream {
     /// the notice with the byte count the C layer would have printed.
     fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
+        if self.refuse_select_only(vm, "Reading from") {
+            return Err(std::io::Error::other("select-only stream"));
+        }
         #[cfg(not(target_os = "wasi"))]
         if let StreamData::Net(sock) = &mut self.data {
             // Nonblocking sockets can return no bytes without reaching EOF.
@@ -1059,6 +1092,9 @@ impl Stream {
     }
 
     fn note_direct_read_error(&mut self, vm: &mut Vm, want: usize, e: &std::io::Error) {
+        if self.is_select_only() {
+            return;
+        }
         // plain_wrapper.c:466: the notice quotes the count the
         // read op was given, which here is the caller's size
         let code = e.raw_os_error().unwrap_or(0);
@@ -1321,6 +1357,9 @@ impl Stream {
     }
 
     fn write_1(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
+        if self.refuse_select_only(vm, "Writing to") {
+            return None;
+        }
         // the OS-backed ops report their own failures (plain_wrapper.c:387);
         // memory/temp streams stay silent and just return -1
         let data_len = data.len();
@@ -1796,6 +1835,9 @@ impl Stream {
     ) -> Option<std::os::fd::RawFd> {
         #[cfg(not(all(not(target_os = "wasi"), feature = "native-openssl")))]
         let _ = (vm, for_select);
+        if !for_select && self.is_select_only() {
+            return None;
+        }
         #[cfg(all(not(target_os = "wasi"), feature = "native-openssl"))]
         if let StreamData::Net(socket) = &self.data
             && let crate::net::Sock::Tls(tls) = &socket.sock

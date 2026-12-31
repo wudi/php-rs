@@ -10,10 +10,7 @@ mod serializer;
 mod store;
 mod value;
 
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(feature = "ext-zstd", feature = "ext-lz4", feature = "ext-brotli")
-))]
+#[cfg(all(not(target_os = "wasi"), feature = "apcu-codec"))]
 pub(crate) use serializer::{Codec, register as register_codec};
 
 use std::cell::{Cell, OnceCell};

@@ -31,16 +31,36 @@ pub(super) const DEFINITION: ExtensionDefinition = ExtensionDefinition::new("ev"
         name: "sockets",
         kind: DependencyKind::Optional,
     }])
-    .with_classes(declarations::CLASSES);
+    .with_classes(declarations::CLASSES)
+    .with_method_arguments(&crate::builtins::extensions::MethodArguments {
+        flags: argument_flags,
+        arity: None,
+        argument_type: None,
+    });
+
+fn argument_flags(class: &[u8], method: &[u8]) -> u32 {
+    use crate::func::call_policy::{KEEP_SOURCE_SCALARS, OWN_PARSING, PATH_FIRST};
+    let mut flags = KEEP_SOURCE_SCALARS;
+    if native_parameters(class, method) {
+        flags |= OWN_PARSING;
+    }
+    if has_path_argument(class, method) {
+        flags |= PATH_FIRST;
+    }
+    flags
+}
 
 /// These PECL methods use their own parameter handling to match the PHP API.
-pub(crate) fn uses_native_parameters(func: &crate::func::Func) -> bool {
+fn uses_native_parameters(func: &crate::func::Func) -> bool {
     let Some(scope) = func.scope else {
         return false;
     };
     let class = crate::class::class_by_id(scope);
-    let method = func.name.as_bytes();
-    match class.lcname.as_bytes() {
+    native_parameters(class.lcname.as_bytes(), func.name.as_bytes())
+}
+
+fn native_parameters(class: &[u8], method: &[u8]) -> bool {
+    match class {
         b"ev" => method.eq_ignore_ascii_case(b"feedSignalEvent"),
         b"evloop" => matches!(
             method,
@@ -64,17 +84,10 @@ pub(crate) fn uses_native_parameters(func: &crate::func::Func) -> bool {
     }
 }
 
-pub(crate) fn has_path_argument(func: &crate::func::Func) -> bool {
-    let Some(scope) = func.scope else {
-        return false;
-    };
-    let class = crate::class::class_by_id(scope);
-    match class.lcname.as_bytes() {
-        b"evstat" => matches!(
-            func.name.as_bytes(),
-            b"__construct" | b"createStopped" | b"set"
-        ),
-        b"evloop" => func.name.as_bytes() == b"stat",
+fn has_path_argument(class: &[u8], method: &[u8]) -> bool {
+    match class {
+        b"evstat" => matches!(method, b"__construct" | b"createStopped" | b"set"),
+        b"evloop" => method == b"stat",
         _ => false,
     }
 }

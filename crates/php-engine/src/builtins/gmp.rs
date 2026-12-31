@@ -2333,8 +2333,8 @@ fn gmp_random_range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 // ---- the GMP object handlers ----------------------------------------------------------------
 
-fn cast_number(o: &ZObj, want: NumWant) -> Zval {
-    match want {
+fn cast_number(_: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
+    Some(match want {
         NumWant::Long => Zval::Long(mpz_get_si(&gmp_num(o))),
         NumWant::Double => Zval::Double(mpz_get_d(&gmp_num(o))),
         NumWant::Number => {
@@ -2346,7 +2346,7 @@ fn cast_number(o: &ZObj, want: NumWant) -> Zval {
             }
         }
         NumWant::Bool => Zval::Bool(!gmp_num(o).is_zero()),
-    }
+    })
 }
 
 fn cast_bool(o: &ZObj) -> bool {

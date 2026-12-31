@@ -224,7 +224,7 @@ pub struct Frame {
     pub func: FuncRef,
     pub oa: Option<OpArrayRef>,
     pub ip: u32,
-    /// User opcode slots, or original ZPP scalar values for an Ev native frame.
+    /// User opcode slots, or original ZPP scalar values for a native frame.
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)

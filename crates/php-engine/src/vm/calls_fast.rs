@@ -1269,6 +1269,55 @@ impl Vm<'_> {
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| self.try_method_at(fi, ip, site))
     }
 
+    /// Run an opted-in native method straight from the caller's operands.
+    fn direct_native_method(
+        &self,
+        fi: usize,
+        receiver: &ZObj,
+        methods: &'static [crate::builtins::classes::DirectMethod],
+        op: &Op,
+        sends: &[Op],
+    ) -> Option<Zval> {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            return None;
+        }
+        #[cfg(feature = "ext-parallel")]
+        if self.parallel_interrupt.is_some() {
+            return None;
+        }
+        if sends.len() > 2
+            || self.sandbox.is_some()
+            || self.bailout
+            || self.exiting
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            || (self.timer.armed() && self.timer.expired())
+        {
+            return None;
+        }
+        let frame = &self.frames[fi];
+        let literals = &frame.oa.as_ref()?.literals;
+        let Operand::Const(name) = op.op2 else {
+            return None;
+        };
+        let Zval::Str(name) = &literals[name as usize] else {
+            return None;
+        };
+        let method = methods.iter().find(|m| m.name == name.as_bytes())?;
+        let mut args = [&Zval::Undef; 2];
+        for (dst, send) in args.iter_mut().zip(sends) {
+            *dst = match send.op1 {
+                Operand::Cv(i) => match &frame.slots[i as usize] {
+                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return None,
+                    value => value,
+                },
+                Operand::Const(i) => &literals[i as usize],
+                _ => return None,
+            };
+        }
+        (method.call)(receiver, &args[..sends.len()])
+    }
+
     fn try_method_at(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
         let [op, sends @ .., call] = site else {
             unreachable!()
@@ -1292,7 +1341,27 @@ impl Vm<'_> {
         };
         let ce = recv_ref.ce();
         if ce.has_internal_handlers {
-            return false;
+            let Some(handlers) = ce.object_handlers else {
+                return false;
+            };
+            if handlers.direct_methods.is_empty() || ce.flags & crate::class::cflags::INTERNAL == 0
+            {
+                return false;
+            }
+            let Some(value) =
+                self.direct_native_method(fi, recv_ref, handlers.direct_methods, op, sends)
+            else {
+                return false;
+            };
+            if crate::mem::overflow_pending() {
+                drop(value);
+                self.finish_direct_result(fi, end, call, Zval::Null);
+                self.memory_overflow();
+                self.report_oom_now();
+            } else {
+                self.finish_direct_result(fi, end, call, value);
+            }
+            return true;
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let caller_oa = frame.oa.as_ref().unwrap();

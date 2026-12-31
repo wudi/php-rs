@@ -23,10 +23,7 @@ fn codecs() -> std::sync::MutexGuard<'static, Vec<Codec>> {
     CODECS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(all(
-    not(target_os = "wasi"),
-    any(feature = "ext-zstd", feature = "ext-lz4", feature = "ext-brotli")
-))]
+#[cfg(all(not(target_os = "wasi"), feature = "apcu-codec"))]
 pub(crate) fn register(codec: Codec) {
     let mut codecs = codecs();
     if !codecs.iter().any(|known| known.name == codec.name) {

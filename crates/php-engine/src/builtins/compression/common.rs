@@ -15,6 +15,12 @@ use super::super::{arg, has_arg};
 pub(super) const FALSE: Zval = Zval::Bool(false);
 
 pub(super) fn zs(bytes: Vec<u8>) -> Zval {
+    // Codecs allocate for the worst case and a moved buffer keeps that
+    // capacity, so copy results that would retain a large unused tail.
+    let spare = bytes.capacity() - bytes.len();
+    if spare > 64 && spare > bytes.len() / 4 {
+        return Zval::Str(ZStr::from_slice_fast(&bytes));
+    }
     Zval::Str(ZStr::new(bytes))
 }
 
@@ -125,7 +131,7 @@ pub(super) fn accept_encoding(vm: &mut Vm, token: &[u8]) -> bool {
 }
 
 /// Attach a codec's APCu serializer and report its state in `phpinfo()`.
-#[cfg(feature = "ext-apcu")]
+#[cfg(all(feature = "ext-apcu", feature = "apcu-codec"))]
 pub(super) fn register_apcu_codec(
     name: &'static str,
     encode: fn(&mut Vm, &[u8]) -> Option<Vec<u8>>,
