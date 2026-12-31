@@ -8,6 +8,12 @@ use crate::zval::{ZStr, Zval};
 
 use super::arg;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(super) fn glibc_version() -> &'static [u8] {
+    // SAFETY: glibc returns a static NUL-terminated version string.
+    unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_bytes()
+}
+
 /// `ctype_impl` from ext/ctype/ctype.c: a string is checked byte by byte; any
 /// other type goes through `ctype_fallback`, which is deprecated and only an
 /// int still selects a character (or the digits/minus allowance).

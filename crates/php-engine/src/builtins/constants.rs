@@ -443,9 +443,7 @@ fn register_reference_constants(vm: &mut Vm) {
             ConstVal::Str(_) if *name == "ICONV_VERSION" => {
                 // PHP's get_iconv_version reports the active glibc. Its
                 // LC_CTYPE tables also supply our transliteration rules.
-                // SAFETY: glibc returns a static NUL-terminated version string.
-                let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
-                Zval::from(version.to_bytes())
+                Zval::from(super::locale::glibc_version())
             }
             ConstVal::Str(s) => Zval::from(s),
             ConstVal::Bool(b) => Zval::Bool(b),

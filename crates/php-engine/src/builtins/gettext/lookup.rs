@@ -75,6 +75,17 @@ fn languages(category: i32, name: &str) -> Option<Vec<u8>> {
     if untranslated(&current) {
         return None;
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if current.starts_with(b"C.") {
+        // Since glibc 2.39, dcigettext ignores LANGUAGE for C.<encoding>
+        // but still looks up catalogs for the current locale (BZ 16621).
+        static IGNORE_LANGUAGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            crate::builtins::funcs::version_cmp(locale::glibc_version(), b"2.39") >= 0
+        });
+        if *IGNORE_LANGUAGE {
+            return Some(current);
+        }
+    }
     let _guard = errfuncs::env_lock();
     Some(env("LANGUAGE").unwrap_or(current))
 }

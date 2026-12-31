@@ -1,6 +1,74 @@
+// The scripts fall back to C.UTF-8 and LANGUAGE on minimal Linux images.
+// glibc 2.39 stopped honoring LANGUAGE for that locale (BZ 16621).
+#[cfg(feature = "ext-gettext")]
+fn catalog_available(_locale: &std::ffi::CStr) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: the version string is static and the locale name is terminated.
+        // Probe a private locale without changing the process locale.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        let mut parts = version
+            .to_str()
+            .unwrap()
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap());
+        if (parts.next().unwrap(), parts.next().unwrap()) >= (2, 39) {
+            let handle = unsafe {
+                libc::newlocale(libc::LC_ALL_MASK, _locale.as_ptr(), std::ptr::null_mut())
+            };
+            if handle.is_null() {
+                return false;
+            }
+            // SAFETY: this is the private locale just allocated above.
+            unsafe { libc::freelocale(handle) };
+        }
+    }
+    true
+}
+
 #[cfg(feature = "ext-gettext")]
 #[test]
 fn catalog_lookup() {
+    let mut expected = r#"bool(true)
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(8) "messages"
+string(12) "A basic test"
+string(12) "A basic test"
+string(15) "no such message"
+string(12) "dgettextTest"
+string(16) "Produkt_switched"
+string(7) "Produkt"
+string(7) "Produkt"
+string(7) "Produkt"
+string(8) "Produkte"
+string(8) "Produkte"
+string(7) "Produkt"
+string(8) "Produkte"
+string(7) "Produkt"
+string(7) "Produkt"
+string(7) "Produkt"
+string(8) "Produkte"
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+bool(false)
+string(@LEN20@) "@ROOT@/tests/cases/gettext"
+bool(true)
+bool(true)
+string(5) "UTF-8"
+string(5) "UTF-8"
+string(10) "Basic test"
+"#
+    .to_owned();
+    if !catalog_available(c"en_US.UTF-8") {
+        expected = expected
+            .replace(r#"string(12) "A basic test""#, r#"string(10) "Basic test""#)
+            .replace(r#"string(16) "Produkt_switched""#, r#"string(4) "item""#)
+            .replace(r#"string(7) "Produkt""#, r#"string(4) "item""#)
+            .replace(r#"string(8) "Produkte""#, r#"string(5) "items""#);
+    }
     super::Case::new(
         "gettext/catalog_lookup.php",
         r#"<?php
@@ -8,11 +76,10 @@ fn catalog_lookup() {
 
 // The catalogs under locale/ are the compact MO files from php-src's
 // ext/gettext/tests/locale, so the reference reports the same translations.
-// setlocale must succeed for a domain to resolve; the suite's
-// en_US.UTF-8 catalog is the one this machine has (macOS ships no fi_FI).
+// Minimal Linux images supply C.UTF-8 without regional locale data.
 if (!setlocale(LC_ALL, 'en_US.UTF-8')) {
-    echo "skip: no en_US.UTF-8 locale\n";
-    return;
+    setlocale(LC_ALL, 'C.UTF-8');
+    putenv('LANGUAGE=en_US.UTF-8');
 }
 putenv('LC_ALL=en_US.UTF-8');
 putenv('LC_MESSAGES=en_US.UTF-8');
@@ -130,42 +197,7 @@ setlocale(LC_ALL, 'C');
         "gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo",
         include_bytes!("../../../../tests/cases/gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo"),
     )
-    .check(
-        r#"bool(true)
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(8) "messages"
-string(12) "A basic test"
-string(12) "A basic test"
-string(15) "no such message"
-string(12) "dgettextTest"
-string(16) "Produkt_switched"
-string(7) "Produkt"
-string(7) "Produkt"
-string(7) "Produkt"
-string(8) "Produkte"
-string(8) "Produkte"
-string(7) "Produkt"
-string(8) "Produkte"
-string(7) "Produkt"
-string(7) "Produkt"
-string(7) "Produkt"
-string(8) "Produkte"
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-bool(false)
-string(@LEN20@) "@ROOT@/tests/cases/gettext"
-bool(true)
-bool(true)
-string(5) "UTF-8"
-string(5) "UTF-8"
-string(10) "Basic test"
-"#
-        .as_bytes(),
-        0,
-    );
+    .check(expected.as_bytes(), 0);
 }
 
 #[cfg(feature = "ext-gettext")]
@@ -494,6 +526,32 @@ bool(false)
 #[cfg(feature = "ext-gettext")]
 #[test]
 fn locale_switch() {
+    let basic = if catalog_available(c"fi_FI") {
+        "Perustesti"
+    } else {
+        "Basic test"
+    };
+    let de = if catalog_available(c"de_DE") {
+        "hallo"
+    } else {
+        "hello"
+    };
+    let fr = if catalog_available(c"fr_FR") {
+        "salut"
+    } else {
+        "hello"
+    };
+    let expected = format!(
+        r#"string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
+string(8) "messages"
+string(10) "{basic}"
+string(5) "UTF-8"
+string(10) "{basic}"
+de_DE={de}
+fr_FR={fr}
+en_US=hello
+"#
+    );
     super::Case::new(
         "gettext/locale_switch.php",
         r#"<?php
@@ -502,11 +560,10 @@ fn locale_switch() {
 // ---- change the domain's output charset after loading the catalog
 $locale = __DIR__ . '/locale';
 if (!setlocale(LC_ALL, 'fi_FI')) {
-    echo "skip: no fi_FI locale\n";
-    return;
+    setlocale(LC_ALL, 'C.UTF-8');
+    putenv('LANGUAGE=fi_FI');
 }
 putenv('LC_ALL=fi_FI');
-setlocale(LC_ALL, 'fi_FI');
 var_dump(bindtextdomain('messages', $locale));
 var_dump(textdomain('messages'));
 var_dump(gettext('Basic test'));
@@ -516,10 +573,14 @@ var_dump(gettext('Basic test'));
 // ---- switching locale inside one script re-reads the catalog (bug #66267);
 // the 66265 tree has one catalog per locale
 $switch = __DIR__ . '/locale/switch';
-if (is_dir($switch) && setlocale(LC_ALL, 'fr_FR') && setlocale(LC_ALL, 'de_DE')) {
+if (is_dir($switch)) {
     foreach (['de_DE', 'fr_FR', 'en_US'] as $l) {
         putenv("LC_ALL=$l");
-        setlocale(LC_ALL, $l);
+        putenv("LANGUAGE");
+        if (!setlocale(LC_ALL, $l)) {
+            setlocale(LC_ALL, 'C.UTF-8');
+            putenv("LANGUAGE=$l");
+        }
         bindtextdomain('domain', $switch);
         textdomain('domain');
         echo $l, '=', _('hello'), "\n";
@@ -588,24 +649,30 @@ setlocale(LC_ALL, 'C');
         "gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo",
         include_bytes!("../../../../tests/cases/gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo"),
     )
-    .check(
-        r#"string(@LEN27@) "@ROOT@/tests/cases/gettext/locale"
-string(8) "messages"
-string(10) "Perustesti"
-string(5) "UTF-8"
-string(10) "Perustesti"
-de_DE=hallo
-fr_FR=salut
-en_US=hello
-"#
-        .as_bytes(),
-        0,
-    );
+    .check(expected.as_bytes(), 0);
 }
 
 #[cfg(feature = "ext-gettext")]
 #[test]
 fn languages() {
+    let expected = if catalog_available(c"en_US.UTF-8") {
+        r#"string(5) "hallo"
+string(4) "item"
+string(5) "items"
+string(5) "salut"
+string(4) "item"
+string(5) "items"
+string(5) "hello"
+string(4) "item"
+string(5) "items"
+string(5) "hello"
+string(8) "cProdukt"
+string(8) "Produkte"
+"#
+        .to_owned()
+    } else {
+        "string(5) \"hello\"\nstring(4) \"item\"\nstring(5) \"items\"\n".repeat(4)
+    };
     super::Case::new(
         "gettext/languages.php",
         r#"<?php
@@ -651,28 +718,41 @@ foreach (['de_DE.UTF-8', 'zz:fr_FR', 'C:de_DE', 'en_US.UTF-8:fr_FR'] as $languag
         "gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo",
         include_bytes!("../../../../tests/cases/gettext/locale/switch/fr_FR/LC_MESSAGES/domain.mo"),
     )
-    .check(
-        r#"string(5) "hallo"
-string(4) "item"
-string(5) "items"
-string(5) "salut"
-string(4) "item"
-string(5) "items"
-string(5) "hello"
-string(4) "item"
-string(5) "items"
-string(5) "hello"
-string(8) "cProdukt"
-string(8) "Produkte"
-"#
-        .as_bytes(),
-        0,
-    );
+    .check(expected.as_bytes(), 0);
 }
 
 #[cfg(feature = "ext-gettext")]
 #[test]
 fn plural_catalog() {
+    let per_domain: &[u8] = if catalog_available(c"en_US.UTF-8") {
+        b"string(4) \"plus\"\n\
+string(6) \"p\xc3\xaache\"\n\
+string(4) \"deux\"\n\
+string(4) \"plus\"\n\
+string(4) \"deux\"\n\
+string(4) \"plus\"\n\
+string(6) \"p\xc3\xaache\"\n\
+string(5) \"caf\xc3\xa9\"\n\
+string(11) \"miss\x00suffix\"\n\
+string(4) \"many\"\n\
+string(10) \"636166c3a9\"\n\
+string(8) \"636166e9\"\n"
+    } else {
+        b"string(5) \"other\"\n\
+string(5) \"fruit\"\n\
+string(5) \"other\"\n\
+string(5) \"other\"\n\
+string(5) \"other\"\n\
+string(5) \"other\"\n\
+string(13) \"fruit\x00ignored\"\n\
+string(4) \"many\"\n\
+string(11) \"miss\x00suffix\"\n\
+string(4) \"many\"\n\
+string(12) \"73696e676c65\"\n\
+string(12) \"73696e676c65\"\n"
+    };
+    let mut expected = per_domain.repeat(2);
+    expected.extend_from_slice(b"string(6) \"single\"\n");
     super::Case::new(
         "gettext/plural_catalog.php",
         r#"<?php
@@ -726,29 +806,5 @@ rmdir("$root/fr");
 rmdir($root);
 "#,
     )
-    .check(b"string(4) \"plus\"\n\
-string(6) \"p\xc3\xaache\"\n\
-string(4) \"deux\"\n\
-string(4) \"plus\"\n\
-string(4) \"deux\"\n\
-string(4) \"plus\"\n\
-string(6) \"p\xc3\xaache\"\n\
-string(5) \"caf\xc3\xa9\"\n\
-string(11) \"miss\x00suffix\"\n\
-string(4) \"many\"\n\
-string(10) \"636166c3a9\"\n\
-string(8) \"636166e9\"\n\
-string(4) \"plus\"\n\
-string(6) \"p\xc3\xaache\"\n\
-string(4) \"deux\"\n\
-string(4) \"plus\"\n\
-string(4) \"deux\"\n\
-string(4) \"plus\"\n\
-string(6) \"p\xc3\xaache\"\n\
-string(5) \"caf\xc3\xa9\"\n\
-string(11) \"miss\x00suffix\"\n\
-string(4) \"many\"\n\
-string(10) \"636166c3a9\"\n\
-string(8) \"636166e9\"\n\
-string(6) \"single\"\n",0);
+    .check(&expected, 0);
 }
