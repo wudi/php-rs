@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compare the paths of shared macOS dependencies with a reference PHP, or
-# audit the direct dependencies and imports of native release binaries.
+# audit direct dependencies, imports and bundled native archive/regex symbols.
 # Path changes have previously selected a different libcurl or PCRE2 build.
 set -euo pipefail
 export LC_ALL=C
@@ -26,8 +26,8 @@ linkage_macos() {
 
 linkage_audit() {
     local bin="$1"
-    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd'
-    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_'
+    local libraries='argon2|edit|bz2|intl|z|resolv|lber|sasl2|iconv|archive|lzma|zip|lz4|zstd|onig'
+    local prefixes='argon2_|BZ2_bz|libintl_|ber_|sasl_|archive_(read|write)_|lzma_|zip_|LZ4_|ZSTD_|onig_|OnigEncoding|OnigSyntax'
     # Match php-engine/build.rs against the binary, including cross builds.
     # Other architectures still need the system libffi backend.
     local register_abi=false
@@ -35,6 +35,7 @@ linkage_audit() {
         Darwin)
             linkage_macos "$bin" | cut -f1 > "$work/libs"
             nm -um "$bin" > "$work/symbols"
+            nm -gU "$bin" > "$work/defined"
             otool -hv "$bin" > "$work/header"
             if grep -Eq '^MH_MAGIC_64[[:space:]]+(ARM64|X86_64)[[:space:]]' "$work/header"; then
                 register_abi=true
@@ -43,6 +44,7 @@ linkage_audit() {
         Linux)
             readelf -dW "$bin" | awk -F '[][]' '/\(NEEDED\)/ {print $2}' > "$work/libs"
             nm -uD "$bin" > "$work/symbols"
+            nm -g --defined-only "$bin" > "$work/defined"
             readelf -hW "$bin" > "$work/header"
             if grep -q 'Class:.*ELF64' "$work/header" &&
                 grep -q 'Data:.*little endian' "$work/header" &&
@@ -67,6 +69,12 @@ linkage_audit() {
     fi
     if grep -E "^lib($libraries)\." "$work/libs" >&2; then
         echo "Unexpected direct library in $bin" >&2
+        return 1
+    fi
+    # libzip and Oniguruma can also be compiled into an executable.
+    # Check before stripping. Cargo feature checks still run for stripped builds.
+    if grep -Em 1 ' _?(zip_|onig_|OnigEncoding|OnigSyntax)' "$work/defined" >&2; then
+        echo "Unexpected bundled ZIP or regex symbol in $bin" >&2
         return 1
     fi
     # On glibc several former library calls can resolve through libc itself.

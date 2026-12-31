@@ -14,6 +14,7 @@ how the distribution built each package.
 | libedit | Request-local line editor and EditLine V2 history codec | Exercise terminal editing, pipe input, history files, completion callbacks and the interactive shell. |
 | libbz2 | libbz2-rs-sys shared by the engine and Composer's bzip2 crate | Cross-decode streams, filters, concatenated members and Phar archives. Test Composer with no bzip2 executable on PATH. |
 | libintl | Rust GNU MO reader, plural evaluator and the engine's character codecs | Compare category and language selection, domain rebinding, byte strings, plural evaluation and output codesets with PHP. |
+| libonig, onig_sys | [Ferroni with Rust encoding adapters](../crates/php-engine/src/builtins/mbregex.rs) | Check byte offsets, character classes, case folding, named captures, replacements, retry and stack limits. |
 | libzip | [Rust ZIP extension](../crates/php-engine/src/builtins/zip.rs), zip-rs and Rust codecs | Cross-read stored, deflate, bzip2, LZMA, Zstandard and XZ entries with PHP. Cover encryption, undo, deferred sources, progress, cancellation and stream lifetime. |
 | libz | [Adapted zlib-historic encoder](../crates/php-engine/third_party/zlib-historic/README.md) and zlib-rs decoder | Compare compressed bytes, flush and reset boundaries, dictionary consumption, gzip file positions, filter errors and Composer archives. |
 | libresolv | Rust DNS wire codec and search logic, using UDP and TCP on Linux and the system DNS service on macOS | Check compressed names, raw RDATA, search domains, response codes, TCP fallback and the order of answer, authority and additional records. |
@@ -117,7 +118,11 @@ the authentication tag before returning data. Encrypted reads stage the
 decrypted compressed stream in an anonymous temporary file. Other entries
 remain in the source archive until read or copied.
 Changes are staged beside the archive and published on successful close.
-An unmodified archive is left intact. `ZipArchive::LIBZIP_VERSION` and
+An unmodified archive is left intact. Undoing a new entry leaves its index
+allocated. If a later change requires writing that slot, close reports
+`ER_INTERNAL` and leaves the original file intact. See the
+[undo regression case](../tests/cases/zip/undo_new_entries.php).
+`ZipArchive::LIBZIP_VERSION` and
 Composer's `lib-zip-libzip` describe the PHP compatibility target.
 `phpinfo()` reports the Rust implementation.
 
@@ -159,6 +164,35 @@ builds on macOS and Ubuntu arm64, libmysqlclient, libmongoc2, libcurl and
 libtiff each link to it. Ubuntu's libcrypto also links to it. Check those
 packages separately before removing libzstd from a runtime image.
 
+## Multibyte regular expressions
+
+`ext-mbstring` uses Ferroni with its C comparison features disabled. The
+previous `onig_sys` build could compile C even when no shared library
+appeared in the binary. CI checks the Cargo feature graph as well as the
+native symbols in the CLI and FPM binaries. Run the audit before stripping
+to expose bundled Oniguruma and libzip definitions. The PHP constant
+`MB_ONIGURUMA_VERSION` reports the compatibility version.
+
+The matcher works with the original bytes for UTF-8, ASCII, single-byte
+code pages and East Asian encodings. UTF-16 and UTF-32 use a UTF-8 view
+with a character boundary map to translate capture positions back to
+the original string. The single-byte tables record character classes and
+case equivalences observed in the pinned reference. Regenerate them with
+the reference PHP built with Oniguruma 6.9.10.
+
+```sh
+tables=crates/php-engine/src/builtins/mbregex/tables.rs
+target/php-reference-8.5.14-dev/sapi/cli/php -n scripts/gen_mbregex_tables.php > "$tables"
+rustfmt --edition 2024 "$tables"
+```
+
+Run `tests/run.sh tests/cases/mbstring` and the upstream `ext/mbstring`
+PHPT suite. Include `mbregex_stack_limit.phpt`, `mbregex_stack_limit2.phpt`
+and `retry_limit.phpt` when updating the matcher. A compressed backtrack
+record can represent many choices in a greedy run. The adapter accounts
+for these choices for a single repeated character or class. Complex
+expressions still depend on the matcher's own stack accounting.
+
 ## Remaining direct links
 
 This inventory groups the tested macOS and Linux builds by consumer.
@@ -191,15 +225,6 @@ can supply more than one API or be pulled in by a second native client.
 | Security, CoreFoundation (macOS, all features) | The SQL Server client uses `rustls-native-certs` to load the platform's trusted certificates. |
 | libldap, libnetsnmp | Directory and management protocols, authentication, controls and native error reporting. |
 | libSystem, libc++ (macOS), libc, libm, libgcc_s, libstdc++ and the ELF loader (Linux) | Platform runtime and toolchain support. Check C++ shims separately from the OS runtime. |
-
-## Native code outside the direct library list
-
-[Multibyte regex](../crates/php-engine/src/builtins/mbregex.rs) uses
-`onig_sys`. Its build script can compile Oniguruma or use a system
-installation. A Rust replacement needs the same encoding-specific syntax,
-match positions, retry limits and stack limits. Inspect the dependency with
-`cargo tree --locked -p php-engine --all-features -i onig_sys` even when
-there is no corresponding load command.
 
 ## Priorities for further replacements
 

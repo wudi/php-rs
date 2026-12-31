@@ -8,11 +8,11 @@ COPY --from=rust /usr/local/rustup/ /usr/local/rustup/
 COPY --from=rust /usr/local/cargo/ /usr/local/cargo/
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl git pkg-config libclang-dev libcurl4-openssl-dev \
+    build-essential ca-certificates curl git pkg-config libcurl4-openssl-dev \
     libpcre2-dev libssl-dev zlib1g-dev libxml2-dev \
     libxslt1-dev libicu-dev libtidy-dev libsqlite3-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libmysqlclient-dev \
-    libonig-dev libsnmp-dev unixodbc-dev libmongoc-dev \
+    libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu's libsodium 1.0.18 predates the AEGIS API used by the engine.

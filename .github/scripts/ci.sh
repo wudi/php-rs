@@ -18,11 +18,13 @@ case "${1:-}" in
             echo "Rust tests must run without PHP scripts or a reference CLI." >&2
             exit 1
         fi
-        # The linkage audit cannot detect vendored C codecs. zstd-sys is
-        # also the API layer used by the Rust implementation.
+        # Stripped binaries can hide bundled C code. zstd-sys also exposes
+        # the API layer used by the Rust implementation.
         cargo tree --locked -p php-engine --all-features --prefix none --format '{p} {f}' |
-            awk '$1 == "lz4-sys" || ($1 == "zstd-sys" && $3 !~ /(^|,)rust-backend(,|$)/) {
-                print "Unexpected native codec: " $0
+            awk '$1 ~ /^(onig_sys|libzip-sys|zip-sys)$/ ||
+                 ($1 == "ferroni" && $3 ~ /(^|,)(ffi|onigmo)(,|$)/) ||
+                 $1 == "lz4-sys" || ($1 == "zstd-sys" && $3 !~ /(^|,)rust-backend(,|$)/) {
+                print "Unexpected native implementation: " $0
                 failed = 1
             } END { exit failed }'
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --locked -- -D warnings

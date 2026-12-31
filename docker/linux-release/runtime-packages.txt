@@ -7,7 +7,6 @@ libldap2
 libmongoc2-2
 libmysqlclient24
 libodbc2
-libonig5
 libpcre2-8-0
 libpq5
 libsasl2-2

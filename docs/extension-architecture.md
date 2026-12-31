@@ -337,7 +337,7 @@ optional providers and their backends.
 | `ext-zip` | Rust ZIP reader, writer and compression codecs |
 | `ext-libxml`, `ext-dom`, `ext-simplexml`, `ext-xml`, `ext-xmlreader`, `ext-xmlwriter`, `ext-soap` | shared libxml2 and XML shims |
 | `ext-xsl` | libxslt/libexslt plus the shared XML backend |
-| `ext-mbstring` | Oniguruma for multibyte regular expressions |
+| `ext-mbstring` | Ferroni for multibyte regular expressions in Rust |
 | `ext-gd` | libgd |
 | `ext-sodium` | libsodium |
 | `ext-gettext` | Rust MO catalog reader and plural rules, using shared character codecs |
@@ -396,8 +396,8 @@ available when the native XML backend is absent. SOAP's existing declaration
 surface follows its own flag; this does not add a SOAP implementation.
 
 The multibyte encoding helpers remain shared with iconv and EXIF when the
-mbstring provider is disabled. Its PHP functions, INI settings and Oniguruma
-backend follow `ext-mbstring`; disabling it removes the native regex dependency.
+mbstring provider is disabled. Its PHP functions, INI settings and the Rust
+regex engine follow `ext-mbstring`.
 
 Compression providers gate their stream payloads, filter state, classes, INI
 handlers and output buffers as well as their codecs. Phar retains
