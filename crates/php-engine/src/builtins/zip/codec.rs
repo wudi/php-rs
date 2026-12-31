@@ -50,6 +50,10 @@ impl<T: Read + Seek> ReadSeek for T {}
 enum Input {
     Direct(Box<dyn ReadSeek>),
     Decoder(Box<dyn Read>),
+    Pending {
+        decoder: io::Result<Box<dyn Read>>,
+        method: i32,
+    },
 }
 
 pub(super) struct Reader {
@@ -60,7 +64,60 @@ pub(super) struct Reader {
     crc: crc32fast::Hasher,
 }
 
+const BAD_DATA: &str = "Compressed data invalid";
+
+fn decoder(mut raw: Box<dyn Read>, method: i32, length: Option<u64>) -> io::Result<Box<dyn Read>> {
+    Ok(match method {
+        0 => raw,
+        8 => Box::new(flate2::read::DeflateDecoder::new(raw)),
+        12 => Box::new(bzip2::read::BzDecoder::new(raw)),
+        14 => {
+            let mut h = [0; 9];
+            raw.read_exact(&mut h)?;
+            let dict = u32::from_le_bytes(h[5..].try_into().unwrap());
+            if h[2..4] != [5, 0] || dict > 128 << 20 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut r =
+                LzmaReader::new_with_props(raw, length.unwrap_or(u64::MAX), h[4], dict, None)?;
+            r.set_defer_errors(length.is_none());
+            Box::new(r)
+        }
+        93 => {
+            let mut decoder = zstd::stream::read::Decoder::new(raw)?;
+            decoder.window_log_max(27)?;
+            Box::new(decoder)
+        }
+        95 => Box::new(XzReader::new_mem_limit(raw, true, 128 * 1024)),
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    })
+}
+
 impl Reader {
+    /// Entry reads interpret a pending string using its current directory
+    /// method. The writer still needs the original bytes as encoder input.
+    pub fn open_member(entry: &Entry, flags: u32, password: Option<&[u8]>) -> Result<Self> {
+        let mut reader = Self::open(entry, flags, password)?;
+        if matches!(entry.source, Source::Bytes(_))
+            && entry.method > 0
+            && let Input::Direct(raw) = reader.input
+        {
+            // Header errors surface on the first read, after stream creation.
+            reader.input = Input::Pending {
+                decoder: if entry.method == 95 && entry.size < 12 {
+                    // XZ waits for the full stream header before checking the magic.
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                } else {
+                    decoder(raw, entry.method, None)
+                },
+                method: entry.method,
+            };
+            // The size reported by stat is the input length, not a bound on
+            // the decoded bytes available to a stream or explicit-length read.
+            reader.length = u64::MAX;
+        }
+        Ok(reader)
+    }
     pub fn open(entry: &Entry, flags: u32, password: Option<&[u8]>) -> Result<Self> {
         let mut length = entry.size;
         let mut checksum = None;
@@ -115,34 +172,18 @@ impl Reader {
                         if !entry.ae2 {
                             checksum = Some(entry.crc);
                         }
-                        match entry.method {
-                            0 if entry.encryption == 0 => Input::Direct(raw),
-                            0 => Input::Decoder(Box::new(raw)),
-                            8 => Input::Decoder(Box::new(flate2::read::DeflateDecoder::new(raw))),
-                            12 => Input::Decoder(Box::new(bzip2::read::BzDecoder::new(raw))),
-                            14 => {
-                                let mut h = [0; 9];
-                                raw.read_exact(&mut h).map_err(|_| (31, 0))?;
-                                let dict = u32::from_le_bytes(h[5..].try_into().unwrap());
-                                if h[2..4] != [5, 0] || dict > 128 << 20 {
-                                    return Err((31, 0));
-                                }
-                                let r = LzmaReader::new_with_props(raw, length, h[4], dict, None)
-                                    .map_err(|_| (31, 0))?;
-                                Input::Decoder(Box::new(r))
-                            }
-                            93 => {
-                                let mut decoder =
-                                    zstd::stream::read::Decoder::new(raw).map_err(|_| (31, 0))?;
-                                decoder.window_log_max(27).map_err(|_| (31, 0))?;
-                                Input::Decoder(Box::new(decoder))
-                            }
-                            95 => Input::Decoder(Box::new(XzReader::new_mem_limit(
-                                raw,
-                                true,
-                                128 * 1024,
-                            ))),
-                            _ => return Err((16, 0)),
+                        if entry.method == 0 && entry.encryption == 0 {
+                            Input::Direct(raw)
+                        } else {
+                            Input::Decoder(decoder(raw, entry.method, Some(length)).map_err(
+                                |err| {
+                                    if err.kind() == io::ErrorKind::Unsupported {
+                                        (16, 0)
+                                    } else {
+                                        (31, 0)
+                                    }
+                                },
+                            )?)
                         }
                     }
                 }
@@ -213,7 +254,26 @@ impl Read for Reader {
             Input::Direct(r) => r.read(&mut buf[..n])?,
             Input::Decoder(r) => r
                 .read(&mut buf[..n])
-                .map_err(|_| io::Error::other("Compressed data invalid"))?,
+                .map_err(|_| io::Error::other(BAD_DATA))?,
+            Input::Pending { decoder, method } => {
+                // Incomplete pending input can yield a prefix without an end
+                // marker. Stored members still require a complete stream.
+                match decoder
+                    .as_mut()
+                    .map_err(|e| e.kind())
+                    .and_then(|r| r.read(&mut buf[..n]).map_err(|e| e.kind()))
+                {
+                    Ok(n) => n,
+                    Err(io::ErrorKind::UnexpectedEof) => 0,
+                    Err(_) => {
+                        return Err(io::Error::other(match method {
+                            8 => "Zlib error: data error",
+                            93 | 95 => "Internal error",
+                            _ => BAD_DATA,
+                        }));
+                    }
+                }
+            }
         };
         if got == 0 && self.length != u64::MAX {
             return Err(io::Error::other(BAD_LENGTH));

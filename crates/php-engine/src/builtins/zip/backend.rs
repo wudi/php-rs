@@ -136,6 +136,7 @@ pub(super) struct Entry {
     pub ae2: bool,
     pub recode: bool,
     pub compression_set: bool,
+    pub encryption_set: bool,
     pub attributes_set: bool,
 }
 
@@ -167,6 +168,7 @@ impl Entry {
             ae2: false,
             recode: true,
             compression_set: false,
+            encryption_set: false,
             attributes_set: false,
         }
     }
@@ -452,7 +454,7 @@ impl State {
         } else {
             e
         };
-        codec::Reader::open(source, flags, self.password.as_deref())
+        codec::Reader::open_member(source, flags, self.password.as_deref())
             .map_err(|err| self.error.set(err))
             .ok()
     }
@@ -549,8 +551,13 @@ impl State {
             entry.utf8 = old.utf8;
             entry.cp437 = old.cp437;
             entry.comment.clone_from(&old.comment);
-            entry.encryption = old.encryption;
-            entry.password.clone_from(&old.password);
+            // Replacing the payload starts with the new source's encryption.
+            // Only an explicit setter in this transaction applies to it.
+            if old.encryption_set {
+                entry.encryption_set = true;
+                entry.encryption = old.encryption;
+                entry.password.clone_from(&old.password);
+            }
             // Until close, stat and attribute queries still see the original
             // directory metadata. Explicit setters survive replacement.
             entry.method = old.method;
@@ -680,6 +687,7 @@ impl State {
             return false;
         };
         e.encryption = method;
+        e.encryption_set = true;
         e.password = password.map(|p| c_bytes(&p).to_vec());
         e.recode = true;
         true

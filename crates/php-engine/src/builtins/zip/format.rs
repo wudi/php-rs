@@ -158,6 +158,7 @@ pub(super) fn open(file: File, check: bool) -> Result<(Vec<Entry>, Vec<u8>, bool
             ae2: false,
             recode: false,
             compression_set: false,
+            encryption_set: false,
             attributes_set: false,
             local_extra: vec![],
             central_extra: vec![],
