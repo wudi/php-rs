@@ -118,10 +118,20 @@ the authentication tag before returning data. Encrypted reads stage the
 decrypted compressed stream in an anonymous temporary file. Other entries
 remain in the source archive until read or copied.
 Changes are staged beside the archive and published on successful close.
-An unmodified archive is left intact. Undoing a new entry leaves its index
-allocated. If a later change requires writing that slot, close reports
+Restoring the original name, comment and external attributes cancels those
+changes. An unmodified archive is left intact. Undoing a new entry leaves its
+index allocated. If a later change requires writing that slot, close reports
 `ER_INTERNAL` and leaves the original file intact. See the
 [undo regression case](../tests/cases/zip/undo_new_entries.php).
+
+Before close, reads of a pending string use the compression method shown by
+the directory entry. The default read length is the size of the input string.
+A stream or an explicit length can return more decoded bytes. Close sends the
+original input to the encoder. Replacing an encrypted member with a string or
+file requires an explicit `setEncryptionName()` or `setEncryptionIndex()` in
+that transaction to encrypt the replacement. Calling `setPassword()` alone
+leaves the new data unencrypted. Unchanged members retain their encryption.
+
 `ZipArchive::LIBZIP_VERSION` and
 Composer's `lib-zip-libzip` describe the PHP compatibility target.
 `phpinfo()` reports the Rust implementation.

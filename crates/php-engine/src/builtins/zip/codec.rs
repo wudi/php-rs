@@ -1,5 +1,7 @@
 //! Independent cursors for PHP streams. A bounded range reads by offset so
 //! seeking one member cannot disturb another member or a pending rewrite.
+mod pending_lzma;
+
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
@@ -66,22 +68,24 @@ pub(super) struct Reader {
 
 const BAD_DATA: &str = "Compressed data invalid";
 
-fn decoder(mut raw: Box<dyn Read>, method: i32, length: Option<u64>) -> io::Result<Box<dyn Read>> {
+fn lzma_header(raw: &mut dyn Read) -> io::Result<(u8, u32)> {
+    let mut h = [0; 9];
+    raw.read_exact(&mut h)?;
+    let dict = u32::from_le_bytes(h[5..].try_into().unwrap());
+    if h[2..4] != [5, 0] || dict > 128 << 20 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((h[4], dict))
+}
+
+fn decoder(mut raw: Box<dyn Read>, method: i32, length: u64) -> io::Result<Box<dyn Read>> {
     Ok(match method {
         0 => raw,
         8 => Box::new(flate2::read::DeflateDecoder::new(raw)),
         12 => Box::new(bzip2::read::BzDecoder::new(raw)),
         14 => {
-            let mut h = [0; 9];
-            raw.read_exact(&mut h)?;
-            let dict = u32::from_le_bytes(h[5..].try_into().unwrap());
-            if h[2..4] != [5, 0] || dict > 128 << 20 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut r =
-                LzmaReader::new_with_props(raw, length.unwrap_or(u64::MAX), h[4], dict, None)?;
-            r.set_defer_errors(length.is_none());
-            Box::new(r)
+            let (props, dict) = lzma_header(&mut raw)?;
+            Box::new(LzmaReader::new_with_props(raw, length, props, dict, None)?)
         }
         93 => {
             let mut decoder = zstd::stream::read::Decoder::new(raw)?;
@@ -98,17 +102,19 @@ impl Reader {
     /// method. The writer still needs the original bytes as encoder input.
     pub fn open_member(entry: &Entry, flags: u32, password: Option<&[u8]>) -> Result<Self> {
         let mut reader = Self::open(entry, flags, password)?;
-        if matches!(entry.source, Source::Bytes(_))
+        if let Source::Bytes(data) = &entry.source
             && entry.method > 0
             && let Input::Direct(raw) = reader.input
         {
             // Header errors surface on the first read, after stream creation.
             reader.input = Input::Pending {
-                decoder: if entry.method == 95 && entry.size < 12 {
+                decoder: if entry.method == 14 {
+                    pending_lzma::open(data.clone(), entry.flags & 2 != 0)
+                } else if entry.method == 95 && entry.size < 12 {
                     // XZ waits for the full stream header before checking the magic.
                     Err(io::ErrorKind::UnexpectedEof.into())
                 } else {
-                    decoder(raw, entry.method, None)
+                    decoder(raw, entry.method, u64::MAX)
                 },
                 method: entry.method,
             };
@@ -175,15 +181,13 @@ impl Reader {
                         if entry.method == 0 && entry.encryption == 0 {
                             Input::Direct(raw)
                         } else {
-                            Input::Decoder(decoder(raw, entry.method, Some(length)).map_err(
-                                |err| {
-                                    if err.kind() == io::ErrorKind::Unsupported {
-                                        (16, 0)
-                                    } else {
-                                        (31, 0)
-                                    }
-                                },
-                            )?)
+                            Input::Decoder(decoder(raw, entry.method, length).map_err(|err| {
+                                if err.kind() == io::ErrorKind::Unsupported {
+                                    (16, 0)
+                                } else {
+                                    (31, 0)
+                                }
+                            })?)
                         }
                     }
                 }

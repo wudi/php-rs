@@ -560,6 +560,9 @@ impl State {
             }
             // Until close, stat and attribute queries still see the original
             // directory metadata. Explicit setters survive replacement.
+            // Bit 1 tells the LZMA reader whether to expect an end marker.
+            // The writer computes fresh flags for the replacement at close.
+            entry.flags = old.flags & 2;
             entry.method = old.method;
             entry.compression_set = old.compression_set;
             entry.level = old.level;
@@ -855,6 +858,48 @@ mod tests {
         state.password = Some(b"secret".to_vec());
         assert!(state.reader(0, 0).is_none());
         assert_eq!(state.error.get().0, 7);
+    }
+
+    #[test]
+    fn pending_lzma_prefixes_stop_at_complete_symbols_for_each_buffer_size() {
+        // ZIP method 14 for "arbitrary" repeated 100 times.
+        let packed = [
+            0x09, 0x14, 0x05, 0x00, 0x5d, 0x00, 0x00, 0x04, 0x00, 0x00, 0x30, 0x9c, 0x88, 0x68,
+            0x31, 0x8c, 0xc3, 0xb8, 0x36, 0xfd, 0x0a, 0xf8, 0x33, 0x6c, 0xe3, 0x71, 0x3b, 0x9e,
+            0x7f, 0x23, 0xff, 0xff, 0xcd, 0x07, 0x00, 0x00,
+        ];
+        let original = b"arbitrary".repeat(100);
+        let sizes = [
+            1, 1, 2, 3, 4, 5, 6, 6, 8, 9, 9, 282, 282, 555, 555, 828, 900, 900, 900, 900, 900, 900,
+            900,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefixes.zip");
+        let mut state = State::open(&path, ZIP_CREATE).unwrap();
+        state.add_bytes(b"data", original.clone(), false, 0);
+        assert!(state.set_compression(0, 14, 0));
+        state.write(|_| true).unwrap();
+        let mut state = State::open(&path, 0).unwrap();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let end = 14 + i;
+            let entry = state.add_bytes(b"data", packed[..end].to_vec(), false, ZIP_FL_OVERWRITE);
+            assert_eq!(entry, 0);
+            assert!(state.set_compression(0, 14, 0));
+            for chunk in [1, 7, 32, 273, 1024] {
+                let mut reader = state.reader(0, 0).unwrap();
+                let mut out = vec![];
+                let mut buf = vec![0; chunk];
+                loop {
+                    let n = reader.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(out.len(), size, "input {end}, chunk {chunk}");
+                assert_eq!(out, original[..size]);
+            }
+        }
     }
 
     #[test]
