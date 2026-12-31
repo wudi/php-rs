@@ -30,7 +30,7 @@ records. Compare each platform with a matching PHP build. Run
 `cargo test --release --locked -p php-cli --test compat -- readline::`
 and the upstream `ext/readline/tests` suite.
 
-On GNU/Linux the ASCII and Windows-1258 encoders read the active locale's
+On GNU/Linux the ASCII, Latin-1 and Windows-1258 encoders read the active locale's
 [LC_CTYPE data](https://codebrowser.dev/glibc/glibc/locale/langinfo.h.html)
 through `nl_langinfo`. They match the [transliteration rules](https://codebrowser.dev/glibc/glibc/iconv/gconv_trans.c.html)
 and encode each replacement in Rust. `ICONV_VERSION` follows the running
@@ -41,6 +41,12 @@ with those locales installed. Run both interpreters with the same glibc and
 locale data. For example, in `C.UTF-8` the Windows-1258 transliteration
 of U+1F642 is `?` on glibc 2.36 and `:-)` on glibc 2.43. The reference PHP
 installation still needs its own converter to generate the mapping tables.
+
+On GNU/Linux, gettext uses the live locale for each category. Starting with
+[glibc 2.39](https://sourceware.org/pipermail/glibc-cvs/2023q3/082995.html),
+`C.UTF-8` and other `C.<encoding>` locales ignore the `LANGUAGE` override.
+The CLI tests exercise this fallback on minimal Linux images. Install the
+regional locales to also exercise translated catalogs on newer glibc releases.
 
 On macOS the locked libc crate requests libiconv even when only a constant
 such as `libc::EXIT_SUCCESS` is used. The macOS binaries omit unused dynamic

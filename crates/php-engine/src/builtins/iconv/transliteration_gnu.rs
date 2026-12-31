@@ -18,6 +18,13 @@ const DEFAULT_MISSING: libc::nl_item = 67;
 const IGNORE_LEN: libc::nl_item = 68;
 const IGNORE: libc::nl_item = 69;
 
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Ascii,
+    Latin1,
+    Page(&'static [Mapping]),
+}
+
 struct Rules<'a> {
     keys: &'a [u32],
     values: &'a [u32],
@@ -85,7 +92,7 @@ impl<'a> Rules<'a> {
         })
     }
 
-    fn substitute(&self, mapping: &[Mapping], input: &[u32], bytes: &mut Vec<u8>) -> Option<usize> {
+    fn substitute(&self, target: Target, input: &[u32], bytes: &mut Vec<u8>) -> Option<usize> {
         let mut lo = 0;
         let mut hi = self.keys.len();
         while lo < hi {
@@ -106,7 +113,7 @@ impl<'a> Rules<'a> {
                     if i != 0 && candidate.is_empty() {
                         break;
                     }
-                    if append(mapping, candidate, bytes) {
+                    if append(target, candidate, bytes) {
                         return Some(key.len());
                     }
                 }
@@ -129,17 +136,19 @@ impl<'a> Rules<'a> {
             }
         }
         Some(usize::from(
-            !self.missing.is_empty() && append(mapping, self.missing, bytes),
+            !self.missing.is_empty() && append(target, self.missing, bytes),
         ))
     }
 }
 
-fn append(mapping: &[Mapping], points: &[u32], bytes: &mut Vec<u8>) -> bool {
+fn append(target: Target, points: &[u32], bytes: &mut Vec<u8>) -> bool {
     let start = bytes.len();
     for &cp in points {
-        if cp < 128 {
+        if cp < 128 || (cp < 256 && matches!(target, Target::Latin1)) {
             bytes.push(cp as u8);
-        } else if let Some(encoded) = strict_bytes(mapping, cp) {
+        } else if let Target::Page(mapping) = target
+            && let Some(encoded) = strict_bytes(mapping, cp)
+        {
             bytes.extend_from_slice(encoded);
         } else {
             bytes.truncate(start);
@@ -149,20 +158,16 @@ fn append(mapping: &[Mapping], points: &[u32], bytes: &mut Vec<u8>) -> bool {
     true
 }
 
-pub(super) fn encode(
-    mapping: &[Mapping],
-    mut input: &[u32],
-    ignore: bool,
-) -> Option<(Vec<u8>, usize)> {
+pub(super) fn encode(target: Target, mut input: &[u32], ignore: bool) -> Option<(Vec<u8>, usize)> {
     let guard = crate::builtins::locale::locale_lock();
     let rules = Rules::current(&guard)?;
     let mut bytes = Vec::with_capacity(input.len());
     while let Some((cp, rest)) = input.split_first() {
-        if append(mapping, std::slice::from_ref(cp), &mut bytes) {
+        if append(target, std::slice::from_ref(cp), &mut bytes) {
             input = rest;
             continue;
         }
-        let consumed = rules.substitute(mapping, input, &mut bytes)?;
+        let consumed = rules.substitute(target, input, &mut bytes)?;
         if consumed == 0 && !ignore {
             return Some((Vec::new(), 1));
         }
@@ -177,7 +182,7 @@ mod tests {
 
     #[test]
     fn replacement_candidates_are_atomic_and_can_consume_multiple_characters() {
-        let mapping = super::super::CODEPAGES[0].strict;
+        let target = Target::Page(super::super::CODEPAGES[0].strict);
         let rules = Rules {
             keys: &[0, 3],
             from: &[0x300, 0x301, 0, 0x400, 0],
@@ -190,15 +195,15 @@ mod tests {
         };
         let mut bytes = vec![b'!'];
         assert_eq!(
-            rules.substitute(mapping, &[0x300, 0x301], &mut bytes),
+            rules.substitute(target, &[0x300, 0x301], &mut bytes),
             Some(2)
         );
         assert_eq!(bytes, b"!AB");
-        assert_eq!(rules.substitute(mapping, &[0x300], &mut bytes), None);
-        assert_eq!(rules.substitute(mapping, &[0x400], &mut bytes), Some(1));
-        assert_eq!(rules.substitute(mapping, &[0x502], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(target, &[0x300], &mut bytes), None);
+        assert_eq!(rules.substitute(target, &[0x400], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(target, &[0x502], &mut bytes), Some(1));
         assert_eq!(bytes, b"!AB");
-        assert_eq!(rules.substitute(mapping, &[0x503], &mut bytes), Some(1));
+        assert_eq!(rules.substitute(target, &[0x503], &mut bytes), Some(1));
         assert_eq!(bytes, b"!AB?");
     }
 }

@@ -465,3 +465,19 @@ string(25) "=?bad-charset?Q?raw?=more"
         0,
     );
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn gnu_unicode_tags() {
+    super::assert_php(
+        r#"<?php
+foreach (['ASCII', 'ISO-8859-1', 'CP1258'] as $enc) {
+    foreach (['', '//IGNORE', '//TRANSLIT'] as $suffix) {
+        var_dump(iconv('UTF-8', $enc . $suffix, "a\u{E0020}b"));
+    }
+}
+"#,
+        &b"string(2) \"ab\"\n".repeat(9),
+        0,
+    );
+}

@@ -55,9 +55,8 @@ pub(super) fn for_encoding(enc: Enc) -> Option<&'static Codepage> {
     CODEPAGES.iter().find(|page| std::ptr::eq(enc, &page.info))
 }
 
-/// GNU ASCII and Windows-1258 share the locale's transliteration rules.
-/// ASCII has no strict mappings above U+007F. Other targets go through
-/// the general mbstring encoder in the caller.
+/// GNU ASCII, Latin-1 and Windows-1258 share the active locale's rules.
+/// Try each replacement in the requested target repertoire.
 pub(super) fn encode(
     enc: Enc,
     cps: &[u32],
@@ -66,13 +65,17 @@ pub(super) fn encode(
 ) -> Option<(Vec<u8>, usize)> {
     let page = for_encoding(enc);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if transliterate
-        && (page.is_some() || enc.kind == Kind::Ascii)
-        && cps.iter().any(|&point| point >= 0x80)
-        && let Some(result) =
-            transliteration_gnu::encode(page.map_or(&[][..], |p| p.strict), cps, ignore)
-    {
-        return Some(result);
+    if transliterate && cps.iter().any(|&point| point >= 0x80) {
+        use transliteration_gnu::Target;
+        let target = match page {
+            Some(page) => Target::Page(page.strict),
+            None if enc.kind == Kind::Ascii => Target::Ascii,
+            None if enc.name == "ISO-8859-1" => Target::Latin1,
+            None => return None,
+        };
+        if let Some(result) = transliteration_gnu::encode(target, cps, ignore) {
+            return Some(result);
+        }
     }
     Some(page?.encode(cps, transliterate, ignore))
 }

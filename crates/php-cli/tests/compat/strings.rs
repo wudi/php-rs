@@ -3330,6 +3330,44 @@ TypeError: http_build_query(): Argument #1 ($data) must not be an enum, Unit giv
 
 #[test]
 fn iconv_windows_1258_locale() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let expected = {
+        // The C locale transliterates Greek alpha to a. C.UTF-8 uses ?.
+        let utf8 = r#"bool(false)
+string(20) "3f20312f33203fe3ec00"
+string(20) "3f20312f33203fe3ec00"
+array(2) {
+  [0]=>
+  int(640)
+  [1]=>
+  string(64) "86bee85e00927766151dfe8ed0692813eef9f87ca306d699844780006f300657"
+}
+"#;
+        let plain = utf8.replace("3f20312f3320", "6120312f3320");
+        format!("C.UTF-8\n{utf8}C\n{plain}POSIX\n{plain}C.UTF-8\n{utf8}string(4) \"3f61\"\n")
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let expected = r#"C.UTF-8
+bool(false)
+bool(false)
+string(6) "e3ec00"
+bool(false)
+C
+bool(false)
+bool(false)
+string(6) "e3ec00"
+bool(false)
+POSIX
+bool(false)
+bool(false)
+string(6) "e3ec00"
+bool(false)
+C.UTF-8
+bool(false)
+bool(false)
+string(6) "e3ec00"
+bool(false)
+"#;
     super::Case::new(
         "strings/iconv_windows_1258_locale.php",
         r#"<?php
@@ -3368,31 +3406,7 @@ if ($original !== false) {
 }
 "#,
     )
-    .check(
-        r#"C.UTF-8
-bool(false)
-bool(false)
-string(6) "e3ec00"
-bool(false)
-C
-bool(false)
-bool(false)
-string(6) "e3ec00"
-bool(false)
-POSIX
-bool(false)
-bool(false)
-string(6) "e3ec00"
-bool(false)
-C.UTF-8
-bool(false)
-bool(false)
-string(6) "e3ec00"
-bool(false)
-"#
-        .as_bytes(),
-        0,
-    );
+    .check(expected.as_bytes(), 0);
 }
 
 #[test]

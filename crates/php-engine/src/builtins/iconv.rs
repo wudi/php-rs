@@ -346,8 +346,11 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
         }
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if tenc.kind == Kind::Ascii {
-        // GNU ASCII discards Unicode tag characters even in strict mode.
+    if tenc.kind == Kind::Ascii
+        || tenc.name == "ISO-8859-1"
+        || codepages::for_encoding(tenc).is_some()
+    {
+        // These GNU single-byte converters discard Unicode tags even in strict mode.
         cps.retain(|cp| !(0xE0000..=0xE007F).contains(cp));
     }
     if let Some((bytes, errors)) = codepages::encode(tenc, &cps, out.translit, out.ignore) {

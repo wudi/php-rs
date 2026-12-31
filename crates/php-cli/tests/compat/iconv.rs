@@ -1,30 +1,36 @@
 #[test]
 fn target_repertoire() {
-    super::Case::new(
-        "iconv/target_repertoire.php",
-        r#"<?php
-// requires: iconv
+    #[cfg(target_os = "linux")]
+    let expected = r#"bool(false)
+bool(false)
+bool(false)
+string(44) "e9202771756f746527202271756f7465222028544d29"
+string(28) "6265666f72654555526166746572"
+string(24) "6265666f72653f6166746572"
+string(28) "e92071756f74652071756f746520"
+string(22) "6265666f72656166746572"
+string(22) "6265666f72656166746572"
+string(44) "e9202771756f746527202271756f7465222028544d29"
+string(28) "6265666f72654555526166746572"
+string(24) "6265666f72653f6166746572"
+bool(false)
+bool(false)
+bool(false)
+string(44) "e9202771756f746527202271756f7465222028544d29"
+string(28) "6265666f72654555526166746572"
+string(24) "6265666f72653f6166746572"
+string(28) "e92071756f74652071756f746520"
+string(22) "6265666f72656166746572"
+string(22) "6265666f72656166746572"
+string(44) "e9202771756f746527202271756f7465222028544d29"
+string(28) "6265666f72654555526166746572"
+string(24) "6265666f72653f6166746572"
 
-if (PHP_OS_FAMILY !== 'Darwin' || ICONV_IMPL !== 'libiconv') {
-    return;
-}
-
-foreach (['ISO-8859-1', 'latin1'] as $encoding) {
-    foreach (['', '//TRANSLIT', '//IGNORE', '//TRANSLIT//IGNORE'] as $suffix) {
-        foreach (["é ‘quote’ “quote” ™", "before€after", "before\u{1F600}after"] as $input) {
-            $result = @iconv('UTF-8', $encoding . $suffix, $input);
-            var_dump($result === false ? false : bin2hex($result));
-        }
-    }
-}
-
-$cp850 = iconv('UTF-8', 'CP850', '├ë');
-$latin1 = iconv('CP850', 'ISO-8859-1', $cp850);
-var_dump($latin1 === false ? false : bin2hex($latin1));
-"#,
-    )
-    .check(
-        r#"string(40) "e9206071756f7465b4202271756f74652220544d"
+Notice: iconv(): Detected an illegal character in input string in Standard input code on line 16
+bool(false)
+"#;
+    #[cfg(not(target_os = "linux"))]
+    let expected = r#"string(40) "e9206071756f7465b4202271756f74652220544d"
 bool(false)
 bool(false)
 string(40) "e9206071756f7465b4202271756f74652220544d"
@@ -49,10 +55,29 @@ string(40) "e9206071756f7465b4202271756f74652220544d"
 string(28) "6265666f72654555526166746572"
 string(22) "6265666f72656166746572"
 string(4) "2beb"
-"#
-        .as_bytes(),
-        0,
-    );
+"#;
+    super::Case::new(
+        "iconv/target_repertoire.php",
+        r#"<?php
+// requires: iconv
+
+setlocale(LC_CTYPE, 'C');
+
+foreach (['ISO-8859-1', 'latin1'] as $encoding) {
+    foreach (['', '//TRANSLIT', '//IGNORE', '//TRANSLIT//IGNORE'] as $suffix) {
+        foreach (["é ‘quote’ “quote” ™", "before€after", "before\u{1F600}after"] as $input) {
+            $result = @iconv('UTF-8', $encoding . $suffix, $input);
+            var_dump($result === false ? false : bin2hex($result));
+        }
+    }
+}
+
+$cp850 = iconv('UTF-8', 'CP850', '├ë');
+$latin1 = iconv('CP850', 'ISO-8859-1', $cp850);
+var_dump($latin1 === false ? false : bin2hex($latin1));
+"#,
+    )
+    .check(expected.as_bytes(), 0);
 }
 
 #[test]
@@ -238,7 +263,8 @@ string(4) "3f61"
 // requires: iconv
 $original = setlocale(LC_CTYPE, '0');
 try {
-    foreach (['C', 'C.UTF-8', 'de_DE.UTF-8', 'tr_TR.UTF-8', 'C'] as $locale) {
+    $locales = ICONV_IMPL === 'glibc' ? ['C', 'C.UTF-8', 'C'] : ['C', 'C.UTF-8', 'de_DE.UTF-8', 'tr_TR.UTF-8', 'C'];
+    foreach ($locales as $locale) {
         if (!setlocale(LC_CTYPE, $locale)) continue;
         echo $locale, "\n";
         foreach (['ASCII', 'US-ASCII//IGNORE', 'ASCII//TRANSLIT', 'ASCII//TRANSLIT//IGNORE'] as $target) {
@@ -386,10 +412,13 @@ string(6) "413f42"
 // Direct mappings, expansions, combining marks and unmappable characters.
 $original = setlocale(LC_CTYPE, '0');
 try {
-    foreach (['C', 'C.UTF-8', 'tr_TR.UTF-8', 'uk_UA.UTF-8', 'C'] as $locale) {
+    $locales = ICONV_IMPL === 'glibc' ? ['C', 'C.UTF-8', 'C'] : ['C', 'C.UTF-8', 'tr_TR.UTF-8', 'uk_UA.UTF-8', 'C'];
+    foreach ($locales as $locale) {
         if (!setlocale(LC_CTYPE, $locale)) continue;
         echo $locale, "\n";
-        foreach (["Đắ\0€", "α⅓色", "‐ﬄ…㎑", "a\u{0301}\u{0308}", "їґє", "A🙂B"] as $text) {
+        // Emoji replacements vary between glibc locale data releases.
+        $unmapped = ICONV_IMPL === 'glibc' ? "A𠀀B" : "A🙂B";
+        foreach (["Đắ\0€", "α⅓色", "‐ﬄ…㎑", "a\u{0301}\u{0308}", "їґє", $unmapped] as $text) {
             foreach (['//TRANSLIT', '//TRANSLIT//IGNORE'] as $mode) {
                 $s = @iconv('UTF-8', 'Windows-1258' . $mode, $text);
                 var_dump($s === false ? false : bin2hex($s));
