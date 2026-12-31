@@ -20,10 +20,12 @@ case "${1:-}" in
         fi
         # Stripped binaries can hide bundled C code. zstd-sys also exposes
         # the API layer used by the Rust implementation.
-        cargo tree --locked -p php-engine --all-features --prefix none --format '{p} {f}' |
-            awk '$1 ~ /^(onig_sys|libzip-sys|zip-sys)$/ ||
-                 ($1 == "ferroni" && $3 ~ /(^|,)(ffi|onigmo)(,|$)/) ||
-                 $1 == "lz4-sys" || ($1 == "zstd-sys" && $3 !~ /(^|,)rust-backend(,|$)/) {
+        # A local package's display name also contains its source path.
+        # Delimit features independently of that path and the dedup marker.
+        cargo tree --locked -p php-engine --all-features --prefix none --format '{p}|{f}|' |
+            awk -F '[|]' '$1 ~ /^(onig_sys|libzip-sys|zip-sys|lz4-sys) / ||
+                 ($1 ~ /^ferroni / && $2 ~ /(^|,)(ffi|onigmo)(,|$)/) ||
+                 ($1 ~ /^zstd-sys / && $2 !~ /(^|,)rust-backend(,|$)/) {
                 print "Unexpected native implementation: " $0
                 failed = 1
             } END { exit failed }'
